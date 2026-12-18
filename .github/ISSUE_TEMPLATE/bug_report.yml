@@ -1,0 +1,36 @@
+name: Bug report
+description: Something behaves differently than documented
+labels: [bug]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happens, and what did you expect?
+      description: Add a screenshot for visual problems.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps or code to reproduce
+      description: The smaller the example, the better.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: rust-ui version or commit
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Operating system and GPU
+      description: On Linux, also the desktop and whether it runs Wayland or X11.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error output
+      render: text

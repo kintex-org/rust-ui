@@ -1,0 +1,35 @@
+{
+  "install": "cargo fetch --locked",
+  "ports": {
+    "api": { "label": "Notes API", "path": "/notes" },
+    "inspect": { "label": "Inspect server" },
+    "docs": { "label": "Docs site", "path": "/" }
+  },
+  "scripts": {
+    "notes": {
+      "command": "unset NOTES_API_URL; NOTES_API_PORT=\"$CODING_PORT_API\" cargo run -p notes-api",
+      "ports": ["api"]
+    },
+    "agent-desktop": {
+      "command": "mkdir -p \"$CODING_DATA_DIR\" && RUI_INSPECT=\"$CODING_PORT_INSPECT\" RUI_INSPECT_FILE=\"$CODING_DATA_DIR/agent-desktop-inspect.txt\" cargo run -p agent-desktop --features rui/inspect",
+      "ports": ["inspect"]
+    },
+    "editor-shell": { "command": "cargo run -p editor-shell" },
+    "hello": { "command": "cargo run -p hello" },
+    "showcase": { "command": "cargo run -p showcase" },
+    "docs": {
+      "command": "npm --prefix docs run dev -- --port \"$CODING_PORT_DOCS\" --host 127.0.0.1",
+      "ports": ["docs"]
+    },
+    "docs-build": { "command": "npm --prefix docs run generate" },
+    "build": { "command": "cargo build --workspace" },
+    "test": { "command": "cargo test --workspace" },
+    "lint": { "command": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings" }
+  },
+  "stacks": {
+    "full": ["notes", "agent-desktop"],
+    "notes": ["notes"],
+    "agent-desktop": ["agent-desktop"],
+    "docs": ["docs"]
+  }
+}

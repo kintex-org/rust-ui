@@ -1,0 +1,21 @@
+# Theme for the rui crate's own targets (unit tests, integration tests, doc tests).
+#
+# Adds only the color tokens the reference registry components use on top of
+# the built-in defaults; every other token keeps its default value, so class
+# literals that compiled against the defaults bake the same values as before.
+# The macros read this file at compile time and bake token values into the
+# class declarations.
+
+[color]
+card = "oklch(1 0 0)"
+card-foreground = "oklch(0.141 0.005 285.823)"
+overlay = "oklch(0 0 0 / 0.5)"
+popover = "oklch(1 0 0)"
+popover-foreground = "oklch(0.141 0.005 285.823)"
+
+[color.dark]
+card = "oklch(0.185 0.005 285.885)"
+card-foreground = "oklch(0.985 0 0)"
+overlay = "oklch(0 0 0 / 0.7)"
+popover = "oklch(0.21 0.006 285.885)"
+popover-foreground = "oklch(0.985 0 0)"

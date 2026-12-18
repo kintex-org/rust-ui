@@ -1,0 +1,62 @@
+# Theme for the registry fixture crate.
+#
+# Mirrors what a project gets from `cargo rui init` followed by
+# `cargo rui add button card input switch tabs settings-page dialog
+# dropdown-menu select tooltip toast app-shell`: the init template tokens plus
+# the card, muted-foreground, destructive, destructive-foreground,
+# destructive-text, popover, popover-foreground and overlay tokens brought by
+# the items, all in light and dark variants. The macros bake these values
+# into class declarations and check class literals against this file.
+
+[color]
+background = "oklch(1 0 0)"
+foreground = "oklch(0.141 0.005 285.823)"
+primary = "oklch(0.21 0.006 285.885)"
+primary-foreground = "oklch(0.985 0 0)"
+secondary = "oklch(0.967 0.001 286.375)"
+secondary-foreground = "oklch(0.21 0.006 285.885)"
+muted = "oklch(0.967 0.001 286.375)"
+accent = "oklch(0.967 0.001 286.375)"
+accent-foreground = "oklch(0.21 0.006 285.885)"
+border = "oklch(0.92 0.004 286.32)"
+input = "oklch(0.92 0.004 286.32)"
+ring = "oklch(0.705 0.015 286.067)"
+card = "oklch(1 0 0)"
+card-foreground = "oklch(0.141 0.005 285.823)"
+muted-foreground = "oklch(0.552 0.016 285.938)"
+destructive = "oklch(0.577 0.245 27.325)"
+destructive-foreground = "oklch(0.985 0 0)"
+destructive-text = "oklch(0.577 0.245 27.325)"
+popover = "oklch(1 0 0)"
+popover-foreground = "oklch(0.141 0.005 285.823)"
+overlay = "oklch(0 0 0 / 0.5)"
+
+[color.dark]
+background = "oklch(0.141 0.005 285.823)"
+foreground = "oklch(0.985 0 0)"
+primary = "oklch(0.92 0.004 286.32)"
+primary-foreground = "oklch(0.21 0.006 285.885)"
+secondary = "oklch(0.274 0.006 286.033)"
+secondary-foreground = "oklch(0.985 0 0)"
+muted = "oklch(0.274 0.006 286.033)"
+accent = "oklch(0.274 0.006 286.033)"
+accent-foreground = "oklch(0.985 0 0)"
+border = "oklch(1 0 0 / 0.1)"
+input = "oklch(1 0 0 / 0.15)"
+ring = "oklch(0.552 0.016 285.938)"
+card = "oklch(0.21 0.006 285.885)"
+card-foreground = "oklch(0.985 0 0)"
+muted-foreground = "oklch(0.705 0.015 286.067)"
+destructive = "oklch(0.704 0.191 22.216)"
+destructive-foreground = "oklch(0.985 0 0)"
+destructive-text = "oklch(0.704 0.191 22.216)"
+popover = "oklch(0.21 0.006 285.885)"
+popover-foreground = "oklch(0.985 0 0)"
+overlay = "oklch(0 0 0 / 0.5)"
+
+# Corner radii of shadcn/ui, derived from its 10 px base radius.
+[radius]
+sm = "6px"
+md = "8px"
+lg = "10px"
+xl = "14px"

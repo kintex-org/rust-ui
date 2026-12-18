@@ -1,0 +1,20 @@
+{
+  "name": "settings-page",
+  "type": "block",
+  "description": "Settings page with general, notification, and account tabs, form fields, switches, and save/cancel actions",
+  "version": "0.1.0",
+  "crates": [],
+  "registry_dependencies": ["button", "card", "input", "switch", "tabs"],
+  "files": [{ "path": "settings-page.rs", "target": "src/ui/settings_page.rs" }],
+  "tokens": {
+    "light": {
+      "muted-foreground": "oklch(0.552 0.016 285.938)",
+      "destructive-text": "oklch(0.577 0.245 27.325)"
+    },
+    "dark": {
+      "muted-foreground": "oklch(0.705 0.015 286.067)",
+      "destructive-text": "oklch(0.704 0.191 22.216)"
+    }
+  },
+  "categories": ["layout", "form"]
+}

@@ -1,0 +1,10 @@
+{
+  "name": "switch",
+  "type": "component",
+  "description": "Toggle switch with checked state, disabled state, and label",
+  "version": "0.1.0",
+  "crates": [],
+  "registry_dependencies": [],
+  "files": [{ "path": "switch.rs", "target": "src/ui/switch.rs" }],
+  "categories": ["form"]
+}

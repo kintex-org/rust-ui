@@ -1,0 +1,21 @@
+[package]
+name = "rui-template"
+description = "Shared view! syntax parser and template hot-reload diff for rust-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["source-scan"]
+source-scan = ["proc-macro2/span-locations"]
+
+[dependencies]
+syn.workspace = true
+quote.workspace = true
+proc-macro2.workspace = true

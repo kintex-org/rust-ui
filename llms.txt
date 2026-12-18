@@ -1,0 +1,80 @@
+# rust-ui
+
+> Rust toolkit for native desktop interfaces with Tailwind-style utility classes, headless primitives, copyable components, its own wgpu renderer, and an inspect server. The name is `rust-ui`; the crates are not published on crates.io (`publish = false`), and distribution is through GitHub releases and Git dependencies. This document describes the current completed feature set; hot reload level 2 (subsecond) is not available.
+
+## User manual
+
+- [Guides](docs/content/2.guide/): overview of all manual chapters and in-depth documents.
+- [Getting started](docs/content/2.guide/getting-started.md): set up a window app, `cargo rui init`, `cargo rui add`, and the project structure.
+- [Layout and styling](docs/content/2.guide/layout-styling.md): utility classes, variants and states, dark mode, `theme.toml`, `tw!`, `variants!`, and unknown classes.
+- [State and reactivity](docs/content/2.guide/state.md): signals, memos, effects, resources, `#[derive(Store)]`, and control flow in `view!`.
+- [Loading data from an API](docs/content/2.guide/data-fetching.md): worker threads, `SignalSender`, `resource`, discarding stale responses, debounce, and optimistic updates, using `apps/notes-api` as the example.
+- [Components and stories](docs/content/2.guide/components-stories.md): `#[component]`, props, `#[story]`, and copied reference components.
+- [Text input](docs/content/2.guide/text-input.md): `TextInput`, `TextArea`, controlled and uncontrolled fields, and testing in the headless app.
+- [Lists and scrolling](docs/content/2.guide/lists-scrolling.md): scroll containers, `ScrollArea`, `VirtualList`, and `VirtualList::reactive`.
+- [Screens and navigation](docs/content/2.guide/navigation.md): switch screens with `Show`, `Switch`, `Presence`, and the tabs primitive.
+- [Overlays](docs/content/2.guide/overlays.md): dialog, alert dialog, popover, tooltip, and toast, including structure, focus, closing, animation, and accessibility.
+- [Menus](docs/content/2.guide/menus.md): menu, context menu, select, and combobox, including keyboard operation and typeahead.
+- [Animation](docs/content/2.guide/animation.md): transitions, keyframes, `Presence`, and reduced motion.
+- [Custom drawing](docs/content/2.guide/custom-drawing.md): `Canvas`, `Surface`, `Viewport`, `App::on_frame`, and `apps/cube`.
+- [Tests](docs/content/2.guide/testing.md): `HeadlessApp`, queries, virtual clock, snapshots, and updating them.
+- [Inspect server](docs/content/2.guide/inspect.md): open an app for agents with `RUI_INSPECT`, MCP and JSON-RPC, tools, test flow, and limitations.
+- [Hot reload](docs/content/2.guide/hot-reload.md): `cargo rui dev` loads classes and `view!` templates into the running app without recompiling.
+- [Packaging](docs/content/2.guide/packaging.md): `cargo rui bundle`, `[bundle]` in `rui.toml`, targets, and the actual build status.
+
+## Agent skills
+
+- [Build a component](.agents/skills/build-component/SKILL.md): create a component with props, variants, a story, and verification commands.
+- [Adapt a theme](.agents/skills/adapt-theme/SKILL.md): maintain tokens in `theme.toml`, import a CSS theme, and check resolution.
+- [Write a story](.agents/skills/write-story/SKILL.md): create `#[story]` functions and render them in tests.
+- [Write a headless test](.agents/skills/write-headless-test/SKILL.md): use `HeadlessApp`, queries, the virtual clock, and snapshots.
+- [Build an overlay or menu](.agents/skills/build-overlay-menu/SKILL.md): compose a dialog, popover, tooltip, toast, or menu from the headless primitives.
+- [Use Inspect](.agents/skills/use-inspect/SKILL.md): control a running app through the inspect server (MCP/JSON-RPC).
+- [Skills overview](.agents/skills/README.md): list of available skills.
+- [Agent notes](.agents/README.md): introduction to the materials for agents.
+
+## CLI (`cargo rui`)
+
+- `init` creates `rui.toml`, `theme.toml`, `AGENTS.md`, `src/ui/` with `mod.rs`, and `.rui/`; `add` copies registry components into `src/ui/` and wires the modules.
+- `diff` and `update` show registry changes or merge them with a three-way merge; `search` searches registries.
+- `screenshot` renders `#[story]` functions headlessly as PNG; `dev` hot-reloads classes and templates into the running app; `bundle` packages the app; `explain <code>` explains error codes; `theme import` imports CSS tokens.
+- Details: [Getting started](docs/content/2.guide/getting-started.md), [Hot reload](docs/content/2.guide/hot-reload.md), [Packaging](docs/content/2.guide/packaging.md), [registry/README.md](registry/README.md).
+
+## Apps
+
+- [apps/hello](apps/hello/src/main.rs): window app with a card, button, counter, hover, and dark mode; tests under [apps/hello/tests/interaction.rs](apps/hello/tests/interaction.rs).
+- [apps/cube](apps/cube/src/lib.rs): viewport example with custom wgpu rendering.
+- [apps/agent-desktop](apps/agent-desktop/src/main.rs): reference app with a sidebar, chat, command palette, and settings.
+- [apps/editor-shell](apps/editor-shell/src/main.rs): editor prototype with a menu bar, panels, viewport, and inspector.
+- [apps/notes-api](apps/notes-api/src/lib.rs): example app for the asynchronous pattern, including a JSON REST API, worker threads, optimistic updates with a search filter, debounce, and automatic loading while scrolling.
+- [apps/perf](apps/perf/src/main.rs): measurement app for the performance budgets (scrolling, idle, cold start).
+- [apps/bench-rui](apps/bench-rui/src/lib.rs): benchmark app with a 10,000-row list and interaction scenarios for the Tauri comparison ([measurement report](docs/content/5.reference/benchmark-tauri-react.md)).
+- Overview: [apps/README.md](apps/README.md).
+
+## Registry
+
+The reference registry under [registry/](registry/README.md) contains 22 shadcn/ui-style components (`button`, `badge`, `card`, `label`, `separator`, `tabs`, `input`, `textarea`, `checkbox`, `radio-group`, `switch`, `slider`, `select`, `combobox`, `dialog`, `alert-dialog`, `popover`, `dropdown-menu`, `context-menu`, `tooltip`, `toast`, `scroll-area`) and 2 blocks (`settings-page`, `app-shell`), machine-readable in [registry/index.json](registry/index.json). `cargo rui add <name>` copies the source code into the project, which then owns the code.
+
+## Architecture and contracts
+
+- [AGENTS.md](AGENTS.md): authoritative commands, dependency rules, testing requirements, and documentation conventions.
+- [CONTRIBUTING.md](CONTRIBUTING.md): contributing and checks before a commit.
+- [docs/content/5.reference/releasing.md](docs/content/5.reference/releasing.md): release process with release-please (betas from `main`, release PR, CI, assets).
+- [docs/content/5.reference/architecture.md](docs/content/5.reference/architecture.md): contracts, macro syntax, and backend traits.
+- [docs/content/5.reference/primitives.md](docs/content/5.reference/primitives.md): patterns of the headless primitives.
+- [docs/content/5.reference/tailwind-differences.md](docs/content/5.reference/tailwind-differences.md): supported utilities and differences from Tailwind CSS v4.
+- [docs/content/5.reference/error-codes.md](docs/content/5.reference/error-codes.md): error codes and CLI exit codes.
+- [docs/content/5.reference/gate-m3-m4.md](docs/content/5.reference/gate-m3-m4.md): M3/M4 gate report (registry integration, agent flow exclusively through MCP, hot reload and Inspect).
+- [docs/content/5.reference/performance.md](docs/content/5.reference/performance.md): performance measurements against the acceptance budgets.
+- [docs/content/5.reference/acceptance.md](docs/content/5.reference/acceptance.md): v0.1 acceptance (M5), status per criterion, evidence, and instructions for remaining manual checks.
+- [docs/content/5.reference/dependencies.md](docs/content/5.reference/dependencies.md): dependency inventory, policy, and quarterly review.
+- [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md): licenses and attribution for the embedded fonts.
+
+## Examples
+
+- [apps/hello/src/main.rs](apps/hello/src/main.rs): window app with a card, button, counter, hover, and dark mode.
+- [apps/hello/tests/interaction.rs](apps/hello/tests/interaction.rs): interaction tests with the headless app.
+- [apps/hello/tests/snapshot.rs](apps/hello/tests/snapshot.rs): snapshot tests with golden images.
+- [apps/cube/src/lib.rs](apps/cube/src/lib.rs): viewport example with custom wgpu rendering.
+- [scripts/inspect_live_flow.py](scripts/inspect_live_flow.py): drives a running app exclusively through the Inspect MCP API.
+- [crates/rui/tests/gate_m3_m4.rs](crates/rui/tests/gate_m3_m4.rs): gate tests for registry components, agent flow exclusively through MCP, and hot-reload patches in the inspect tree.

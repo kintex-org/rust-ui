@@ -1,0 +1,20 @@
+{
+  "name": "dialog",
+  "type": "component",
+  "description": "Modal dialog with overlay, content, title, description, and close button",
+  "version": "0.1.0",
+  "crates": [],
+  "registry_dependencies": [],
+  "files": [{ "path": "dialog.rs", "target": "src/ui/dialog.rs" }],
+  "tokens": {
+    "light": {
+      "overlay": "oklch(0 0 0 / 0.5)",
+      "muted-foreground": "oklch(0.552 0.016 285.938)"
+    },
+    "dark": {
+      "overlay": "oklch(0 0 0 / 0.5)",
+      "muted-foreground": "oklch(0.705 0.015 286.067)"
+    }
+  },
+  "categories": ["overlay"]
+}

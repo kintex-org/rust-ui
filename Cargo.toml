@@ -1,0 +1,83 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rui",
+    "crates/rui-core",
+    "crates/rui-style",
+    "crates/rui-macros",
+    "crates/rui-template",
+    "crates/rui-layout",
+    "crates/rui-text",
+    "crates/rui-render",
+    "crates/rui-platform",
+    "crates/rui-primitives",
+    "crates/rui-inspect",
+    "crates/rui-test",
+    "cli/cargo-rui",
+    "apps/*",
+]
+exclude = ["registry"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/kintex-org/rust-ui"
+publish = false
+
+[workspace.dependencies]
+# Internal crates
+rui = { path = "crates/rui", version = "0.1.0" }
+rui-core = { path = "crates/rui-core", version = "0.1.0" }
+rui-style = { path = "crates/rui-style", version = "0.1.0" }
+rui-macros = { path = "crates/rui-macros", version = "0.1.0" }
+rui-template = { path = "crates/rui-template", version = "0.1.0", default-features = false }
+rui-layout = { path = "crates/rui-layout", version = "0.1.0" }
+rui-text = { path = "crates/rui-text", version = "0.1.0" }
+rui-render = { path = "crates/rui-render", version = "0.1.0" }
+rui-platform = { path = "crates/rui-platform", version = "0.1.0" }
+rui-primitives = { path = "crates/rui-primitives", version = "0.1.0" }
+rui-inspect = { path = "crates/rui-inspect", version = "0.1.0" }
+rui-test = { path = "crates/rui-test", version = "0.1.0" }
+
+# External crates (versions checked against crates.io, December 2026)
+wgpu = "31.0"
+winit = "0.30.13"
+raw-window-handle = "0.6"
+taffy = "0.17"
+parley = "0.14"
+fontique = "0.14"
+skrifa = "0.50"
+tiny-skia = "0.12"
+unicode-segmentation = "1"
+resvg = "0.51"
+kurbo = "0.13"
+accesskit = "0.25"
+accesskit_winit = "0.34"
+arboard = "3.7"
+muda = { version = "0.22", default-features = false }
+tray-icon = { version = "0.28", default-features = false }
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false }
+objc2-foundation = { version = "0.3.2", default-features = false }
+block2 = "0.6.2"
+windows = "0.62.2"
+zbus = "5.19"
+smithay-client-toolkit = { version = "0.19.2", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+getrandom = "0.4"
+toml = "1.2"
+syn = { version = "3", features = ["full", "extra-traits"] }
+quote = "1"
+proc-macro2 = "1"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "deny"

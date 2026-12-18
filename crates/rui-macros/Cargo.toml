@@ -1,0 +1,22 @@
+[package]
+name = "rui-macros"
+description = "Procedural macros for rust-ui: view!, variants!, #[component], and #[story]"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+rui-style.workspace = true
+rui-template.workspace = true
+syn.workspace = true
+quote.workspace = true
+proc-macro2.workspace = true

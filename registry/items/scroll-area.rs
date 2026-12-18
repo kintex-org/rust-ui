@@ -1,0 +1,70 @@
+// Scroll area — reference registry component.
+//
+// Copied into projects by `cargo rui add scroll-area`; from then on the code
+// belongs to the project. Built on the `scroll_area` primitive (`Root`,
+// `Viewport`, `Scrollbar`, `Thumb`), so wheel/trackpad scrolling, track
+// paging, and draggable thumb positioning come from the primitive. Classes
+// follow the shadcn/ui scroll area.
+
+use rui::prelude::*;
+use rui::primitives::scroll_area::{
+    Root, RootProps, Scrollbar, ScrollbarOrientation, ScrollbarProps, Thumb, ThumbProps, Viewport,
+    ViewportProps,
+};
+
+const ROOT_CLASS: Class = tw!("relative flex overflow-hidden");
+const VIEWPORT_CLASS: Class = tw!("flex h-full min-w-0 flex-1 flex-col");
+const BAR_VERTICAL_CLASS: Class = tw!("relative flex h-full w-2.5 shrink-0 select-none border-l border-transparent p-px transition-colors data-[state=hidden]:hidden");
+// Position and size of the thumb come from the primitive; a width utility here
+// would override them.
+const THUMB_CLASS: Class = tw!("rounded-full bg-border");
+
+/// A scrollable container with a shadcn-styled vertical scrollbar thumb.
+#[component]
+pub fn ScrollArea(
+    class: Prop<Class>,
+    #[prop(default)] viewport_class: Prop<Class>,
+    children: rui::Children,
+) -> impl View {
+    let root_class = class.with_untracked(|c| ROOT_CLASS.merge(c.clone()));
+    let view_class = viewport_class.with_untracked(|c| VIEWPORT_CLASS.merge(c.clone()));
+    let viewport = Viewport(
+        ViewportProps::builder()
+            .class(view_class)
+            .children(children)
+            .build(),
+    );
+    let scrollbar = Scrollbar(
+        ScrollbarProps::builder()
+            .orientation(ScrollbarOrientation::Vertical)
+            .class(BAR_VERTICAL_CLASS)
+            .child(Thumb(ThumbProps::builder().class(THUMB_CLASS).build()))
+            .build(),
+    );
+    Root(
+        RootProps::builder()
+            .class(root_class)
+            .child(viewport)
+            .child(scrollbar)
+            .build(),
+    )
+}
+
+/// A scroll area story displaying a list of version tags.
+#[story]
+pub fn default() -> impl View {
+    let tags: Vec<String> = (1..=30).map(|i| format!("v1.2.0-beta.{i}")).collect();
+    view! {
+        <ScrollArea class="h-60 w-56 rounded-lg border border-border bg-card text-card-foreground">
+            <div class="flex flex-col p-4">
+                <span class="pb-3 text-sm font-medium leading-none">"Tags"</span>
+                <For each={tags} key={|tag: &String| tag.clone()}>
+                    <div class="flex flex-col">
+                        <span class="py-2 text-sm">{item.clone()}</span>
+                        <div class="h-[1px] w-full bg-border" />
+                    </div>
+                </For>
+            </div>
+        </ScrollArea>
+    }
+}

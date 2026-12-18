@@ -1,0 +1,18 @@
+target/
+.DS_Store
+
+# Local coding tool data and uploads
+.coding/
+
+# Snapshot diff artifacts (CI uploads these, they are not goldens)
+*.actual.png
+*.diff.png
+*.diff.txt
+*.snap.new
+
+# Docs website build output and dependencies
+docs/node_modules/
+docs/.nuxt/
+docs/.output/
+docs/.data/
+docs/dist

@@ -1,0 +1,20 @@
+{
+  "name": "textarea",
+  "type": "component",
+  "description": "Multi-line text area with shadcn styling, placeholder, disabled, and invalid states",
+  "version": "0.1.0",
+  "crates": [],
+  "registry_dependencies": [],
+  "files": [{ "path": "textarea.rs", "target": "src/ui/textarea.rs" }],
+  "tokens": {
+    "light": {
+      "muted-foreground": "oklch(0.552 0.016 285.938)",
+      "destructive": "oklch(0.577 0.245 27.325)"
+    },
+    "dark": {
+      "muted-foreground": "oklch(0.705 0.015 286.067)",
+      "destructive": "oklch(0.704 0.191 22.216)"
+    }
+  },
+  "categories": ["form"]
+}

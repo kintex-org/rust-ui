@@ -1,0 +1,22 @@
+{
+  "name": "app-shell",
+  "type": "block",
+  "description": "App layout with collapsible sidebar navigation, header with user dropdown menu, content area, new-project dialog, toasts, and tooltips",
+  "version": "0.1.0",
+  "crates": [],
+  "registry_dependencies": ["button", "dialog", "dropdown-menu", "input", "select", "toast", "tooltip"],
+  "files": [{ "path": "app-shell.rs", "target": "src/ui/app_shell.rs" }],
+  "tokens": {
+    "light": {
+      "card": "oklch(1 0 0)",
+      "card-foreground": "oklch(0.141 0.005 285.823)",
+      "muted-foreground": "oklch(0.552 0.016 285.938)"
+    },
+    "dark": {
+      "card": "oklch(0.21 0.006 285.885)",
+      "card-foreground": "oklch(0.985 0 0)",
+      "muted-foreground": "oklch(0.705 0.015 286.067)"
+    }
+  },
+  "categories": ["layout", "navigation"]
+}

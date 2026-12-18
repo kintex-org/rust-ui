@@ -1,0 +1,223 @@
+use super::*;
+use rui::test::{HeadlessApp, Query, Tolerance, assert_snapshot_with};
+use rui::{AccessRole, Size};
+use std::io::Write;
+
+fn app(size: Size, view: impl View) -> Option<HeadlessApp> {
+    match HeadlessApp::new(size, 1., view) {
+        Ok(app) => Some(app),
+        Err(e @ rui::test::TestError::Render(_))
+            if std::env::var_os("CI").is_none()
+                && std::env::var_os("RUI_REQUIRE_GPU").is_none() =>
+        {
+            // Direct stderr stays visible when libtest captures successful tests.
+            let thread = std::thread::current();
+            let name = thread.name().unwrap_or("showcase");
+            writeln!(std::io::stderr(), "SKIP {name}: GPU unavailable ({e})").unwrap();
+            None
+        }
+        Err(e) => panic!("{e}"),
+    }
+}
+
+#[test]
+fn catalog_covers_registry_and_mounts() {
+    let registry = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../registry/items");
+    for entry in std::fs::read_dir(registry).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .extension()
+            .is_some_and(|ext| ext == "json" || ext == "rs")
+        {
+            let id = path.file_stem().unwrap().to_str().unwrap();
+            assert_eq!(PAGES.iter().filter(|p| p.id == id).count(), 1, "{id}");
+        }
+    }
+    let mut ids = std::collections::HashSet::new();
+    for page in PAGES {
+        assert!(ids.insert(page.id));
+        let mut tree = rui::tree::UiTree::new();
+        let root = tree.mount_view(preview(*page));
+        assert!(tree.node(root).is_some());
+    }
+}
+
+#[test]
+fn all_pages_render() {
+    for page in PAGES {
+        let Some(mut app) = app(Size::new(920., 640.), preview(*page)) else {
+            return;
+        };
+        let title = app.query_one(&Query::by_test_id("title")).unwrap();
+        assert!(
+            title.bounds.size.width > 0. && title.bounds.size.width <= 920.,
+            "{}",
+            page.id
+        );
+        let sample = app.query_one(&Query::by_test_id("sample")).unwrap().bounds;
+        assert!(
+            sample.size.height > 48.
+                && sample.origin.x >= 0.
+                && sample.origin.x + sample.size.width <= 920.,
+            "{} {sample:?}",
+            page.id
+        );
+        for dark in [false, true] {
+            app.set_dark_mode(dark).unwrap();
+            app.wait_for_animations(std::time::Duration::from_secs(2))
+                .unwrap();
+            assert_eq!(app.screenshot().unwrap().height, 640);
+        }
+    }
+}
+
+#[test]
+fn light_and_dark() {
+    let Some(mut app) = app(Size::new(1080., 720.), Gallery) else {
+        return;
+    };
+    for name in ["light", "dark"] {
+        if name == "dark" {
+            app.click(Query::by_test_id("theme")).unwrap();
+            app.query_one(&Query::by_text("Light theme")).unwrap();
+        }
+        app.wait_for_animations(std::time::Duration::from_secs(2))
+            .unwrap();
+        let image = app.screenshot().unwrap();
+        assert_snapshot_with(
+            name,
+            &image,
+            Tolerance {
+                max_channel_delta: 3,
+                max_different_fraction: 0.002,
+            },
+        );
+    }
+}
+
+#[test]
+fn activate_disable_reset_and_search() {
+    let Some(mut app) = app(Size::new(1080., 720.), Gallery) else {
+        return;
+    };
+    let count = Query::by_role(AccessRole::Button).name("Count");
+    app.click(count.clone()).unwrap();
+    app.query_one(&Query::by_text("Last event · Click"))
+        .unwrap();
+    app.key("Enter").unwrap();
+    app.query_one(&Query::by_text("Last event · Keyboard"))
+        .unwrap();
+    app.query_one(&Query::by_text("Clicks 2")).unwrap();
+    app.click(Query::by_name("Disable")).unwrap();
+    assert!(app.query_one(&count).unwrap().disabled);
+    app.click(Query::by_test_id("reset")).unwrap();
+    app.query_one(&Query::by_text("Clicks 0")).unwrap();
+    assert!(!app.query_one(&count).unwrap().disabled);
+    app.click(Query::by_name("Search")).unwrap();
+    app.type_text("slider").unwrap();
+    assert!(app.query(&Query::by_test_id("button")).unwrap().is_empty());
+    app.click(Query::by_test_id("slider")).unwrap();
+    app.query_one(&Query::by_name("Volume")).unwrap();
+}
+
+#[test]
+fn dialog_restores_focus() {
+    let Some(mut app) = app(Size::new(1080., 720.), Gallery) else {
+        return;
+    };
+    app.click(Query::by_name("Search")).unwrap();
+    app.type_text("dialog").unwrap();
+    app.click(Query::by_test_id("dialog")).unwrap();
+    let trigger = Query::by_role(AccessRole::Button).name("Edit profile");
+    app.click(trigger.clone()).unwrap();
+    assert!(app.query_one(&Query::by_name("Name")).unwrap().focused);
+    app.key("Tab").unwrap();
+    assert!(app.query_one(&Query::by_name("Username")).unwrap().focused);
+    app.key("Escape").unwrap();
+    app.wait_for_animations(std::time::Duration::from_secs(2))
+        .unwrap();
+    assert!(app.query_one(&trigger).unwrap().focused);
+}
+
+#[test]
+fn slider_keyboard() {
+    let Some(mut app) = app(Size::new(560., 360.), items::sliders()) else {
+        return;
+    };
+    let thumb = Query::by_name("Volume");
+    app.click(thumb.clone()).unwrap();
+    assert!(app.query_one(&thumb).unwrap().focused);
+    app.key("ArrowRight").unwrap();
+    assert_eq!(app.query_one(&thumb).unwrap().value.as_deref(), Some("41"));
+    app.query_one(&Query::by_text("41 %")).unwrap();
+}
+
+/// Every text on the hover card turns with the surface: it moves in step with
+/// the title and is readable once the transition has ended.
+#[test]
+fn color_transition_keeps_all_texts_in_step() {
+    use rui::events::{PointerKind, PointerPhase};
+    use rui::scene::{Brush, SceneItem};
+    use rui::{Point, Rect, Rgba};
+    use std::time::Duration;
+
+    /// Fill of the card and the text colors on it, in paint order.
+    fn colors(app: &HeadlessApp, card: Rect) -> (Rgba, Vec<Rgba>) {
+        fn walk(items: &[SceneItem], size: Size, fill: &mut Option<Rgba>, text: &mut Vec<Rgba>) {
+            for item in items {
+                match item {
+                    SceneItem::Quad(quad) if quad.rect.size == size && fill.is_none() => {
+                        if let Brush::Solid(color) = quad.fill {
+                            *fill = Some(color);
+                        }
+                    }
+                    SceneItem::GlyphRun(run) => text.push(run.color),
+                    SceneItem::Layer(layer) => walk(&layer.items, size, fill, text),
+                    _ => {}
+                }
+            }
+        }
+        let (mut fill, mut text) = (None, Vec::new());
+        for layer in app.scene().layers() {
+            walk(&layer.items, card.size, &mut fill, &mut text);
+        }
+        // Title, description, and badge come first; the switches follow.
+        text.truncate(3);
+        (fill.expect("card fill"), text)
+    }
+
+    let Some(mut app) = app(
+        Size::new(560., 480.),
+        view! { <div class="bg-background p-6 text-foreground">{items::motion()}</div> },
+    ) else {
+        return;
+    };
+    for dark in [false, true] {
+        app.set_dark_mode(dark).unwrap();
+        app.wait_for_animations(Duration::from_secs(2)).unwrap();
+        let card = app
+            .query_one(&Query::by_test_id("color-transition"))
+            .unwrap()
+            .bounds;
+        for target in [card.center(), Point::new(2., 470.)] {
+            app.pointer_event(PointerPhase::Move, target, None, PointerKind::Mouse)
+                .unwrap();
+            for frame in 0..24 {
+                let (_, text) = colors(&app, card);
+                assert_eq!(text.len(), 3);
+                assert!(
+                    text.iter().all(|color| *color == text[0]),
+                    "dark: {dark}, frame {frame}: {text:?}"
+                );
+                app.advance_time(Duration::from_millis(16)).unwrap();
+            }
+            assert!(app.animations_idle());
+            let (fill, text) = colors(&app, card);
+            assert!(
+                text[2].contrast_ratio(&fill) >= 4.5,
+                "dark: {dark}: {:?} on {fill:?}",
+                text[2]
+            );
+        }
+    }
+}
