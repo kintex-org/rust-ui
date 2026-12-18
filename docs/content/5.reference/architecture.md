@@ -306,6 +306,19 @@ pub trait View: 'static {
   `test_id`, `on(Event, handler)`, `child`, `children`, `node_ref(NodeRef)`,
   `source_location(SourceLocation)`. `ElementPatch` offers the same reactive
   class, attribute and label bindings.
+- `rich_text()` yields an `Element` backed by `NodeKind::RichText`; `<rich_text>`
+  in `view!` expands to it, and the facade, prelude and `__rt` export it. `<p>`
+  remains a `div` with role `Paragraph`. The children of a rich text node are real
+  nodes in the same tree: text nodes and inline element nodes (`div()`, `<a>`,
+  `<span>`-like elements, including nested elements) with their normal classes,
+  roles, labels, handlers, `node_ref`, `tabindex`, attributes and reactive
+  fragments (`For`/`Show`, `Option`, `Vec`, `Fn() -> V`). Their computed styles,
+  hover/focus/active state and events are resolved by the regular tree and style
+  pipeline, but they do not get layout boxes: the rich text node measures the
+  flattened inline content as one paragraph and paints it as one block. Block-only
+  styles on inline children (width, height, flex/grid, margins, display kinds,
+  vertical padding and transforms) are ignored; `display: none` still hides the
+  child and its subtree, as does `keep_alive_hidden`/`presence_exiting`.
 - `attr` takes `&'static str`/`String`/`bool` directly (`false` removes the
   attribute), also `Option<String>`, signals, memos and closures. `None` removes
   the attribute upon evaluation.
@@ -522,7 +535,16 @@ min and max content differ and text can shrink in flex lines.
   `layout(&[TextSpan], &ParagraphStyle, max_width: Option<f32>, scale: f32) ->
   Result<Rc<dyn TextLayout>, TextError>` (cacheable), `rasterize_glyph(&
   GlyphRasterRequest<'_>) -> Option<GlyphBitmap>` and `create_editor() ->
-  Box<dyn TextEditor>`.
+  Box<dyn TextEditor>`. A default method `layout_with_inline_padding(&[TextSpan],
+  &[InlineSpanPadding], &ParagraphStyle, max_width, scale)` extends the same
+  shaping path with per-span horizontal inline padding (`left`/`right` in logical
+  pixels, `InlineSpanPadding` in `rui_core::traits`); its default ignores the
+  padding and calls `layout`, so existing stubs compile. `rui-text` inserts
+  zero-height inline boxes at the padded span boundaries so the padding takes part
+  in line breaking, and excludes the internal padding markers from `text()` and
+  all byte indices. Layout caches key on the span text, typography, padding,
+  paragraph settings and width, but not on color: a color-only change must reuse
+  the shaped layout and only repaints.
 - `FontId` identifies a font instance from blob, face index, normalized
   axis coordinates and synthesis (slant, artificial bold); the ID remains stable across
   `register_font` and cache hits.
@@ -539,8 +561,14 @@ min and max content differ and text can shrink in flex lines.
   matching blend mode; palette index `0xFFFF` (foreground color) is drawn
   as black times alpha for lack of a color in the contract.
 - `TextLayout`: `size()`, `glyph_runs()`, `hit_test(Point)`, `caret_rect(byte_index,
-  Affinity)`, `selection_rects(Range<usize>)`, `lines() -> &[LineMetrics]` and
-  `decorations() -> Vec<TextDecorationLine>`; `LineMetrics { range, baseline, height }`
+  Affinity)`, `selection_rects(Range<usize>)`, `lines() -> &[LineMetrics]`,
+  `decorations() -> Vec<TextDecorationLine>`, `text() -> &str` and
+  `span_ranges() -> &[Range<usize>]`; `text()` returns the laid-out text after
+  whitespace processing, and `span_ranges()` returns one laid-out byte range per
+  input span (empty ranges for spans dropped by whitespace collapsing or
+  truncation; the ellipsis extends the range of the span whose style it uses;
+  the returned slice has the input span count). Both new methods have defaults
+  (`""` and `&[]`) so that stubs keep compiling. `LineMetrics { range, baseline, height }`
   describes a visible line. `TextDecorationLine { rect, color }` describes
   an underline or strikethrough per visible line and run in
   layout-local logical pixels; the thickness is at least 1 px, the backend reports
@@ -551,7 +579,10 @@ min and max content differ and text can shrink in flex lines.
   the fill uses `style.foreground` like the glyphs, not the cached
   `TextDecorationLine.color`. Since `TextDecorationLine` carries no kind, all
   decorations are drawn after the glyphs; underlines therefore cannot be
-  sorted beneath the glyphs.
+  sorted beneath the glyphs. For rich text the paint step resolves every glyph
+  run's color and every decoration's color from the source text node's current
+  foreground at paint time, so multi-color runs share one shaped layout and color
+  changes (including light/dark switches) do not reshape.
 - Byte indices (`hit_test`, `caret_rect`, `selection_rects`, `lines()` and
   `PositionedGlyph.cluster`) refer to the processed text: for `Normal`,
   `NoWrap` and `PreLine` to the text after whitespace collapsing, for `Pre` and
@@ -985,7 +1016,15 @@ other modules use safe wrappers.
 - Pointer: hit test via `hit_test(point)` respects paint order (`z-index`,
   stable child order), transform inverse, overflow clips including radii,
   `display: none` and `pointer-events-none` (children are checked before the self test;
-  multiple roots in reverse mount order). The hit test
+  multiple roots in reverse mount order). Inline descendants of a rich text node
+  are hit-tested against their stored line fragments instead of their union
+  `bounds`: a link wrapped over two lines is hittable on both line fragments and
+  not in the vertical gap between them; padding regions belong to the inline
+  element's fragments. Pointer focus finds the nearest focusable element (the
+  inline link), hover chains include rich text ancestors, and the cursor uses the
+  hovered node's inherited cursor style. `Enter` on a focused node with role
+  `Link` dispatches `Click` through the regular event path when `KeyDown` was not
+  prevented. The hit test
   inverse-transforms the pointer point; transformed elements
   receive pointer events at their painted position. **Boundary:** The
   published bounds (`NodeRef::bounds`, `TreeHandle::bounds`,
@@ -1058,9 +1097,20 @@ other modules use safe wrappers.
      updated and resolved anew before layout.
   3. Layout: `LayoutEngine::compute` runs only when layout is dirty (size/scaling
      changed, layout-relevant style, `CHILDREN`/`LAYOUT` flag or pending
-     removal); the output is built for the whole root tree. Text, image and SVG
-     are `mark_measured`; text layouts are cached per node (color is not a
-     cache key). Images without size specifications measure their intrinsic size via the
+     removal); the output is built for the whole root tree. Text, rich text, image
+     and SVG are `mark_measured`; text layouts are cached per node (color is not a
+     cache key). A rich text node feeds the flattened text of its inline
+     descendants as ordered `TextSpan`s (one per visible text node, with the
+     inherited/computed style of that text node and the summed horizontal padding
+     of the inline ancestors attached to the first/last span of each inline
+     element) to the text system and reads the paragraph style from the rich text
+     root. Inline descendants are not layout nodes; layout changes in their
+     subtree mark the rich text node dirty, and after layout the pipeline derives
+     per-line fragment rectangles for every inline text/element node from
+     `TextLayout::span_ranges`/`selection_rects` plus element padding. Each
+     inline node's `bounds` is the union of its fragments (for `bounds()`,
+     `scroll_into_view()` and accessibility); fragments are stored relative to the
+     bounds for hit testing. Images without size specifications measure their intrinsic size via the
      image sizer set on the `UiTree` (`set_image_sizer`) (PNG IHDR, SVG
      width/height/viewBox, also for inline SVG); if one side is specified, the
      other follows the aspect ratio, and a change of `src` triggers layout. After
@@ -1093,8 +1143,15 @@ other modules use safe wrappers.
      (border plus padding, including scroll offset if applicable) with
      `style.foreground` as fill; the quads lie in the same layer, clip and
      the same opacity as the glyphs. Because of the missing kind, all
-     decorations are drawn after the glyphs. Unchanged subtrees use the
-     paint cache. Without changes to snapshot, dirty flags, removals or
+     decorations are drawn after the glyphs. Rich text nodes paint their own box
+     like other elements and, in the content layer, paint inline element
+     backgrounds (solid or gradient, with per-fragment corner radii), glyph runs
+     split by resolved per-span colors, span-colored decorations, and inline
+     borders/rings/outlines per line fragment (focus rings therefore follow
+     wrapped links/fragments). Inline horizontal padding is part of the fragment
+     geometry (first fragment gets left padding, last fragment right padding)
+     and participates in line breaking through the text backend. Unchanged
+     subtrees use the paint cache. Without changes to snapshot, dirty flags, removals or
      frame request, neither layout nor text nor paint is executed; the frame
      yields the cached scene and an empty `AccessUpdate`.
   5. Accessibility: `AccessUpdate` contains only changed or removed nodes as well as
@@ -1162,7 +1219,14 @@ other modules use safe wrappers.
   stands in `value` because AccessKit reads the content of a `Label` from it; an
   explicit `aria-label` remains the accessible name in `label`.
   `aria-valuenow`, `-valuemin` and `-valuemax` yield the numeric value range;
-  `aria-orientation`, `aria-live` and `aria-modal` the remaining states. Since ARIA
+  `aria-orientation`, `aria-live` and `aria-modal` the remaining states. A rich
+  text node resolves to role `Paragraph` by default. Its paragraph text is
+  represented once, in document order: plain text nodes stay `StaticText` nodes
+  carrying their own value, while an inline element with role `Link` publishes
+  one `Link` node with the concatenated text of its descendants as its name and
+  its fragment-union bounds; text descendants of such a content-consuming inline
+  element are omitted from the accessibility tree so nothing is announced twice.
+  Nested/other inline elements keep their own roles and bounds. Since ARIA
   knows no step value, `data-a11y-step` and `data-a11y-big-step` read the
   step sizes; `Status` is `polite` by default, `Alert` by default
   `assertive`; explicit `aria-live` values override these defaults.
@@ -1498,8 +1562,9 @@ The gate is complete; the points are secured by tests:
   `EventCtx`, `InputEvent`, `Modifiers`, `AccessRole`, `Callback`, `signal`, `Signal`,
   `Memo`, `Prop`, `IntoProp`, `IntoCallback`, `AttrValue`, `TreeHandle`,
   `DirtyFlags`, `BuildCx`, `NodeId`, `NodeKind`, `SourceLocation`, `Children`,
-  `Children`-Builder, `div`, `text`, `img`, `svg`, `component`, `ComponentView`,
-  `For`, `Show`, `Switch`, `Element`, `ElementPatch`, `AnyView`, `View`.
+  `Children`-Builder, `div`, `text`, `rich_text`, `img`, `svg`, `component`,
+  `ComponentView`, `For`, `Show`, `Switch`, `Element`, `ElementPatch`, `AnyView`,
+  `View`.
 - `rui` re-exports `__rt` unchanged (`pub use rui_core::__rt;`).
 - Crates without a facade, in particular `rui-primitives`, write at the crate root
   `extern crate rui_core as rui;`. This way `::rui::__rt::…` also resolves there; a test
@@ -1514,9 +1579,10 @@ expansions describe the target picture.
 
 Syntax:
 
-- Intrinsic tags (`div`, `text`, `img`, `svg`) become builders from
+- Intrinsic tags (`div`, `text`, `rich_text`, `img`, `svg`) become builders from
   `::rui::__rt::view::…`. Further HTML-like tags map to `div` with
-  matching attributes/roles for now.
+  matching attributes/roles for now (`<a>` gets role `Link`, `<span>` is a plain
+  `div`, and inside `<rich_text>` both act as inline elements).
 - `class="…"` is parsed at compile time, checked against utility table and theme
   and becomes `Class::from_static(source, &[…])` with static `StyleDecl`s. Unknown
   classes, missing tokens and wrong variants are compile errors with suggestion.
