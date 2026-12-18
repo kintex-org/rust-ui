@@ -62,7 +62,7 @@ objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false }
 objc2-foundation = { version = "0.3.2", default-features = false }
 block2 = "0.6.2"
-windows = "0.62.2"
+windows = "0.101.0"
 zbus = "5.19"
 smithay-client-toolkit = { version = "0.19.2", default-features = false }
 serde = { version = "1", features = ["derive"] }
