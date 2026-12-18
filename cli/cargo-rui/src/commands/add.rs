@@ -9,7 +9,9 @@ use crate::fetch;
 use crate::hash::sha256_hex;
 use crate::header::{self, Header};
 use crate::json::Json;
-use crate::project::{self, CratePlan, Lock, LockEntry, LockedFile, Project, TokenPlan};
+use crate::project::{
+    self, CratePlan, FeaturePlan, Lock, LockEntry, LockedFile, Project, TokenPlan,
+};
 use crate::registry::{Loader, Reference, RegistryItem, Source, parse_reference};
 use crate::{CommandOutput, Context};
 
@@ -314,7 +316,8 @@ fn resolve_dependency(
 /// Resolves each reference (embedded registry, `@namespace`, URL, or local
 /// path) with recursive `registry_dependencies`, then copies files into the
 /// project, adds missing light/dark tokens to `theme.toml`, adds crates
-/// from the fixed workspace list to `Cargo.toml`, and appends the missing
+/// from the fixed workspace list and missing facade features to `Cargo.toml`,
+/// and appends the missing
 /// `pub mod <name>;` lines to the `mod.rs` of every copied file's directory
 /// so the components compile without manual wiring. Existing files with
 /// different content are never overwritten without `ctx.is_force()`
@@ -404,6 +407,7 @@ struct Plan {
     mod_wiring: Vec<ModWiring>,
     tokens: TokenPlan,
     crates: CratePlan,
+    features: FeaturePlan,
     theme_text: String,
     cargo_text: Option<String>,
 }
@@ -414,7 +418,7 @@ impl Plan {
         let mut theme_text = super::read_project_file(&theme_path, "run `cargo rui init` first")?;
         let needs_cargo = order
             .iter()
-            .any(|resolved| !resolved.item.crates.is_empty());
+            .any(|resolved| !resolved.item.crates.is_empty() || !resolved.item.features.is_empty());
         let mut cargo_text = if needs_cargo {
             let cargo_path = project.root.join("Cargo.toml");
             Some(super::read_project_file(
@@ -505,6 +509,24 @@ impl Plan {
             }
         }
 
+        let mut features = FeaturePlan::default();
+        if let Some(cargo) = cargo_text.take() {
+            let mut requested: Vec<String> = Vec::new();
+            for resolved in order {
+                for feature in &resolved.item.features {
+                    if !requested.contains(feature) {
+                        requested.push(feature.clone());
+                    }
+                }
+            }
+            if requested.is_empty() {
+                cargo_text = Some(cargo);
+            } else {
+                project::plan_features(&cargo, &requested, &mut features)?;
+                cargo_text = Some(project::apply_features(&cargo, &features)?);
+            }
+        }
+
         if !conflicts.is_empty() {
             let mut message = format!(
                 "refusing to overwrite {} with local changes; run `cargo rui update` to merge or pass --force:",
@@ -525,6 +547,7 @@ impl Plan {
             mod_wiring,
             tokens,
             crates,
+            features,
             theme_text,
             cargo_text,
         })
@@ -699,6 +722,22 @@ impl Plan {
                 names.join(", ")
             ));
         }
+        if !self.features.add.is_empty() {
+            text.push_str(&format!(
+                "{} features: {}\n",
+                if ctx.is_dry_run() {
+                    "would add"
+                } else {
+                    "added"
+                },
+                self.features.add.join(", ")
+            ));
+        }
+        if let Some(line) = &self.features.manual_line {
+            text.push_str(&format!(
+                "features: Cargo.toml left unchanged; add this line to the `rui` dependency:\n  {line}\n"
+            ));
+        }
         for wiring in &self.mod_wiring {
             let modules: Vec<String> = wiring
                 .added
@@ -781,6 +820,30 @@ impl Plan {
                         (
                             "kept".to_string(),
                             Json::array(self.crates.kept.iter().map(Json::string).collect()),
+                        ),
+                    ]),
+                ),
+                (
+                    "features".to_string(),
+                    Json::object(vec![
+                        (
+                            "added".to_string(),
+                            Json::array(self.features.add.iter().map(Json::string).collect()),
+                        ),
+                        (
+                            "kept".to_string(),
+                            Json::array(self.features.kept.iter().map(Json::string).collect()),
+                        ),
+                        (
+                            "manual".to_string(),
+                            Json::array(self.features.manual.iter().map(Json::string).collect()),
+                        ),
+                        (
+                            "manual_line".to_string(),
+                            match &self.features.manual_line {
+                                Some(line) => Json::string(line),
+                                None => Json::Null,
+                            },
                         ),
                     ]),
                 ),

@@ -413,6 +413,25 @@ pub(crate) struct CratePlan {
     pub(crate) kept: Vec<String>,
 }
 
+/// Facade features a registry item may request. The list is fixed because
+/// the feature names are part of the `rui` facade contract; anything else
+/// fails with RUI0013.
+pub(crate) const ALLOWED_FEATURES: &[&str] = &["icons", "code", "markdown"];
+
+/// Validates one requested facade feature against [`ALLOWED_FEATURES`].
+pub(crate) fn validate_feature(feature: &str, context: &str) -> Result<(), Error> {
+    if ALLOWED_FEATURES.contains(&feature) {
+        return Ok(());
+    }
+    Err(Error::new(
+        codes::DEPENDENCY_REFUSED,
+        format!(
+            "{context}: requested facade feature `{feature}`; only the rui facade features ({}) are allowed — use an item that needs only these features",
+            ALLOWED_FEATURES.join(", ")
+        ),
+    ))
+}
+
 /// Workspace crates a registry item may request. The list is fixed because
 /// the crates are unpublished: a `rui-*` prefix alone would let anyone
 /// squat an arbitrary name on crates.io. Anything else fails with RUI0013.
@@ -473,6 +492,95 @@ pub(crate) fn apply_crates(cargo_text: &str, plan: &CratePlan) -> Result<String,
         }
     }
     Ok(text)
+}
+
+/// Planned facade feature changes for the `rui` dependency.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FeaturePlan {
+    /// Features to add to the existing `rui` dependency in Cargo.toml.
+    pub(crate) add: Vec<String>,
+    /// Requested features already enabled on the `rui` dependency.
+    pub(crate) kept: Vec<String>,
+    /// Requested features that could not be written because the dependency
+    /// form is not safely editable.
+    pub(crate) manual: Vec<String>,
+    /// Exact Cargo.toml line for the manual features, when there are any.
+    pub(crate) manual_line: Option<String>,
+}
+
+/// Validates requested facade features and plans the `rui` dependency edit.
+///
+/// Features are added to an existing `rui` dependency (`rui = "x"`, an inline
+/// table or `[dependencies.rui]`). When the dependency form cannot be edited
+/// safely, the plan records the missing features and the exact line the user
+/// needs instead of touching Cargo.toml.
+pub(crate) fn plan_features(
+    cargo_text: &str,
+    features: &[String],
+    plan: &mut FeaturePlan,
+) -> Result<(), Error> {
+    let mut requested: Vec<String> = Vec::new();
+    for feature in plan.manual.iter().chain(features) {
+        if !requested.contains(feature) {
+            requested.push(feature.clone());
+        }
+    }
+    for feature in features {
+        validate_feature(feature, "registry")?;
+    }
+    if requested.is_empty() {
+        return Ok(());
+    }
+    match toml_edit::add_dependency_features(cargo_text, "rui", &requested)? {
+        toml_edit::FeatureChange::Updated { added, kept, .. } => {
+            for feature in added {
+                if !plan.add.contains(&feature) {
+                    plan.add.push(feature);
+                }
+            }
+            for feature in kept {
+                if !plan.kept.contains(&feature) {
+                    plan.kept.push(feature);
+                }
+            }
+        }
+        toml_edit::FeatureChange::Unchanged { kept } => {
+            for feature in kept {
+                if !plan.kept.contains(&feature) {
+                    plan.kept.push(feature);
+                }
+            }
+        }
+        toml_edit::FeatureChange::Manual {
+            missing,
+            kept,
+            line,
+        } => {
+            plan.manual = missing;
+            for feature in kept {
+                if !plan.kept.contains(&feature) {
+                    plan.kept.push(feature);
+                }
+            }
+            plan.manual_line = Some(line);
+        }
+    }
+    Ok(())
+}
+
+/// Applies a feature plan to Cargo.toml text. Returns the new text.
+pub(crate) fn apply_features(cargo_text: &str, plan: &FeaturePlan) -> Result<String, Error> {
+    if plan.add.is_empty() {
+        return Ok(cargo_text.to_string());
+    }
+    match toml_edit::add_dependency_features(cargo_text, "rui", &plan.add)? {
+        toml_edit::FeatureChange::Updated { text, .. } => Ok(text),
+        toml_edit::FeatureChange::Unchanged { .. } => Ok(cargo_text.to_string()),
+        toml_edit::FeatureChange::Manual { line, .. } => Err(Error::new(
+            codes::INVALID_TOML,
+            format!("cannot edit the `rui` dependency in Cargo.toml; add `{line}` manually"),
+        )),
+    }
 }
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);

@@ -95,7 +95,7 @@ its evidence.
 
 Run one from a checkout with `cargo run -p showcase`, `agent-desktop` or
 `editor-shell`. [apps/README.md](apps/README.md) describes all of them, and
-[registry/](registry/README.md) holds the 22 components and 2 blocks.
+[registry/](registry/README.md) holds the copy-paste components and blocks.
 
 ## Crates
 

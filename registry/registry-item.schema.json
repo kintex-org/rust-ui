@@ -31,6 +31,13 @@
       },
       "description": "Cargo dependencies as `name` or `name@version`. The version must be a strict version requirement (optional operator, one to three numeric components, optional -pre/+build suffix). Only the fixed list of rui workspace crates is added automatically; anything else is refused (RUI0013)."
     },
+    "features": {
+      "type": "array",
+      "items": {
+        "enum": ["icons", "code", "markdown"]
+      },
+      "description": "Facade features of the `rui` dependency the item needs. `cargo rui add` enables missing features on the existing `rui` dependency in Cargo.toml while preserving everything else; when the dependency form cannot be edited safely, Cargo.toml is left untouched and the exact line to add is printed. Unknown features are refused (RUI0013)."
+    },
     "registry_dependencies": {
       "type": "array",
       "items": { "type": "string" },
