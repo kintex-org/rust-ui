@@ -67,7 +67,7 @@ const showcaseSrc = computed(
         class="mb-6 inline-flex items-center gap-2 rounded-full border border-border bg-muted/50 px-3 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
       >
         <span class="rounded-full bg-primary px-1.5 py-0.5 text-[10px] font-semibold text-primary-foreground">v0.1</span>
-        <span>22 components, 2 blocks, headless primitives</span>
+        <span>Components, blocks, and headless primitives</span>
         <ArrowRight class="h-3 w-3" />
       </NuxtLink>
 
