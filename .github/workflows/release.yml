@@ -61,6 +61,7 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
+      # Empty when the commit is already released; the jobs below are skipped.
       tag: ${{ steps.version.outputs.tag }}
       sha: ${{ steps.version.outputs.sha }}
       beta: ${{ steps.version.outputs.beta }}
@@ -90,6 +91,13 @@ jobs:
             sha="$RELEASE_SHA"
             beta=false
           else
+            # The same code needs no second release.
+            existing="$(git ls-remote --tags origin | awk -v sha="$GITHUB_SHA" \
+              '$1 == sha { sub("^refs/tags/", "", $2); print $2 }')"
+            if [ -n "$existing" ]; then
+              echo "### No beta: this commit is already released as ${existing//$'\n'/, }" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
             # The open release pull request knows the next version. Without one
             # nothing worth a release was merged since the last, so the beta
             # leads up to the next patch.
@@ -116,6 +124,7 @@ jobs:
   build-linux:
     name: CLI (${{ matrix.name }})
     needs: [version]
+    if: needs.version.outputs.tag != ''
     strategy:
       fail-fast: false
       matrix:
@@ -177,6 +186,7 @@ jobs:
   build-macos:
     name: CLI (macOS Universal)
     needs: [version]
+    if: needs.version.outputs.tag != ''
     runs-on: macos-latest
     steps:
       - name: Checkout
@@ -231,6 +241,7 @@ jobs:
   build-windows:
     name: CLI (Windows x64)
     needs: [version]
+    if: needs.version.outputs.tag != ''
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -281,6 +292,7 @@ jobs:
   build-registry:
     name: Registry archive
     needs: [version]
+    if: needs.version.outputs.tag != ''
     runs-on: ubuntu-26.04
     steps:
       - name: Checkout

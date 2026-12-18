@@ -35,6 +35,7 @@ are not moved.
 - If a new push arrives during the CI, it cancels the previous one's CI; then
   only the beta of the latest state appears. An actual release is never
   cancelled.
+- A commit that already has a release tag gets no beta; only the CI runs.
 - A beta is never the "latest" release.
 - The finished binaries report the beta version (`scripts/set-version.py`). The
   tag points to the unchanged commit of `main`; anyone building themselves with `cargo install
