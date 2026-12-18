@@ -10,197 +10,43 @@
 // Copied components offer more variants and parts than one crate uses.
 #![allow(dead_code)]
 
-/// The button component, included verbatim from the registry.
-mod button {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/button.rs"
-    ));
+macro_rules! registry_item {
+    ($module:ident, $file:literal) => {
+        /// Included verbatim from the registry.
+        mod $module {
+            include!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../registry/items/",
+                $file
+            ));
+        }
+    };
 }
 
-/// The card components, included verbatim from the registry.
-mod card {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/card.rs"
-    ));
-}
-
-/// The input component, included verbatim from the registry.
-mod input {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/input.rs"
-    ));
-}
-
-/// The switch component, included verbatim from the registry.
-mod switch {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/switch.rs"
-    ));
-}
-
-/// The tabs components, included verbatim from the registry.
-mod tabs {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/tabs.rs"
-    ));
-}
-
-/// The settings page block, included verbatim from the registry.
-mod settings_page {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/settings-page.rs"
-    ));
-}
-
-/// The dialog component, included verbatim from the registry.
-mod dialog {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/dialog.rs"
-    ));
-}
-
-/// The dropdown menu component, included verbatim from the registry.
-mod dropdown_menu {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/dropdown-menu.rs"
-    ));
-}
-
-/// The select component, included verbatim from the registry.
-mod select {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/select.rs"
-    ));
-}
-
-/// The tooltip component, included verbatim from the registry.
-mod tooltip {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/tooltip.rs"
-    ));
-}
-
-/// The toast component, included verbatim from the registry.
-mod toast {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/toast.rs"
-    ));
-}
-
-/// The app shell block, included verbatim from the registry.
-mod app_shell {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/app-shell.rs"
-    ));
-}
-
-/// The badge component, included verbatim from the registry.
-mod badge {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/badge.rs"
-    ));
-}
-
-/// The separator component, included verbatim from the registry.
-mod separator {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/separator.rs"
-    ));
-}
-
-/// The label component, included verbatim from the registry.
-mod label {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/label.rs"
-    ));
-}
-
-/// The checkbox component, included verbatim from the registry.
-mod checkbox {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/checkbox.rs"
-    ));
-}
-
-/// The radio group component, included verbatim from the registry.
-mod radio_group {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/radio-group.rs"
-    ));
-}
-
-/// The slider component, included verbatim from the registry.
-mod slider {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/slider.rs"
-    ));
-}
-
-/// The textarea component, included verbatim from the registry.
-mod textarea {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/textarea.rs"
-    ));
-}
-
-/// The alert dialog component, included verbatim from the registry.
-mod alert_dialog {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/alert-dialog.rs"
-    ));
-}
-
-/// The popover component, included verbatim from the registry.
-mod popover {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/popover.rs"
-    ));
-}
-
-/// The context menu component, included verbatim from the registry.
-mod context_menu {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/context-menu.rs"
-    ));
-}
-
-/// The combobox component, included verbatim from the registry.
-mod combobox {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/combobox.rs"
-    ));
-}
-
-/// The scroll area component, included verbatim from the registry.
-mod scroll_area {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/scroll-area.rs"
-    ));
-}
+registry_item!(button, "button.rs");
+registry_item!(card, "card.rs");
+registry_item!(input, "input.rs");
+registry_item!(switch, "switch.rs");
+registry_item!(tabs, "tabs.rs");
+registry_item!(settings_page, "settings-page.rs");
+registry_item!(dialog, "dialog.rs");
+registry_item!(dropdown_menu, "dropdown-menu.rs");
+registry_item!(select, "select.rs");
+registry_item!(tooltip, "tooltip.rs");
+registry_item!(toast, "toast.rs");
+registry_item!(app_shell, "app-shell.rs");
+registry_item!(badge, "badge.rs");
+registry_item!(separator, "separator.rs");
+registry_item!(label, "label.rs");
+registry_item!(checkbox, "checkbox.rs");
+registry_item!(radio_group, "radio-group.rs");
+registry_item!(slider, "slider.rs");
+registry_item!(textarea, "textarea.rs");
+registry_item!(alert_dialog, "alert-dialog.rs");
+registry_item!(popover, "popover.rs");
+registry_item!(context_menu, "context-menu.rs");
+registry_item!(combobox, "combobox.rs");
+registry_item!(scroll_area, "scroll-area.rs");
 
 #[cfg(test)]
 mod tests {

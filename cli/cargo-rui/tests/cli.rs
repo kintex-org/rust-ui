@@ -129,6 +129,66 @@ fn add_namespace(dir: &TempDir) {
     );
 }
 
+fn reference_registry_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../registry")
+}
+
+/// Names of all items listed by the reference registry index.
+fn registry_index_names() -> Vec<String> {
+    let path = reference_registry_dir().join("index.json");
+    let text = std::fs::read_to_string(&path).expect("read registry/index.json");
+    let json = Json::parse(&text).expect("parse registry/index.json");
+    json.get("items")
+        .and_then(Json::as_array)
+        .expect("registry index items")
+        .iter()
+        .map(|item| {
+            item.get("name")
+                .and_then(Json::as_str)
+                .expect("index item name")
+                .to_string()
+        })
+        .collect()
+}
+
+/// Module names targeted by all reference registry items.
+fn registry_module_names() -> Vec<String> {
+    let registry = reference_registry_dir();
+    let index_text =
+        std::fs::read_to_string(registry.join("index.json")).expect("read registry index");
+    let index = Json::parse(&index_text).expect("parse registry index");
+    let mut modules = Vec::new();
+    for entry in index
+        .get("items")
+        .and_then(Json::as_array)
+        .expect("registry index items")
+    {
+        let item_path = entry
+            .get("item")
+            .and_then(Json::as_str)
+            .expect("index item path");
+        let text = std::fs::read_to_string(registry.join(item_path)).expect("read item");
+        let item = Json::parse(&text).expect("parse item");
+        for file in item
+            .get("files")
+            .and_then(Json::as_array)
+            .expect("item files")
+        {
+            let target = file
+                .get("target")
+                .and_then(Json::as_str)
+                .expect("file target");
+            let name = target.rsplit('/').next().unwrap_or(target);
+            if let Some(stem) = name.strip_suffix(".rs")
+                && stem != "mod"
+            {
+                modules.push(stem.to_string());
+            }
+        }
+    }
+    modules
+}
+
 #[test]
 fn init_creates_project_and_refuses_second_run() {
     let dir = TempDir::new("init");
@@ -980,35 +1040,9 @@ fn embedded_registry_items_pass_schema_validation() {
     assert_eq!(code, 0, "{text}");
     let items = json.get("items").and_then(Json::as_array).expect("items");
     let names: Vec<&str> = items.iter().filter_map(Json::as_str).collect();
-    assert_eq!(
-        names,
-        [
-            "button",
-            "badge",
-            "card",
-            "label",
-            "separator",
-            "input",
-            "textarea",
-            "checkbox",
-            "radio-group",
-            "switch",
-            "slider",
-            "tabs",
-            "scroll-area",
-            "settings-page",
-            "dialog",
-            "alert-dialog",
-            "popover",
-            "dropdown-menu",
-            "context-menu",
-            "select",
-            "combobox",
-            "tooltip",
-            "toast",
-            "app-shell"
-        ]
-    );
+    let expected = registry_index_names();
+    let expected: Vec<&str> = expected.iter().map(String::as_str).collect();
+    assert_eq!(names, expected);
     assert!(
         !registry.join("dist").exists(),
         "a dry run must not write into the registry folder"
@@ -2310,65 +2344,14 @@ fn add_all_registry_items_compile_and_screenshot_offline() {
     );
     let (code, text, _) = run(dir.path(), &["init"]);
     assert_eq!(code, 0, "init failed: {text}");
-    // All twenty-two components and both blocks in one project.
-    let (code, text, _) = run(
-        dir.path(),
-        &[
-            "add",
-            "button",
-            "badge",
-            "card",
-            "label",
-            "separator",
-            "input",
-            "textarea",
-            "checkbox",
-            "radio-group",
-            "switch",
-            "slider",
-            "tabs",
-            "scroll-area",
-            "dialog",
-            "alert-dialog",
-            "popover",
-            "dropdown-menu",
-            "context-menu",
-            "select",
-            "combobox",
-            "tooltip",
-            "toast",
-            "settings-page",
-            "app-shell",
-        ],
-    );
+    // All registry items in one project.
+    let item_names = registry_index_names();
+    let mut add_args = vec!["add"];
+    add_args.extend(item_names.iter().map(String::as_str));
+    let (code, text, _) = run(dir.path(), &add_args);
     assert_eq!(code, 0, "add failed: {text}");
     let module = dir.read("src/ui/mod.rs");
-    for name in [
-        "button",
-        "badge",
-        "card",
-        "label",
-        "separator",
-        "input",
-        "textarea",
-        "checkbox",
-        "radio_group",
-        "switch",
-        "slider",
-        "tabs",
-        "scroll_area",
-        "dialog",
-        "alert_dialog",
-        "popover",
-        "dropdown_menu",
-        "context_menu",
-        "select",
-        "combobox",
-        "tooltip",
-        "toast",
-        "settings_page",
-        "app_shell",
-    ] {
+    for name in registry_module_names() {
         assert!(
             dir.join(&format!("src/ui/{name}.rs")).is_file(),
             "missing copied file for {name}"
