@@ -1,0 +1,197 @@
+{
+  "schema": 1,
+  "items": [
+    {
+      "name": "button",
+      "type": "component",
+      "description": "Clickable button with shadcn variants (default, secondary, destructive, outline, ghost, link), sizes, and a reactive disabled state",
+      "version": "0.1.0",
+      "categories": ["form", "action"],
+      "item": "items/button.json"
+    },
+    {
+      "name": "badge",
+      "type": "component",
+      "description": "Compact status badge with default, secondary, destructive, outline, ghost, and link variants",
+      "version": "0.1.0",
+      "categories": ["feedback", "display"],
+      "item": "items/badge.json"
+    },
+    {
+      "name": "card",
+      "type": "component",
+      "description": "Container card with header, title, description, content, and footer slots",
+      "version": "0.1.0",
+      "categories": ["layout"],
+      "item": "items/card.json"
+    },
+    {
+      "name": "label",
+      "type": "component",
+      "description": "Accessible form label with consistent shadcn typography",
+      "version": "0.1.0",
+      "categories": ["form"],
+      "item": "items/label.json"
+    },
+    {
+      "name": "separator",
+      "type": "component",
+      "description": "Horizontal or vertical hairline separator using the border theme token",
+      "version": "0.1.0",
+      "categories": ["layout"],
+      "item": "items/separator.json"
+    },
+    {
+      "name": "input",
+      "type": "component",
+      "description": "Text input with placeholder, bound value, disabled and invalid states",
+      "version": "0.1.0",
+      "categories": ["form"],
+      "item": "items/input.json"
+    },
+    {
+      "name": "textarea",
+      "type": "component",
+      "description": "Multi-line text area with shadcn styling, placeholder, disabled, and invalid states",
+      "version": "0.1.0",
+      "categories": ["form"],
+      "item": "items/textarea.json"
+    },
+    {
+      "name": "checkbox",
+      "type": "component",
+      "description": "Tri-state checkbox with shadcn styling, checkmark indicator, and keyboard support",
+      "version": "0.1.0",
+      "categories": ["form"],
+      "item": "items/checkbox.json"
+    },
+    {
+      "name": "radio-group",
+      "type": "component",
+      "description": "Radio group with circular shadcn indicators and roving arrow-key navigation",
+      "version": "0.1.0",
+      "categories": ["form"],
+      "item": "items/radio-group.json"
+    },
+    {
+      "name": "switch",
+      "type": "component",
+      "description": "Toggle switch with checked state, disabled state, and label",
+      "version": "0.1.0",
+      "categories": ["form"],
+      "item": "items/switch.json"
+    },
+    {
+      "name": "slider",
+      "type": "component",
+      "description": "Horizontal shadcn slider with track, active range, and keyboard/pointer dragging",
+      "version": "0.1.0",
+      "categories": ["form"],
+      "item": "items/slider.json"
+    },
+    {
+      "name": "tabs",
+      "type": "component",
+      "description": "Tabs with list, triggers, and content panels",
+      "version": "0.1.0",
+      "categories": ["navigation"],
+      "item": "items/tabs.json"
+    },
+    {
+      "name": "scroll-area",
+      "type": "component",
+      "description": "Scrollable viewport with a subtle shadcn-styled draggable scrollbar thumb",
+      "version": "0.1.0",
+      "categories": ["layout"],
+      "item": "items/scroll-area.json"
+    },
+    {
+      "name": "settings-page",
+      "type": "block",
+      "description": "Settings page with general, notification, and account tabs, form fields, switches, and save/cancel actions",
+      "version": "0.1.0",
+      "categories": ["layout", "form"],
+      "item": "items/settings-page.json"
+    },
+    {
+      "name": "dialog",
+      "type": "component",
+      "description": "Modal dialog with overlay, content, title, description, and close button",
+      "version": "0.1.0",
+      "categories": ["overlay"],
+      "item": "items/dialog.json"
+    },
+    {
+      "name": "alert-dialog",
+      "type": "component",
+      "description": "Modal confirmation alert dialog with overlay, header, footer, cancel, and action buttons",
+      "version": "0.1.0",
+      "categories": ["overlay"],
+      "item": "items/alert-dialog.json"
+    },
+    {
+      "name": "popover",
+      "type": "component",
+      "description": "Anchored floating popover with shadcn trigger, content panel, and close button",
+      "version": "0.1.0",
+      "categories": ["overlay"],
+      "item": "items/popover.json"
+    },
+    {
+      "name": "dropdown-menu",
+      "type": "component",
+      "description": "Dropdown menu with trigger, content, items, checkbox and radio items, label, separator, and submenu",
+      "version": "0.1.0",
+      "categories": ["overlay", "navigation"],
+      "item": "items/dropdown-menu.json"
+    },
+    {
+      "name": "context-menu",
+      "type": "component",
+      "description": "Right-click context menu with shadcn trigger region, items, labels, and separators",
+      "version": "0.1.0",
+      "categories": ["overlay", "navigation"],
+      "item": "items/context-menu.json"
+    },
+    {
+      "name": "select",
+      "type": "component",
+      "description": "Select with trigger, chevron icon, value and placeholder, listbox content, and items with a checkmark",
+      "version": "0.1.0",
+      "categories": ["form", "overlay"],
+      "item": "items/select.json"
+    },
+    {
+      "name": "combobox",
+      "type": "component",
+      "description": "Searchable combobox with text field, chevron button, filtered list, empty message, and selection checkmark",
+      "version": "0.1.0",
+      "categories": ["form", "overlay"],
+      "item": "items/combobox.json"
+    },
+    {
+      "name": "tooltip",
+      "type": "component",
+      "description": "Tooltip with provider, trigger, and content that opens on hover and keyboard focus",
+      "version": "0.1.0",
+      "categories": ["overlay"],
+      "item": "items/tooltip.json"
+    },
+    {
+      "name": "toast",
+      "type": "component",
+      "description": "Queued toast notifications with provider, viewport, info and error icons, and a close button",
+      "version": "0.1.0",
+      "categories": ["overlay", "feedback"],
+      "item": "items/toast.json"
+    },
+    {
+      "name": "app-shell",
+      "type": "block",
+      "description": "App layout with collapsible sidebar navigation, header with user dropdown menu, content area, new-project dialog, toasts, and tooltips",
+      "version": "0.1.0",
+      "categories": ["layout", "navigation"],
+      "item": "items/app-shell.json"
+    }
+  ]
+}

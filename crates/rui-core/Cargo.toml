@@ -1,0 +1,20 @@
+[package]
+name = "rui-core"
+description = "Element tree, signals, view contracts, and platform-neutral traits for rust-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rui-style.workspace = true
+raw-window-handle.workspace = true
+
+[[bench]]
+name = "reactive"
+harness = false

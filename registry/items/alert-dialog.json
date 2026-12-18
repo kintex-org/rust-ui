@@ -1,0 +1,22 @@
+{
+  "name": "alert-dialog",
+  "type": "component",
+  "description": "Modal confirmation alert dialog with overlay, header, footer, cancel, and action buttons",
+  "version": "0.1.0",
+  "crates": [],
+  "registry_dependencies": [],
+  "files": [{ "path": "alert-dialog.rs", "target": "src/ui/alert_dialog.rs" }],
+  "tokens": {
+    "light": {
+      "muted-foreground": "oklch(0.552 0.016 285.938)",
+      "destructive": "oklch(0.577 0.245 27.325)",
+      "overlay": "oklch(0 0 0 / 0.5)"
+    },
+    "dark": {
+      "muted-foreground": "oklch(0.705 0.015 286.067)",
+      "destructive": "oklch(0.704 0.191 22.216)",
+      "overlay": "oklch(0 0 0 / 0.5)"
+    }
+  },
+  "categories": ["overlay"]
+}

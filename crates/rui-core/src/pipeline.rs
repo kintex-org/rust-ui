@@ -1,0 +1,4739 @@
+//! Frame pipeline services and frame output.
+
+use std::borrow::Cow;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rui_style::{
+    Class, ComputedStyle, CursorStyle, Display, GradientDirection, Length, LineHeight, ResolveCx,
+    Rgba, States, TextAlign, TextOverflow, WhiteSpace,
+};
+
+use crate::access::{
+    AccessChecked, AccessInvalid, AccessLive, AccessNode, AccessOrientation, AccessRole,
+    AccessTextPosition, AccessTextSelection, AccessUpdate,
+};
+use crate::anim::{
+    AnimProperty, AnimValue, NodeAnimations, anim_keyframes_with_theme, extract_targets,
+    warn_unknown_animation,
+};
+use crate::canvas::{CanvasCommand, CanvasContext};
+use crate::events::Event;
+use crate::geom::{Affine, Corners, Insets, Point, Rect, Size};
+use crate::hash::{FastMap, FastSet};
+use crate::reactive::{replace_observer_deps, run_observed_versions, untrack};
+use crate::scene::{
+    Blur, Border, Brush, Clip, GlyphRun, Gradient, GradientStop, ImagePrimitive, ImageSource,
+    Layer, LayerId, PathCommand, PathPrimitive, Quad, Scene, SceneItem, Shadow, Surface,
+};
+use crate::traits::{
+    Affinity, AvailableSpace, Cursor, EditorHandle, LayoutEngine, LayoutId, LayoutOutput,
+    MeasureInput, NodeLayout, ParagraphStyle, TextLayout, TextSelection, TextSpan, TextStyle,
+    TextSystem,
+};
+use crate::tree::{
+    DirtyFlags, Node, NodeId, NodeKind, PresenceExit, PresenceLifecycle, UiTree, shrink_corners,
+    style_clip_corners, style_has_clip, style_transform, transform_is_identity,
+    transform_to_affine,
+};
+
+/// Backend services borrowed during [`UiTree::frame`].
+///
+/// # Example
+///
+/// ```rust
+/// use rui_core::traits::{LayoutEngine, TextSystem};
+/// use rui_core::FrameServices;
+///
+/// fn make<'a>(layout: &'a mut dyn LayoutEngine, text: &'a mut dyn TextSystem) -> FrameServices<'a> {
+///     FrameServices::new(layout, text)
+/// }
+/// ```
+pub struct FrameServices<'a> {
+    /// Layout engine implementation.
+    pub layout: &'a mut dyn LayoutEngine,
+    /// Text system implementation used for measuring and shaping text.
+    pub text: &'a mut dyn TextSystem,
+}
+
+impl<'a> FrameServices<'a> {
+    /// Creates frame services from a layout engine and text system.
+    ///
+    /// ```rust
+    /// use rui_core::traits::{LayoutEngine, TextSystem};
+    /// use rui_core::FrameServices;
+    ///
+    /// fn make<'a>(layout: &'a mut dyn LayoutEngine, text: &'a mut dyn TextSystem) -> FrameServices<'a> {
+    ///     FrameServices::new(layout, text)
+    /// }
+    /// ```
+    pub fn new(layout: &'a mut dyn LayoutEngine, text: &'a mut dyn TextSystem) -> Self {
+        Self { layout, text }
+    }
+}
+
+/// Result of advancing the UI tree by one frame.
+///
+/// # Example
+///
+/// ```rust
+/// use rui_core::FrameOutput;
+///
+/// let output = FrameOutput::default();
+/// assert!(output.scene.is_empty());
+/// assert!(output.next_wakeup.is_none());
+/// ```
+#[derive(Default)]
+pub struct FrameOutput {
+    /// Display list to render.
+    pub scene: Scene,
+    /// Accessibility nodes changed in this frame.
+    pub a11y: AccessUpdate,
+    /// Optional absolute deadline for the next animation wakeup.
+    pub next_wakeup: Option<Instant>,
+    /// Cursor shape requested by the hovered element.
+    pub cursor: Cursor,
+    /// IME candidate window rectangle in window logical pixels.
+    pub ime_area: Option<Rect>,
+}
+
+impl std::fmt::Debug for FrameOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FrameOutput")
+            .field("scene_layers", &self.scene.layers().len())
+            .field("a11y_nodes", &self.a11y.nodes.len())
+            .field("next_wakeup", &self.next_wakeup)
+            .field("cursor", &self.cursor)
+            .field("ime_area", &self.ime_area)
+            .finish()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PipelineState {
+    pub(crate) roots: FastMap<NodeId, RootState>,
+    paint: FastMap<NodeId, CachedPaint>,
+    orphan_layout_removals: Vec<LayoutId>,
+    orphan_access_removals: Vec<NodeId>,
+    pub(crate) presence_removals: Vec<NodeId>,
+}
+
+impl PipelineState {
+    pub(crate) fn reset_for_new_tree(&mut self) -> PipelineState {
+        let mut fresh = PipelineState {
+            orphan_layout_removals: std::mem::take(&mut self.orphan_layout_removals),
+            orphan_access_removals: std::mem::take(&mut self.orphan_access_removals),
+            ..PipelineState::default()
+        };
+        for (_, state) in self.roots.drain() {
+            fresh
+                .orphan_layout_removals
+                .extend(state.layout_ids.values().copied());
+            if let Some(synthetic) = state.synthetic_root {
+                fresh.orphan_layout_removals.push(synthetic);
+            }
+            fresh
+                .orphan_layout_removals
+                .extend(state.pending_layout_removals);
+            fresh
+                .orphan_access_removals
+                .extend(state.access_nodes.keys().copied());
+        }
+        fresh
+    }
+
+    pub(crate) fn record_removed(&mut self, root_id: NodeId, subtree: &[NodeId], was_root: bool) {
+        for id in subtree {
+            self.paint.remove(id);
+        }
+        if was_root {
+            if let Some(state) = self.roots.remove(&root_id) {
+                let mut layouts: Vec<LayoutId> = state.layout_ids.values().copied().collect();
+                if let Some(synthetic) = state.synthetic_root {
+                    layouts.push(synthetic);
+                }
+                layouts.extend(state.pending_layout_removals);
+                self.orphan_layout_removals.extend(layouts);
+                for id in subtree {
+                    if state.access_nodes.contains_key(id) {
+                        self.orphan_access_removals.push(*id);
+                    }
+                }
+            }
+            return;
+        }
+        let Some(state) = self.roots.get_mut(&root_id) else {
+            return;
+        };
+        state.record_removed_nodes(subtree);
+    }
+}
+
+impl RootState {
+    /// Returns whether removed layout or accessibility nodes still need to be
+    /// reported in a frame output.
+    pub(crate) fn has_cleanup_work(&self) -> bool {
+        !self.pending_layout_removals.is_empty() || !self.access_removed.is_empty()
+    }
+
+    /// Drops all per-node pipeline state for the removed `subtree`, including
+    /// pending `Presence` exits whose fragment was removed.
+    fn record_removed_nodes(&mut self, subtree: &[NodeId]) {
+        for id in subtree {
+            if let Some(layout_id) = self.layout_ids.remove(id) {
+                self.layout_states.remove(&layout_id);
+                self.layout_nodes.remove(&layout_id);
+                self.pending_layout_removals.push(layout_id);
+            }
+            self.text_layouts.remove(id);
+            self.canvas.remove(id);
+            self.resize_notified.remove(id);
+            self.animations.remove(id);
+            if self.caret.as_ref().is_some_and(|caret| caret.node == *id) {
+                self.caret = None;
+            }
+            if self.access_nodes.remove(id).is_some() {
+                self.access_removed.push(*id);
+            }
+        }
+        self.presence_exits
+            .retain(|exit| !subtree.contains(&exit.fragment));
+    }
+}
+
+#[derive(Clone, Copy)]
+struct AbsoluteLayout {
+    rect: Rect,
+    content_size: Size,
+    padding: Insets,
+    border: Insets,
+}
+
+#[derive(Default)]
+pub(crate) struct RootState {
+    layout_ids: FastMap<NodeId, LayoutId>,
+    layout_states: FastMap<LayoutId, LayoutNodeState>,
+    layout_nodes: FastMap<LayoutId, NodeId>,
+    root_layout: Option<LayoutId>,
+    synthetic_root: Option<LayoutId>,
+    text_layouts: FastMap<NodeId, CachedText>,
+    canvas: FastMap<NodeId, CachedCanvas>,
+    /// Last (content size, scale bits) notified to each node's resize handlers.
+    resize_notified: FastMap<NodeId, (Size, u32)>,
+    /// Caret blink state of the focused editor node.
+    caret: Option<CaretState>,
+    pending_layout_removals: Vec<LayoutId>,
+    last_size: Option<Size>,
+    last_scale: Option<f32>,
+    scene: Option<Scene>,
+    cursor: Cursor,
+    ime_area: Option<Rect>,
+    access_nodes: FastMap<NodeId, AccessNode>,
+    access_removed: Vec<NodeId>,
+    last_access_focus: Option<NodeId>,
+    snapshot: Option<PipelineSnapshot>,
+    interaction: InteractionStyle,
+    pub(crate) animations: FastMap<NodeId, NodeAnimations>,
+    /// Pending `Presence` exits checked once per frame after the animation
+    /// step.
+    pub(crate) presence_exits: Vec<PresenceExit>,
+    /// Set by `step_animations`: true when any animation is past its delay and
+    /// still running, meaning frames must keep coming.
+    pub(crate) animations_active: bool,
+    /// Frame request generation this root was last framed at.
+    pub(crate) framed_generation: u64,
+    /// Forces one more frame for this root, for example after a Presence
+    /// warmup frame that was just cleared.
+    pub(crate) pending_frame: bool,
+    /// Scroll revision last published into the shared bounds snapshot.
+    published_scroll_revision: u64,
+}
+
+struct LayoutNodeState {
+    /// Style the engine node was last synced from. The same allocation means
+    /// the style is unchanged and needs no field comparison.
+    synced: Rc<ComputedStyle>,
+    children: Vec<LayoutId>,
+}
+
+struct CachedText {
+    key: TextLayoutKey,
+    size: Size,
+    layout: Option<Rc<dyn TextLayout>>,
+}
+
+/// Cached canvas draw output for one node.
+struct CachedCanvas {
+    /// Content size the draw closure was called with.
+    size: Size,
+    /// Scale factor the items were shaped at.
+    scale: f32,
+    /// Invalidation generation the commands were recorded at.
+    generation: u64,
+    /// Recorded draw commands.
+    commands: Vec<CanvasCommand>,
+    /// Scene items in content-local coordinates.
+    items: Vec<SceneItem>,
+}
+
+/// Blink state of the caret in the focused editor node.
+///
+/// The caret blinks with a one-second period (500 ms visible, 500 ms hidden)
+/// measured from `epoch`, which resets when the focused editor node changes.
+/// Frames are only requested at phase toggles, so an unfocused tree never
+/// renders caret frames.
+struct CaretState {
+    node: NodeId,
+    epoch: Instant,
+    visible: bool,
+    /// Text and selection at the epoch; any change restarts the blink phase
+    /// so the caret is visible while the user types or moves.
+    text: String,
+    selection: TextSelection,
+}
+
+/// Caret blink period in milliseconds.
+const CARET_BLINK_MS: u128 = 1000;
+
+/// Returns whether the node's editor currently shows a caret: the editor
+/// exists, the selection is collapsed, and no IME preedit hides the cursor.
+fn editor_caret_showable(node: &Node) -> bool {
+    if node.computed_style.display == Display::None {
+        return false;
+    }
+    let Some(editor) = node.editor() else {
+        return false;
+    };
+    let editor = editor.borrow();
+    if editor
+        .preedit()
+        .is_some_and(|preedit| preedit.cursor.is_none())
+    {
+        return false;
+    }
+    editor.selection().is_collapsed()
+}
+
+/// Returns the caret visibility phase at `now` for an epoch.
+fn caret_phase(epoch: Instant, now: Instant) -> bool {
+    let elapsed = now.saturating_duration_since(epoch).as_millis();
+    (elapsed % CARET_BLINK_MS) < CARET_BLINK_MS / 2
+}
+
+/// Returns the instant of the next caret phase toggle.
+fn caret_next_toggle(epoch: Instant, now: Instant) -> Instant {
+    let half = CARET_BLINK_MS / 2;
+    let elapsed = now.saturating_duration_since(epoch).as_millis();
+    let remaining = half - (elapsed % half);
+    now + Duration::from_millis(remaining as u64)
+}
+
+#[derive(PartialEq)]
+struct TextLayoutKey {
+    text: String,
+    style: TextStyle,
+    paragraph: ParagraphStyle,
+    max_width: Option<f32>,
+    scale: f32,
+}
+
+#[derive(Clone)]
+enum CachedPaint {
+    Direct(Vec<SceneItem>),
+    Layered(Layer),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct PipelineSnapshot {
+    focused: Option<NodeId>,
+    focus_visible: bool,
+    hovered: Option<NodeId>,
+    pressed: Option<NodeId>,
+    dark: bool,
+    reduced_motion: bool,
+    font_scale: f32,
+    window_width: f32,
+}
+
+impl PipelineSnapshot {
+    /// Returns whether both snapshots agree on everything outside pointer and
+    /// focus state. These inputs can affect the style of any node, so a change
+    /// restyles the whole root.
+    fn same_environment(&self, other: &Self) -> bool {
+        self.dark == other.dark
+            && self.reduced_motion == other.reduced_motion
+            && self.font_scale == other.font_scale
+            && self.window_width == other.window_width
+    }
+}
+
+/// Pointer and focus state the styles of a root were last resolved with.
+#[derive(Default)]
+struct InteractionStyle {
+    /// The hovered node and its ancestors.
+    hover_chain: FastSet<NodeId>,
+    /// The pressed node and its ancestors.
+    active_chain: FastSet<NodeId>,
+    focused: Option<NodeId>,
+    focus_visible: bool,
+}
+
+impl InteractionStyle {
+    /// Builds the state for `snapshot` and marks exactly the nodes whose
+    /// `hover`, `active`, `focus`, `focus-visible` or `group-hover` condition
+    /// changed since `previous` for style resolution.
+    fn refresh(tree: &mut UiTree, previous: &Self, snapshot: &PipelineSnapshot) -> Self {
+        let next = Self {
+            hover_chain: ancestor_chain(tree, snapshot.hovered),
+            active_chain: ancestor_chain(tree, snapshot.pressed),
+            focused: snapshot.focused,
+            focus_visible: snapshot.focus_visible,
+        };
+        for id in previous.hover_chain.symmetric_difference(&next.hover_chain) {
+            tree.mark_node_dirty(*id, DirtyFlags::STYLE);
+            // `group-hover` reaches every descendant of a hovered group.
+            if tree.node(*id).is_some_and(node_is_group) {
+                for member in collect_subtree_ids(tree, *id) {
+                    tree.mark_node_dirty(member, DirtyFlags::STYLE);
+                }
+            }
+        }
+        for id in previous
+            .active_chain
+            .symmetric_difference(&next.active_chain)
+        {
+            tree.mark_node_dirty(*id, DirtyFlags::STYLE);
+        }
+        if previous.focused != next.focused || previous.focus_visible != next.focus_visible {
+            for id in previous.focused.into_iter().chain(next.focused) {
+                tree.mark_node_dirty(id, DirtyFlags::STYLE);
+            }
+        }
+        next
+    }
+}
+
+pub(crate) fn run_frame(
+    tree: &mut UiTree,
+    services: &mut FrameServices<'_>,
+    size: Size,
+    scale: f32,
+    now: Instant,
+) -> FrameOutput {
+    run_frame_root(tree, None, services, size, scale, now)
+}
+
+pub(crate) fn run_frame_root(
+    tree: &mut UiTree,
+    root: Option<NodeId>,
+    services: &mut FrameServices<'_>,
+    size: Size,
+    scale: f32,
+    now: Instant,
+) -> FrameOutput {
+    tree.begin_frame();
+    tree.run_due_timers(now);
+    tree.apply_requests();
+    if root.is_none() && tree.overlay_has_work() {
+        let initial_force = tree.force_frame;
+        let main = frame_single_root(tree, services, size, scale, now, None);
+        let main_force = tree.force_frame;
+        tree.sync_overlay_dirty(size);
+        let overlay_root = tree.overlay_root;
+        let (overlay, overlay_force) = match overlay_root {
+            Some(root_id) => {
+                // Let the overlay root see the frame request too, but keep the
+                // force state each root leaves behind so neither run clears a
+                // forced frame requested by the other.
+                tree.force_frame = initial_force;
+                let output = frame_single_root(tree, services, size, scale, now, Some(root_id));
+                (output, tree.force_frame)
+            }
+            None => (FrameOutput::default(), false),
+        };
+        tree.force_frame = main_force || overlay_force;
+        tree.end_frame();
+        let mut output = merge_frame_outputs(main, overlay);
+        output.next_wakeup = match (output.next_wakeup, tree.next_timer_wakeup()) {
+            (Some(left), Some(right)) => Some(left.min(right)),
+            (left, right) => left.or(right),
+        };
+        return output;
+    }
+    let mut output = frame_single_root(tree, services, size, scale, now, root);
+    tree.end_frame();
+    output.next_wakeup = match (output.next_wakeup, tree.next_timer_wakeup()) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (left, right) => left.or(right),
+    };
+    output
+}
+
+fn frame_single_root(
+    tree: &mut UiTree,
+    services: &mut FrameServices<'_>,
+    size: Size,
+    scale: f32,
+    now: Instant,
+    root: Option<NodeId>,
+) -> FrameOutput {
+    let selected = match root {
+        Some(id) => Some(id),
+        None => tree.roots.first().copied(),
+    };
+    let Some(root_id) = selected.filter(|id| tree.node(*id).is_some()) else {
+        let mut orphans = std::mem::take(&mut tree.pipeline.orphan_layout_removals);
+        if let Some(missing) = root
+            && let Some(state) = tree.pipeline.roots.remove(&missing)
+        {
+            orphans.extend(state.layout_ids.values().copied());
+            if let Some(synthetic) = state.synthetic_root {
+                orphans.push(synthetic);
+            }
+            orphans.extend(state.pending_layout_removals);
+            tree.pipeline
+                .orphan_access_removals
+                .extend(state.access_nodes.keys().copied());
+        }
+        for layout_id in orphans {
+            services.layout.remove_node(layout_id);
+        }
+        tree.pipeline.orphan_access_removals.clear();
+        tree.force_frame = false;
+        return FrameOutput::default();
+    };
+    let mut state = tree.pipeline.roots.remove(&root_id).unwrap_or_default();
+    let output = frame_root_inner(tree, &mut state, services, root_id, size, scale, now);
+    let removals = std::mem::take(&mut tree.pipeline.presence_removals);
+    state
+        .presence_exits
+        .retain(|exit| !removals.contains(&exit.fragment));
+    if let Some(extra) = tree.pipeline.roots.remove(&root_id) {
+        state.presence_exits.extend(extra.presence_exits);
+    }
+    state.framed_generation = tree.shared.borrow().frame_begin_generation;
+    tree.pipeline.roots.insert(root_id, state);
+    output
+}
+
+fn merge_frame_outputs(main: FrameOutput, overlay: FrameOutput) -> FrameOutput {
+    let FrameOutput {
+        mut scene,
+        mut a11y,
+        next_wakeup,
+        cursor,
+        ime_area,
+    } = main;
+    let FrameOutput {
+        scene: overlay_scene,
+        a11y: overlay_a11y,
+        next_wakeup: overlay_wakeup,
+        cursor: overlay_cursor,
+        ime_area: overlay_ime,
+    } = overlay;
+    for layer in overlay_scene.layers() {
+        scene.push_layer(layer.clone());
+    }
+    a11y.nodes.extend(overlay_a11y.nodes);
+    a11y.removed.extend(overlay_a11y.removed);
+    // One place decides the merged focus: a newly focused node beats a
+    // cleared focus, and a clear in either root only wins when neither root
+    // reports a focused node.
+    let focus = overlay_a11y.focus.or(a11y.focus);
+    if let Some(focus) = focus {
+        a11y.focus = Some(focus);
+        a11y.focus_cleared = false;
+    } else {
+        a11y.focus = None;
+        a11y.focus_cleared = a11y.focus_cleared || overlay_a11y.focus_cleared;
+    }
+    let next_wakeup = match (next_wakeup, overlay_wakeup) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (left, right) => left.or(right),
+    };
+    let cursor = if overlay_cursor != Cursor::Default {
+        overlay_cursor
+    } else {
+        cursor
+    };
+    let ime_area = overlay_ime.or(ime_area);
+    FrameOutput {
+        scene,
+        a11y,
+        next_wakeup,
+        cursor,
+        ime_area,
+    }
+}
+
+fn frame_root_inner(
+    tree: &mut UiTree,
+    state: &mut RootState,
+    services: &mut FrameServices<'_>,
+    root: NodeId,
+    size: Size,
+    scale: f32,
+    now: Instant,
+) -> FrameOutput {
+    let mut subtree_ids = collect_subtree_ids(tree, root);
+    let mut subtree_set: FastSet<NodeId> = subtree_ids.iter().copied().collect();
+
+    let mut snapshot = PipelineSnapshot {
+        focused: tree.focus.focused().filter(|id| subtree_set.contains(id)),
+        focus_visible: tree.focus.focus_visible(),
+        hovered: tree.hovered.filter(|id| subtree_set.contains(id)),
+        pressed: tree.pressed.filter(|id| subtree_set.contains(id)),
+        dark: tree.dark_mode,
+        reduced_motion: tree.reduced_motion,
+        font_scale: tree.font_scale,
+        window_width: size.width,
+    };
+    let snapshot_changed = state.snapshot != Some(snapshot);
+    if snapshot_changed {
+        let previous = state.snapshot;
+        if previous.is_none_or(|previous| !previous.same_environment(&snapshot)) {
+            for id in &subtree_ids {
+                tree.mark_node_dirty(*id, DirtyFlags::STYLE);
+            }
+        }
+        if let Some(previous) = previous {
+            if previous.focused != snapshot.focused {
+                if let Some(old) = previous.focused
+                    && subtree_set.contains(&old)
+                {
+                    tree.mark_node_dirty(old, DirtyFlags::ACCESS);
+                }
+                if let Some(new) = snapshot.focused {
+                    tree.mark_node_dirty(new, DirtyFlags::ACCESS);
+                }
+            }
+        } else if let Some(new) = snapshot.focused {
+            tree.mark_node_dirty(new, DirtyFlags::ACCESS);
+        }
+        state.snapshot = Some(snapshot);
+    }
+
+    // Caret blink: track the focused editor node, repaint on phase toggles, and
+    // report the next toggle as the frame wakeup. Without a focused editor that
+    // shows a caret there is no wakeup, so an idle tree renders no frames.
+    let caret_node = snapshot
+        .focused
+        .filter(|id| tree.node(*id).is_some_and(editor_caret_showable));
+    let mut caret_moved = false;
+    let caret_wakeup = if let Some(id) = caret_node {
+        let fingerprint = tree.node(id).and_then(|node| node.editor()).map(|editor| {
+            let editor = editor.borrow();
+            (editor.text().to_string(), editor.selection())
+        });
+        let reset = state.caret.as_ref().is_none_or(|caret| {
+            caret.node != id
+                || fingerprint.as_ref().is_some_and(|(text, selection)| {
+                    text != &caret.text || *selection != caret.selection
+                })
+        });
+        if reset {
+            caret_moved = true;
+            let (text, selection) = fingerprint.unzip();
+            state.caret = Some(CaretState {
+                node: id,
+                epoch: now,
+                visible: true,
+                text: text.unwrap_or_default(),
+                selection: selection.unwrap_or_default(),
+            });
+            tree.mark_node_dirty(id, DirtyFlags::PAINT);
+        } else if let Some(caret) = &mut state.caret {
+            let phase = caret_phase(caret.epoch, now);
+            if phase != caret.visible {
+                caret.visible = phase;
+                tree.mark_node_dirty(id, DirtyFlags::PAINT);
+            }
+        }
+        let epoch = state.caret.as_ref().map(|caret| caret.epoch).unwrap_or(now);
+        Some(caret_next_toggle(epoch, now))
+    } else {
+        if let Some(caret) = state.caret.take() {
+            tree.mark_node_dirty(caret.node, DirtyFlags::PAINT);
+        }
+        None
+    };
+
+    let any_dirty = subtree_ids.iter().any(|id| {
+        tree.node(*id)
+            .is_some_and(|node| !node.dirty.is_empty() || node.paint_subtree_dirty)
+    });
+    let animations_running = state
+        .animations
+        .values()
+        .any(|anims| anims.is_animating(now));
+    // A Presence exit whose subtree contains animation state on another root
+    // (for example an overlay fade) must still be processed by the root that
+    // owns the exit once those animations are idle.
+    let presence_exit_ready = state.presence_exits.iter().any(|exit| {
+        if exit.warmup {
+            return true;
+        }
+        if exit.desired.get() {
+            return false;
+        }
+        let child = exit.current.borrow().as_ref().copied();
+        match child {
+            Some(id) if tree.node(id).is_some() && tree.node(exit.fragment).is_some() => {
+                subtree_animations_idle_at(tree, state, id, now)
+            }
+            _ => true,
+        }
+    });
+    let needs_work = snapshot_changed
+        || tree.force_frame
+        || state.pending_frame
+        || any_dirty
+        || animations_running
+        || presence_exit_ready
+        // `animations_active` was set by the previous frame's `step_animations`.
+        // When true, this frame must run `step_animations` again to sample the
+        // animations and clean up finished ones; otherwise the flag would stay
+        // stale and `needs_frame()` would never return to idle.
+        || state.animations_active
+        || state.scene.is_none()
+        || !state.pending_layout_removals.is_empty()
+        || !tree.pipeline.orphan_layout_removals.is_empty()
+        || !state.access_removed.is_empty()
+        || !tree.pipeline.orphan_access_removals.is_empty();
+    if !needs_work {
+        return FrameOutput {
+            scene: state.scene.clone().unwrap_or_default(),
+            a11y: AccessUpdate::default(),
+            next_wakeup: caret_wakeup,
+            cursor: state.cursor,
+            ime_area: state.ime_area,
+        };
+    }
+    state.pending_frame = false;
+
+    // Animation stepping and presence exits run once per frame, after the
+    // first style resolution (they detect changed transition targets in the
+    // freshly resolved ComputedStyle), not once per pass.
+    let mut anim_wakeup: Option<Instant> = None;
+    let mut presence_warmup_cleared = false;
+
+    // Tailwind's preflight sets line-height 1.5 on the root element; nodes
+    // without their own text-* or leading-* class inherit this multiplier.
+    let root_inherited = ComputedStyle {
+        line_height: LineHeight::Multiplier(1.5),
+        ..ComputedStyle::default()
+    };
+
+    // Layout loop: style -> layout -> content sizes -> clamping -> publish
+    // metrics and sizes -> flush effects -> apply requests. Repeat while this
+    // produced new style or layout work, at most 4 passes. Paint runs once
+    // with the final state after the loop.
+    const MAX_LAYOUT_PASSES: usize = 4;
+    let mut pass = 0;
+    let mut work_remaining = true;
+    let mut structure_changed = false;
+    while pass < MAX_LAYOUT_PASSES && work_remaining {
+        pass += 1;
+        work_remaining = false;
+
+        state.interaction = InteractionStyle::refresh(tree, &state.interaction, &snapshot);
+        let style_ctx = StyleCtx::new(&state.interaction, &snapshot);
+        resolve_style_tree(tree, root, &root_inherited, false, false, false, &style_ctx);
+        if tree.clear_invalid_focus(&subtree_set) {
+            snapshot.focused = tree.focus.focused().filter(|id| subtree_set.contains(id));
+            snapshot.focus_visible = tree.focus.focus_visible();
+            state.snapshot = Some(snapshot);
+            state.interaction = InteractionStyle::refresh(tree, &state.interaction, &snapshot);
+            let style_ctx = StyleCtx::new(&state.interaction, &snapshot);
+            resolve_style_tree(tree, root, &root_inherited, false, false, false, &style_ctx);
+        }
+        // Focus moves queued by `Switch` branch changes run once the branch
+        // subtree has been style-resolved, so focus targets are chosen
+        // against current styles (a freshly unhidden keep-alive branch still
+        // carries stale `display: none` before this point).
+        tree.process_branch_focus_requests(&subtree_set);
+        tree.apply_overlay_constraints(size);
+
+        if pass == 1 {
+            anim_wakeup = step_animations(tree, state, &subtree_ids, now);
+            presence_warmup_cleared = process_presence_exits(tree, state, now);
+        }
+
+        let has_orphans = !tree.pipeline.orphan_layout_removals.is_empty();
+        let layout_dirty = state.root_layout.is_none()
+            || !state.pending_layout_removals.is_empty()
+            || has_orphans
+            || state.last_size != Some(size)
+            || state.last_scale != Some(scale)
+            || subtree_ids.iter().any(|id| {
+                tree.node(*id).is_some_and(|node| {
+                    node.layout_style_dirty
+                        || node
+                            .dirty
+                            .intersects(DirtyFlags::LAYOUT | DirtyFlags::CHILDREN)
+                })
+            });
+
+        if layout_dirty {
+            let mut orphans = std::mem::take(&mut tree.pipeline.orphan_layout_removals);
+            let root_is_fragment = tree.node(root).is_some_and(|node| node.is_fragment());
+            let root_layout_id = {
+                let mut sync = LayoutSync {
+                    tree,
+                    state,
+                    engine: &mut *services.layout,
+                };
+                if root_is_fragment {
+                    let children = sync.tree.effective_children(root);
+                    let single = children.len() == 1;
+                    let mut desired = Vec::new();
+                    for child in children {
+                        if sync.tree.node(child).is_some() {
+                            let layout_id = if single {
+                                sync.sync_root_node(child, size)
+                            } else {
+                                sync.sync_node(child)
+                            };
+                            if let Some(layout_id) = layout_id {
+                                desired.push(layout_id);
+                            }
+                        }
+                    }
+                    if desired.len() == 1 {
+                        if let Some(synthetic) = sync.state.synthetic_root.take() {
+                            sync.state.layout_states.remove(&synthetic);
+                            sync.state.pending_layout_removals.push(synthetic);
+                        }
+                        desired[0]
+                    } else {
+                        let mut root_style = ComputedStyle::default();
+                        stretch_root_style(&mut root_style, size);
+                        let synthetic = match sync.state.synthetic_root {
+                            Some(existing) if sync.state.layout_states.contains_key(&existing) => {
+                                if let Some(state) = sync.state.layout_states.get_mut(&existing)
+                                    && layout_styles_differ(&state.synced, &root_style)
+                                {
+                                    sync.engine.update_node(existing, &root_style);
+                                    state.synced = Rc::new(root_style);
+                                }
+                                existing
+                            }
+                            _ => {
+                                let id = sync.engine.create_node(&root_style);
+                                sync.state.layout_states.insert(
+                                    id,
+                                    LayoutNodeState {
+                                        synced: Rc::new(root_style),
+                                        children: Vec::new(),
+                                    },
+                                );
+                                sync.state.synthetic_root = Some(id);
+                                id
+                            }
+                        };
+                        sync.set_children_if_changed(synthetic, &desired);
+                        synthetic
+                    }
+                } else {
+                    if let Some(synthetic) = sync.state.synthetic_root.take() {
+                        sync.state.layout_states.remove(&synthetic);
+                        sync.state.pending_layout_removals.push(synthetic);
+                    }
+                    match sync.sync_root_node(root, size) {
+                        Some(layout_id) => layout_id,
+                        None => {
+                            state.root_layout = None;
+                            state.last_size = Some(size);
+                            state.last_scale = Some(scale);
+                            return FrameOutput::default();
+                        }
+                    }
+                }
+            };
+            state.root_layout = Some(root_layout_id);
+
+            let mut removals = Vec::new();
+            removals.append(&mut state.pending_layout_removals);
+            removals.append(&mut orphans);
+            let mut seen = FastSet::default();
+            for layout_id in removals {
+                if seen.insert(layout_id) {
+                    services.layout.remove_node(layout_id);
+                }
+            }
+
+            let output = {
+                let tree_ref: &UiTree = tree;
+                let layout_nodes = &state.layout_nodes;
+                let text_layouts = &mut state.text_layouts;
+                let text: &mut dyn TextSystem = &mut *services.text;
+                let layout: &mut dyn LayoutEngine = &mut *services.layout;
+                layout.compute(root_layout_id, size, scale, &mut |input| {
+                    measure_node(tree_ref, layout_nodes, text_layouts, text, input, scale)
+                })
+            };
+
+            let mut boxes = FastMap::default();
+            collect_layout_boxes(root_layout_id, Point::ZERO, &output, state, &mut boxes);
+            let mut bounds_changed = Vec::new();
+            let mut parts_changed = Vec::new();
+            for (layout_id, layout) in &boxes {
+                let Some(node_id) = state.layout_nodes.get(layout_id).copied() else {
+                    continue;
+                };
+                let mut bounds = false;
+                let mut parts = false;
+                if let Some(node) = tree.node_mut(node_id) {
+                    if node.bounds != layout.rect {
+                        node.bounds = layout.rect;
+                        bounds = true;
+                    }
+                    if node.layout_content_size != layout.content_size
+                        || node.layout_padding != layout.padding
+                        || node.layout_border != layout.border
+                    {
+                        node.layout_content_size = layout.content_size;
+                        node.layout_padding = layout.padding;
+                        node.layout_border = layout.border;
+                        parts = true;
+                    }
+                }
+                if bounds {
+                    bounds_changed.push(node_id);
+                } else if parts {
+                    parts_changed.push(node_id);
+                }
+            }
+            for id in bounds_changed {
+                tree.mark_node_dirty(id, DirtyFlags::PAINT | DirtyFlags::ACCESS);
+            }
+            for id in parts_changed {
+                tree.mark_node_dirty(id, DirtyFlags::PAINT);
+            }
+            refresh_text_layouts(tree, state, services.text, &boxes, scale);
+
+            let mut fragment_changes = Vec::new();
+            for id in subtree_ids.iter().rev().copied() {
+                if !tree.node(id).is_some_and(|node| node.is_fragment()) {
+                    continue;
+                }
+                let children = tree
+                    .node(id)
+                    .map(|node| node.children.clone())
+                    .unwrap_or_default();
+                let mut union: Option<Rect> = None;
+                for child in children {
+                    let Some(child_node) = tree.node(child) else {
+                        continue;
+                    };
+                    let rect = child_node.bounds;
+                    if rect.size.width <= 0.0 && rect.size.height <= 0.0 {
+                        continue;
+                    }
+                    union = Some(match union {
+                        None => rect,
+                        Some(current) => Rect::from_min_max(
+                            Point::new(
+                                current.left().min(rect.left()),
+                                current.top().min(rect.top()),
+                            ),
+                            Point::new(
+                                current.right().max(rect.right()),
+                                current.bottom().max(rect.bottom()),
+                            ),
+                        ),
+                    });
+                }
+                let new_bounds = union.unwrap_or(Rect::ZERO);
+                if let Some(node) = tree.node_mut(id)
+                    && node.bounds != new_bounds
+                {
+                    node.bounds = new_bounds;
+                    fragment_changes.push(id);
+                }
+            }
+            for id in fragment_changes {
+                tree.mark_node_dirty(id, DirtyFlags::PAINT | DirtyFlags::ACCESS);
+            }
+            for id in &subtree_ids {
+                if let Some(node) = tree.node_mut(*id) {
+                    node.dirty = node
+                        .dirty
+                        .difference(DirtyFlags::LAYOUT | DirtyFlags::CHILDREN);
+                    node.layout_style_dirty = false;
+                }
+            }
+            state.last_size = Some(size);
+            state.last_scale = Some(scale);
+            // Compute scrollable content sizes bottom-up (children before parents)
+            // so each node's cached extent reflects the latest layout.
+            for id in subtree_ids.iter().rev().copied() {
+                tree.compute_scroll_content_size(id);
+            }
+            // Children may have changed the scrollable extent; re-clamp all offsets.
+            tree.clamp_all_scroll_offsets();
+        }
+
+        if tree.overlay_root == Some(root)
+            && tree.resolve_overlay_positions(size, &state.animations)
+        {
+            work_remaining = true;
+        }
+
+        // Typing or moving the caret scrolls it into view in every scrollable
+        // ancestor. Only a caret movement triggers this, so a later wheel
+        // scroll by the user is not undone until the caret moves again.
+        if caret_moved {
+            if let Some(focused) = snapshot.focused.filter(|id| tree.node(*id).is_some())
+                && let Some(rect) = caret_window_rect(tree, state, focused)
+            {
+                tree.scroll_rect_into_view(focused, rect);
+            }
+            caret_moved = false;
+        }
+
+        // Publish bounds and metrics so reactive dependents see fresh values.
+        // The publish functions collect changes under the shared borrow, release
+        // it, then set signals — effects run outside the borrow. Bounds are
+        // only republished when layout, scroll offsets, or structure changed.
+        let bounds_dirty = layout_dirty
+            || structure_changed
+            || state.published_scroll_revision != tree.scroll_revision();
+        if bounds_dirty {
+            tree.publish_bounds(root);
+            state.published_scroll_revision = tree.scroll_revision();
+            structure_changed = false;
+        }
+        tree.publish_metrics(&subtree_ids);
+
+        // Flush effects scheduled by the signal updates, then apply any requests
+        // they produced (child updates, invalidations, focus, scroll). This is
+        // what lets a size_signal-dependent class settle within the same frame.
+        // `frame_requested` is saved and restored: apply_requests consumes it,
+        // but a frame request made during a frame must survive to the next
+        // frame (contract checked by frame_request_during_frame_survives_and_notifies).
+        let saved_frame_requested = tree.shared.borrow().frame_requested;
+        tree.apply_requests();
+        {
+            let mut shared = tree.shared.borrow_mut();
+            shared.frame_requested = shared.frame_requested || saved_frame_requested;
+        }
+
+        // Requests may have changed the tree structure; recompute the subtree.
+        let new_subtree_ids = collect_subtree_ids(tree, root);
+        if new_subtree_ids != subtree_ids {
+            structure_changed = true;
+            subtree_ids = new_subtree_ids;
+            subtree_set = subtree_ids.iter().copied().collect();
+            snapshot = PipelineSnapshot {
+                focused: tree.focus.focused().filter(|id| subtree_set.contains(id)),
+                focus_visible: tree.focus.focus_visible(),
+                hovered: tree.hovered.filter(|id| subtree_set.contains(id)),
+                pressed: tree.pressed.filter(|id| subtree_set.contains(id)),
+                dark: tree.dark_mode,
+                reduced_motion: tree.reduced_motion,
+                font_scale: tree.font_scale,
+                window_width: size.width,
+            };
+            state.snapshot = Some(snapshot);
+            work_remaining = true;
+            continue;
+        }
+        // Applying requests can restore focus (closing or exiting a layer).
+        // Refresh the snapshot so focus styling and accessibility see it in
+        // this frame instead of waiting for the next one.
+        let refreshed = PipelineSnapshot {
+            focused: tree.focus.focused().filter(|id| subtree_set.contains(id)),
+            focus_visible: tree.focus.focus_visible(),
+            hovered: tree.hovered.filter(|id| subtree_set.contains(id)),
+            pressed: tree.pressed.filter(|id| subtree_set.contains(id)),
+            dark: tree.dark_mode,
+            reduced_motion: tree.reduced_motion,
+            font_scale: tree.font_scale,
+            window_width: size.width,
+        };
+        if refreshed != snapshot {
+            if !refreshed.same_environment(&snapshot) {
+                for id in &subtree_ids {
+                    tree.mark_node_dirty(*id, DirtyFlags::STYLE);
+                }
+            }
+            snapshot = refreshed;
+            state.snapshot = Some(snapshot);
+            // The next pass restyles the nodes the interaction change affects.
+            work_remaining = true;
+        }
+
+        // Check whether this pass produced new style or layout work.
+        let has_style_or_layout_work = subtree_ids.iter().any(|id| {
+            tree.node(*id).is_some_and(|node| {
+                node.layout_style_dirty
+                    || node
+                        .dirty
+                        .intersects(DirtyFlags::STYLE | DirtyFlags::LAYOUT | DirtyFlags::CHILDREN)
+            })
+        });
+        let has_pending_requests = {
+            let shared = tree.shared.borrow();
+            !shared.invalidations.is_empty()
+                || !shared.focus_requests.is_empty()
+                || !shared.scroll_requests.is_empty()
+                || !shared.scroll_to_requests.is_empty()
+                || !shared.child_updates.is_empty()
+        };
+        if has_style_or_layout_work || has_pending_requests {
+            work_remaining = true;
+        }
+    } // end layout loop
+
+    // If work remains after the pass limit, request one further frame instead
+    // of looping forever; an oscillating layout must not block the frame.
+    if work_remaining {
+        tree.force_frame = true;
+    }
+
+    // Re-run canvas draw closures whose content size or tracked signals
+    // changed and rebuild their scene items before the paint phase.
+    let mut paint_bounds = PaintBounds::default();
+    refresh_canvas_draws(
+        tree,
+        state,
+        services.text,
+        scale,
+        &subtree_ids,
+        &mut paint_bounds,
+    );
+
+    // Notify resize handlers about content-box size or scale changes.
+    dispatch_resize_events(tree, state, scale, &subtree_ids);
+
+    let paint_dirty = state.scene.is_none()
+        || subtree_ids.iter().any(|id| {
+            tree.node(*id).is_some_and(|node| {
+                node.dirty.intersects(DirtyFlags::PAINT) || node.paint_subtree_dirty
+            })
+        });
+    let scene = if paint_dirty {
+        prepare_editors(tree, state, services.text, &subtree_ids, scale);
+        let mut cache = std::mem::take(&mut tree.pipeline.paint);
+        // Drop cached output of every paint-dirty node before painting, even
+        // when the node is culled or clipped out this frame, so a stale entry
+        // cannot reappear when it scrolls or switches back into view.
+        cache.retain(|id, _| {
+            tree.node(*id).is_some_and(|node| {
+                !(node.dirty.intersects(DirtyFlags::PAINT) || node.paint_subtree_dirty)
+            })
+        });
+        let mut root_layer = Layer::new(LayerId::ROOT);
+        if tree.node(root).is_some_and(|node| node.is_fragment()) {
+            let mut children: Vec<NodeId> = tree
+                .effective_children(root)
+                .into_iter()
+                .filter(|child| tree.node(*child).is_some())
+                .collect();
+            children.sort_by_key(|child| {
+                tree.node(*child)
+                    .map(|node| node.computed_style.z_index)
+                    .unwrap_or(0)
+            });
+            let root_foreground = tree
+                .node(root)
+                .map(|node| node.computed_style.foreground)
+                .unwrap_or(Rgba::BLACK);
+            for child in children {
+                let offset = tree
+                    .node(child)
+                    .map(|node| node.bounds.origin)
+                    .unwrap_or(Point::ZERO);
+                paint_node(
+                    tree,
+                    state,
+                    &mut cache,
+                    &mut paint_bounds,
+                    child,
+                    PaintForeground {
+                        inherited: None,
+                        parent: root_foreground,
+                    },
+                    None,
+                    offset,
+                    &mut root_layer.items,
+                );
+            }
+        } else {
+            let (offset, root_foreground) = tree
+                .node(root)
+                .map(|node| (node.bounds.origin, node.computed_style.foreground))
+                .unwrap_or((Point::ZERO, Rgba::BLACK));
+            paint_node(
+                tree,
+                state,
+                &mut cache,
+                &mut paint_bounds,
+                root,
+                PaintForeground {
+                    inherited: None,
+                    parent: root_foreground,
+                },
+                None,
+                offset,
+                &mut root_layer.items,
+            );
+        }
+        let mut scene = Scene::new();
+        scene.push_layer(root_layer);
+        for id in &subtree_ids {
+            if let Some(node) = tree.node_mut(*id) {
+                node.repainted_last_frame =
+                    node.paint_subtree_dirty || node.dirty.intersects(DirtyFlags::PAINT);
+                node.dirty = node.dirty.difference(DirtyFlags::PAINT);
+                node.paint_subtree_dirty = false;
+            }
+        }
+        tree.pipeline.paint = cache;
+        state.scene = Some(scene.clone());
+        // A scroll request applied after the loop's publish (or a structure
+        // change while painting) leaves the bounds snapshot stale; republish
+        // only when one of those actually happened.
+        if structure_changed || state.published_scroll_revision != tree.scroll_revision() {
+            tree.publish_bounds(root);
+            state.published_scroll_revision = tree.scroll_revision();
+        }
+        scene
+    } else {
+        state.scene.clone().unwrap_or_default()
+    };
+    {
+        let mut shared = tree.shared.borrow_mut();
+        shared.painted_node_count = shared
+            .painted_node_count
+            .wrapping_add(paint_bounds.painted_nodes);
+        shared.paint_bounds_count = shared
+            .paint_bounds_count
+            .wrapping_add(paint_bounds.evaluations);
+    }
+
+    let cursor = snapshot
+        .hovered
+        .and_then(|id| tree.node(id))
+        .filter(|node| node.computed_style.display != Display::None)
+        .map(|node| map_cursor(node.computed_style.cursor))
+        .unwrap_or(Cursor::Default);
+    let ime_area = snapshot.focused.and_then(|id| {
+        // Prefer the editor's caret-following IME area; fall back to
+        // visual_bounds for text inputs without an editor.
+        editor_ime_area(tree, id).or_else(|| {
+            tree.visual_bounds(id)
+                .filter(|_| tree.node(id).is_some_and(is_text_input))
+        })
+    });
+    state.cursor = cursor;
+    state.ime_area = ime_area;
+
+    let final_focused = tree.focus.focused().filter(|id| subtree_set.contains(id));
+    let a11y = update_access(tree, state, &subtree_ids, final_focused, root);
+    // Keep force_frame set when the loop hit its pass limit with work left,
+    // or when a presence exit warmup was cleared and needs a follow-up frame
+    // to check whether the subtree can be removed.
+    if !work_remaining && !presence_warmup_cleared {
+        tree.force_frame = false;
+    }
+    FrameOutput {
+        scene,
+        a11y,
+        next_wakeup: caret_wakeup.into_iter().chain(anim_wakeup).min(),
+        cursor,
+        ime_area,
+    }
+}
+
+/// Advances all running animations by sampling them at `now`.
+///
+/// For each node in the subtree this detects changed transition targets in the
+/// freshly resolved [`ComputedStyle`], starts or retargets transitions, samples
+/// running transitions and keyframe animations, and marks nodes paint-dirty when
+/// a sampled value changed. Only [`DirtyFlags::PAINT`] is set, never layout.
+///
+/// Returns the earliest wakeup time across all running animations, which the
+/// caller uses as [`FrameOutput::next_wakeup`].
+fn step_animations(
+    tree: &mut UiTree,
+    state: &mut RootState,
+    subtree_ids: &[NodeId],
+    now: Instant,
+) -> Option<Instant> {
+    let reduced_motion = tree.reduced_motion;
+    let mut next_wakeup: Option<Instant> = None;
+    let mut any_active = false;
+    let mut to_remove = Vec::new();
+
+    for &id in subtree_ids {
+        let Some(node) = tree.node(id) else {
+            continue;
+        };
+        let style = &node.computed_style;
+        let has_transition = !style.transition.properties.is_empty();
+        let has_animation = style.animation.is_some();
+        let has_running = state.animations.contains_key(&id);
+
+        if !has_transition && !has_animation && !has_running {
+            continue;
+        }
+
+        // Nodes that are display:none (or inside such a subtree) must not keep
+        // frames coming. Clear their animations and realign the recorded
+        // targets with the hidden style, so re-showing the node does not start
+        // a spurious transition from a stale target.
+        if node_is_hidden(tree, id) {
+            if let Some(anims) = state.animations.get_mut(&id) {
+                anims.clear_all();
+                anims.sync_targets(style);
+            }
+            if !has_transition && !has_animation {
+                to_remove.push(id);
+            }
+            continue;
+        }
+
+        // A foreground change that only inherits an ancestor's animated color
+        // must not start a second, delayed transition on the child.
+        let foreground_inherited = inherited_foreground_animating(tree, state, id, now);
+        let anims = state.animations.entry(id).or_default();
+
+        if reduced_motion {
+            // Jump to the end state: clear running animations and sync targets
+            // so re-enabling motion does not start a spurious transition. When
+            // samples were cleared, mark paint-dirty so the cached paint does
+            // not keep showing the intermediate value.
+            let had_samples = anims.has_samples();
+            anims.clear_all();
+            anims.sync_targets(style);
+            if had_samples {
+                tree.mark_node_dirty(id, DirtyFlags::PAINT);
+            }
+            if anims.is_empty() && !anims.has_samples() {
+                to_remove.push(id);
+            }
+            continue;
+        }
+
+        // Detect target changes and start or retarget transitions. Two cases
+        // only record the target instead of starting a transition: a
+        // foreground that only inherits an ancestor's animated color, and
+        // currentColor-derived colors (border, outline, ring without their own
+        // color class), which follow the effective foreground at paint time
+        // instead of running a second, delayed transition.
+        let targets = extract_targets(style);
+        for property in AnimProperty::ALL {
+            let index = property as usize;
+            let Some(target) = targets[index].clone() else {
+                continue;
+            };
+            let current_color_derived = match property {
+                AnimProperty::BorderColor => style.border_color == style.foreground,
+                AnimProperty::OutlineColor => style.outline_color == style.foreground,
+                AnimProperty::RingColor => style.ring_color == style.foreground,
+                _ => false,
+            };
+            if (property == AnimProperty::Foreground && foreground_inherited)
+                || current_color_derived
+            {
+                anims.record_target(property, target);
+            } else {
+                anims.set_target(property, target, &style.transition, now);
+            }
+        }
+
+        // Sync the keyframe animation with the style's animation descriptor.
+        // The full descriptor (name, duration, delay, easing, iterations) is
+        // compared, so a finished finite animation does not restart every
+        // frame and parameter changes take effect.
+        match &style.animation {
+            Some(animation) => {
+                let current = anims.keyframe_descriptor();
+                let changed = current.as_ref() != Some(animation);
+                if changed {
+                    if let Some(keyframes) = anim_keyframes_with_theme(
+                        animation.name,
+                        style.animation_keyframes.as_ref(),
+                    ) {
+                        anims.start_keyframe(keyframes, animation, now);
+                    } else {
+                        // Unknown animation name: warn once per name.
+                        warn_unknown_animation(animation.name);
+                        anims.stop_keyframe();
+                    }
+                } else if style.animation_keyframes.is_some()
+                    && let Some(keyframes) = anim_keyframes_with_theme(
+                        animation.name,
+                        style.animation_keyframes.as_ref(),
+                    )
+                {
+                    anims.retarget_keyframe(keyframes);
+                }
+            }
+            None => {
+                if anims.keyframe_descriptor().is_some() {
+                    anims.stop_keyframe();
+                    anims.clear_finished_keyframe();
+                }
+            }
+        }
+
+        // Sample running animations; mark paint-dirty when values moved. Nodes
+        // inside an exiting subtree hold a finished keyframe's end value until
+        // removal, so the exit never flashes back to the computed style.
+        let exiting = node_in_exiting_subtree(tree, id);
+        let foreground_before = anims.sampled(AnimProperty::Foreground);
+        let changed = anims.sample(now, exiting);
+        let foreground_after = anims.sampled(AnimProperty::Foreground);
+        if changed {
+            tree.mark_node_dirty(id, DirtyFlags::PAINT);
+        }
+        if foreground_before != foreground_after {
+            // Descendants without their own color inherit the animated
+            // foreground; their cached paint must be refreshed too.
+            mark_subtree_paint_dirty(tree, id);
+        }
+
+        if anims.is_active(now) {
+            any_active = true;
+        }
+
+        if let Some(wakeup) = anims.next_wakeup(now) {
+            next_wakeup = Some(match next_wakeup {
+                Some(current) => current.min(wakeup),
+                None => wakeup,
+            });
+        }
+
+        // Drop entries only when the node no longer declares transitions or
+        // animations and nothing is running or sampled. Entries for nodes with
+        // transition config stay so target changes are detected across frames.
+        if !has_transition && !has_animation && anims.is_empty() && !anims.has_samples() {
+            to_remove.push(id);
+        }
+    }
+
+    for id in to_remove {
+        state.animations.remove(&id);
+    }
+
+    state.animations_active = any_active;
+    next_wakeup
+}
+
+/// Returns whether the node is inside a subtree marked as exiting by
+/// `Presence`, checking ancestors so nodes mounted after the exit began are
+/// covered too.
+fn node_in_exiting_subtree(tree: &UiTree, id: NodeId) -> bool {
+    let mut current = Some(id);
+    let mut guard = 0_usize;
+    while let Some(check) = current {
+        let Some(node) = tree.node(check) else {
+            return false;
+        };
+        if node.presence_exiting {
+            return true;
+        }
+        guard += 1;
+        if guard > 1024 {
+            return false;
+        }
+        current = node.parent();
+    }
+    false
+}
+
+/// Returns whether the ancestor that `id` inherits its foreground from is
+/// currently animating it. Children inheriting the color follow the ancestor's
+/// animated value instead of running a second transition on their own.
+fn inherited_foreground_animating(
+    tree: &UiTree,
+    state: &RootState,
+    id: NodeId,
+    now: Instant,
+) -> bool {
+    let Some(node) = tree.node(id) else {
+        return false;
+    };
+    if node.computed_style.has_own_foreground {
+        return false;
+    }
+    let foreground = node.computed_style.foreground;
+    let mut current = node.parent();
+    let mut guard = 0_usize;
+    while let Some(ancestor) = current {
+        let Some(ancestor_node) = tree.node(ancestor) else {
+            return false;
+        };
+        if ancestor_node.computed_style.foreground != foreground {
+            return false;
+        }
+        if state
+            .animations
+            .get(&ancestor)
+            .is_some_and(|anims| anims.property_animating(AnimProperty::Foreground, now))
+        {
+            return true;
+        }
+        if ancestor_node.computed_style.has_own_foreground {
+            return false;
+        }
+        guard += 1;
+        if guard > 1024 {
+            return false;
+        }
+        current = ancestor_node.parent();
+    }
+    false
+}
+
+/// Marks the whole subtree paint-dirty so descendants repaint when an
+/// inherited animated value (the foreground) changes.
+fn mark_subtree_paint_dirty(tree: &mut UiTree, id: NodeId) {
+    let mut stack = vec![id];
+    while let Some(current) = stack.pop() {
+        let Some(node) = tree.node_mut(current) else {
+            continue;
+        };
+        node.paint_subtree_dirty = true;
+        stack.extend(node.children().iter().copied());
+    }
+}
+
+/// Advances pending `Presence` exits: removes subtrees whose exit animations
+/// have finished at `now` and disposes their owners. The bound is the end of
+/// the running finite animations in the exiting subtree, so long exits are
+/// never cut off and a pure delay phase does not poll every frame.
+fn process_presence_exits(tree: &mut UiTree, state: &mut RootState, now: Instant) -> bool {
+    let mut warmup_cleared = false;
+    let mut index = 0;
+    while index < state.presence_exits.len() {
+        let (fragment, current, mounted_owner, lifecycle, desired) = {
+            let exit = &state.presence_exits[index];
+            (
+                exit.fragment,
+                Rc::clone(&exit.current),
+                Rc::clone(&exit.mounted_owner),
+                Rc::clone(&exit.state),
+                Rc::clone(&exit.desired),
+            )
+        };
+        // A pending re-entry cancels the exit in the next child update.
+        if desired.get() {
+            index += 1;
+            continue;
+        }
+        if state.presence_exits[index].warmup {
+            state.presence_exits[index].warmup = false;
+            // The exit needs one more frame to check whether the subtree can
+            // be removed. Keep this root scheduled even when several roots
+            // share one frame.
+            state.pending_frame = true;
+            warmup_cleared = true;
+            index += 1;
+            continue;
+        }
+        let child = current.borrow().as_ref().copied();
+        let alive =
+            child.is_some_and(|id| tree.node(id).is_some()) && tree.node(fragment).is_some();
+        if !alive {
+            state.presence_exits.remove(index);
+            continue;
+        }
+        let child = child.expect("checked above");
+        if !subtree_animations_idle_at(tree, state, child, now) {
+            index += 1;
+            continue;
+        }
+        let finished = state.presence_exits.remove(index);
+        if let Some(visible) = finished.visible {
+            // The child stays mounted; the owner of the signal hides it in the
+            // next frame.
+            lifecycle.set(PresenceLifecycle::Closed);
+            visible.set(false);
+            state.pending_frame = true;
+            continue;
+        }
+        // Exit finished: remove the subtree and dispose the owner exactly once.
+        if let Some(old) = current.borrow_mut().take() {
+            // The root state is out of the map while the frame runs, so the
+            // regular removal hook cannot reach it; clean up directly with
+            // every node the removal actually took, including portal layers.
+            let subtree = tree.remove_subtree_collect(old);
+            state.record_removed_nodes(&subtree);
+        }
+        if let Some(owner) = mounted_owner.borrow_mut().take() {
+            owner.dispose();
+        }
+        tree.replace_children(fragment, &[]);
+        lifecycle.set(PresenceLifecycle::Closed);
+    }
+    warmup_cleared
+}
+
+/// Returns whether no finite animation in the subtree rooted at `id` is still
+/// running at `now`, checking both the framed root state and the stored ones.
+fn subtree_animations_idle_at(tree: &UiTree, state: &RootState, id: NodeId, now: Instant) -> bool {
+    let mut stack = vec![id];
+    let mut visited = FastSet::default();
+    while let Some(current) = stack.pop() {
+        if !visited.insert(current) {
+            continue;
+        }
+        if state
+            .animations
+            .get(&current)
+            .is_some_and(|anims| anims.has_finite_running_at(now))
+        {
+            return false;
+        }
+        for other in tree.pipeline.roots.values() {
+            if other
+                .animations
+                .get(&current)
+                .is_some_and(|anims| anims.has_finite_running_at(now))
+            {
+                return false;
+            }
+        }
+        if let Some(node) = tree.node(current) {
+            stack.extend(node.children().iter().copied());
+            if let Some(overlay_id) = node.overlay
+                && let Some(content) = tree.overlay_content_for(overlay_id)
+            {
+                stack.push(content);
+            }
+        }
+    }
+    true
+}
+
+/// Collects the nodes whose published accessibility data may be outdated for
+/// any reason other than their position.
+///
+/// A node is stale when it was marked [`DirtyFlags::ACCESS`], appeared or
+/// disappeared, gained or lost the focus, owns an editor, or refers to another
+/// node by id. Names and child lists derive from descendants, so all ancestors
+/// of a changed node are stale as well.
+fn stale_access_nodes(
+    tree: &UiTree,
+    state: &RootState,
+    subtree_ids: &[NodeId],
+    hidden: &FastSet<NodeId>,
+    focused: Option<NodeId>,
+) -> FastSet<NodeId> {
+    let mut stale = FastSet::default();
+    for id in subtree_ids {
+        let Some(node) = tree.node(*id) else {
+            continue;
+        };
+        let published = state.access_nodes.contains_key(id);
+        let changed = node.dirty.intersects(DirtyFlags::ACCESS)
+            || published == hidden.contains(id)
+            || focused == Some(*id)
+            || state.last_access_focus == Some(*id)
+            || node.editor.is_some()
+            || node.attributes.iter().any(|binding| {
+                matches!(
+                    binding.name.as_ref(),
+                    "aria-labelledby" | "aria-describedby" | "aria-activedescendant"
+                )
+            });
+        if !changed {
+            continue;
+        }
+        let mut current = Some(*id);
+        while let Some(ancestor) = current {
+            if !stale.insert(ancestor) {
+                break;
+            }
+            current = tree.node(ancestor).and_then(|node| node.parent);
+        }
+    }
+    stale
+}
+
+fn update_access(
+    tree: &mut UiTree,
+    state: &mut RootState,
+    subtree_ids: &[NodeId],
+    focused: Option<NodeId>,
+    root: NodeId,
+) -> AccessUpdate {
+    let mut update = AccessUpdate::new();
+    let hidden = hidden_access_nodes(tree, root);
+    let stale = stale_access_nodes(tree, state, subtree_ids, &hidden, focused);
+    let mut run_owners = FastSet::default();
+    // Ancestors of the current node with the scroll offset accumulated for
+    // their children. `subtree_ids` is in document order, so the parent of
+    // every node is still on the stack when the node is reached.
+    let mut scrolled: Vec<(NodeId, Point)> = Vec::new();
+    for id in subtree_ids {
+        let Some(node) = tree.node(*id) else {
+            continue;
+        };
+        while scrolled
+            .last()
+            .is_some_and(|(ancestor, _)| Some(*ancestor) != node.parent)
+        {
+            scrolled.pop();
+        }
+        let offset = scrolled.last().map_or(Point::ZERO, |(_, offset)| *offset);
+        if !node.children.is_empty() {
+            scrolled.push((*id, offset + node.scroll_offset));
+        }
+        if hidden.contains(id) {
+            if state.access_nodes.remove(id).is_some() {
+                state.access_removed.push(*id);
+            }
+            continue;
+        }
+        let bounds = Rect::from_origin_size(node.bounds.origin - offset, node.bounds.size);
+        if !stale.contains(id)
+            && let Some(cached) = state.access_nodes.get_mut(id)
+        {
+            // Nothing the node publishes changed except possibly its
+            // position, for example inside a scrolled container.
+            if cached.bounds != bounds {
+                cached.bounds = bounds;
+                update.upsert(cached.clone());
+            }
+            continue;
+        }
+        let dirty = node.dirty.intersects(DirtyFlags::ACCESS);
+        let candidate = build_access_node(tree, *id, node, bounds, &hidden);
+        let differs = state.access_nodes.get(id) != Some(&candidate);
+        let mut changed_run = None;
+        if node.editor.is_some() {
+            // The text run carries the value, character metrics and the target
+            // of the field's selection. Rewriting it costs a shaped layout, so
+            // it is only rebuilt when the field or its layout changed;
+            // otherwise the published run is reused.
+            let run_id = text_run_id(*id);
+            if dirty
+                || differs
+                || node.dirty.intersects(DirtyFlags::LAYOUT)
+                || !state.access_nodes.contains_key(&run_id)
+            {
+                if let Some(run) = build_access_text_run(tree, *id, &candidate) {
+                    run_owners.insert(*id);
+                    if state.access_nodes.get(&run_id) != Some(&run) {
+                        changed_run = Some((run_id, run));
+                    }
+                }
+            } else {
+                run_owners.insert(*id);
+            }
+        }
+        if differs {
+            state.access_nodes.insert(*id, candidate.clone());
+        }
+        if dirty || differs {
+            update.upsert(candidate);
+        }
+        if let Some((run_id, run)) = changed_run {
+            state.access_nodes.insert(run_id, run.clone());
+            update.upsert(run);
+        }
+    }
+    // Retire runs whose field was removed, hidden or lost its editor. Runs live
+    // in the same cache, so a reset of the root reports them as removals too.
+    let retired: Vec<NodeId> = state
+        .access_nodes
+        .keys()
+        .copied()
+        .filter(|id| text_run_owner(*id).is_some_and(|owner| !run_owners.contains(&owner)))
+        .collect();
+    for id in retired {
+        state.access_nodes.remove(&id);
+        update.remove(id);
+    }
+    for id in subtree_ids {
+        if let Some(node) = tree.node_mut(*id) {
+            node.dirty = node.dirty.difference(DirtyFlags::ACCESS);
+        }
+    }
+    for id in state.access_removed.drain(..) {
+        update.remove(id);
+    }
+    for id in tree.pipeline.orphan_access_removals.drain(..) {
+        update.remove(id);
+    }
+    if state.last_access_focus != focused {
+        match focused {
+            Some(id) => update.focus = Some(id),
+            None => update.clear_focus(),
+        }
+        state.last_access_focus = focused;
+    }
+    update
+}
+
+struct StyleCtx<'a> {
+    hover_chain: &'a FastSet<NodeId>,
+    active_chain: &'a FastSet<NodeId>,
+    focused: Option<NodeId>,
+    focus_visible: bool,
+    window_width: f32,
+    dark: bool,
+    reduced_motion: bool,
+    font_scale: f32,
+}
+
+impl<'a> StyleCtx<'a> {
+    fn new(interaction: &'a InteractionStyle, snapshot: &PipelineSnapshot) -> Self {
+        Self {
+            hover_chain: &interaction.hover_chain,
+            active_chain: &interaction.active_chain,
+            focused: interaction.focused,
+            focus_visible: interaction.focus_visible,
+            window_width: snapshot.window_width,
+            dark: snapshot.dark,
+            reduced_motion: snapshot.reduced_motion,
+            font_scale: snapshot.font_scale,
+        }
+    }
+}
+
+fn resolve_style_tree(
+    tree: &mut UiTree,
+    id: NodeId,
+    inherited: &ComputedStyle,
+    inherited_trigger: bool,
+    group_hover: bool,
+    hidden: bool,
+    ctx: &StyleCtx<'_>,
+) {
+    let Some(node) = tree.node(id) else {
+        return;
+    };
+    // Keep-alive branches hide through this flag: every node in an inactive
+    // branch resolves to `display: none`, which removes the subtree from
+    // layout, paint, hit testing, focus traversal, and the accessibility
+    // tree while its reactive state stays alive. The flag threads down the
+    // recursion so later-mounted children inherit it as well.
+    let hidden = hidden || node.keep_alive_hidden;
+    let dirty_style = node.dirty.intersects(DirtyFlags::STYLE);
+    if node.is_fragment() {
+        let mut new_style = ComputedStyle::inherit_from(inherited);
+        if hidden {
+            new_style.display = Display::None;
+        }
+        let mut child_trigger = false;
+        if new_style != *node.computed_style {
+            child_trigger = inheritable_changed(&node.computed_style, &new_style);
+            if let Some(node_mut) = tree.node_mut(id) {
+                node_mut.computed_style = Rc::new(new_style);
+            }
+        }
+        if dirty_style && let Some(node_mut) = tree.node_mut(id) {
+            node_mut.dirty = node_mut.dirty.difference(DirtyFlags::STYLE);
+        }
+        resolve_child_styles(tree, id, child_trigger, group_hover, hidden, ctx);
+        return;
+    }
+    let in_hover_chain = ctx.hover_chain.contains(&id);
+    if dirty_style || inherited_trigger {
+        let (new_style, is_group) = {
+            let mut classes = node.classes();
+            if !node.inline_style.decls().is_empty() {
+                classes.push(node.inline_style.clone().into_class());
+            }
+            let is_group = classes.iter().any(Class::is_group);
+            let attrs = node.attributes();
+            let data: Vec<(&str, &str)> = attrs
+                .iter()
+                .filter_map(|(name, value)| {
+                    name.strip_prefix("data-").map(|key| (key, value.as_ref()))
+                })
+                .collect();
+            let states = States {
+                hover: in_hover_chain,
+                focus: ctx.focused == Some(id),
+                focus_visible: ctx.focused == Some(id) && ctx.focus_visible,
+                active: ctx.active_chain.contains(&id),
+                disabled: node.is_disabled(),
+                group_hover,
+            };
+            let cx = ResolveCx {
+                states,
+                attributes: &data,
+                window_width: ctx.window_width,
+                dark: ctx.dark,
+                rem_px: 16.0 * ctx.font_scale,
+                reduced_motion: ctx.reduced_motion,
+            };
+            let class_refs: Vec<&Class> = classes.iter().collect();
+            let mut new_style = rui_style::resolve(&class_refs, &cx, inherited);
+            if hidden {
+                new_style.display = Display::None;
+            }
+            (new_style, is_group)
+        };
+        let mut child_trigger = false;
+        if new_style != *node.computed_style {
+            let old_style = Rc::clone(&node.computed_style);
+            let layout_changed = layout_styles_differ(&old_style, &new_style);
+            // C20: reset scroll offset on axes that become overflow:visible.
+            let reset_x = old_style.overflow_x != rui_style::Overflow::Visible
+                && new_style.overflow_x == rui_style::Overflow::Visible;
+            let reset_y = old_style.overflow_y != rui_style::Overflow::Visible
+                && new_style.overflow_y == rui_style::Overflow::Visible;
+            child_trigger = inheritable_changed(&old_style, &new_style);
+            if let Some(node_mut) = tree.node_mut(id) {
+                node_mut.computed_style = Rc::new(new_style);
+                if reset_x {
+                    node_mut.scroll_offset.x = 0.0;
+                }
+                if reset_y {
+                    node_mut.scroll_offset.y = 0.0;
+                }
+                let mut flags = DirtyFlags::PAINT;
+                if layout_changed {
+                    flags = flags.union(DirtyFlags::LAYOUT | DirtyFlags::ACCESS);
+                    node_mut.layout_style_dirty = true;
+                }
+                node_mut.dirty = node_mut.dirty.union(flags);
+            }
+            tree.mark_paint_ancestors(id);
+        }
+        if let Some(node_mut) = tree.node_mut(id) {
+            node_mut.dirty = node_mut.dirty.difference(DirtyFlags::STYLE);
+        }
+        let child_group_hover = group_hover || (in_hover_chain && is_group);
+        resolve_child_styles(tree, id, child_trigger, child_group_hover, hidden, ctx);
+    } else {
+        let child_group_hover = group_hover || (in_hover_chain && node_is_group(node));
+        resolve_child_styles(tree, id, false, child_group_hover, hidden, ctx);
+    }
+}
+
+/// Resolves the styles of all children of `parent` against its current style.
+fn resolve_child_styles(
+    tree: &mut UiTree,
+    parent: NodeId,
+    inherited_trigger: bool,
+    group_hover: bool,
+    hidden: bool,
+    ctx: &StyleCtx<'_>,
+) {
+    let Some(node) = tree.node(parent) else {
+        return;
+    };
+    if node.children.is_empty() {
+        return;
+    }
+    let style = Rc::clone(&node.computed_style);
+    // Style resolution never changes the tree structure, so the child list can
+    // be read by index instead of being copied.
+    let mut index = 0;
+    while let Some(child) = tree
+        .node(parent)
+        .and_then(|node| node.children.get(index))
+        .copied()
+    {
+        resolve_style_tree(
+            tree,
+            child,
+            &style,
+            inherited_trigger,
+            group_hover,
+            hidden,
+            ctx,
+        );
+        index += 1;
+    }
+}
+
+fn node_is_group(node: &Node) -> bool {
+    node.classes().iter().any(Class::is_group)
+}
+
+fn inheritable_changed(old: &ComputedStyle, new: &ComputedStyle) -> bool {
+    ComputedStyle::inherit_from(old) != ComputedStyle::inherit_from(new)
+}
+
+/// Stretches the auto axes of a window root to the window size.
+///
+/// The mounted root represents the window content: auto width and height fill
+/// the window, while explicit lengths (pixels, percent, min/max/fit content)
+/// and min/max constraints keep their meaning.
+fn stretch_root_style(style: &mut ComputedStyle, size: Size) {
+    if style.width == Length::Auto {
+        style.width = Length::Px(size.width);
+    }
+    if style.height == Length::Auto {
+        style.height = Length::Px(size.height);
+    }
+}
+
+/// Returns whether two styles differ in a property that affects layout.
+fn layout_styles_differ(a: &ComputedStyle, b: &ComputedStyle) -> bool {
+    a != b && layout_style_key(a) != layout_style_key(b)
+}
+
+fn layout_style_key(style: &ComputedStyle) -> ComputedStyle {
+    let mut key = style.clone();
+    key.z_index = 0;
+    key.object_fit = Default::default();
+    key.text_decoration = Default::default();
+    key.background_color = Rgba::TRANSPARENT;
+    key.gradient_direction = GradientDirection::default();
+    key.gradient_from = None;
+    key.gradient_from_position = 0.0;
+    key.gradient_via = None;
+    key.gradient_via_position = None;
+    key.gradient_to = None;
+    key.gradient_to_position = 100.0;
+    key.border_color = Rgba::BLACK;
+    key.border_top_left_radius = Length::Px(0.0);
+    key.border_top_right_radius = Length::Px(0.0);
+    key.border_bottom_right_radius = Length::Px(0.0);
+    key.border_bottom_left_radius = Length::Px(0.0);
+    key.outline_width = 0.0;
+    key.outline_color = Rgba::BLACK;
+    key.outline_offset = 0.0;
+    key.ring_width = 0.0;
+    key.ring_color = Rgba::BLACK;
+    key.ring_offset = 0.0;
+    key.shadows.clear();
+    key.opacity = 1.0;
+    key.blur = 0.0;
+    key.backdrop_blur = 0.0;
+    key.transform = Default::default();
+    key.transition = Default::default();
+    key.animation = None;
+    key.cursor = CursorStyle::default();
+    key.pointer_events = Default::default();
+    key.user_select = Default::default();
+    key.foreground = Rgba::BLACK;
+    key.has_own_foreground = false;
+    key.overscroll_x = Default::default();
+    key.overscroll_y = Default::default();
+    key
+}
+
+struct LayoutSync<'a> {
+    tree: &'a mut UiTree,
+    state: &'a mut RootState,
+    engine: &'a mut dyn LayoutEngine,
+}
+
+impl LayoutSync<'_> {
+    fn sync_node(&mut self, id: NodeId) -> Option<LayoutId> {
+        self.sync_node_with(id, None)
+    }
+
+    /// Syncs the window root, stretching its auto axes to the window size.
+    fn sync_root_node(&mut self, id: NodeId, size: Size) -> Option<LayoutId> {
+        self.sync_node_with(id, Some(size))
+    }
+
+    fn sync_node_with(&mut self, id: NodeId, stretch: Option<Size>) -> Option<LayoutId> {
+        let (measured, replaced, mut style, layout_dirty, style_dirty) = {
+            let node = self.tree.node(id)?;
+            if node.is_fragment() {
+                return None;
+            }
+            let measured = matches!(
+                node.kind,
+                NodeKind::Text { .. } | NodeKind::Image { .. } | NodeKind::Svg { .. }
+            ) || node.editor.is_some();
+            let replaced = matches!(node.kind, NodeKind::Image { .. } | NodeKind::Svg { .. });
+            (
+                measured,
+                replaced,
+                Rc::clone(&node.computed_style),
+                node.dirty.intersects(DirtyFlags::LAYOUT),
+                node.layout_style_dirty,
+            )
+        };
+        if let Some(size) = stretch {
+            stretch_root_style(Rc::make_mut(&mut style), size);
+        }
+        let layout_id = if let Some(existing) = self.state.layout_ids.get(&id).copied() {
+            let stored = self.state.layout_states.get_mut(&existing);
+            let changed = style_dirty
+                || stored.as_ref().is_none_or(|state| {
+                    !Rc::ptr_eq(&state.synced, &style)
+                        && layout_styles_differ(&state.synced, &style)
+                });
+            if changed {
+                self.engine.update_node(existing, &style);
+            }
+            if let Some(state) = stored {
+                state.synced = style;
+            }
+            if style_dirty && let Some(node) = self.tree.node_mut(id) {
+                node.layout_style_dirty = false;
+            }
+            if measured && layout_dirty {
+                self.engine.mark_dirty(existing);
+            }
+            existing
+        } else {
+            let created = self.engine.create_node(&style);
+            self.state.layout_ids.insert(id, created);
+            self.state.layout_nodes.insert(created, id);
+            self.state.layout_states.insert(
+                created,
+                LayoutNodeState {
+                    synced: style,
+                    children: Vec::new(),
+                },
+            );
+            if measured {
+                self.engine.mark_measured(created, true);
+            }
+            if replaced {
+                self.engine.mark_replaced(created, true);
+            }
+            if let Some(node) = self.tree.node_mut(id) {
+                node.layout_style_dirty = false;
+            }
+            created
+        };
+        let child_ids = self.tree.effective_children(id);
+        let mut desired = Vec::new();
+        for child in child_ids {
+            if self
+                .tree
+                .node(child)
+                .is_some_and(|node| !node.is_fragment())
+                && let Some(child_layout) = self.sync_node(child)
+            {
+                desired.push(child_layout);
+            }
+        }
+        self.set_children_if_changed(layout_id, &desired);
+        Some(layout_id)
+    }
+
+    fn set_children_if_changed(&mut self, parent: LayoutId, desired: &[LayoutId]) {
+        let current = self
+            .state
+            .layout_states
+            .get(&parent)
+            .map(|state| state.children.as_slice())
+            .unwrap_or_default();
+        if current == desired {
+            return;
+        }
+        self.engine.set_children(parent, desired);
+        if let Some(state) = self.state.layout_states.get_mut(&parent) {
+            state.children = desired.to_vec();
+        } else {
+            self.state.layout_states.insert(
+                parent,
+                LayoutNodeState {
+                    synced: Rc::default(),
+                    children: desired.to_vec(),
+                },
+            );
+        }
+    }
+}
+
+fn text_layout_request(node: &Node) -> Option<(String, TextStyle, ParagraphStyle)> {
+    let NodeKind::Text { content } = &node.kind else {
+        return None;
+    };
+    let content = untrack(|| content.get());
+    let (text_style, paragraph) = text_style_request(node);
+    Some((content, text_style, paragraph))
+}
+
+/// Builds the text and paragraph style of a node from its computed style.
+fn text_style_request(node: &Node) -> (TextStyle, ParagraphStyle) {
+    let style = &node.computed_style;
+    let mut text_style = TextStyle::new(style.font_size, style.foreground);
+    text_style.font_family = if style.font_family.is_empty() {
+        None
+    } else {
+        Some(style.font_family.to_string())
+    };
+    text_style.font_weight = style.font_weight;
+    text_style.font_style = style.font_style;
+    text_style.decoration = style.text_decoration;
+    text_style.letter_spacing = style.letter_spacing;
+    text_style.line_height = style.line_height;
+    let paragraph = ParagraphStyle {
+        align: style.text_align,
+        max_lines: style.line_clamp.map(|lines| lines as usize),
+        line_height: style.line_height,
+        white_space: style.white_space,
+        text_overflow: style.text_overflow,
+        tabular_numbers: false,
+    };
+    (text_style, paragraph)
+}
+
+fn text_layout_key(
+    content: &str,
+    style: &TextStyle,
+    paragraph: &ParagraphStyle,
+    max_width: Option<f32>,
+    scale: f32,
+) -> TextLayoutKey {
+    let mut key_style = style.clone();
+    key_style.color = Rgba::BLACK;
+    TextLayoutKey {
+        text: content.to_string(),
+        style: key_style,
+        paragraph: paragraph.clone(),
+        max_width,
+        scale,
+    }
+}
+
+/// Measures a replaced element (image or SVG) from its intrinsic size.
+///
+/// Returns `None` for nodes that are not replaced elements. The source mapping
+/// mirrors the paint pass: markup starting with `<svg` is an inline SVG,
+/// any other non-empty image source is a file. The intrinsic size comes from
+/// the tree's image sizer service; without one, or when the source has no
+/// readable size, the node measures zero like before.
+fn measure_replaced(tree: &UiTree, node: &Node, input: &MeasureInput) -> Option<Size> {
+    let source = match &node.kind {
+        NodeKind::Image { src, .. } => {
+            let src = untrack(|| src.get());
+            if src.trim_start().starts_with("<svg") {
+                ImageSource::Svg(Arc::from(src.as_str()))
+            } else if src.is_empty() {
+                return Some(Size::ZERO);
+            } else {
+                ImageSource::File(Arc::from(src.as_str()))
+            }
+        }
+        NodeKind::Svg { markup } => {
+            let markup = untrack(|| markup.get());
+            if markup.is_empty() {
+                return Some(Size::ZERO);
+            }
+            ImageSource::Svg(Arc::from(markup.as_str()))
+        }
+        _ => return None,
+    };
+    let intrinsic = tree.image_sizer.as_ref().and_then(|sizer| sizer(&source));
+    Some(replaced_size(&node.computed_style, intrinsic, input))
+}
+
+/// Computes the measured size of a replaced element.
+///
+/// Without style width or height the intrinsic size applies; with one given
+/// side the other follows the intrinsic aspect ratio; with both given sides
+/// the style sizes apply. A missing or empty intrinsic size measures zero.
+fn replaced_size(style: &ComputedStyle, intrinsic: Option<Size>, input: &MeasureInput) -> Size {
+    let Some(intrinsic) = intrinsic else {
+        return Size::ZERO;
+    };
+    if intrinsic.width <= 0.0 || intrinsic.height <= 0.0 {
+        return Size::ZERO;
+    }
+    let width = given_side(style.width, input.available_width);
+    let height = given_side(style.height, input.available_height);
+    match (width, height) {
+        (Some(width), Some(height)) => Size::new(width, height),
+        (Some(width), None) => Size::new(width, width * intrinsic.height / intrinsic.width),
+        (None, Some(height)) => Size::new(height * intrinsic.width / intrinsic.height, height),
+        (None, None) => intrinsic,
+    }
+}
+
+/// Returns a style length as a definite logical-pixel size.
+///
+/// Percentages resolve through the layout engine, which reports the resolved
+/// value as definite available space; keyword sizes are not definite here.
+fn given_side(length: Length, available: AvailableSpace) -> Option<f32> {
+    match length {
+        Length::Px(value) => Some(value),
+        Length::Rem(value) => Some(value * 16.0),
+        Length::Percent(_) => available.resolve(),
+        _ => None,
+    }
+}
+
+fn measure_node(
+    tree: &UiTree,
+    layout_nodes: &FastMap<LayoutId, NodeId>,
+    text_layouts: &mut FastMap<NodeId, CachedText>,
+    text: &mut dyn TextSystem,
+    input: MeasureInput,
+    scale: f32,
+) -> Size {
+    let Some(node_id) = layout_nodes.get(&input.node).copied() else {
+        return Size::ZERO;
+    };
+    let Some(node) = tree.node(node_id) else {
+        return Size::ZERO;
+    };
+    if let Some(size) = measure_replaced(tree, node, &input) {
+        return size;
+    }
+    if let Some(editor) = node.editor() {
+        return measure_editor(&editor, node, input.available_width);
+    }
+    let Some((content, text_style, mut paragraph)) = text_layout_request(node) else {
+        return Size::ZERO;
+    };
+    if input.available_width == AvailableSpace::MinContent {
+        paragraph.text_overflow = TextOverflow::Clip;
+    }
+    let max_width = input.available_width.resolve();
+    let key = text_layout_key(&content, &text_style, &paragraph, max_width, scale);
+    if let Some(cached) = text_layouts.get(&node_id)
+        && cached.key == key
+    {
+        return cached.size;
+    }
+    let span = TextSpan::new(content, text_style);
+    let (size, layout) = match text.layout(&[span], &paragraph, max_width, scale) {
+        Ok(layout) => {
+            let size = layout.size();
+            (size, Some(layout))
+        }
+        Err(_) => (Size::ZERO, None),
+    };
+    text_layouts.insert(node_id, CachedText { key, size, layout });
+    size
+}
+
+/// Measures an editor node by shaping its current text at the requested width.
+///
+/// Single-line editors (role `TextInput`) never wrap; multi-line editors wrap
+/// at the available width. `MinContent` shapes at width zero, which yields the
+/// longest unbreakable word, mirroring the text-node convention.
+fn measure_editor(editor: &EditorHandle, node: &Node, available: AvailableSpace) -> Size {
+    let single_line = is_single_line(node);
+    let width = match (single_line, available) {
+        (true, AvailableSpace::MinContent) => Some(0.0),
+        (true, _) => None,
+        (false, AvailableSpace::Definite(width)) => Some(width.max(0.0)),
+        (false, AvailableSpace::MinContent) => Some(0.0),
+        (false, AvailableSpace::MaxContent) => None,
+    };
+    let mut editor = editor.borrow_mut();
+    let (text_style, _) = text_style_request(node);
+    if editor.style() != &text_style {
+        editor.set_style(text_style);
+    }
+    editor.set_alignment(node.computed_style.text_align);
+    editor.set_wrap(!single_line);
+    editor.set_width(width);
+    editor
+        .layout()
+        .map(|layout| layout.size())
+        .unwrap_or(Size::ZERO)
+}
+
+fn refresh_text_layouts(
+    tree: &UiTree,
+    state: &mut RootState,
+    text: &mut dyn TextSystem,
+    boxes: &FastMap<LayoutId, AbsoluteLayout>,
+    scale: f32,
+) {
+    let mut targets = Vec::new();
+    for (layout_id, node_id) in &state.layout_nodes {
+        if let Some(layout) = boxes.get(layout_id) {
+            targets.push((*node_id, *layout));
+        }
+    }
+    for (node_id, layout) in targets {
+        let Some(node) = tree.node(node_id) else {
+            continue;
+        };
+        if node.computed_style.display == Display::None {
+            continue;
+        }
+        let Some((content, text_style, paragraph)) = text_layout_request(node) else {
+            continue;
+        };
+        let content_width =
+            (layout.rect.size.width - layout.padding.horizontal() - layout.border.horizontal())
+                .max(0.0);
+        let max_width = Some(content_width);
+        let key = text_layout_key(&content, &text_style, &paragraph, max_width, scale);
+        if state
+            .text_layouts
+            .get(&node_id)
+            .is_some_and(|cached| cached.key == key && cached.layout.is_some())
+        {
+            continue;
+        }
+        let span = TextSpan::new(content, text_style);
+        let (size, layout) = match text.layout(&[span], &paragraph, max_width, scale) {
+            Ok(layout) => {
+                let size = layout.size();
+                (size, Some(layout))
+            }
+            Err(_) => (Size::ZERO, None),
+        };
+        state
+            .text_layouts
+            .insert(node_id, CachedText { key, size, layout });
+    }
+}
+
+/// Re-runs canvas draw closures whose content size or tracked signals changed
+/// and rebuilds their scene items.
+///
+/// Runs after layout so the content size is current. Signals read inside a
+/// draw closure are committed to the node's invalidation effect; when one of
+/// them changes, the effect marks the node paint-dirty and the next frame
+/// re-runs the draw here. Without a signal or size change the closure is not
+/// called again; a scale change only reshapes the recorded text commands.
+fn refresh_canvas_draws(
+    tree: &mut UiTree,
+    state: &mut RootState,
+    text: &mut dyn TextSystem,
+    scale: f32,
+    subtree_ids: &[NodeId],
+    paint_bounds: &mut PaintBounds,
+) {
+    for id in subtree_ids {
+        let extracted = tree.node(*id).and_then(|node| {
+            if node.computed_style.display == Display::None {
+                return None;
+            }
+            match &node.kind {
+                NodeKind::Canvas(draw) => Some((draw.clone(), node.layout_content_size)),
+                _ => None,
+            }
+        });
+        let Some((draw, size)) = extracted else {
+            continue;
+        };
+        let generation = draw.state.generation.get();
+        let cached = state.canvas.get(id);
+        let redraw =
+            cached.is_none_or(|cached| cached.size != size || cached.generation != generation);
+        let reshape = redraw || cached.is_none_or(|cached| cached.scale != scale);
+        if !reshape {
+            continue;
+        }
+        if cached.is_none() {
+            // The first draw establishes the content bounds needed for culling.
+            if node_incoming_clip(tree, state, *id).is_none() {
+                continue;
+            }
+        } else if node_is_culled(tree, state, paint_bounds, *id) {
+            // A canvas outside every clip is not redrawn while culled; the
+            // pending generation is picked up when it scrolls back into view.
+            continue;
+        }
+        let mut commands = None;
+        if redraw {
+            let mut ctx = CanvasContext::new();
+            match draw.state.effect_id.get() {
+                Some(observer) => {
+                    // Track the signals the closure reads and subscribe the
+                    // invalidation effect to them.
+                    let ((), deps) = run_observed_versions(observer, || {
+                        draw.invoke(&mut ctx, size);
+                    });
+                    replace_observer_deps(observer, deps);
+                }
+                None => draw.invoke(&mut ctx, size),
+            }
+            commands = Some(ctx.finish());
+        }
+        let commands = commands.unwrap_or_else(|| {
+            cached
+                .map(|cached| cached.commands.clone())
+                .unwrap_or_default()
+        });
+        let items = build_canvas_items(&commands, text, scale);
+        state.canvas.insert(
+            *id,
+            CachedCanvas {
+                size,
+                scale,
+                generation,
+                commands,
+                items,
+            },
+        );
+        // The paint phase must re-emit this node with the new items.
+        tree.mark_node_dirty(*id, DirtyFlags::PAINT);
+        paint_bounds.invalidate_path(tree, *id);
+    }
+}
+
+/// Notifies `on:resize` handlers whose content-box size or scale factor
+/// changed since the last notification.
+///
+/// Runs after layout on every frame; the change check against
+/// [`RootState::resize_notified`] means the first layout notifies and an
+/// unchanged frame does not, so handlers cannot trigger an endless frame
+/// loop by themselves.
+fn dispatch_resize_events(
+    tree: &mut UiTree,
+    state: &mut RootState,
+    scale: f32,
+    subtree_ids: &[NodeId],
+) {
+    for id in subtree_ids {
+        let extracted = tree.node(*id).and_then(|node| {
+            if node.computed_style.display == Display::None {
+                return None;
+            }
+            let has_handler = node
+                .handlers
+                .iter()
+                .any(|(event, _)| *event == Event::Resize);
+            has_handler.then_some(node.layout_content_size)
+        });
+        let Some(size) = extracted else {
+            continue;
+        };
+        let key = (size, scale.to_bits());
+        if state.resize_notified.get(id) == Some(&key) {
+            continue;
+        }
+        state.resize_notified.insert(*id, key);
+        tree.dispatch_resize(*id, size, scale);
+    }
+}
+
+/// Converts recorded canvas commands into scene items in content-local
+/// coordinates, shaping text commands through the text system.
+fn build_canvas_items(
+    commands: &[CanvasCommand],
+    text: &mut dyn TextSystem,
+    scale: f32,
+) -> Vec<SceneItem> {
+    let mut items = Vec::new();
+    for command in commands {
+        match command {
+            CanvasCommand::Path(path) => items.push(SceneItem::Path(path.clone())),
+            CanvasCommand::Text(text_command) => {
+                let span = TextSpan::new(text_command.text.clone(), text_command.style.clone());
+                // Canvas text does not wrap and preserves whitespace verbatim.
+                let paragraph = ParagraphStyle {
+                    white_space: WhiteSpace::Pre,
+                    ..ParagraphStyle::default()
+                };
+                let Ok(layout) = text.layout(&[span], &paragraph, None, scale) else {
+                    continue;
+                };
+                // Glyph positions are relative to the layout top; shift them
+                // so the first line's baseline lands on the command origin,
+                // matching web canvas `fillText` baseline semantics.
+                let baseline = layout
+                    .lines()
+                    .first()
+                    .map(|line| line.baseline)
+                    .unwrap_or(0.0);
+                for mut run in layout.glyph_runs() {
+                    for glyph in &mut run.glyphs {
+                        glyph.x += text_command.origin.x;
+                        glyph.y += text_command.origin.y - baseline;
+                    }
+                    items.push(SceneItem::GlyphRun(run));
+                }
+            }
+        }
+    }
+    items
+}
+
+/// Synchronizes an editor node with its computed style and content width,
+/// scrolls the editor's own content minimally so the caret stays visible,
+/// centers a single line vertically in a taller field, and returns whether the
+/// field is empty plus the editor scroll offset.
+fn sync_editor_parts(node: &Node, editor_handle: &EditorHandle) -> (bool, Point) {
+    let single_line = is_single_line(node);
+    let content_width = (node.bounds.size.width
+        - node.layout_padding.horizontal()
+        - node.layout_border.horizontal())
+    .max(0.0);
+    let content_height =
+        (node.bounds.size.height - node.layout_padding.vertical() - node.layout_border.vertical())
+            .max(0.0);
+    let mut editor = editor_handle.borrow_mut();
+    // Sync the editor style with the node's computed style so typography
+    // classes shape the editor text like plain text nodes.
+    let (text_style, _) = text_style_request(node);
+    if editor.style() != &text_style {
+        editor.set_style(text_style);
+    }
+    editor.set_alignment(node.computed_style.text_align);
+    editor.set_wrap(!single_line);
+    editor.set_width(Some(content_width));
+    let layout = editor.layout();
+    let selection = editor.selection();
+    // A field with an active preedit is not empty: the composition lives in
+    // the editor buffer while `text()` reports only the committed text, so
+    // the placeholder must not be shaped.
+    let empty = editor.text().is_empty() && editor.preedit().is_none();
+    // Scroll the content so the caret stays visible. The offset lives on the
+    // editor itself, so it travels with the primitive instead of pipeline
+    // state shared with the general scroll system.
+    let mut offset = editor.scroll_offset();
+    if let Some(layout) = &layout {
+        let focus = selection.focus;
+        let caret = layout
+            .caret_rect(focus, Affinity::Downstream)
+            .or_else(|| layout.caret_rect(focus, Affinity::Upstream));
+        if let Some(caret) = caret {
+            if caret.left() < offset.x {
+                offset.x = caret.left();
+            } else if caret.right() > offset.x + content_width {
+                offset.x = caret.right() - content_width;
+            }
+            if caret.top() < offset.y {
+                offset.y = caret.top();
+            } else if caret.bottom() > offset.y + content_height {
+                offset.y = caret.bottom() - content_height;
+            }
+        }
+        let (min_x, max_x) = editor_content_x_scroll_bounds(layout.as_ref(), content_width);
+        let max_y = (layout.size().height - content_height).max(0.0);
+        offset.x = offset.x.clamp(min_x, max_x);
+        offset.y = offset.y.clamp(0.0, max_y);
+        // A single line sits in the vertical middle of a taller field, like a
+        // native input. The negative offset moves text, placeholder, caret,
+        // selection, IME area and pointer mapping together; whole pixels keep
+        // the glyphs on the pixel grid.
+        let slack = content_height - layout.size().height;
+        if single_line && slack > 0.0 {
+            offset.y = -(slack / 2.0).round();
+        }
+    } else {
+        offset = Point::ZERO;
+    }
+    editor.set_scroll_offset(offset);
+    (empty, offset)
+}
+
+/// Returns the focused editor's caret rectangle in window coordinates,
+/// reflecting the editor's internal scroll offset (updated here) and all
+/// ancestor scroll offsets and transforms.
+fn caret_window_rect(tree: &UiTree, state: &RootState, id: NodeId) -> Option<Rect> {
+    let node = tree.node(id)?;
+    if node.computed_style.display == Display::None {
+        return None;
+    }
+    let editor_handle = node.editor()?;
+    let (_, offset) = sync_editor_parts(node, &editor_handle);
+    let origin = Point::new(
+        node.layout_border.left + node.layout_padding.left - offset.x,
+        node.layout_border.top + node.layout_padding.top - offset.y,
+    );
+    let map = tree
+        .window_to_local_affine_framing(id, &state.animations)?
+        .then(Affine::translate(-origin.x, -origin.y));
+    let to_window = map.inverse()?;
+    let caret = {
+        let editor = editor_handle.borrow();
+        let layout = editor.layout()?;
+        let focus = editor.selection().focus;
+        layout
+            .caret_rect(focus, Affinity::Downstream)
+            .or_else(|| layout.caret_rect(focus, Affinity::Upstream))?
+    };
+    let left = caret.left();
+    let top = caret.top();
+    let right = left + caret.size.width.max(1.0);
+    let bottom = top + caret.size.height;
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for corner in [
+        Point::new(left, top),
+        Point::new(right, top),
+        Point::new(left, bottom),
+        Point::new(right, bottom),
+    ] {
+        let mapped = to_window.transform_point(corner);
+        min_x = min_x.min(mapped.x);
+        min_y = min_y.min(mapped.y);
+        max_x = max_x.max(mapped.x);
+        max_y = max_y.max(mapped.y);
+    }
+    Some(Rect::new(min_x, min_y, max_x - min_x, max_y - min_y))
+}
+
+/// Prepares editor nodes for painting: sets the final wrap width, adjusts the
+/// scroll offset so the caret stays visible, publishes the layout origin used
+/// to map pointer positions into editor coordinates, and shapes the
+/// placeholder of empty editors.
+fn prepare_editors(
+    tree: &UiTree,
+    state: &mut RootState,
+    text: &mut dyn TextSystem,
+    subtree_ids: &[NodeId],
+    scale: f32,
+) {
+    for id in subtree_ids {
+        let Some(node) = tree.node(*id) else {
+            continue;
+        };
+        if node.computed_style.display == Display::None {
+            continue;
+        }
+        let Some(editor_handle) = node.editor() else {
+            continue;
+        };
+        let single_line = is_single_line(node);
+        let content_width = (node.bounds.size.width
+            - node.layout_padding.horizontal()
+            - node.layout_border.horizontal())
+        .max(0.0);
+        let (empty, offset) = sync_editor_parts(node, &editor_handle);
+        // Publish the window-to-layout map: the inverse ancestor transform
+        // chain plus the content origin minus scroll offset in node-local
+        // space, so pointer mapping and the IME area agree with hit-testing.
+        // The framing variant sees the animations of the root being framed,
+        // which is out of `pipeline.roots` while the frame runs.
+        let origin = Point::new(
+            node.layout_border.left + node.layout_padding.left - offset.x,
+            node.layout_border.top + node.layout_padding.top - offset.y,
+        );
+        if let Some(chain) = tree.window_to_local_affine_framing(*id, &state.animations) {
+            let map = chain.then(Affine::translate(-origin.x, -origin.y));
+            tree.shared.borrow_mut().layout_origins.insert(*id, map);
+        }
+        if !empty {
+            state.text_layouts.remove(id);
+            continue;
+        }
+        let placeholder = node
+            .attribute("placeholder")
+            .map(|value| value.into_owned())
+            .filter(|value| !value.is_empty());
+        let Some(placeholder) = placeholder else {
+            state.text_layouts.remove(id);
+            continue;
+        };
+        let (text_style, mut paragraph) = text_style_request(node);
+        if single_line {
+            paragraph.white_space = WhiteSpace::NoWrap;
+        }
+        let max_width = Some(content_width);
+        let key = text_layout_key(&placeholder, &text_style, &paragraph, max_width, scale);
+        if state
+            .text_layouts
+            .get(id)
+            .is_some_and(|cached| cached.key == key && cached.layout.is_some())
+        {
+            continue;
+        }
+        let span = TextSpan::new(placeholder, text_style);
+        let mut shape = |paragraph: &ParagraphStyle| match text.layout(
+            std::slice::from_ref(&span),
+            paragraph,
+            max_width,
+            scale,
+        ) {
+            Ok(layout) => {
+                let size = layout.size();
+                (size, Some(layout))
+            }
+            Err(_) => (Size::ZERO, None),
+        };
+        let (mut size, mut layout) = shape(&paragraph);
+        // A single-line placeholder wider than the field starts at the left
+        // edge like typed text instead of being aligned off that edge.
+        if single_line
+            && paragraph.align != TextAlign::Left
+            && layout.as_ref().is_some_and(|layout| {
+                layout
+                    .glyph_runs()
+                    .iter()
+                    .any(|run| run.glyphs.iter().any(|glyph| glyph.x < -0.01))
+            })
+        {
+            paragraph.align = TextAlign::Left;
+            (size, layout) = shape(&paragraph);
+        }
+        state
+            .text_layouts
+            .insert(*id, CachedText { key, size, layout });
+    }
+}
+
+/// Returns the minimum and maximum horizontal scroll offsets that keep every
+/// painted glyph reachable. Alignment shifts lines relative to the content box
+/// (a right-to-left line that overflows starts left of zero), so the bounds
+/// come from the painted glyph extents instead of the natural layout width.
+fn editor_content_x_scroll_bounds(layout: &dyn TextLayout, content_width: f32) -> (f32, f32) {
+    let mut left = f32::INFINITY;
+    let mut right = f32::NEG_INFINITY;
+    for run in layout.glyph_runs() {
+        for glyph in run.glyphs {
+            left = left.min(glyph.x);
+            right = right.max(glyph.x + glyph.advance);
+        }
+    }
+    if left.is_finite() && right.is_finite() {
+        (left.min(0.0), (right - content_width).max(0.0))
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+fn collect_layout_boxes(
+    layout_id: LayoutId,
+    parent_origin: Point,
+    output: &LayoutOutput,
+    state: &RootState,
+    boxes: &mut FastMap<LayoutId, AbsoluteLayout>,
+) {
+    let layout = output
+        .get(layout_id)
+        .unwrap_or_else(|| NodeLayout::new(Rect::ZERO));
+    let origin = parent_origin + layout.rect.origin;
+    boxes.insert(
+        layout_id,
+        AbsoluteLayout {
+            rect: Rect::from_origin_size(origin, layout.rect.size),
+            content_size: layout.content_size,
+            padding: layout.padding,
+            border: layout.border,
+        },
+    );
+    if let Some(node_state) = state.layout_states.get(&layout_id) {
+        for child in node_state.children.clone() {
+            collect_layout_boxes(child, origin, output, state, boxes);
+        }
+    }
+}
+
+fn rect_union(a: Rect, b: Rect) -> Rect {
+    Rect::from_min_max(
+        Point::new(a.left().min(b.left()), a.top().min(b.top())),
+        Point::new(a.right().max(b.right()), a.bottom().max(b.bottom())),
+    )
+}
+
+fn rect_intersection(a: Rect, b: Rect) -> Option<Rect> {
+    let min_x = a.left().max(b.left());
+    let min_y = a.top().max(b.top());
+    let max_x = a.right().min(b.right());
+    let max_y = a.bottom().min(b.bottom());
+    if max_x < min_x || max_y < min_y {
+        None
+    } else {
+        Some(Rect::from_min_max(
+            Point::new(min_x, min_y),
+            Point::new(max_x, max_y),
+        ))
+    }
+}
+
+fn rects_overlap(a: Rect, b: Rect) -> bool {
+    a.left() < b.right() && b.left() < a.right() && a.top() < b.bottom() && b.top() < a.bottom()
+}
+
+fn rect_contains(outer: Rect, inner: Rect) -> bool {
+    inner.left() >= outer.left()
+        && inner.right() <= outer.right()
+        && inner.top() >= outer.top()
+        && inner.bottom() <= outer.bottom()
+}
+
+/// Spread of a `blur-*` filter beyond the element's painted box, shared by
+/// bounds calculation and clip propagation to the element's content/children.
+fn blur_margin(blur: f32) -> f32 {
+    if blur > 0.0 {
+        (blur * 3.0).ceil().max(1.0)
+    } else {
+        0.0
+    }
+}
+
+fn expand_rect(rect: Rect, amount: f32) -> Rect {
+    if !(amount.is_finite() && amount > 0.0) {
+        return rect;
+    }
+    Rect::new(
+        rect.left() - amount,
+        rect.top() - amount,
+        rect.size.width + amount * 2.0,
+        rect.size.height + amount * 2.0,
+    )
+}
+
+fn transform_rect_affine(rect: Rect, map: Affine) -> Rect {
+    let corners = [
+        Point::new(rect.left(), rect.top()),
+        Point::new(rect.right(), rect.top()),
+        Point::new(rect.right(), rect.bottom()),
+        Point::new(rect.left(), rect.bottom()),
+    ];
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for corner in corners {
+        let mapped = map.transform_point(corner);
+        min_x = min_x.min(mapped.x);
+        min_y = min_y.min(mapped.y);
+        max_x = max_x.max(mapped.x);
+        max_y = max_y.max(mapped.y);
+    }
+    Rect::from_min_max(Point::new(min_x, min_y), Point::new(max_x, max_y))
+}
+
+fn effective_node_transform(
+    state: &RootState,
+    id: NodeId,
+    style: &ComputedStyle,
+    size: Size,
+) -> rui_style::Transform {
+    if let Some(anims) = state.animations.get(&id)
+        && let Some(AnimValue::Transform(transform)) = anims.sampled(AnimProperty::Transform)
+    {
+        return transform.resolve(size);
+    }
+    style.transform
+}
+
+/// Memoized paint bounds for one frame, plus the counters exposed through
+/// [`TreeHandle::painted_node_count`] and [`TreeHandle::paint_bounds_count`].
+///
+/// Each node's local bounds are evaluated at most once per frame and reused
+/// for culling, cache decisions and canvas visibility.
+#[derive(Default)]
+struct PaintBounds {
+    /// Indexed by the low 32 bits of `NodeId` (node index + 1). The outer
+    /// `None` means not evaluated yet; `Some(None)` means hidden.
+    local: Vec<Option<Option<Rect>>>,
+    evaluations: u64,
+    painted_nodes: u64,
+}
+
+impl PaintBounds {
+    fn slot(id: NodeId) -> usize {
+        (id.0 & 0xFFFF_FFFF) as usize
+    }
+
+    fn cached(&self, id: NodeId) -> Option<Option<Rect>> {
+        let slot = Self::slot(id);
+        if slot == 0 {
+            return None;
+        }
+        self.local.get(slot).copied().flatten()
+    }
+
+    fn store(&mut self, id: NodeId, value: Option<Rect>) {
+        let slot = Self::slot(id);
+        if slot == 0 {
+            return;
+        }
+        if slot >= self.local.len() {
+            self.local.resize(slot + 1, None);
+        }
+        self.local[slot] = Some(value);
+    }
+
+    fn local_bounds(&mut self, tree: &UiTree, state: &RootState, id: NodeId) -> Option<Rect> {
+        paint_local_bounds(tree, state, id, self)
+    }
+
+    /// Drops cached bounds for a node and its ancestors after its content
+    /// bounds changed, for example after a canvas redraw.
+    fn invalidate_path(&mut self, tree: &UiTree, id: NodeId) {
+        let mut current = Some(id);
+        let mut guard = 0_usize;
+        while let Some(node_id) = current {
+            let slot = Self::slot(node_id);
+            if let Some(entry) = self.local.get_mut(slot) {
+                *entry = None;
+            }
+            guard += 1;
+            if guard > tree.nodes.len() + 1 {
+                break;
+            }
+            current = tree.node(node_id).and_then(|node| node.parent());
+        }
+    }
+}
+
+/// Paint bounds of a glyph run translated by `origin`, including a
+/// conservative margin for italic overhang and ascenders/descenders that
+/// leave the line box.
+fn glyph_run_paint_bounds(run: &GlyphRun, origin: Point) -> Option<Rect> {
+    let font_size = run.font_size.max(0.0);
+    let margin = font_size * 0.35 + 2.0;
+    let ascent = font_size + 2.0;
+    let descent = font_size * 0.35 + 2.0;
+    let mut bounds: Option<Rect> = None;
+    for glyph in &run.glyphs {
+        let x0 = origin.x + glyph.x - margin;
+        let x1 = origin.x + glyph.x + glyph.advance.max(0.0) + margin;
+        let baseline = origin.y + glyph.y;
+        let rect = Rect::from_min_max(
+            Point::new(x0, baseline - ascent),
+            Point::new(x1, baseline + descent),
+        );
+        bounds = Some(match bounds {
+            Some(existing) => rect_union(existing, rect),
+            None => rect,
+        });
+    }
+    bounds
+}
+
+/// Conservative bounds of a text layout translated by `origin`: its layout
+/// box, glyph extents and decorations.
+fn text_layout_paint_bounds(layout: &dyn TextLayout, origin: Point) -> Option<Rect> {
+    let mut bounds = Rect::from_origin_size(origin, layout.size());
+    for run in layout.glyph_runs() {
+        if let Some(rect) = glyph_run_paint_bounds(&run, origin) {
+            bounds = rect_union(bounds, rect);
+        }
+    }
+    for decoration in layout.decorations() {
+        bounds = rect_union(bounds, decoration.rect.translate(origin));
+    }
+    Some(bounds)
+}
+
+fn path_paint_bounds(path: &PathPrimitive, origin: Point) -> Option<Rect> {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for command in &path.commands {
+        let points: &[Point] = match command {
+            PathCommand::MoveTo(point) => std::slice::from_ref(point),
+            PathCommand::LineTo(point) => std::slice::from_ref(point),
+            PathCommand::QuadTo(control, point) => &[*control, *point],
+            PathCommand::CubicTo(c0, c1, point) => &[*c0, *c1, *point],
+            PathCommand::Close => &[],
+        };
+        for point in points {
+            min_x = min_x.min(point.x);
+            min_y = min_y.min(point.y);
+            max_x = max_x.max(point.x);
+            max_y = max_y.max(point.y);
+        }
+    }
+    if !(min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite()) {
+        return None;
+    }
+    let pad = path
+        .stroke
+        .as_ref()
+        .map(|stroke| stroke.width.abs() * 0.5 + 1.0)
+        .unwrap_or(0.0);
+    Some(Rect::from_min_max(
+        Point::new(origin.x + min_x - pad, origin.y + min_y - pad),
+        Point::new(origin.x + max_x + pad, origin.y + max_y + pad),
+    ))
+}
+
+/// Bounds of one cached canvas scene item translated by `origin`.
+fn canvas_item_paint_bounds(item: &SceneItem, origin: Point) -> Option<Rect> {
+    match item {
+        SceneItem::Path(path) => path_paint_bounds(path, origin),
+        SceneItem::GlyphRun(run) => glyph_run_paint_bounds(run, origin),
+        _ => None,
+    }
+}
+
+/// Returns the rectangular clip/border-inset box of a node.
+fn node_clip_rect(size: Size, border: Insets) -> Rect {
+    Rect::new(
+        border.left,
+        border.top,
+        (size.width - border.horizontal()).max(0.0),
+        (size.height - border.vertical()).max(0.0),
+    )
+}
+
+/// Returns the caret rectangle at the position `paint_editor_content` draws it:
+/// clamped into the padding box for small overflows, otherwise its true
+/// position clipped by the surrounding clip.
+fn painted_caret_rect(caret: Rect, origin: Point, padding_box: Rect) -> Rect {
+    let width = caret.size.width.max(1.0);
+    let left = clamp_caret_left(caret.left() + origin.x, width, padding_box);
+    Rect::new(left, caret.top() + origin.y, width, caret.size.height)
+}
+
+/// Paintable content of an editor node: its shaped layout, aligned
+/// placeholder for an empty field, selection and clamped caret. Bounds
+/// calculation and painting both use this so they agree on the content origin,
+/// aligned text and placeholder, and the caret's painted position.
+struct EditorPaintContent {
+    origin: Point,
+    layout: Rc<dyn TextLayout>,
+    placeholder: Option<Rc<dyn TextLayout>>,
+    selection: TextSelection,
+    empty: bool,
+    caret: Option<Rect>,
+}
+
+fn editor_paint_content(
+    state: &RootState,
+    id: NodeId,
+    editor_handle: &EditorHandle,
+    content_origin: Point,
+    padding_box: Rect,
+) -> Option<EditorPaintContent> {
+    let editor = editor_handle.borrow();
+    let layout = editor.layout()?;
+    let offset = editor.scroll_offset();
+    let origin = Point::new(content_origin.x - offset.x, content_origin.y - offset.y);
+    let selection = editor.selection();
+    let empty = editor.text().is_empty() && editor.preedit().is_none();
+    let placeholder = if empty {
+        state
+            .text_layouts
+            .get(&id)
+            .and_then(|cached| cached.layout.as_ref())
+            .cloned()
+    } else {
+        None
+    };
+    let caret = layout
+        .caret_rect(selection.focus, Affinity::Downstream)
+        .or_else(|| layout.caret_rect(selection.focus, Affinity::Upstream))
+        .map(|caret| painted_caret_rect(caret, origin, padding_box));
+    Some(EditorPaintContent {
+        origin,
+        layout,
+        placeholder,
+        selection,
+        empty,
+        caret,
+    })
+}
+
+fn compute_paint_local_bounds(
+    tree: &UiTree,
+    state: &RootState,
+    id: NodeId,
+    paint_bounds: &mut PaintBounds,
+) -> Option<Rect> {
+    let node = tree.node(id)?;
+    let size = node.bounds.size;
+    let mut animated_style;
+    let style = if let Some(anims) = state.animations.get(&id) {
+        animated_style = ComputedStyle::clone(&node.computed_style);
+        anims.apply_to_style(&mut animated_style, size);
+        &animated_style
+    } else {
+        &node.computed_style
+    };
+    if style.display == Display::None {
+        return None;
+    }
+    let mut bounds = Rect::new(0.0, 0.0, size.width, size.height);
+    for shadow in &style.shadows {
+        if shadow.inset {
+            continue;
+        }
+        let blur_extent = shadow.blur.max(0.0) * 3.0;
+        let spread = shadow.spread.abs();
+        let min_x = shadow.offset_x - spread - blur_extent;
+        let min_y = shadow.offset_y - spread - blur_extent;
+        let max_x = shadow.offset_x + size.width + spread + blur_extent;
+        let max_y = shadow.offset_y + size.height + spread + blur_extent;
+        bounds = rect_union(
+            bounds,
+            Rect::from_min_max(Point::new(min_x, min_y), Point::new(max_x, max_y)),
+        );
+    }
+    if style.ring_width > 0.0 && style.ring_color.a > 0.0 {
+        bounds = expand_rect(bounds, (style.ring_offset + style.ring_width).max(0.0));
+    }
+    if style.outline_width > 0.0 && style.outline_color.a > 0.0 {
+        bounds = expand_rect(
+            bounds,
+            (style.outline_offset + style.outline_width).max(0.0),
+        );
+    }
+    let content_origin = Point::new(
+        node.layout_border.left + node.layout_padding.left,
+        node.layout_border.top + node.layout_padding.top,
+    );
+    let own_clip = style_has_clip(style).then(|| node_clip_rect(size, node.layout_border));
+    let mut content_bounds: Option<Rect> = None;
+    let mut include = |rect: Rect| {
+        content_bounds = Some(match content_bounds {
+            Some(existing) => rect_union(existing, rect),
+            None => rect,
+        });
+    };
+    if let Some(editor_handle) = node.editor() {
+        let padding_box = node_clip_rect(size, node.layout_border);
+        if let Some(content) =
+            editor_paint_content(state, id, &editor_handle, content_origin, padding_box)
+        {
+            let origin = content.origin;
+            if content.empty {
+                if let Some(placeholder) = &content.placeholder
+                    && let Some(rect) = text_layout_paint_bounds(placeholder.as_ref(), origin)
+                {
+                    include(rect);
+                }
+            } else {
+                if let Some(rect) = text_layout_paint_bounds(content.layout.as_ref(), origin) {
+                    include(rect);
+                }
+                if !content.selection.is_collapsed() {
+                    for rect in content
+                        .layout
+                        .selection_rects(content.selection.normalized())
+                    {
+                        include(rect.translate(origin));
+                    }
+                }
+            }
+            if let Some(caret) = content.caret {
+                include(caret);
+            }
+        }
+    } else {
+        match &node.kind {
+            NodeKind::Text { .. } => {
+                if let Some(cached) = state.text_layouts.get(&id)
+                    && let Some(layout) = &cached.layout
+                    && let Some(rect) = text_layout_paint_bounds(layout.as_ref(), content_origin)
+                {
+                    include(rect);
+                }
+            }
+            NodeKind::Canvas(_) => {
+                if let Some(cached) = state.canvas.get(&id) {
+                    for item in &cached.items {
+                        if let Some(rect) = canvas_item_paint_bounds(item, content_origin) {
+                            include(rect);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let content_bounds = match (content_bounds, own_clip) {
+        (Some(rect), Some(clip)) => rect_intersection(rect, clip),
+        (Some(rect), None) => Some(rect),
+        _ => None,
+    };
+    if let Some(rect) = content_bounds {
+        bounds = rect_union(bounds, rect);
+    }
+    for child in tree.effective_children(id) {
+        let Some(child_node) = tree.node(child) else {
+            continue;
+        };
+        let Some(child_bounds) = paint_local_bounds(tree, state, child, paint_bounds) else {
+            continue;
+        };
+        let child_size = child_node.bounds.size;
+        let transform =
+            effective_node_transform(state, child, &child_node.computed_style, child_size);
+        let offset = child_node.bounds.origin - node.bounds.origin - node.scroll_offset;
+        let map =
+            transform_to_affine(&transform, child_size).then(Affine::translate(offset.x, offset.y));
+        let child_bounds = transform_rect_affine(child_bounds, map);
+        let child_bounds = match own_clip {
+            Some(clip) => rect_intersection(child_bounds, clip),
+            None => Some(child_bounds),
+        };
+        if let Some(child_bounds) = child_bounds {
+            bounds = rect_union(bounds, child_bounds);
+        }
+    }
+    // A `blur-*` filter expands the element's whole painted subtree, including
+    // overflowing text and children, so the blur margin applies to the union
+    // of everything painted rather than only to the element's own box.
+    if style.blur > 0.0 {
+        bounds = expand_rect(bounds, blur_margin(style.blur));
+    }
+    Some(bounds)
+}
+
+/// Conservative paint bounds of a node's subtree in the node's local
+/// border-box coordinates (before the node's own transform), including outer
+/// shadows, rings, outlines, blur spread, text and canvas content extents,
+/// transformed children and descendants that overflow their parent's box.
+/// Returns `None` for a hidden subtree. Results are memoized in
+/// `paint_bounds` so each node is evaluated at most once per frame.
+fn paint_local_bounds(
+    tree: &UiTree,
+    state: &RootState,
+    id: NodeId,
+    paint_bounds: &mut PaintBounds,
+) -> Option<Rect> {
+    if let Some(cached) = paint_bounds.cached(id) {
+        return cached;
+    }
+    paint_bounds.evaluations += 1;
+    let bounds = compute_paint_local_bounds(tree, state, id, paint_bounds);
+    paint_bounds.store(id, bounds);
+    bounds
+}
+
+/// Returns the incoming clip of `id` in its local coordinates, mirroring the
+/// clip propagation in `paint_node`. The outer `None` means an ancestor hides
+/// the node entirely (display none or an empty clip).
+fn node_incoming_clip(tree: &UiTree, state: &RootState, id: NodeId) -> Option<Option<Rect>> {
+    let mut chain = Vec::new();
+    let mut current = Some(id);
+    while let Some(cur) = current {
+        let node = tree.node(cur)?;
+        chain.push(cur);
+        current = node.parent();
+    }
+    chain.reverse();
+    let mut incoming: Option<Rect> = None;
+    for (index, &cur) in chain.iter().enumerate() {
+        let node = tree.node(cur)?;
+        let size = node.bounds.size;
+        let mut animated_style;
+        let style = if let Some(anims) = state.animations.get(&cur) {
+            animated_style = ComputedStyle::clone(&node.computed_style);
+            anims.apply_to_style(&mut animated_style, size);
+            &animated_style
+        } else {
+            &node.computed_style
+        };
+        if style.display == Display::None {
+            return None;
+        }
+        let Some(&next) = chain.get(index + 1) else {
+            return Some(incoming);
+        };
+        // A blur filter lets content just outside an ancestor clip bleed into
+        // it, so the clip passed to children grows by this node's blur margin
+        // before the node's own clip is applied unexpanded.
+        let expanded_incoming = match incoming {
+            Some(clip) if style.blur > 0.0 => Some(expand_rect(clip, blur_margin(style.blur))),
+            other => other,
+        };
+        let children_clip = if style_has_clip(style) {
+            let clip_rect = node_clip_rect(size, node.layout_border);
+            match expanded_incoming {
+                Some(existing) => rect_intersection(existing, clip_rect),
+                None => Some(clip_rect),
+            }
+        } else {
+            expanded_incoming
+        };
+        if let Some(clip) = children_clip
+            && !(clip.size.width > 0.0 && clip.size.height > 0.0)
+        {
+            return None;
+        }
+        let child_node = tree.node(next)?;
+        let offset = child_node.bounds.origin - node.bounds.origin - node.scroll_offset;
+        let child_size = child_node.bounds.size;
+        let transform =
+            effective_node_transform(state, next, &child_node.computed_style, child_size);
+        let map =
+            transform_to_affine(&transform, child_size).then(Affine::translate(offset.x, offset.y));
+        incoming = children_clip.and_then(|parent_clip| {
+            map.inverse()
+                .map(|inverse| transform_rect_affine(parent_clip, inverse))
+        });
+    }
+    Some(incoming)
+}
+
+/// Returns whether a node is currently hidden by an ancestor clip or display
+/// none, using the cached paint bounds for its own overlap test.
+fn node_is_culled(
+    tree: &UiTree,
+    state: &RootState,
+    paint_bounds: &mut PaintBounds,
+    id: NodeId,
+) -> bool {
+    match node_incoming_clip(tree, state, id) {
+        None => true,
+        Some(None) => false,
+        Some(Some(clip)) => {
+            let Some(local) = paint_bounds.local_bounds(tree, state, id) else {
+                return true;
+            };
+            !rects_overlap(local, clip)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PaintForeground {
+    inherited: Option<Rgba>,
+    parent: Rgba,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_node(
+    tree: &UiTree,
+    state: &RootState,
+    cache: &mut FastMap<NodeId, CachedPaint>,
+    paint_bounds: &mut PaintBounds,
+    id: NodeId,
+    foreground: PaintForeground,
+    clip: Option<Rect>,
+    offset: Point,
+    out: &mut Vec<SceneItem>,
+) {
+    let Some(node) = tree.node(id) else {
+        return;
+    };
+    let inherited_foreground = foreground.inherited;
+    let parent_foreground = foreground.parent;
+    let base_style = &node.computed_style;
+    let size = node.bounds.size;
+    let anims = state.animations.get(&id);
+
+    // Resolve the effective foreground. Children without their own color
+    // follow an ancestor's animated foreground instead of their computed
+    // value, so inherited text color animates with the parent and never runs
+    // a second, delayed transition. Colors defaulting to `currentColor`
+    // (border, outline, ring) follow the effective foreground as well.
+    let own_foreground = anims
+        .and_then(|a| a.sampled(AnimProperty::Foreground))
+        .and_then(|value| match value {
+            AnimValue::Color(color) => Some(color),
+            _ => None,
+        });
+    let own_border_sample = anims.is_some_and(|a| a.sampled(AnimProperty::BorderColor).is_some());
+    let own_outline_sample = anims.is_some_and(|a| a.sampled(AnimProperty::OutlineColor).is_some());
+    let own_ring_sample = anims.is_some_and(|a| a.sampled(AnimProperty::RingColor).is_some());
+    let inherits_foreground =
+        !base_style.has_own_foreground && base_style.foreground == parent_foreground;
+    let (effective_foreground, foreground_animated) =
+        match (inherits_foreground, inherited_foreground, own_foreground) {
+            (true, Some(inherited), _) => (inherited, true),
+            (_, _, Some(own)) => (own, true),
+            _ => (base_style.foreground, false),
+        };
+    let border_follows = foreground_animated
+        && !own_border_sample
+        && base_style.border_color == base_style.foreground;
+    let outline_follows = foreground_animated
+        && !own_outline_sample
+        && base_style.outline_color == base_style.foreground;
+    let ring_follows =
+        foreground_animated && !own_ring_sample && base_style.ring_color == base_style.foreground;
+    let foreground_override_needed = effective_foreground != base_style.foreground
+        || (border_follows && effective_foreground != base_style.border_color)
+        || (outline_follows && effective_foreground != base_style.outline_color)
+        || (ring_follows && effective_foreground != base_style.ring_color);
+
+    let mut animated_style;
+    let style: &ComputedStyle = if anims.is_some() || foreground_override_needed {
+        animated_style = ComputedStyle::clone(base_style);
+        if let Some(a) = anims {
+            a.apply_to_style(&mut animated_style, size);
+        }
+        animated_style.foreground = effective_foreground;
+        if border_follows {
+            animated_style.border_color = effective_foreground;
+        }
+        if outline_follows {
+            animated_style.outline_color = effective_foreground;
+        }
+        if ring_follows {
+            animated_style.ring_color = effective_foreground;
+        }
+        &animated_style
+    } else {
+        base_style
+    };
+    if style.display == Display::None {
+        cache.remove(&id);
+        return;
+    }
+    // A node whose paint bounds lie completely inside the incoming clip is
+    // unaffected by that clip: treat it as unclipped so it can use and fill
+    // the paint cache. Only partially visible nodes take the uncached path.
+    let active_clip = match clip {
+        Some(incoming_clip) => {
+            let Some(local_bounds) = paint_bounds.local_bounds(tree, state, id) else {
+                cache.remove(&id);
+                return;
+            };
+            if !rects_overlap(local_bounds, incoming_clip) {
+                return;
+            }
+            if rect_contains(incoming_clip, local_bounds) {
+                None
+            } else {
+                Some(incoming_clip)
+            }
+        }
+        None => None,
+    };
+    let cacheable = active_clip.is_none();
+    let dirty = node.dirty.intersects(DirtyFlags::PAINT) || node.paint_subtree_dirty;
+    if cacheable
+        && !dirty
+        && let Some(cached) = cache.get(&id)
+    {
+        place_cached(cached.clone(), offset, out);
+        return;
+    }
+    paint_bounds.painted_nodes = paint_bounds.painted_nodes.wrapping_add(1);
+    let node_bounds = node.bounds;
+    let radii = style_clip_corners(style, size);
+    let border_widths = node.layout_border;
+    let needs_clip = style_has_clip(style);
+    let clip_rect = node_clip_rect(size, border_widths);
+    let clip_radii = shrink_corners(radii, border_widths);
+    let mut outer_items = Vec::new();
+    for shadow in &style.shadows {
+        if shadow.inset {
+            continue;
+        }
+        outer_items.push(SceneItem::Shadow(Shadow {
+            rect: Rect::new(0.0, 0.0, size.width, size.height),
+            radii,
+            offset: Point::new(shadow.offset_x, shadow.offset_y),
+            blur: shadow.blur,
+            spread: shadow.spread,
+            color: shadow.color,
+            inset: false,
+        }));
+    }
+    if style.ring_width > 0.0 && style.ring_color.a > 0.0 {
+        let grow = style.ring_offset + style.ring_width;
+        outer_items.push(SceneItem::Quad(Quad {
+            rect: Rect::new(
+                -grow,
+                -grow,
+                size.width + 2.0 * grow,
+                size.height + 2.0 * grow,
+            ),
+            radii: expand_corners(radii, grow),
+            fill: Brush::Solid(Rgba::TRANSPARENT),
+            border: Some(Border {
+                widths: Insets::all(style.ring_width),
+                color: style.ring_color,
+            }),
+        }));
+    }
+    if style.backdrop_blur > 0.0 {
+        outer_items.push(SceneItem::Blur(Blur {
+            rect: Rect::new(0.0, 0.0, size.width, size.height),
+            radii,
+            radius: style.backdrop_blur,
+            backdrop: true,
+        }));
+    }
+    let has_border = border_widths.horizontal() > 0.0 || border_widths.vertical() > 0.0;
+    let border = if has_border && style.border_color.a > 0.0 {
+        Some(Border {
+            widths: border_widths,
+            color: style.border_color,
+        })
+    } else {
+        None
+    };
+    let fill = if let Some(gradient) = style.background_gradient() {
+        Some(Brush::LinearGradient(gradient_brush(&gradient, size)))
+    } else if style.background_color.a > 0.0 {
+        Some(Brush::Solid(style.background_color))
+    } else {
+        None
+    };
+    if fill.is_some() || border.is_some() {
+        outer_items.push(SceneItem::Quad(Quad {
+            rect: Rect::new(0.0, 0.0, size.width, size.height),
+            radii,
+            fill: fill.unwrap_or(Brush::Solid(Rgba::TRANSPARENT)),
+            border,
+        }));
+    }
+    for shadow in &style.shadows {
+        if !shadow.inset {
+            continue;
+        }
+        outer_items.push(SceneItem::Shadow(Shadow {
+            rect: Rect::new(0.0, 0.0, size.width, size.height),
+            radii,
+            offset: Point::new(shadow.offset_x, shadow.offset_y),
+            blur: shadow.blur,
+            spread: shadow.spread,
+            color: shadow.color,
+            inset: true,
+        }));
+    }
+    let padding_box = clip_rect;
+    let content_origin = Point::new(
+        border_widths.left + node.layout_padding.left,
+        border_widths.top + node.layout_padding.top,
+    );
+    let mut content_items = Vec::new();
+    if let Some(editor_handle) = node.editor() {
+        paint_editor_content(
+            state,
+            id,
+            &editor_handle,
+            content_origin,
+            padding_box,
+            style,
+            &mut content_items,
+        );
+    } else {
+        match &node.kind {
+            NodeKind::Text { .. } => {
+                if let Some(cached) = state.text_layouts.get(&id)
+                    && let Some(layout) = &cached.layout
+                {
+                    for mut run in layout.glyph_runs() {
+                        run.color = style.foreground;
+                        for glyph in &mut run.glyphs {
+                            glyph.x += content_origin.x;
+                            glyph.y += content_origin.y;
+                        }
+                        content_items.push(SceneItem::GlyphRun(run));
+                    }
+                    for decoration in layout.decorations() {
+                        content_items.push(SceneItem::Quad(Quad {
+                            rect: decoration.rect.translate(content_origin),
+                            radii: Corners::ZERO,
+                            fill: Brush::Solid(style.foreground),
+                            border: None,
+                        }));
+                    }
+                }
+            }
+            NodeKind::Svg { markup } => {
+                let markup = untrack(|| markup.get());
+                if !markup.is_empty() {
+                    content_items.push(SceneItem::Image(ImagePrimitive {
+                        rect: Rect::new(0.0, 0.0, size.width, size.height),
+                        radii,
+                        source: ImageSource::Svg(Arc::from(markup.as_str())),
+                        fit: style.object_fit,
+                        tint: Some(style.foreground),
+                    }));
+                }
+            }
+            NodeKind::Image { src, .. } => {
+                let source = untrack(|| src.get());
+                let trimmed = source.trim_start();
+                if trimmed.starts_with("<svg") {
+                    content_items.push(SceneItem::Image(ImagePrimitive {
+                        rect: Rect::new(0.0, 0.0, size.width, size.height),
+                        radii,
+                        source: ImageSource::Svg(Arc::from(source.as_str())),
+                        fit: style.object_fit,
+                        tint: Some(style.foreground),
+                    }));
+                } else if !source.is_empty() {
+                    // File path: the renderer loads and caches the decoded image.
+                    content_items.push(SceneItem::Image(ImagePrimitive {
+                        rect: Rect::new(0.0, 0.0, size.width, size.height),
+                        radii,
+                        source: ImageSource::File(Arc::from(source.as_str())),
+                        fit: style.object_fit,
+                        tint: Some(style.foreground),
+                    }));
+                }
+            }
+            NodeKind::Canvas(_) => {
+                // Canvas items live in content-local coordinates; the surrounding
+                // layer machinery applies clipping (including rounded corners),
+                // transform, and opacity.
+                if let Some(cached) = state.canvas.get(&id) {
+                    for item in &cached.items {
+                        let mut item = item.clone();
+                        translate_scene_item(&mut item, content_origin);
+                        content_items.push(item);
+                    }
+                }
+            }
+            NodeKind::Surface(surface_id) => {
+                // The surface fills the content box; the surrounding layer
+                // machinery applies clipping (including rounded corners),
+                // transform, and opacity.
+                let padding = node.layout_padding;
+                let insets = Insets {
+                    top: border_widths.top + padding.top,
+                    right: border_widths.right + padding.right,
+                    bottom: border_widths.bottom + padding.bottom,
+                    left: border_widths.left + padding.left,
+                };
+                let content_size = Size::new(
+                    (size.width - insets.horizontal()).max(0.0),
+                    (size.height - insets.vertical()).max(0.0),
+                );
+                content_items.push(SceneItem::Surface(Surface {
+                    id: untrack(|| surface_id.get()),
+                    rect: Rect::from_origin_size(content_origin, content_size),
+                    radii: shrink_corners(radii, insets),
+                    opacity: 1.0,
+                }));
+            }
+            _ => {}
+        }
+    }
+    let mut children: Vec<NodeId> = tree
+        .effective_children(id)
+        .into_iter()
+        .filter(|child| tree.node(*child).is_some())
+        .collect();
+    children.sort_by_key(|child| {
+        tree.node(*child)
+            .map(|node| node.computed_style.z_index)
+            .unwrap_or(0)
+    });
+    let scroll_offset = node.scroll_offset;
+    let child_inherited = if foreground_animated {
+        Some(effective_foreground)
+    } else {
+        None
+    };
+    // A blur filter lets content just outside the incoming clip bleed into
+    // it. Expand the incoming clip by the blur margin for content and children
+    // first, then intersect with the element's own clip, which stays
+    // unexpanded.
+    let expanded_clip = clip.map(|incoming| {
+        if style.blur > 0.0 {
+            expand_rect(incoming, blur_margin(style.blur))
+        } else {
+            incoming
+        }
+    });
+    let children_clip = if needs_clip {
+        match expanded_clip {
+            Some(existing) => rect_intersection(existing, clip_rect),
+            None => Some(clip_rect),
+        }
+    } else {
+        expanded_clip
+    };
+    let children_clip_visible =
+        children_clip.is_none_or(|rect| rect.size.width > 0.0 && rect.size.height > 0.0);
+    if children_clip_visible {
+        for child in children.iter().copied() {
+            let Some(child_node) = tree.node(child) else {
+                continue;
+            };
+            let offset = child_node.bounds.origin - node_bounds.origin - scroll_offset;
+            let child_clip = children_clip.and_then(|parent_clip| {
+                let child_size = child_node.bounds.size;
+                let transform =
+                    effective_node_transform(state, child, &child_node.computed_style, child_size);
+                let map = transform_to_affine(&transform, child_size)
+                    .then(Affine::translate(offset.x, offset.y));
+                map.inverse()
+                    .map(|inverse| transform_rect_affine(parent_clip, inverse))
+            });
+            paint_node(
+                tree,
+                state,
+                cache,
+                paint_bounds,
+                child,
+                PaintForeground {
+                    inherited: child_inherited,
+                    parent: base_style.foreground,
+                },
+                child_clip,
+                offset,
+                &mut content_items,
+            );
+        }
+    }
+    let mut items = outer_items;
+    if needs_clip {
+        let mut inner = Layer::new(LayerId(id.0.saturating_mul(2).saturating_add(1)));
+        inner.clips.push(Clip {
+            rect: clip_rect,
+            radii: clip_radii,
+        });
+        inner.items = content_items;
+        items.push(SceneItem::Layer(inner));
+    } else {
+        items.extend(content_items);
+    }
+    if style.outline_width > 0.0 && style.outline_color.a > 0.0 {
+        let grow = style.outline_offset + style.outline_width;
+        items.push(SceneItem::Quad(Quad {
+            rect: Rect::new(
+                -grow,
+                -grow,
+                size.width + 2.0 * grow,
+                size.height + 2.0 * grow,
+            ),
+            radii: expand_corners(radii, grow),
+            fill: Brush::Solid(Rgba::TRANSPARENT),
+            border: Some(Border {
+                widths: Insets::all(style.outline_width),
+                color: style.outline_color,
+            }),
+        }));
+    }
+    if style.blur > 0.0 {
+        items.push(SceneItem::Blur(Blur {
+            rect: Rect::new(0.0, 0.0, size.width, size.height),
+            radii,
+            radius: style.blur,
+            backdrop: false,
+        }));
+    }
+    let needs_transform = !transform_is_identity(&style.transform);
+    let needs_opacity = style.opacity < 1.0;
+    // A `blur-*` filter applies to the element's own content only, so the
+    // element needs its own layer instead of being flattened into the parent.
+    let needs_blur = style.blur > 0.0;
+    // A backdrop blur samples what lies behind the element in the enclosing
+    // layer. The element needs its own layer for that: flattened into an
+    // ancestor's offscreen layer, the renderer could not tell which pass
+    // holds the backdrop. At opacity one with a pure translation the layer
+    // still draws directly in the enclosing pass, so nothing changes there.
+    let needs_backdrop = style.backdrop_blur > 0.0;
+    let cached = if needs_transform || needs_opacity || needs_clip || needs_blur || needs_backdrop {
+        let mut outer = Layer::new(LayerId(id.0.saturating_mul(2)));
+        if needs_transform {
+            outer.transform = style_transform(style, size);
+        }
+        if needs_opacity {
+            outer.opacity = style.opacity;
+        }
+        outer.items = items;
+        CachedPaint::Layered(outer)
+    } else {
+        CachedPaint::Direct(items)
+    };
+    // Every ancestor of a changing node repaints along with it. While a change
+    // keeps going (scrolling, an animation), a copy of the whole flattened
+    // output would be thrown away in the next frame, so it is not made.
+    let changing_below = node.repainted_last_frame
+        && children.iter().any(|child| {
+            tree.node(*child).is_some_and(|node| {
+                node.paint_subtree_dirty || node.dirty.intersects(DirtyFlags::PAINT)
+            })
+        });
+    if cacheable && !changing_below {
+        cache.insert(id, cached.clone());
+    }
+    place_cached(cached, offset, out);
+}
+
+/// Clamps a caret's left edge into the padding box, but only when the caret
+/// overflows an edge by at most its own width plus a small rounding tolerance.
+/// That is the case the clamp exists for: a minimum-width caret at the line end
+/// sits just past the visible field box and is pulled back in without moving
+/// the text. A caret far outside the box (for example because of a large
+/// horizontal scroll offset) keeps its true position and is cut off by the
+/// clip instead of sticking to the field edge.
+fn clamp_caret_left(true_left: f32, width: f32, padding_box: Rect) -> f32 {
+    const TOLERANCE: f32 = 1.0;
+    if true_left < padding_box.left() {
+        if padding_box.left() - true_left <= width + TOLERANCE {
+            padding_box.left()
+        } else {
+            true_left
+        }
+    } else if true_left + width > padding_box.right() {
+        if true_left + width - padding_box.right() <= width + TOLERANCE {
+            (padding_box.right() - width).max(padding_box.left())
+        } else {
+            true_left
+        }
+    } else {
+        true_left
+    }
+}
+
+/// Paints an editor node's content: the placeholder of an empty editor, or the
+/// text glyph runs with the selection highlight behind them, decorations (the
+/// IME preedit underline), and the blinking caret. Everything is translated by
+/// the content origin minus the editor's scroll offset.
+///
+/// The selection highlight and the dimmed placeholder derive from the
+/// foreground color because the style system has no selection or placeholder
+/// color tokens yet.
+fn paint_editor_content(
+    state: &RootState,
+    id: NodeId,
+    editor_handle: &EditorHandle,
+    content_origin: Point,
+    padding_box: Rect,
+    style: &ComputedStyle,
+    content_items: &mut Vec<SceneItem>,
+) {
+    let Some(content) = editor_paint_content(state, id, editor_handle, content_origin, padding_box)
+    else {
+        return;
+    };
+    let origin = content.origin;
+    let selection = content.selection;
+    if content.empty {
+        if let Some(placeholder) = &content.placeholder {
+            let color = Rgba::new(
+                style.foreground.r,
+                style.foreground.g,
+                style.foreground.b,
+                style.foreground.a * 0.60,
+            );
+            for mut run in placeholder.glyph_runs() {
+                run.color = color;
+                for glyph in &mut run.glyphs {
+                    glyph.x += origin.x;
+                    glyph.y += origin.y;
+                }
+                content_items.push(SceneItem::GlyphRun(run));
+            }
+        }
+    } else {
+        if !selection.is_collapsed() {
+            let highlight = Rgba::new(
+                style.foreground.r,
+                style.foreground.g,
+                style.foreground.b,
+                0.30,
+            );
+            for rect in content.layout.selection_rects(selection.normalized()) {
+                content_items.push(SceneItem::Quad(Quad {
+                    rect: rect.translate(origin),
+                    radii: Corners::ZERO,
+                    fill: Brush::Solid(highlight),
+                    border: None,
+                }));
+            }
+        }
+        for mut run in content.layout.glyph_runs() {
+            run.color = style.foreground;
+            for glyph in &mut run.glyphs {
+                glyph.x += origin.x;
+                glyph.y += origin.y;
+            }
+            content_items.push(SceneItem::GlyphRun(run));
+        }
+        for decoration in content.layout.decorations() {
+            content_items.push(SceneItem::Quad(Quad {
+                rect: decoration.rect.translate(origin),
+                radii: Corners::ZERO,
+                fill: Brush::Solid(style.foreground),
+                border: None,
+            }));
+        }
+    }
+    // The caret is painted on both paths: an empty focused field shows it
+    // where the first character would appear, a composing field inside the
+    // composition.
+    let caret_visible = state
+        .caret
+        .as_ref()
+        .is_some_and(|caret| caret.node == id && caret.visible);
+    if caret_visible && let Some(caret) = content.caret {
+        content_items.push(SceneItem::Quad(Quad {
+            rect: caret,
+            radii: Corners::ZERO,
+            fill: Brush::Solid(style.foreground),
+            border: None,
+        }));
+    }
+}
+
+fn place_cached(cached: CachedPaint, offset: Point, out: &mut Vec<SceneItem>) {
+    match cached {
+        CachedPaint::Direct(mut items) => {
+            for item in &mut items {
+                translate_scene_item(item, offset);
+            }
+            if out.is_empty() {
+                *out = items;
+            } else {
+                out.append(&mut items);
+            }
+        }
+        CachedPaint::Layered(layer) => {
+            let mut item = SceneItem::Layer(layer);
+            translate_scene_item(&mut item, offset);
+            out.push(item);
+        }
+    }
+}
+
+fn translate_scene_item(item: &mut SceneItem, offset: Point) {
+    match item {
+        SceneItem::Quad(quad) => quad.rect = quad.rect.translate(offset),
+        SceneItem::Shadow(shadow) => shadow.rect = shadow.rect.translate(offset),
+        SceneItem::GlyphRun(run) => {
+            for glyph in &mut run.glyphs {
+                glyph.x += offset.x;
+                glyph.y += offset.y;
+            }
+        }
+        SceneItem::Image(image) => image.rect = image.rect.translate(offset),
+        SceneItem::Path(path) => {
+            for command in &mut path.commands {
+                translate_path_command(command, offset);
+            }
+        }
+        SceneItem::Blur(blur) => blur.rect = blur.rect.translate(offset),
+        SceneItem::Surface(surface) => surface.rect = surface.rect.translate(offset),
+        SceneItem::Layer(layer) => {
+            layer.transform = layer.transform.then(Affine::translate(offset.x, offset.y));
+            for clip in &mut layer.clips {
+                clip.rect = clip.rect.translate(offset);
+            }
+        }
+    }
+}
+
+fn translate_path_command(command: &mut PathCommand, offset: Point) {
+    match command {
+        PathCommand::MoveTo(point) | PathCommand::LineTo(point) => *point = *point + offset,
+        PathCommand::QuadTo(control, end) => {
+            *control = *control + offset;
+            *end = *end + offset;
+        }
+        PathCommand::CubicTo(first, second, end) => {
+            *first = *first + offset;
+            *second = *second + offset;
+            *end = *end + offset;
+        }
+        PathCommand::Close => {}
+    }
+}
+
+fn gradient_brush(gradient: &rui_style::LinearGradient, size: Size) -> Gradient {
+    let radians = gradient.direction.angle_deg().to_radians();
+    let dx = radians.sin();
+    let dy = -radians.cos();
+    let center = Point::new(size.width * 0.5, size.height * 0.5);
+    let length = size.width * dx.abs() + size.height * dy.abs();
+    let start = Point::new(center.x - dx * length * 0.5, center.y - dy * length * 0.5);
+    let end = Point::new(center.x + dx * length * 0.5, center.y + dy * length * 0.5);
+    let mut stops = vec![GradientStop {
+        offset: (gradient.from_position / 100.0).clamp(0.0, 1.0),
+        color: gradient.from,
+    }];
+    if let Some(via) = gradient.via {
+        stops.push(GradientStop {
+            offset: (gradient.via_position.unwrap_or(50.0) / 100.0).clamp(0.0, 1.0),
+            color: via,
+        });
+    }
+    stops.push(GradientStop {
+        offset: (gradient.to_position / 100.0).clamp(0.0, 1.0),
+        color: gradient.to,
+    });
+    stops.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+    Gradient { start, end, stops }
+}
+
+fn hidden_access_nodes(tree: &UiTree, root: NodeId) -> FastSet<NodeId> {
+    fn walk(tree: &UiTree, id: NodeId, inherited: bool, out: &mut FastSet<NodeId>) {
+        let Some(node) = tree.node(id) else {
+            return;
+        };
+        let hidden = inherited || node_hides_access(node);
+        if hidden {
+            out.insert(id);
+        }
+        for child in &node.children {
+            walk(tree, *child, hidden, out);
+        }
+    }
+    let mut hidden = FastSet::default();
+    if let Some(overlay_root) = tree.overlay_root
+        && overlay_root == root
+    {
+        let top_modal = tree.top_modal_index();
+        for (index, (_placeholder, layer, _modal, priority)) in
+            tree.overlay_layers().iter().enumerate()
+        {
+            let below_modal = *priority == crate::overlay::OverlayPriority::Normal
+                && top_modal.is_some_and(|cutoff| index < cutoff);
+            walk(tree, *layer, below_modal, &mut hidden);
+        }
+        return hidden;
+    }
+    let modal_open = tree.has_modal_overlay();
+    walk(tree, root, modal_open, &mut hidden);
+    hidden
+}
+
+fn node_hides_access(node: &Node) -> bool {
+    if node.computed_style.display == Display::None {
+        return true;
+    }
+    if node.presence_exiting {
+        return true;
+    }
+    node.attribute("aria-hidden")
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
+}
+
+/// Returns whether the node is `display: none` or inside a `display: none`
+/// subtree. Used by `step_animations` to skip hidden nodes.
+fn node_is_hidden(tree: &UiTree, id: NodeId) -> bool {
+    let mut current = Some(id);
+    let mut guard = 0_usize;
+    while let Some(check) = current {
+        let Some(node) = tree.node(check) else {
+            return false;
+        };
+        if node.computed_style.display == Display::None {
+            return true;
+        }
+        guard += 1;
+        if guard > 1024 {
+            return false;
+        }
+        current = node.parent();
+    }
+    false
+}
+
+fn build_access_node(
+    tree: &UiTree,
+    id: NodeId,
+    node: &Node,
+    bounds: Rect,
+    hidden: &FastSet<NodeId>,
+) -> AccessNode {
+    let role = node.resolved_role();
+    let mut access = AccessNode::new(id, role);
+    let attrs = node.attributes();
+    let attr = |name: &str| -> Option<String> {
+        attrs
+            .iter()
+            .rev()
+            .find(|(key, _)| key.as_ref() == name)
+            .map(|(_, value)| value.to_string())
+    };
+    let kind_label = match &node.kind {
+        NodeKind::Image { alt, .. } => {
+            let alt = untrack(|| alt.get());
+            if alt.is_empty() { None } else { Some(alt) }
+        }
+        NodeKind::Text { content } => {
+            let text = untrack(|| content.get());
+            if text.is_empty() { None } else { Some(text) }
+        }
+        _ => None,
+    };
+    let contents = kind_label.or_else(|| attr("alt")).or_else(|| {
+        if role_uses_contents(role) {
+            let text = collect_text(tree, id, hidden);
+            if text.is_empty() { None } else { Some(text) }
+        } else {
+            None
+        }
+    });
+    // Static text carries its content in `value`, not `label`: AccessKit reads
+    // the text of a `Role::Label` node from `Node::value`. An explicit label
+    // (prop or `aria-label`) remains the accessible name.
+    let explicit_label = node.label().or_else(|| attr("aria-label"));
+    let referenced_label =
+        attr("aria-labelledby").and_then(|ids| referenced_text(tree, &ids, hidden));
+    let referenced_description =
+        attr("aria-describedby").and_then(|ids| referenced_text(tree, &ids, hidden));
+    let (label, text_value) = if role == AccessRole::StaticText {
+        (explicit_label.or(referenced_label), contents)
+    } else {
+        (explicit_label.or(referenced_label).or(contents), None)
+    };
+    access.label = label;
+    access.description = attr("aria-description")
+        .or_else(|| attr("title"))
+        .or(referenced_description);
+    access.value = attr("value")
+        .or_else(|| attr("aria-valuenow"))
+        .or(text_value);
+    if let Some(editor_handle) = node.editor() {
+        let editor = editor_handle.borrow();
+        access.obscured = editor.is_obscured();
+        if access.obscured {
+            // Obscured text is never exposed to assistive technology.
+            access.value = None;
+        } else {
+            access.value = Some(editor.text().to_string());
+            if editor.preedit().is_none() {
+                access.editor_selection = Some(editor.selection());
+            }
+        }
+    }
+    access.numeric_value = attr("aria-valuenow").and_then(|value| value.trim().parse::<f64>().ok());
+    access.min_numeric_value =
+        attr("aria-valuemin").and_then(|value| value.trim().parse::<f64>().ok());
+    access.max_numeric_value =
+        attr("aria-valuemax").and_then(|value| value.trim().parse::<f64>().ok());
+    // ARIA has no step attribute; rust-ui exposes it as `data-a11y-step`.
+    access.numeric_value_step =
+        attr("data-a11y-step").and_then(|value| value.trim().parse::<f64>().ok());
+    access.numeric_value_jump =
+        attr("data-a11y-big-step").and_then(|value| value.trim().parse::<f64>().ok());
+    access.orientation = attr("aria-orientation").and_then(|value| {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "horizontal" => Some(AccessOrientation::Horizontal),
+            "vertical" => Some(AccessOrientation::Vertical),
+            _ => None,
+        }
+    });
+    access.live =
+        attr("aria-live").and_then(|value| match value.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(AccessLive::Off),
+            "polite" => Some(AccessLive::Polite),
+            "assertive" => Some(AccessLive::Assertive),
+            _ => None,
+        });
+    access.modal = attr("aria-modal")
+        .and_then(|value| parse_bool_value(&value))
+        .unwrap_or(false);
+    access.invalid =
+        attr("aria-invalid").and_then(|value| match value.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(AccessInvalid::True),
+            "grammar" => Some(AccessInvalid::Grammar),
+            "spelling" => Some(AccessInvalid::Spelling),
+            _ => None,
+        });
+    access.bounds = bounds;
+    access.disabled = node.is_disabled();
+    access.focusable = node.is_focusable();
+    access.focused = tree.focus.is_focused(id);
+    access.expanded = attr("aria-expanded").and_then(|value| parse_bool_value(&value));
+    access.selected = attr("aria-selected").and_then(|value| parse_bool_value(&value));
+    access.active_descendant = attr("aria-activedescendant")
+        .as_deref()
+        .and_then(|dom_id| resolve_dom_id(tree, dom_id));
+    access.checked = checked_state(&attrs, role);
+    access.test_id = node.test_id().map(str::to_string);
+    access.actions = tree.access_actions(id);
+    access.children = node
+        .children
+        .iter()
+        .copied()
+        .filter(|child| !hidden.contains(child))
+        .collect();
+    // AccessKit resolves text selections only against nodes with the text-run
+    // role, so every editable field publishes a synthetic run child. The field
+    // names it as a child even while a preedit suppresses the selection, so a
+    // published run always has a parent.
+    if let Some(editor_handle) = node.editor()
+        && !access.obscured
+    {
+        let run = text_run_id(id);
+        access.children.push(run);
+        if let Some(selection) = access.editor_selection {
+            // The editor selection rests on the editor's character
+            // boundaries (grapheme clusters for the parley editor), so the
+            // run's character grid must come from the editor as well.
+            let boundaries = character_boundaries(&editor_handle.borrow().character_lengths());
+            let index = |byte: usize| character_index(&boundaries, byte);
+            access.text_selection = Some(AccessTextSelection::new(
+                AccessTextPosition::new(run, index(selection.anchor)),
+                AccessTextPosition::new(run, index(selection.focus)),
+            ));
+        }
+    }
+    access
+}
+
+fn resolve_dom_id(tree: &UiTree, dom_id: &str) -> Option<NodeId> {
+    if dom_id.is_empty() {
+        return None;
+    }
+    tree.nodes()
+        .find(|node| {
+            // Compare names first: resolving a binding may run a closure.
+            node.attributes
+                .iter()
+                .filter(|binding| binding.name.as_ref() == "id")
+                .filter_map(|binding| binding.resolved())
+                .any(|(_, value)| value.as_ref() == dom_id)
+        })
+        .map(|node| node.id())
+}
+
+/// Bit that marks synthetic accessibility nodes, which have no tree node of
+/// their own.
+///
+/// Tree identifiers pack a 32-bit slot index and a 32-bit generation, so the
+/// highest bit never occurs in a real identifier.
+const SYNTHETIC_ACCESS_BIT: u64 = 1 << 63;
+
+/// Returns the identifier of the accessibility text run of an editable node.
+fn text_run_id(id: NodeId) -> NodeId {
+    NodeId(id.0 | SYNTHETIC_ACCESS_BIT)
+}
+
+/// Returns the editable node a synthetic accessibility identifier belongs to.
+fn text_run_owner(id: NodeId) -> Option<NodeId> {
+    (id.0 & SYNTHETIC_ACCESS_BIT != 0).then_some(NodeId(id.0 & !SYNTHETIC_ACCESS_BIT))
+}
+
+/// Returns the UTF-8 byte offsets at which the selectable characters start,
+/// derived from their byte lengths as reported by the editor.
+///
+/// A character is the smallest unit the editor can select (a grapheme
+/// cluster for the parley editor), matching the grid AccessKit index
+/// selections by.
+fn character_boundaries(lengths: &[u8]) -> Vec<usize> {
+    let mut boundaries = Vec::with_capacity(lengths.len());
+    let mut start = 0;
+    for length in lengths {
+        boundaries.push(start);
+        start += usize::from(*length);
+    }
+    boundaries
+}
+
+/// Returns the character index for the byte offset `byte`: the index of the
+/// character starting at or after the offset, and the character count for an
+/// offset at the text end. Editor selections always rest on character
+/// boundaries, so mid-character offsets do not occur.
+fn character_index(boundaries: &[usize], byte: usize) -> usize {
+    boundaries.partition_point(|start| *start < byte)
+}
+
+/// Returns the character indices at which words of `text` start.
+///
+/// A word starts at the first non-whitespace character after whitespace. The
+/// first character always starts a word, which AccessKit permits and which
+/// keeps leading whitespace inside a word instead of outside all of them.
+/// Indices beyond `u8::MAX` are dropped because AccessKit transports word
+/// starts as single bytes.
+fn word_starts(text: &str, boundaries: &[usize]) -> Vec<u8> {
+    let mut starts = Vec::new();
+    let mut after_space = true;
+    for (index, start) in boundaries.iter().enumerate() {
+        let Some(character) = text[*start..].chars().next() else {
+            continue;
+        };
+        let space = character.is_whitespace();
+        if after_space
+            && !space
+            && index != 0
+            && let Ok(index) = u8::try_from(index)
+        {
+            starts.push(index);
+        }
+        after_space = space;
+    }
+    if !boundaries.is_empty() {
+        starts.insert(0, 0);
+    }
+    starts
+}
+
+/// Returns the layout-local horizontal position and advance width of each
+/// character of `text`.
+///
+/// Positions come from the glyph clusters of the shaped layout; characters
+/// without glyphs, such as line breaks, fall back to their caret rectangle.
+fn character_advances(
+    text: &str,
+    boundaries: &[usize],
+    layout: &dyn TextLayout,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut clusters: FastMap<usize, (f32, f32)> = FastMap::default();
+    for run in layout.glyph_runs() {
+        for glyph in run.glyphs {
+            let entry = clusters.entry(glyph.cluster).or_insert((glyph.x, 0.0));
+            entry.0 = entry.0.min(glyph.x);
+            entry.1 += glyph.advance;
+        }
+    }
+    let mut positions = Vec::with_capacity(boundaries.len());
+    let mut widths = Vec::with_capacity(boundaries.len());
+    for (index, start) in boundaries.iter().enumerate() {
+        if let Some((position, width)) = clusters.get(start) {
+            positions.push(*position);
+            widths.push(*width);
+            continue;
+        }
+        let position = caret_left(layout, *start);
+        let end = boundaries.get(index + 1).copied().unwrap_or(text.len());
+        let width = match (position, caret_left(layout, end)) {
+            (Some(position), Some(next)) => (next - position).max(0.0),
+            _ => 0.0,
+        };
+        positions.push(position.unwrap_or(0.0));
+        widths.push(width);
+    }
+    (positions, widths)
+}
+
+/// Returns the left edge of the caret at a byte offset in layout pixels.
+fn caret_left(layout: &dyn TextLayout, byte: usize) -> Option<f32> {
+    layout
+        .caret_rect(byte, Affinity::Downstream)
+        .or_else(|| layout.caret_rect(byte, Affinity::Upstream))
+        .map(|rect| rect.left())
+}
+
+/// Maps layout-local character positions and widths into the coordinate
+/// space of the run's bounds: the published window-to-layout map sends
+/// window points to layout coordinates, so its inverse sends the layout-local
+/// metrics to the window, through the node position, scroll offset and
+/// ancestor transforms. Without a map the metrics stay empty rather than
+/// published in the wrong coordinate space.
+fn map_character_metrics(
+    tree: &UiTree,
+    id: NodeId,
+    bounds: Rect,
+    positions: &mut [f32],
+    widths: &mut [f32],
+) -> bool {
+    let map = tree.shared.borrow().layout_origins.get(&id).copied();
+    let Some(to_window) = map.and_then(|map| map.inverse()) else {
+        return false;
+    };
+    let origin = to_window.transform_point(Point::ZERO);
+    let unit = to_window.transform_point(Point::new(1.0, 0.0));
+    let scale_x = (unit.x - origin.x).abs();
+    for (position, width) in positions.iter_mut().zip(widths.iter_mut()) {
+        *position = to_window.transform_point(Point::new(*position, 0.0)).x - bounds.origin.x;
+        *width *= scale_x;
+    }
+    true
+}
+
+/// Builds the accessibility text run of an editable node.
+///
+/// Returns `None` for nodes without an editor and for obscured (password)
+/// fields, which never publish their text. Positions and widths stay empty
+/// while an IME preedit is active, because the shaped layout then describes
+/// text the value does not contain yet.
+fn build_access_text_run(tree: &UiTree, id: NodeId, access: &AccessNode) -> Option<AccessNode> {
+    let node = tree.node(id)?;
+    let editor = node.editor()?;
+    let editor = editor.borrow();
+    if editor.is_obscured() {
+        return None;
+    }
+    let text = editor.text();
+    let mut run = AccessNode::new(text_run_id(id), AccessRole::TextRun);
+    run.value = Some(text.to_string());
+    run.bounds = access.bounds;
+    let lengths = editor.character_lengths();
+    let boundaries = character_boundaries(&lengths);
+    run.character_lengths = lengths;
+    run.word_starts = word_starts(text, &boundaries);
+    if editor.preedit().is_none()
+        && let Some(layout) = editor.layout()
+    {
+        let (mut positions, mut widths) = character_advances(text, &boundaries, layout.as_ref());
+        if map_character_metrics(tree, id, run.bounds, &mut positions, &mut widths) {
+            run.character_positions = positions;
+            run.character_widths = widths;
+        }
+    }
+    Some(run)
+}
+
+fn role_uses_contents(role: AccessRole) -> bool {
+    matches!(
+        role,
+        AccessRole::Button
+            | AccessRole::Link
+            | AccessRole::Heading
+            | AccessRole::Checkbox
+            | AccessRole::Radio
+            | AccessRole::Switch
+            | AccessRole::Tab
+            | AccessRole::MenuItem
+            | AccessRole::MenuItemCheckbox
+            | AccessRole::MenuItemRadio
+            | AccessRole::Option
+            | AccessRole::ListItem
+            | AccessRole::StaticText
+    )
+}
+
+fn collect_text(tree: &UiTree, id: NodeId, hidden: &FastSet<NodeId>) -> String {
+    fn walk(tree: &UiTree, id: NodeId, hidden: &FastSet<NodeId>, out: &mut String) {
+        if hidden.contains(&id) {
+            return;
+        }
+        let Some(node) = tree.node(id) else {
+            return;
+        };
+        if let NodeKind::Text { content } = &node.kind {
+            let text = untrack(|| content.get());
+            if !text.is_empty() {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(&text);
+            }
+        }
+        for child in &node.children {
+            walk(tree, *child, hidden, out);
+        }
+    }
+    let mut out = String::new();
+    walk(tree, id, hidden, &mut out);
+    out
+}
+
+/// Resolves a space-separated `aria-labelledby` or `aria-describedby`
+/// reference list to the combined text of the referenced nodes.
+fn referenced_text(tree: &UiTree, ids: &str, hidden: &FastSet<NodeId>) -> Option<String> {
+    let mut out = String::new();
+    for reference in ids.split_whitespace() {
+        let Some(target) = tree
+            .nodes()
+            .find(|node| node.attribute("id").is_some_and(|id| id == reference))
+        else {
+            continue;
+        };
+        let text = collect_text(tree, target.id(), hidden);
+        if text.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&text);
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn parse_bool_value(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn checked_state(
+    attrs: &[(Cow<'static, str>, Cow<'static, str>)],
+    role: AccessRole,
+) -> Option<AccessChecked> {
+    for (name, value) in attrs.iter().rev() {
+        let name = name.as_ref();
+        if name == "aria-checked" || name == "checked" {
+            let value = value.as_ref().trim().to_ascii_lowercase();
+            let checked = match value.as_str() {
+                "mixed" => AccessChecked::Mixed,
+                "true" | "1" | "" | "checked" => AccessChecked::True,
+                "false" | "0" => AccessChecked::False,
+                _ => match parse_bool_value(&value) {
+                    Some(true) => AccessChecked::True,
+                    _ => AccessChecked::False,
+                },
+            };
+            return Some(checked);
+        }
+    }
+    if matches!(
+        role,
+        AccessRole::Checkbox
+            | AccessRole::Switch
+            | AccessRole::Radio
+            | AccessRole::MenuItemCheckbox
+            | AccessRole::MenuItemRadio
+    ) {
+        Some(AccessChecked::False)
+    } else {
+        None
+    }
+}
+
+/// Returns whether an editor node holds a single line of text. A combobox field
+/// is a text input with another role.
+fn is_single_line(node: &Node) -> bool {
+    matches!(
+        node.resolved_role(),
+        AccessRole::TextInput | AccessRole::ComboBox
+    )
+}
+
+/// Returns whether typed text belongs to the node: text fields and comboboxes,
+/// including a select-only combobox without an editor.
+pub(crate) fn is_text_input(node: &Node) -> bool {
+    node.resolved_role() == AccessRole::ComboBox || is_text_field(node)
+}
+
+/// Returns whether the node itself edits text. `aria-autocomplete` tells an
+/// editable combobox from a select-only one.
+pub(crate) fn is_text_field(node: &Node) -> bool {
+    if node.editor.is_some()
+        || node.attribute("aria-autocomplete").is_some()
+        || matches!(
+            node.resolved_role(),
+            AccessRole::TextInput | AccessRole::MultilineTextInput
+        )
+    {
+        return true;
+    }
+    if node.attribute("contenteditable").is_some() {
+        return true;
+    }
+    matches!(&node.kind, NodeKind::Element { tag } if tag.as_ref() == "input" || tag.as_ref() == "textarea")
+}
+
+/// Returns the window-space IME candidate area of a focused text input: the
+/// caret rectangle of its editor, mapped through the node position, the
+/// editor's scroll offset and the ancestor transforms, so the candidate
+/// window follows the text cursor. Focused text inputs without an editor fall
+/// back to their node bounds.
+fn editor_ime_area(tree: &UiTree, id: NodeId) -> Option<Rect> {
+    let node = tree.node(id)?;
+    if node.computed_style.display == Display::None || !is_text_input(node) {
+        return None;
+    }
+    let Some(editor_handle) = node.editor() else {
+        return Some(node.bounds);
+    };
+    let caret = {
+        let editor = editor_handle.borrow();
+        let layout = editor.layout()?;
+        let focus = editor.selection().focus;
+        layout
+            .caret_rect(focus, Affinity::Downstream)
+            .or_else(|| layout.caret_rect(focus, Affinity::Upstream))?
+    };
+    // The published map sends window points to layout coordinates; its inverse
+    // sends the layout-local caret rect to the window, through the node
+    // position, scroll offset and ancestor transforms.
+    let map = tree.shared.borrow().layout_origins.get(&id).copied()?;
+    let to_window = map.inverse()?;
+    let left = caret.left();
+    let top = caret.top();
+    let right = left + caret.size.width.max(1.0);
+    let bottom = top + caret.size.height;
+    // Map all four corners and take the axis-aligned bounding box, so scaled
+    // or rotated ancestors stay correct.
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for corner in [
+        Point::new(left, top),
+        Point::new(right, top),
+        Point::new(left, bottom),
+        Point::new(right, bottom),
+    ] {
+        let mapped = to_window.transform_point(corner);
+        min_x = min_x.min(mapped.x);
+        min_y = min_y.min(mapped.y);
+        max_x = max_x.max(mapped.x);
+        max_y = max_y.max(mapped.y);
+    }
+    Some(Rect::new(min_x, min_y, max_x - min_x, max_y - min_y))
+}
+
+fn map_cursor(cursor: CursorStyle) -> Cursor {
+    match cursor {
+        CursorStyle::Default => Cursor::Default,
+        CursorStyle::Pointer => Cursor::Pointer,
+        CursorStyle::Text => Cursor::Text,
+        CursorStyle::Crosshair => Cursor::Crosshair,
+        CursorStyle::Move => Cursor::Move,
+        CursorStyle::NotAllowed => Cursor::NotAllowed,
+        CursorStyle::Grab => Cursor::Grab,
+        CursorStyle::Grabbing => Cursor::Grabbing,
+        CursorStyle::ResizeHorizontal => Cursor::ResizeHorizontal,
+        CursorStyle::ResizeVertical => Cursor::ResizeVertical,
+        CursorStyle::ResizeNwSe => Cursor::ResizeNwSe,
+        CursorStyle::ResizeNeSw => Cursor::ResizeNeSw,
+        CursorStyle::Wait => Cursor::Wait,
+        CursorStyle::Progress => Cursor::Progress,
+        CursorStyle::Help => Cursor::Help,
+    }
+}
+
+fn collect_subtree_ids(tree: &UiTree, root: NodeId) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(current) = stack.pop() {
+        let Some(node) = tree.node(current) else {
+            continue;
+        };
+        out.push(current);
+        for child in node.children.iter().rev().copied() {
+            stack.push(child);
+        }
+    }
+    out
+}
+
+fn ancestor_chain(tree: &UiTree, start: Option<NodeId>) -> FastSet<NodeId> {
+    let mut chain = FastSet::default();
+    let mut current = start;
+    let limit = tree.nodes.len() + 2;
+    let mut guard = 0_usize;
+    while let Some(id) = current {
+        if !chain.insert(id) {
+            break;
+        }
+        guard += 1;
+        if guard > limit {
+            break;
+        }
+        current = tree.node(id).and_then(|node| node.parent);
+    }
+    chain
+}
+
+fn expand_corners(corners: Corners, amount: f32) -> Corners {
+    fn grow(radius: f32, amount: f32) -> f32 {
+        if radius <= 0.0 { 0.0 } else { radius + amount }
+    }
+    Corners::new(
+        grow(corners.top_left, amount),
+        grow(corners.top_right, amount),
+        grow(corners.bottom_right, amount),
+        grow(corners.bottom_left, amount),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn padding_box() -> Rect {
+        Rect::new(10.0, 10.0, 100.0, 20.0)
+    }
+
+    #[test]
+    fn caret_inside_padding_box_keeps_its_position() {
+        assert_eq!(clamp_caret_left(50.0, 1.0, padding_box()), 50.0);
+    }
+
+    #[test]
+    fn caret_overflowing_left_by_its_width_is_clamped() {
+        // True left edge at 9.0, width 1.0: overflows the left edge (10.0) by
+        // exactly its own width, the line-end case the clamp exists for.
+        assert_eq!(clamp_caret_left(9.0, 1.0, padding_box()), 10.0);
+    }
+
+    #[test]
+    fn caret_overflowing_left_within_tolerance_is_clamped() {
+        // Overflow of width + 0.5 stays within the rounding tolerance.
+        assert_eq!(clamp_caret_left(8.5, 1.0, padding_box()), 10.0);
+    }
+
+    #[test]
+    fn caret_far_left_of_padding_box_keeps_its_true_position() {
+        // Overflow of width + 2.0 exceeds the tolerance: no clamping, the
+        // clip cuts the caret off instead of sticking it to the field edge.
+        assert_eq!(clamp_caret_left(7.0, 1.0, padding_box()), 7.0);
+        assert_eq!(clamp_caret_left(-400.0, 1.0, padding_box()), -400.0);
+    }
+
+    #[test]
+    fn caret_overflowing_right_by_its_width_is_clamped() {
+        // Right edge of the padding box is 110.0; a width-1 caret at 110.0
+        // overflows by exactly its width.
+        assert_eq!(clamp_caret_left(110.0, 1.0, padding_box()), 109.0);
+    }
+
+    #[test]
+    fn caret_far_right_of_padding_box_keeps_its_true_position() {
+        assert_eq!(clamp_caret_left(112.0, 1.0, padding_box()), 112.0);
+        assert_eq!(clamp_caret_left(500.0, 1.0, padding_box()), 500.0);
+    }
+
+    #[test]
+    fn caret_in_degenerate_narrow_box_clamps_to_left_edge() {
+        // Box narrower than the caret: the right branch must not produce a
+        // left edge left of the padding box.
+        let narrow = Rect::new(10.0, 10.0, 0.5, 20.0);
+        assert_eq!(clamp_caret_left(10.5, 2.0, narrow), 10.0);
+    }
+}

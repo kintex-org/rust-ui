@@ -1,0 +1,10 @@
+{
+  "name": "tooltip",
+  "type": "component",
+  "description": "Tooltip with provider, trigger, and content that opens on hover and keyboard focus",
+  "version": "0.1.0",
+  "crates": [],
+  "registry_dependencies": [],
+  "files": [{ "path": "tooltip.rs", "target": "src/ui/tooltip.rs" }],
+  "categories": ["overlay"]
+}

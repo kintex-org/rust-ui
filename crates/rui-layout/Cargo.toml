@@ -1,0 +1,17 @@
+[package]
+name = "rui-layout"
+description = "taffy-backed LayoutEngine implementation for rust-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rui-core.workspace = true
+rui-style.workspace = true
+taffy.workspace = true

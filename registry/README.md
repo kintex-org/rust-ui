@@ -1,0 +1,215 @@
+# Reference Registry
+
+This folder contains the reference components and blocks that `cargo rui add`
+copies into the project. The CLI embeds the folder at compile time
+(`cli/cargo-rui/src/registry/embedded.rs`); an integration test compares the
+embedded and on-disk index so the two do not drift apart. The GitHub releases
+additionally contain a hostable registry directory built with
+`cargo rui registry build` as `rust-ui-registry-v<version>.tar.gz`.
+
+## Contents (v0.1)
+
+- **Components (22):** Button, Badge, Card, Label, Separator, Tabs, Input,
+  Textarea, Checkbox, RadioGroup, Switch, Slider, Select, Combobox, Dialog,
+  AlertDialog, Popover, DropdownMenu, ContextMenu, Tooltip, Toast and
+  ScrollArea. All components follow the shadcn/ui base design (zinc tokens in
+  light and dark, fine borders, subtle shadows, focus rings and
+  `cursor-pointer`) and build on the headless primitives; the overlay
+  components bring their layers via the primitives' own overlay layer. Each
+  file is copied into the project via `cargo rui add <name>`
+  (`src/ui/<name>.rs`), so users can freely edit design, variants and
+  behavior.
+- **Blocks:** settings page (`settings-page`) with tabs (General,
+  Notifications, Account), cards with title and description, labeled input
+  fields including error text, switches with label and Save/Cancel at page
+  level. The block pulls in Button, Card, Input, Switch and Tabs via
+  `registry_dependencies`. The app shell (`app-shell`) composes Button,
+  Dialog, DropdownMenu, Input, Select, Toast and Tooltip into an app layout
+  with sidebar (workspace select, navigation), header (help tooltip, user
+  menu), content area and a "New project" dialog whose creation triggers a
+  toast; the state is held in signals.
+
+## Format
+
+Each component exists as a registry item modeled on shadcn
+(`registry-item.json`): `name`, `type`, `description`, `version`, `crates`,
+`registry_dependencies`, `files` (with `path`, `target`, optional inline
+`content`), `tokens` (light/dark) and `categories`. The binding schema lives
+in `registry-item.schema.json`; `cargo rui registry build <dir>` validates
+against it and produces a hostable registry directory with inline contents.
+
+- `index.json` lists all items (`schema: 1`, entries with `name`, `type`,
+  `description`, `version`, `categories`, `item`).
+- Item names are kebab-case (`settings-page`); the file stems under `items/`
+  match the item name as with all entries, while the `target` is the
+  snake_case module path (`src/ui/settings_page.rs`), because the copied file
+  becomes a Rust module.
+- Component files are copied Rust source code; `cargo rui add` prepends a
+  header comment with origin, version and SHA-256 and stores the original
+  under `.rui/original/` in the project.
+- `cargo rui init` creates `src/ui/mod.rs` next to `src/ui/`, and
+  `cargo rui add` adds the missing `pub mod <name>;` line for each copied
+  `.rs` file in the `mod.rs` of its directory (existing lines — including a
+  private `mod <name>;` — remain untouched; if the file is missing, `add`
+  starts from the init template). Copied components thus compile without
+  manual module wiring; only including `mod ui;` in the crate root remains
+  the project's task.
+- `target` is relative to the component directory (`[ui] dir` from
+  `rui.toml`); a leading `src/ui/` is stripped beforehand. Target paths must
+  stay within the component directory and the project (also via symlinks,
+  RUI0042); absolute paths, `..`, drive letters, backslashes and control
+  characters are rejected.
+- `crates` names Cargo dependencies as `name` or `name@version`. The version
+  must be a strict version requirement (optional `^`/`~`/`=`/`>`/`>=`/`<`/`<=`,
+  one to three numeric components, optional `-pre`/`+build`); anything else is
+  rejected with RUI0005 so that no TOML syntax can be smuggled in. Only the
+  fixed list of rui workspace crates is entered automatically (`rui`,
+  `rui-core`, `rui-style`, `rui-macros`, `rui-layout`, `rui-text`,
+  `rui-render`, `rui-platform`, `rui-primitives`, `rui-inspect`, `rui-test`);
+  everything else fails with RUI0013 — a `rui-*` prefix alone is not
+  sufficient because the crates are unpublished.
+- Token names in `tokens` use only letters, digits, `-` and `_` (RUI0011) so
+  they can be written unquoted in `theme.toml`. `cargo rui add` adds missing
+  tokens both in `[color]` (light) and in `[color.dark]` (dark);
+  `cargo rui init` provides the complete shadcn/ui zinc base palette
+  including `secondary`, `secondary-foreground` and `accent-foreground`.
+  Card and AppShell add `card`, `card-foreground` and `muted-foreground` when
+  needed, Button, Badge and Input `destructive` (Button and Badge also
+  `secondary`/`secondary-foreground`), Tabs `muted-foreground` and the
+  settings-page block `destructive-text` — with the same values as
+  `destructive`, so the error text can be adjusted separately. Dialog and
+  AlertDialog bring `overlay` (darkening, no text token) and
+  `muted-foreground`, Popover, DropdownMenu, ContextMenu, Select and
+  Combobox `popover`, `popover-foreground` and `muted-foreground`, Toast
+  `popover`, `popover-foreground` and `muted-foreground`; Tooltip uses the
+  init tokens `foreground`/`background` and brings no own tokens.
+- **Contrast of the token pairs** (by WCAG relative luminance; measured in
+  the fixture tests `registry_overlay_text_meets_contrast_in_light_and_dark`
+  and `registry_contrast_for_button_variants_tabs_and_placeholder`, which fail
+  below 4.5:1; all 24 foreground/background pairs from light and dark meet
+  WCAG AA ≥ 4.5:1). `overlay` is a darkening without text
+  (`oklch(0 0 0 / 0.5)` in both themes) and therefore is not subject to a
+  text contrast check.
+- **Origin of the classes:** the classes come from the shadcn/ui sources
+  (new-york-v4) and are looked up there when changing a component.
+  `cargo rui init` creates the radii of shadcn/ui for this (`[radius]`: 6, 8,
+  10 and 14 px). Deviations:
+  - Attribute variants are named here `data-[invalid=true]:`,
+    `data-[disabled=true]:` and `data-[highlighted=true]:` instead of
+    `aria-invalid:`, `data-[disabled]:` and `focus:`.
+  - Selectors on children (`[&_svg]:…`, `has-[>svg]:…`) do not exist; icons
+    carry their size themselves.
+  - `ring-offset-*` colors and dashed borders are missing.
+  - Select opens below the trigger (`position="popper"`), not over the
+    selected entry, and closes without a fade-out.
+  - The toast keeps a close button and disappears without animation.
+  - `motion-reduce:` disables transitions and animations everywhere.
+  - AlertDialog lacks the small size and the media area, Tabs the line
+    variant and the vertical orientation, Combobox chips, groups and the
+    remove button.
+  - The app shell's sidebar collapses without animation because the engine
+    knows no width transitions; the keyboard shortcut works as long as focus
+    is in the app shell.
+- Each component file is independently copyable, carries a short header
+  comment, English rustdoc and at least one `#[story]` for the later headless
+  preview. It uses only the facade `rui` and theme tokens; primitives come as
+  `rui::primitives::…` from the same facade, which is why the reference
+  components carry `crates: []` and `cargo rui add` does not enter additional
+  crates (`crates` remains for items with further workspace crate needs).
+  `class` is reactive (`Prop<Class>`) and is laid over the own classes via
+  `merge`.
+- Components without overlays: Button (Pressable, variants `default`,
+  `secondary`, `outline`, `ghost`, `destructive`, `link`, sizes `md` as
+  default and `xs`, `sm`, `lg`, `icon`, `icon_xs`, `icon_sm`, `icon_lg`,
+  reactive `disabled`), Badge (variants `default`, `secondary`, `destructive`,
+  `outline`, `ghost`, `link`), Card (with `CardHeader`, `CardTitle`,
+  `CardDescription`, `CardContent`, `CardFooter` and explicit
+  `border-border`), Label (with reactive `disabled`), Separator (`horizontal`
+  and `vertical`), Input (TextInput with placeholder, bound value, `disabled`,
+  `invalid` and accessible label), Textarea (multi-line input field),
+  Checkbox (tri-state with check/minus SVG), RadioGroup (exclusive options
+  with dot indicator), Switch (`data-[state=…]:` incl. dark-mode thumb and
+  `motion-reduce:`), Slider (single value and two-thumb range), Tabs (compact
+  `w-fit` list, trigger, content with `data-[state=active]:`) and ScrollArea
+  (viewport with rounded scrollbar thumb).
+- Overlay components: Dialog (Root, Trigger, Overlay, Content, Header, Title,
+  Description, Footer, Close; close cross in the corner, can be disabled via
+  `show_close_button`; fading in and out via `animate-in`/`animate-out`;
+  Content takes its content via a `content` factory because the primitive
+  rebuilds the layers on every opening), AlertDialog (confirmation modal with
+  safe cancel focus), Popover (non-modal floating panel with 4 px distance),
+  DropdownMenu (Trigger, Content, Item, CheckboxItem, RadioGroup/RadioItem
+  with dot SVG, Label, Separator, Shortcut, variant `destructive`,
+  Sub/SubTrigger with chevron SVG/SubContent; highlighting via
+  `data-[highlighted=true]:`, checkmark as SVG with `currentColor` stroke),
+  ContextMenu (right-click menu at the mouse pointer), Select (trigger with
+  chevron-down SVG and value/placeholder, Content, Item with checkmark),
+  Combobox (text field with chevron button, filtering list with selection
+  checkmark and empty message), Tooltip (Provider, Root, Trigger, content
+  factory with arrow; opens without delay unless `delay` is set) and Toast
+  (Provider with queue, viewport with `item_class`, `title_class`,
+  `description_class` and `close_class`; info and error icon). Trigger and
+  Close render a ready-made shadcn button without `as_child` and directly
+  adopt the first child element with `as_child`, so that e.g. an own button
+  keeps a single focus stop.
+- Blocks: the settings page (`settings-page`, type `block`) composes the five
+  base components. Three tabs (General, Notifications, Account) with cards
+  made of title and description, input fields with label and error text
+  (`aria-invalid` on the field), switches with label and Save/Cancel at page
+  level; the state (active tab, fields, switches, errors) is held in signals,
+  Save checks the email address and Cancel restores the initial values. The
+  app shell (`app-shell`, type `block`) pulls in Button, Dialog, DropdownMenu,
+  Input, Select, Toast and Tooltip via `registry_dependencies`: sidebar with
+  workspace select and navigation, header with toggle for the sidebar (also
+  Cmd+B or Ctrl+B), help tooltip on an icon button and user dropdown menu,
+  content area with "New project" dialog (input and buttons), which triggers
+  a toast on "Create"; the state (workspace, section, dialog, project name)
+  is held in signals. The icon SVGs are own, minimal geometry.
+
+## Dependencies Between Items
+
+`registry_dependencies` resolves names recursively (depth max. 16 levels, max.
+64 items per run, RUI0020; cycles fail with RUI0012):
+
+- Items from the embedded registry or an `@namespace` may name bare names;
+  they are resolved in the same index and stored fully qualified in the lock
+  (`@acme/button`), so that `diff`/`update` reload the same source (RUI0021 on
+  name collisions between sources).
+- Items from a **direct URL or a direct path** must name fully qualified
+  references (`@namespace/name`, `https://…` or a project-relative path); bare
+  names are rejected with RUI0019 because there is no index against which
+  they could be resolved.
+- Items from a **remote source** — direct URL or `@namespace` whose
+  `location` is an http(s) URL that does not point to loopback — may not name
+  local paths or loopback addresses (RUI0019), so that registry content
+  cannot tempt the CLI into local read accesses or services. References to
+  other `@namespace`s configured in `rui.toml` remain allowed; local
+  directory and loopback namespaces may continue to name local targets.
+  Redirects from a non-loopback host to a loopback host are also rejected
+  (RUI0009).
+
+## Setting Up Registries
+
+```toml
+# rui.toml
+[registries]
+acme = "https://registry.example.com/index.json"  # https (http only on localhost)
+local = "./third-party/registry"                  # path relative to the project
+```
+
+`cargo rui add @acme/card` resolves via the index; also working directly are
+`cargo rui add https://…/card.json` (item with inline `content`) and
+`cargo rui add ./path/card.json`.
+
+## Status
+
+M4 (cli-core): format, schema, embedding and all registry commands (`add`,
+`diff`, `update`, `search`, `registry build`) implemented and secured with
+tests in `cli/cargo-rui/tests/cli.rs`. The reference registry comprises 22
+shadcn/ui-styled components and both blocks; `init` creates `src/ui/mod.rs`
+and `add` wires the copied modules. The fixture `apps/registry-fixture`
+compiles all 24 items verbatim and checks mounting, basic interactions
+(Dialog, AlertDialog, Popover, menu, ContextMenu, Select, Combobox, Checkbox,
+RadioGroup, Slider, Textarea, ScrollArea, Toast, Tooltip, app shell) as well
+as the text contrasts in light and dark; a CLI integration test runs `init` +
+`add` of all 24 registry items in a fresh temp project and builds offline.

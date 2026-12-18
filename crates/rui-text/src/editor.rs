@@ -1,0 +1,1192 @@
+//! Editable text buffer behind [`TextEditor`], built on parley's editing tools.
+//!
+//! [`ParleyEditor`] wraps parley's `PlainEditor`, which provides grapheme-cluster
+//! cursor movement, visual (bidi-aware) word and line navigation, pointer
+//! selection, and IME composition with an underlined preedit. On top of that
+//! this module adds snapshot-based undo/redo with typing groups and an
+//! obscured (password) mode that shapes one replacement character per
+//! character while [`TextEditor::text`] keeps returning the real text.
+//!
+//! # Index domains
+//!
+//! Selection and layout offsets index the editor buffer, which holds the
+//! committed text plus any active IME preedit (parley's raw text domain).
+//! [`TextEditor::text`] returns only the committed text. In obscured mode the
+//! buffer holds one replacement character per committed character, so
+//! selection and layout offsets index the obscured buffer; `text`,
+//! `set_text`, and inserted strings keep working with the real text.
+
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::num::NonZeroUsize;
+use std::ops::Range;
+use std::rc::Rc;
+
+use parley::editing::{Generation, PlainEditor};
+use parley::style::{
+    FontFamily, FontStyle as ParleyFontStyle, FontWeight, GenericFamily,
+    LineHeight as ParleyLineHeight, OverflowWrap, StyleProperty, TextWrapMode, WhiteSpaceCollapse,
+};
+use rui_core::geom::Point;
+use rui_core::traits::{
+    CursorMovement, DeleteGranularity, Preedit, SelectionMode, TextEditor, TextLayout,
+    TextSelection, TextStyle,
+};
+use rui_style::{FontStyle, LineHeight, Rgba, TextAlign, TextDecoration};
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::fonts::FontStore;
+use crate::layout::{map_alignment, shaped_from_layout};
+
+/// Character shown per character in obscured (password) mode.
+const OBSCURE_CHAR: char = '\u{2022}';
+
+/// Maximum number of undo groups kept before the oldest is dropped.
+const MAX_UNDO_GROUPS: usize = 1000;
+
+/// Maximum bytes of old and new text kept in the undo history before the
+/// oldest groups are dropped, bounding the memory the history can hold.
+const MAX_UNDO_BYTES: usize = 1 << 20;
+
+/// The kind of edit an undo group collects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GroupKind {
+    Insert,
+    Delete,
+}
+
+/// One undoable edit as a diff in real-text coordinates plus the
+/// buffer-domain selections around it. Groups store only the replaced range
+/// and its old and new text instead of full text copies.
+#[derive(Clone, Debug)]
+struct EditGroup {
+    kind: GroupKind,
+    /// Real-text byte range the edit replaced, in the before text.
+    range: Range<usize>,
+    /// Real text the range held before the edit.
+    old: String,
+    /// Real text the range holds after the edit.
+    new: String,
+    /// Buffer-domain selection before the edit.
+    sel_before: TextSelection,
+    /// Buffer-domain selection after the edit.
+    sel_after: TextSelection,
+}
+
+impl EditGroup {
+    /// Bytes of text this group retains in the history.
+    fn bytes(&self) -> usize {
+        self.old.len() + self.new.len()
+    }
+}
+
+/// State captured when a composition starts over a selection: the real-text
+/// range it replaces, the replaced text, and the buffer-domain selection.
+/// Recorded as an undo group when the composition ends, so the replaced text
+/// stays undoable and a commit insert merges into the same group.
+struct ComposeStart {
+    range: Range<usize>,
+    old: String,
+    sel_before: TextSelection,
+}
+
+/// State captured before a delete operation to mirror it into the real text.
+struct DeleteContext {
+    selection: TextSelection,
+    buffer_len: usize,
+    buffer: String,
+    compose: Option<Range<usize>>,
+}
+
+/// Mutable editor state behind the `RefCell`.
+struct EditorInner {
+    editor: PlainEditor<Rgba>,
+    /// Wrap width requested by the caller.
+    width: Option<f32>,
+    /// Width currently set on the parley editor, see `apply_width`.
+    applied_width: Option<f32>,
+    align: TextAlign,
+    wrap: bool,
+    undo: Vec<EditGroup>,
+    redo: Vec<EditGroup>,
+    /// Index of the undo group open for merging with the next edit.
+    open: Option<usize>,
+    /// Bytes of old and new text retained in the undo stack.
+    undo_bytes: usize,
+    /// Converted layout cache keyed by the parley generation.
+    cached: Option<(Generation, Rc<dyn TextLayout>)>,
+    /// State from before a composition that replaced a selection; recorded as
+    /// an undo group when the composition ends, so the replaced text stays
+    /// undoable and a commit insert merges into the same group.
+    compose_start: Option<ComposeStart>,
+}
+
+impl EditorInner {
+    /// Passes the requested width to parley unless it cannot affect the result.
+    ///
+    /// Parley shapes the whole text again on every width change. The pipeline
+    /// measures a field unconstrained and paints it at its final width, which
+    /// made each keystroke in a single-line field shape the text repeatedly.
+    /// Left-aligned text that never wraps looks the same at any width.
+    fn apply_width(&mut self) {
+        let width = if !self.wrap && self.align == TextAlign::Left {
+            None
+        } else {
+            self.width
+        };
+        if self.applied_width != width {
+            self.applied_width = width;
+            self.editor.set_width(width);
+            self.cached = None;
+        }
+    }
+}
+
+/// A [`TextEditor`] backed by parley's `PlainEditor`.
+///
+/// The editor shares its font store with the creating
+/// [`ParleyTextSystem`](crate::ParleyTextSystem) through an `Rc<RefCell<…>>`,
+/// so it shapes with the same fonts as the frame pipeline. Create instances
+/// through [`TextSystem::create_editor`](rui_core::traits::TextSystem::create_editor)
+/// or an [`EditorFactory`](rui_core::traits::EditorFactory).
+///
+/// # Example
+///
+/// ```rust
+/// use rui_core::traits::{CursorMovement, TextEditor, TextSystem};
+/// use rui_text::ParleyTextSystem;
+///
+/// let mut text = ParleyTextSystem::without_system_fonts();
+/// let mut editor = text.create_editor();
+/// editor.insert_text("hello world");
+/// editor.move_cursor(CursorMovement::WordLeft, false);
+/// editor.insert_text("beautiful ");
+/// assert_eq!(editor.text(), "hello beautiful world");
+/// editor.undo();
+/// assert_eq!(editor.text(), "hello world");
+/// ```
+pub struct ParleyEditor {
+    fonts: Rc<RefCell<FontStore>>,
+    inner: RefCell<EditorInner>,
+    /// Committed real text, mirrored for `text()` (which returns `&str`).
+    committed: String,
+    /// Active preedit mirror for `preedit()`.
+    preedit: Option<Preedit>,
+    /// Base style mirror for `style()`.
+    style: TextStyle,
+    obscured: bool,
+    /// Scroll offset that keeps the caret visible, in layout-local pixels.
+    scroll: Point,
+    /// Maximum text length in characters; inserts are truncated at grapheme
+    /// cluster boundaries.
+    max_length: Option<usize>,
+}
+
+impl ParleyEditor {
+    /// Creates an empty editor sharing the given font store.
+    pub(crate) fn new(fonts: Rc<RefCell<FontStore>>) -> Self {
+        let mut editor = PlainEditor::new(16.0);
+        // Shape like the plain-text path (layout.rs tree_builder with scale
+        // 1.0 and quantize false), so editor text, placeholders, and carets
+        // agree on glyph positions and baselines at every frame scale.
+        editor.set_quantize(false);
+        // Parley's PlainEditor defaults to start alignment; the style system's
+        // default is physical left alignment, so seed the same mapping.
+        editor.set_alignment(map_alignment(TextAlign::Left));
+        let styles = editor.edit_styles();
+        styles.insert(StyleProperty::FontFamily(FontFamily::from(
+            GenericFamily::SansSerif,
+        )));
+        styles.insert(StyleProperty::Brush(Rgba::BLACK));
+        styles.insert(StyleProperty::WhiteSpaceCollapse(
+            WhiteSpaceCollapse::Preserve,
+        ));
+        styles.insert(StyleProperty::TextWrapMode(TextWrapMode::Wrap));
+        styles.insert(StyleProperty::OverflowWrap(OverflowWrap::BreakWord));
+        Self {
+            fonts,
+            inner: RefCell::new(EditorInner {
+                editor,
+                width: None,
+                applied_width: None,
+                align: TextAlign::Left,
+                wrap: true,
+                undo: Vec::new(),
+                redo: Vec::new(),
+                open: None,
+                undo_bytes: 0,
+                cached: None,
+                compose_start: None,
+            }),
+            committed: String::new(),
+            preedit: None,
+            style: TextStyle::new(16.0, Rgba::BLACK),
+            obscured: false,
+            scroll: Point::ZERO,
+            max_length: None,
+        }
+    }
+
+    /// Records an edit diff, merging with the open group when the edit
+    /// continues it. No group is recorded while an IME preedit is active.
+    ///
+    /// `range`, `old`, and `new` are in real-text coordinates; `sel_before`
+    /// and `sel_after` are buffer-domain selections around the edit.
+    fn record_diff(
+        &mut self,
+        kind: GroupKind,
+        range: Range<usize>,
+        old: String,
+        new: String,
+        sel_before: TextSelection,
+        sel_after: TextSelection,
+    ) {
+        if self.preedit.is_some() {
+            self.inner.borrow_mut().open = None;
+            return;
+        }
+        if old == new && sel_before == sel_after {
+            return;
+        }
+        let mut inner = self.inner.borrow_mut();
+        inner.redo.clear();
+        let merge = match inner.open {
+            Some(index) => inner.undo.get(index).is_some_and(|last| {
+                last.kind == kind && last.sel_after == sel_before && joins(last, &range, &old)
+            }),
+            None => false,
+        };
+        if merge && let Some(index) = inner.open {
+            let last = &mut inner.undo[index];
+            let grown = merge_group(last, range, old, new, sel_after);
+            inner.undo_bytes += grown;
+            return;
+        }
+        let group = EditGroup {
+            kind,
+            range,
+            old,
+            new,
+            sel_before,
+            sel_after,
+        };
+        inner.undo_bytes += group.bytes();
+        inner.undo.push(group);
+        while inner.undo.len() > MAX_UNDO_GROUPS || inner.undo_bytes > MAX_UNDO_BYTES {
+            let dropped = inner.undo.remove(0);
+            inner.undo_bytes -= dropped.bytes();
+        }
+        inner.open = inner.undo.len().checked_sub(1);
+    }
+
+    /// Applies a group diff to the committed text and rebuilds the buffer
+    /// with the group's selection, like a full restore but from the diff.
+    /// The range is clamped into the current text: unrecorded changes during
+    /// a composition can shift the diff chain, and clamping keeps undo total
+    /// where the old snapshot restore simply wiped those changes.
+    fn apply_group(&mut self, group: &EditGroup, reverse: bool) {
+        let (expected, replacement, selection) = if reverse {
+            (&group.new, &group.old, group.sel_before)
+        } else {
+            (&group.old, &group.new, group.sel_after)
+        };
+        let len = self.committed.len();
+        let start = clamp_boundary(&self.committed, group.range.start.min(len));
+        let end = clamp_boundary(
+            &self.committed,
+            (group.range.start + expected.len()).min(len).max(start),
+        );
+        self.committed.replace_range(start..end, replacement);
+        let display = if self.obscured {
+            obscure_text(&self.committed)
+        } else {
+            self.committed.clone()
+        };
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.cached = None;
+            inner.editor.set_text(&display);
+            let len = display.len();
+            let anchor = clamp_boundary(&display, selection.anchor.min(len));
+            let focus = clamp_boundary(&display, selection.focus.min(len));
+            let mut fonts = self.fonts.borrow_mut();
+            let (font_cx, layout_cx) = fonts.contexts();
+            inner
+                .editor
+                .driver(font_cx, layout_cx)
+                .select_byte_range(anchor, focus);
+        }
+        self.preedit = None;
+    }
+
+    /// Mirrors a delete operation into the committed text and returns the
+    /// removed real-text range with its old text for the undo diff.
+    ///
+    /// Without obscuring, the committed text is parley's buffer minus the
+    /// preedit region. With obscuring, the removed buffer range is derived
+    /// from the selection and caret movement across the operation and mapped
+    /// back to real text offsets through character indices.
+    fn mirror_delete(&mut self, context: &DeleteContext) -> Option<(Range<usize>, String)> {
+        let (focus_after, len_after) = {
+            let inner = self.inner.borrow();
+            (
+                inner.editor.raw_selection().focus().index(),
+                inner.editor.raw_text().len(),
+            )
+        };
+        let removed = deleted_range(
+            context.selection,
+            context.buffer_len,
+            focus_after,
+            len_after,
+        );
+        if removed.is_empty() {
+            return None;
+        }
+        let real_start = buffer_to_real_offset(
+            &context.buffer,
+            context.compose.as_ref(),
+            &self.committed,
+            removed.start,
+        );
+        let real_end = buffer_to_real_offset(
+            &context.buffer,
+            context.compose.as_ref(),
+            &self.committed,
+            removed.end,
+        );
+        if real_start >= real_end {
+            return None;
+        }
+        let old = self
+            .committed
+            .get(real_start..real_end)
+            .unwrap_or_default()
+            .to_string();
+        if self.obscured {
+            self.committed.replace_range(real_start..real_end, "");
+        } else {
+            self.committed = self.inner.borrow().editor.text().to_string();
+        }
+        Some((real_start..real_end, old))
+    }
+
+    /// Runs a closure with the parley driver and the inner state.
+    fn with_driver<R>(
+        &mut self,
+        f: impl FnOnce(&mut parley::editing::PlainEditorDriver<'_, Rgba>) -> R,
+    ) -> R {
+        let mut inner = self.inner.borrow_mut();
+        inner.cached = None;
+        let mut fonts = self.fonts.borrow_mut();
+        let (font_cx, layout_cx) = fonts.contexts();
+        let mut driver = inner.editor.driver(font_cx, layout_cx);
+        f(&mut driver)
+    }
+
+    /// Captures the state a delete operation needs for mirroring.
+    fn delete_context(&self) -> DeleteContext {
+        let inner = self.inner.borrow();
+        let selection = inner.editor.raw_selection();
+        DeleteContext {
+            selection: TextSelection::new(selection.anchor().index(), selection.focus().index()),
+            buffer_len: inner.editor.raw_text().len(),
+            buffer: inner.editor.raw_text().to_string(),
+            compose: inner.editor.raw_compose().clone(),
+        }
+    }
+}
+
+impl TextEditor for ParleyEditor {
+    fn text(&self) -> &str {
+        &self.committed
+    }
+
+    fn character_lengths(&self) -> Vec<u8> {
+        // The editor selects grapheme clusters, so they are the characters
+        // the accessibility tree must count. Clusters beyond u8::MAX bytes
+        // are capped because AccessKit transports the lengths as bytes.
+        self.committed
+            .graphemes(true)
+            .map(|cluster| u8::try_from(cluster.len()).unwrap_or(u8::MAX))
+            .collect()
+    }
+
+    fn set_text(&mut self, text: &str) {
+        let display = if self.obscured {
+            obscure_text(text)
+        } else {
+            text.to_string()
+        };
+        // Keep the selection where it still fits and clamp it into the new
+        // text otherwise; parley snaps the offsets to grapheme boundaries.
+        let selection = self.selection();
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.open = None;
+            inner.undo.clear();
+            inner.redo.clear();
+            inner.undo_bytes = 0;
+            inner.cached = None;
+            inner.compose_start = None;
+            inner.editor.set_text(&display);
+            let len = display.len();
+            let anchor = clamp_boundary(&display, selection.anchor.min(len));
+            let focus = clamp_boundary(&display, selection.focus.min(len));
+            let mut fonts = self.fonts.borrow_mut();
+            let (font_cx, layout_cx) = fonts.contexts();
+            inner
+                .editor
+                .driver(font_cx, layout_cx)
+                .select_byte_range(anchor, focus);
+        }
+        self.committed = text.to_string();
+        self.preedit = None;
+        self.scroll = Point::ZERO;
+    }
+
+    fn selection(&self) -> TextSelection {
+        let inner = self.inner.borrow();
+        let selection = inner.editor.raw_selection();
+        TextSelection::new(selection.anchor().index(), selection.focus().index())
+    }
+
+    fn set_selection(&mut self, selection: TextSelection) {
+        self.inner.borrow_mut().open = None;
+        self.with_driver(|driver| {
+            let buffer = driver.editor.raw_text();
+            let len = buffer.len();
+            let anchor = clamp_boundary(buffer, selection.anchor.min(len));
+            let focus = clamp_boundary(buffer, selection.focus.min(len));
+            driver.select_byte_range(anchor, focus);
+        });
+    }
+
+    fn move_cursor(&mut self, movement: CursorMovement, extend_selection: bool) {
+        self.inner.borrow_mut().open = None;
+        self.with_driver(|driver| match (movement, extend_selection) {
+            (CursorMovement::CharacterLeft, false) => driver.move_left(),
+            (CursorMovement::CharacterLeft, true) => driver.select_left(),
+            (CursorMovement::CharacterRight, false) => driver.move_right(),
+            (CursorMovement::CharacterRight, true) => driver.select_right(),
+            (CursorMovement::WordLeft, false) => driver.move_word_left(),
+            (CursorMovement::WordLeft, true) => driver.select_word_left(),
+            (CursorMovement::WordRight, false) => driver.move_word_right(),
+            (CursorMovement::WordRight, true) => driver.select_word_right(),
+            (CursorMovement::LineStart, false) => driver.move_to_line_start(),
+            (CursorMovement::LineStart, true) => driver.select_to_line_start(),
+            (CursorMovement::LineEnd, false) => driver.move_to_line_end(),
+            (CursorMovement::LineEnd, true) => driver.select_to_line_end(),
+            (CursorMovement::Up, false) => driver.move_up(),
+            (CursorMovement::Up, true) => driver.select_up(),
+            (CursorMovement::Down, false) => driver.move_down(),
+            (CursorMovement::Down, true) => driver.select_down(),
+            (CursorMovement::DocumentStart, false) => driver.move_to_text_start(),
+            (CursorMovement::DocumentStart, true) => driver.select_to_text_start(),
+            (CursorMovement::DocumentEnd, false) => driver.move_to_text_end(),
+            (CursorMovement::DocumentEnd, true) => driver.select_to_text_end(),
+        });
+    }
+
+    fn insert_text(&mut self, text: &str) {
+        let sel_before = self.selection();
+        let (real_start, real_end) = {
+            let inner = self.inner.borrow();
+            let buffer = inner.editor.raw_text();
+            let compose = inner.editor.raw_compose().clone();
+            let range = inner.editor.raw_selection().text_range();
+            (
+                buffer_to_real_offset(buffer, compose.as_ref(), &self.committed, range.start),
+                buffer_to_real_offset(buffer, compose.as_ref(), &self.committed, range.end),
+            )
+        };
+        // Enforce max_length: keep only whole grapheme clusters that fit the
+        // remaining character budget, so no cluster is ever split.
+        let truncated = match self.max_length {
+            Some(max) => {
+                let selected = self.selected_text().chars().count();
+                let current = self.committed.chars().count();
+                let budget = max.saturating_sub(current.saturating_sub(selected));
+                truncate_to_chars(text, budget)
+            }
+            None => text,
+        };
+        if !text.is_empty() && truncated.is_empty() {
+            // Nothing fits: skip the insert entirely instead of replacing the
+            // selection through an empty insert.
+            return;
+        }
+        let text = truncated;
+        // Only the replaced slice is retained for undo, not the whole text.
+        let old = self
+            .committed
+            .get(real_start..real_end)
+            .unwrap_or_default()
+            .to_string();
+        let obscured = self.obscured;
+        self.with_driver(|driver| {
+            if obscured {
+                driver.insert_or_replace_selection(&obscure_text(text));
+            } else {
+                driver.insert_or_replace_selection(text);
+            }
+        });
+        if self.obscured {
+            self.committed.replace_range(real_start..real_end, text);
+        } else {
+            self.committed = self.inner.borrow().editor.text().to_string();
+        }
+        let sel_after = self.selection();
+        self.record_diff(
+            GroupKind::Insert,
+            real_start..real_end,
+            old,
+            text.to_string(),
+            sel_before,
+            sel_after,
+        );
+    }
+
+    fn delete_backward(&mut self, granularity: DeleteGranularity) {
+        let sel_before = self.selection();
+        let context = self.delete_context();
+        self.with_driver(|driver| match granularity {
+            DeleteGranularity::Character => backdelete_cluster(driver),
+            DeleteGranularity::Word => driver.backdelete_word(),
+            DeleteGranularity::Line => {
+                if driver.editor.raw_selection().is_collapsed() {
+                    driver.select_to_line_start();
+                }
+                driver.delete_selection();
+            }
+        });
+        let removed = self.mirror_delete(&context);
+        let sel_after = self.selection();
+        if let Some((range, old)) = removed {
+            self.record_diff(
+                GroupKind::Delete,
+                range,
+                old,
+                String::new(),
+                sel_before,
+                sel_after,
+            );
+        } else if self.preedit.is_some() {
+            // Nothing was removed while composing: like an unchanged edit,
+            // this closes the open group without recording anything.
+            self.inner.borrow_mut().open = None;
+        }
+    }
+
+    fn delete_forward(&mut self, granularity: DeleteGranularity) {
+        let sel_before = self.selection();
+        let context = self.delete_context();
+        self.with_driver(|driver| match granularity {
+            DeleteGranularity::Character => delete_cluster(driver),
+            DeleteGranularity::Word => driver.delete_word(),
+            DeleteGranularity::Line => {
+                if driver.editor.raw_selection().is_collapsed() {
+                    driver.select_to_line_end();
+                }
+                driver.delete_selection();
+            }
+        });
+        let removed = self.mirror_delete(&context);
+        let sel_after = self.selection();
+        if let Some((range, old)) = removed {
+            self.record_diff(
+                GroupKind::Delete,
+                range,
+                old,
+                String::new(),
+                sel_before,
+                sel_after,
+            );
+        } else if self.preedit.is_some() {
+            self.inner.borrow_mut().open = None;
+        }
+    }
+
+    fn set_preedit(&mut self, preedit: Option<Preedit>) {
+        let active = preedit.as_ref().filter(|preedit| !preedit.text.is_empty());
+        let was_composing = self.preedit.is_some();
+        let starting = active.is_some() && !was_composing;
+        // A composition that replaces a selection remembers the replaced
+        // range and text: ending the composition records them as an undo
+        // group (kind Insert, so a directly following commit insert merges
+        // into the same group and one undo restores text and selection).
+        // Canceling leaves the replaced text removed from the value but
+        // undoable, so nothing is lost.
+        let compose_start = if starting && !self.selection().is_collapsed() {
+            let (start, end, sel_before) = {
+                let inner = self.inner.borrow();
+                let buffer = inner.editor.raw_text();
+                let range = inner.editor.raw_selection().text_range();
+                (
+                    buffer_to_real_offset(buffer, None, &self.committed, range.start),
+                    buffer_to_real_offset(buffer, None, &self.committed, range.end),
+                    self.selection(),
+                )
+            };
+            let old = self
+                .committed
+                .get(start..end)
+                .unwrap_or_default()
+                .to_string();
+            Some(ComposeStart {
+                range: start..end,
+                old,
+                sel_before,
+            })
+        } else {
+            None
+        };
+        self.inner.borrow_mut().open = None;
+        if let Some(start) = compose_start {
+            // In obscured mode the buffer loses the selected replacement
+            // characters at compose start; mirror that into the real text so
+            // display and value stay consistent.
+            if self.obscured && start.range.start < start.range.end {
+                self.committed.replace_range(start.range.clone(), "");
+            }
+            self.inner.borrow_mut().compose_start = Some(start);
+        }
+        let obscured = self.obscured;
+        self.with_driver(|driver| match &active {
+            Some(preedit) => {
+                // Obscured fields shape one replacement character per
+                // character, so the preedit must not reveal the real text.
+                // The cursor range is converted from real-text bytes to
+                // buffer bytes through the shared character indices.
+                let (text, cursor) = if obscured {
+                    let display = obscure_text(&preedit.text);
+                    let cursor = preedit.cursor.clone().map(|range| {
+                        let start =
+                            clamp_boundary(&preedit.text, range.start.min(preedit.text.len()));
+                        let end = clamp_boundary(&preedit.text, range.end.min(preedit.text.len()));
+                        (
+                            byte_of_char(&display, preedit.text[..start].chars().count()),
+                            byte_of_char(&display, preedit.text[..end].chars().count()),
+                        )
+                    });
+                    (display, cursor)
+                } else {
+                    let cursor = preedit.cursor.clone().map(|range| (range.start, range.end));
+                    (preedit.text.clone(), cursor)
+                };
+                driver.set_compose(&text, cursor);
+            }
+            None => {
+                if driver.editor.is_composing() {
+                    driver.clear_compose();
+                }
+            }
+        });
+        self.preedit = active.cloned();
+        if !self.obscured {
+            self.committed = self.inner.borrow().editor.text().to_string();
+        }
+        if active.is_none() && was_composing {
+            let start = self.inner.borrow_mut().compose_start.take();
+            if let Some(start) = start {
+                let sel_after = self.selection();
+                self.record_diff(
+                    GroupKind::Insert,
+                    start.range,
+                    start.old,
+                    String::new(),
+                    start.sel_before,
+                    sel_after,
+                );
+            }
+        }
+    }
+
+    fn preedit(&self) -> Option<&Preedit> {
+        self.preedit.as_ref()
+    }
+
+    fn undo(&mut self) {
+        let group = self.inner.borrow().undo.last().cloned();
+        let Some(group) = group else { return };
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.open = None;
+            inner.undo.pop();
+            inner.undo_bytes -= group.bytes();
+        }
+        self.apply_group(&group, true);
+        self.inner.borrow_mut().redo.push(group);
+    }
+
+    fn redo(&mut self) {
+        let group = self.inner.borrow().redo.last().cloned();
+        let Some(group) = group else { return };
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.open = None;
+            inner.redo.pop();
+        }
+        self.apply_group(&group, false);
+        let mut inner = self.inner.borrow_mut();
+        inner.undo_bytes += group.bytes();
+        inner.undo.push(group);
+    }
+
+    fn select_all(&mut self) {
+        self.inner.borrow_mut().open = None;
+        self.with_driver(|driver| driver.select_all());
+    }
+
+    fn set_style(&mut self, style: TextStyle) {
+        // The paint step overrides glyph colors with the node's foreground,
+        // so a pure color change must not invalidate the shaped layout.
+        let shape_changed = style.font_family != self.style.font_family
+            || style.font_size != self.style.font_size
+            || style.font_weight != self.style.font_weight
+            || style.font_style != self.style.font_style
+            || style.decoration != self.style.decoration
+            || style.letter_spacing != self.style.letter_spacing
+            || style.line_height != self.style.line_height;
+        if shape_changed {
+            let mut inner = self.inner.borrow_mut();
+            inner.cached = None;
+            let styles = inner.editor.edit_styles();
+            styles.insert(StyleProperty::FontSize(style.font_size));
+            styles.insert(StyleProperty::FontFamily(match &style.font_family {
+                Some(name) if !name.trim().is_empty() => {
+                    FontFamily::Source(Cow::Owned(name.clone()))
+                }
+                _ => FontFamily::from(GenericFamily::SansSerif),
+            }));
+            styles.insert(StyleProperty::FontWeight(FontWeight::new(f32::from(
+                style.font_weight,
+            ))));
+            styles.insert(StyleProperty::FontStyle(match style.font_style {
+                FontStyle::Normal => ParleyFontStyle::Normal,
+                FontStyle::Italic => ParleyFontStyle::Italic,
+            }));
+            styles.insert(StyleProperty::Brush(style.color));
+            styles.insert(StyleProperty::LetterSpacing(style.letter_spacing));
+            styles.insert(StyleProperty::LineHeight(map_line_height(
+                style.line_height,
+            )));
+            styles.insert(StyleProperty::Underline(
+                style.decoration == TextDecoration::Underline,
+            ));
+            styles.insert(StyleProperty::Strikethrough(
+                style.decoration == TextDecoration::LineThrough,
+            ));
+        }
+        self.style = style;
+    }
+
+    fn style(&self) -> &TextStyle {
+        &self.style
+    }
+
+    fn set_width(&mut self, width: Option<f32>) {
+        let mut inner = self.inner.borrow_mut();
+        if inner.width == width {
+            return;
+        }
+        inner.width = width;
+        inner.apply_width();
+    }
+
+    fn width(&self) -> Option<f32> {
+        self.inner.borrow().width
+    }
+
+    fn set_alignment(&mut self, align: TextAlign) {
+        let mut inner = self.inner.borrow_mut();
+        if inner.align == align {
+            return;
+        }
+        inner.align = align;
+        inner.cached = None;
+        inner.editor.set_alignment(map_alignment(align));
+        inner.apply_width();
+    }
+
+    fn set_wrap(&mut self, wrap: bool) {
+        let mut inner = self.inner.borrow_mut();
+        if inner.wrap == wrap {
+            return;
+        }
+        inner.wrap = wrap;
+        inner.cached = None;
+        let styles = inner.editor.edit_styles();
+        if wrap {
+            styles.insert(StyleProperty::TextWrapMode(TextWrapMode::Wrap));
+            styles.insert(StyleProperty::OverflowWrap(OverflowWrap::BreakWord));
+        } else {
+            styles.insert(StyleProperty::TextWrapMode(TextWrapMode::NoWrap));
+            styles.insert(StyleProperty::OverflowWrap(OverflowWrap::Normal));
+        }
+        inner.apply_width();
+    }
+
+    fn layout(&self) -> Option<Rc<dyn TextLayout>> {
+        let mut fonts = self.fonts.borrow_mut();
+        let mut inner = self.inner.borrow_mut();
+        let (font_cx, layout_cx) = fonts.contexts();
+        inner.editor.refresh_layout(font_cx, layout_cx);
+        let generation = inner.editor.generation();
+        if let Some((cached_generation, cached)) = &inner.cached
+            && *cached_generation == generation
+        {
+            return Some(Rc::clone(cached));
+        }
+        let layout = inner.editor.try_layout()?.clone();
+        let shaped: Rc<dyn TextLayout> = Rc::new(shaped_from_layout(layout, &mut fonts));
+        inner.cached = Some((generation, Rc::clone(&shaped)));
+        Some(shaped)
+    }
+
+    fn selected_text(&self) -> String {
+        self.inner
+            .borrow()
+            .editor
+            .selected_text()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    fn select_at(&mut self, point: Point, mode: SelectionMode) {
+        self.inner.borrow_mut().open = None;
+        self.with_driver(|driver| match mode {
+            SelectionMode::Simple => driver.move_to_point(point.x, point.y),
+            SelectionMode::Word => driver.select_word_at_point(point.x, point.y),
+            SelectionMode::Line => driver.select_line_at_point(point.x, point.y),
+        });
+    }
+
+    fn set_obscured(&mut self, obscured: bool) {
+        if obscured == self.obscured {
+            return;
+        }
+        self.obscured = obscured;
+        let display = if obscured {
+            obscure_text(&self.committed)
+        } else {
+            self.committed.clone()
+        };
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.open = None;
+            inner.cached = None;
+            inner.editor.set_text(&display);
+            let mut fonts = self.fonts.borrow_mut();
+            let (font_cx, layout_cx) = fonts.contexts();
+            inner.editor.driver(font_cx, layout_cx).collapse_selection();
+        }
+        self.preedit = None;
+    }
+
+    fn is_obscured(&self) -> bool {
+        self.obscured
+    }
+
+    fn scroll_offset(&self) -> Point {
+        self.scroll
+    }
+
+    fn set_scroll_offset(&mut self, offset: Point) {
+        self.scroll = offset;
+    }
+
+    fn close_undo_group(&mut self) {
+        self.inner.borrow_mut().open = None;
+    }
+
+    fn set_max_length(&mut self, max: Option<usize>) {
+        self.max_length = max;
+    }
+
+    fn delete_surrounding(&mut self, before: usize, after: usize) {
+        let sel_before = self.selection();
+        // Compute the byte range in the buffer domain, rounded outward to
+        // grapheme cluster boundaries so no cluster is split.
+        let range = self.with_driver(|driver| {
+            driver.refresh_layout();
+            let len = driver.editor.raw_text().len();
+            let focus = driver.editor.raw_selection().focus().index();
+            let start = focus.saturating_sub(before).min(len);
+            let end = focus.saturating_add(after).min(len);
+            let layout = driver.editor.try_layout()?;
+            let start = parley::editing::Cursor::from_byte_index(
+                layout,
+                start,
+                parley::layout::Affinity::Downstream,
+            )
+            .index();
+            let end = if start >= end {
+                start
+            } else {
+                let cursor = parley::editing::Cursor::from_byte_index(
+                    layout,
+                    end,
+                    parley::layout::Affinity::Downstream,
+                );
+                if cursor.index() == end {
+                    end
+                } else {
+                    // The end lands mid-cluster: extend to the end of the
+                    // containing cluster.
+                    cursor
+                        .logical_clusters(layout)
+                        .into_iter()
+                        .flatten()
+                        .map(|cluster| cluster.text_range().end)
+                        .max()
+                        .unwrap_or(end)
+                }
+            };
+            Some((start, end))
+        });
+        let Some((start, end)) = range else {
+            return;
+        };
+        if start >= end {
+            return;
+        }
+        // Map the buffer range to real text before deleting (obscured mode).
+        let (real_start, real_end) = {
+            let inner = self.inner.borrow();
+            let buffer = inner.editor.raw_text();
+            let compose = inner.editor.raw_compose().clone();
+            (
+                buffer_to_real_offset(buffer, compose.as_ref(), &self.committed, start),
+                buffer_to_real_offset(buffer, compose.as_ref(), &self.committed, end),
+            )
+        };
+        let old = self
+            .committed
+            .get(real_start..real_end)
+            .unwrap_or_default()
+            .to_string();
+        self.with_driver(|driver| {
+            driver.select_byte_range(start, end);
+            driver.delete_selection();
+        });
+        if self.obscured {
+            if real_start < real_end {
+                self.committed.replace_range(real_start..real_end, "");
+            }
+        } else {
+            self.committed = self.inner.borrow().editor.text().to_string();
+        }
+        let sel_after = self.selection();
+        self.record_diff(
+            GroupKind::Delete,
+            real_start..real_end,
+            old,
+            String::new(),
+            sel_before,
+            sel_after,
+        );
+    }
+}
+
+/// Returns the text with one replacement character per character.
+fn obscure_text(text: &str) -> String {
+    text.chars().map(|_| OBSCURE_CHAR).collect()
+}
+
+/// Maps the core line height mode to parley, mirroring the plain-text layout
+/// path so editor text and plain text share line boxes. Invalid values fall
+/// back to the font metrics; the style parser rejects them earlier.
+fn map_line_height(line_height: LineHeight) -> ParleyLineHeight {
+    const REM_PX: f32 = 16.0;
+    match line_height {
+        LineHeight::Normal => ParleyLineHeight::MetricsRelative(1.0),
+        LineHeight::Multiplier(value) if value.is_finite() && value >= 0.0 => {
+            ParleyLineHeight::FontSizeRelative(value)
+        }
+        LineHeight::Px(value) if value.is_finite() && value >= 0.0 => {
+            ParleyLineHeight::Absolute(value)
+        }
+        LineHeight::Rem(value) if value.is_finite() && value >= 0.0 => {
+            ParleyLineHeight::Absolute(value * REM_PX)
+        }
+        _ => ParleyLineHeight::MetricsRelative(1.0),
+    }
+}
+
+/// Returns the longest prefix of `text` whose characters fit `budget`,
+/// keeping whole grapheme clusters only, so no cluster is ever split.
+fn truncate_to_chars(text: &str, budget: usize) -> &str {
+    let mut chars = 0;
+    let mut end = 0;
+    for cluster in text.graphemes(true) {
+        let next = chars + cluster.chars().count();
+        if next > budget {
+            break;
+        }
+        chars = next;
+        end += cluster.len();
+    }
+    &text[..end]
+}
+
+/// Deletes the grapheme cluster before the caret, or the selection.
+///
+/// Unlike parley's `backdelete`, which removes a single character for
+/// non-emoji clusters, this removes the whole grapheme cluster so combining
+/// sequences and emoji stay intact.
+fn backdelete_cluster(driver: &mut parley::editing::PlainEditorDriver<'_, Rgba>) {
+    driver.refresh_layout();
+    if !driver.editor.raw_selection().is_collapsed() {
+        driver.delete_selection();
+        return;
+    }
+    let range = cluster_range(driver, 0);
+    let caret = driver.editor.raw_selection().focus().index();
+    match range {
+        Some(range) if range.end == caret && !range.is_empty() => {
+            if let Some(len) = NonZeroUsize::new(range.end - range.start) {
+                driver.delete_bytes_before_selection(len);
+            }
+        }
+        _ => driver.backdelete(),
+    }
+}
+
+/// Deletes the grapheme cluster after the caret, or the selection.
+fn delete_cluster(driver: &mut parley::editing::PlainEditorDriver<'_, Rgba>) {
+    driver.refresh_layout();
+    if !driver.editor.raw_selection().is_collapsed() {
+        driver.delete_selection();
+        return;
+    }
+    let range = cluster_range(driver, 1);
+    let caret = driver.editor.raw_selection().focus().index();
+    match range {
+        Some(range) if range.start == caret && !range.is_empty() => {
+            if let Some(len) = NonZeroUsize::new(range.end - range.start) {
+                driver.delete_bytes_after_selection(len);
+            }
+        }
+        _ => driver.delete(),
+    }
+}
+
+/// Returns the text range of the upstream (0) or downstream (1) cluster
+/// bounding the caret.
+fn cluster_range(
+    driver: &parley::editing::PlainEditorDriver<'_, Rgba>,
+    index: usize,
+) -> Option<Range<usize>> {
+    let layout = driver.editor.try_layout()?;
+    let focus = driver.editor.raw_selection().focus();
+    focus.logical_clusters(layout)[index]
+        .as_ref()
+        .map(|cluster| cluster.text_range())
+}
+
+/// Clamps a byte offset down to a character boundary.
+fn clamp_boundary(text: &str, mut byte: usize) -> usize {
+    while !text.is_char_boundary(byte) {
+        byte -= 1;
+    }
+    byte
+}
+
+/// Returns the byte offset of the `char_index`-th character in `text`.
+fn byte_of_char(text: &str, char_index: usize) -> usize {
+    match text.char_indices().nth(char_index) {
+        Some((byte, _)) => byte,
+        None => text.len(),
+    }
+}
+
+/// Maps a byte offset in the parley buffer to a byte offset in the committed
+/// text. Offsets inside the preedit region clamp to the preedit start; offsets
+/// after it skip the preedit characters. Character indices align one-to-one
+/// between the buffer and the committed text plus preedit, also in obscured
+/// mode where each committed character becomes one replacement character.
+fn buffer_to_real_offset(
+    buffer: &str,
+    compose: Option<&Range<usize>>,
+    committed: &str,
+    buffer_byte: usize,
+) -> usize {
+    let buffer_byte = clamp_boundary(buffer, buffer_byte.min(buffer.len()));
+    let char_index = buffer[..buffer_byte].chars().count();
+    let real_char_index = match compose {
+        Some(compose) => {
+            let start = clamp_boundary(buffer, compose.start.min(buffer.len()));
+            let end = clamp_boundary(buffer, compose.end.min(buffer.len()));
+            let start_char = buffer[..start].chars().count();
+            let end_char = buffer[..end].chars().count();
+            if char_index <= start_char {
+                char_index
+            } else if char_index >= end_char {
+                char_index - (end_char - start_char)
+            } else {
+                start_char
+            }
+        }
+        None => char_index,
+    };
+    byte_of_char(committed, real_char_index)
+}
+
+/// Returns the buffer range a delete operation removed, derived from the
+/// selection and caret movement across the operation.
+fn deleted_range(
+    before: TextSelection,
+    len_before: usize,
+    focus_after: usize,
+    len_after: usize,
+) -> Range<usize> {
+    if !before.is_collapsed() {
+        return before.normalized();
+    }
+    if focus_after < before.focus {
+        return focus_after..before.focus;
+    }
+    let removed = len_before.saturating_sub(len_after);
+    before.focus..before.focus + removed
+}
+
+/// Returns whether an edit diff continues the open group: an insert must be a
+/// pure insert where the group's new text ends, a delete must extend the
+/// group's range backward (caret moved left) or forward (caret stayed).
+fn joins(last: &EditGroup, range: &Range<usize>, old: &str) -> bool {
+    match last.kind {
+        GroupKind::Insert => {
+            old.is_empty() && range.is_empty() && range.start == last.range.start + last.new.len()
+        }
+        GroupKind::Delete => range.end == last.range.start || range.start == last.range.start,
+    }
+}
+
+/// Merges a continuing edit into the open group and returns the bytes the
+/// group grew by.
+fn merge_group(
+    last: &mut EditGroup,
+    range: Range<usize>,
+    old: String,
+    new: String,
+    sel_after: TextSelection,
+) -> usize {
+    let before = last.bytes();
+    match last.kind {
+        GroupKind::Insert => last.new.push_str(&new),
+        GroupKind::Delete => {
+            if range.end == last.range.start {
+                // Backward delete: the edit removed text before the range.
+                last.range.start = range.start;
+                last.old = old + &last.old;
+            } else {
+                // Forward delete: the edit removed text after the range.
+                last.range.end += range.end - range.start;
+                last.old.push_str(&old);
+            }
+        }
+    }
+    last.sel_after = sel_after;
+    last.bytes() - before
+}

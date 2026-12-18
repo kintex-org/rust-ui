@@ -1,0 +1,74 @@
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+]
+all-features = true
+
+[advisories]
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+ignore = [
+    # Transitive unmaintained advisories from upstream paths that we do not
+    # control directly and for which there is no replacement in current
+    # versions. The quarterly check (docs/content/5.reference/dependencies.md) reviews the resolution.
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser is transitive via winit -> sctk-adwaita -> ab_glyph; replacement skrifa is only available after an upstream migration" },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant is transitive via accesskit_unix -> zbus 5; successor in zbus 6, migration lies with accesskit/atspi" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names is transitive via accesskit_unix -> zbus 5; successor in zbus 6, migration lies with accesskit/atspi" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive is transitive via zvariant from accesskit_unix -> zbus 5; successor in zbus 6" },
+]
+
+[licenses]
+confidence-threshold = 0.93
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+highlight = "all"
+deny = [
+    { crate = "rfd", reason = "Solo maintainer; file dialogs are built in-house per policy via windows-rs, objc2 and the XDG portal", use-instead = "dialogs in rui-platform" },
+]
+skip = [
+    { crate = "bitflags@1.3.2", reason = "objc2 0.5 uses bitflags 1, the rest of the graph bitflags 2" },
+    { crate = "block2@0.5.1", reason = "belongs to the older objc2 0.5 branch" },
+    { crate = "hashbrown@0.16.1", reason = "pinned by older upstream crates" },
+    { crate = "linux-raw-sys@0.4.15", reason = "rustix 0.38 uses the older version" },
+    { crate = "miniz_oxide@0.8.9", reason = "pinned by older upstream crates" },
+    { crate = "objc2@0.5.3", reason = "older objc2 branch from platform crates; migration with upstream" },
+    { crate = "objc2-app-kit@0.2.2", reason = "belongs to the older objc2 0.5 branch" },
+    { crate = "objc2-foundation@0.2.2", reason = "belongs to the older objc2 0.5 branch" },
+    { crate = "rustc-hash@1.1.0", reason = "pinned by older upstream crates" },
+    { crate = "rustix@0.38.44", reason = "pinned by older upstream crates" },
+    { crate = "syn@2.0.119", reason = "rui-macros uses syn 3; older derive crates in the graph use syn 2" },
+    { crate = "thiserror@1.0.69", reason = "pinned by older upstream crates" },
+    { crate = "thiserror-impl@1.0.69", reason = "belongs to thiserror 1" },
+    { crate = "tiny-skia@0.11.4", reason = "resvg 0.51 uses tiny-skia 0.11, rui-render directly 0.12; alignment with upstream" },
+    { crate = "tiny-skia-path@0.11.4", reason = "belongs to tiny-skia 0.11 from resvg" },
+    { crate = "windows-link@0.2.1", reason = "Windows bindings pin their linker version independently" },
+    { crate = "windows-sys@0.52.0", reason = "Windows bindings pin their API version independently" },
+    { crate = "windows-sys@0.59.0", reason = "Windows bindings pin their API version independently" },
+    { crate = "windows-sys@0.61.2", reason = "Windows bindings pin their API version independently" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

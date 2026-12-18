@@ -1,0 +1,22 @@
+{
+  "name": "badge",
+  "type": "component",
+  "description": "Compact status badge with default, secondary, destructive, outline, ghost, and link variants",
+  "version": "0.1.0",
+  "crates": [],
+  "registry_dependencies": [],
+  "files": [{ "path": "badge.rs", "target": "src/ui/badge.rs" }],
+  "tokens": {
+    "light": {
+      "secondary": "oklch(0.967 0.001 286.375)",
+      "secondary-foreground": "oklch(0.21 0.006 285.885)",
+      "destructive": "oklch(0.577 0.245 27.325)"
+    },
+    "dark": {
+      "secondary": "oklch(0.274 0.006 286.033)",
+      "secondary-foreground": "oklch(0.985 0 0)",
+      "destructive": "oklch(0.704 0.191 22.216)"
+    }
+  },
+  "categories": ["feedback", "display"]
+}

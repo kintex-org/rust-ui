@@ -1,0 +1,66 @@
+[package]
+name = "rui-platform"
+description = "winit, clipboard, menus, dialogs, and accessibility glue behind Platform for rust-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rui-core.workspace = true
+rui-style.workspace = true
+winit.workspace = true
+accesskit.workspace = true
+accesskit_winit.workspace = true
+arboard.workspace = true
+muda.workspace = true
+tray-icon.workspace = true
+raw-window-handle.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-app-kit = { workspace = true, features = [
+    "std",
+    "block2",
+    "NSAccessibility",
+    "NSAppearance",
+    "NSApplication",
+    "NSOpenPanel",
+    "NSPanel",
+    "NSResponder",
+    "NSSavePanel",
+    "NSWindow",
+    "NSWorkspace",
+    "NSView",
+] }
+objc2-foundation = { workspace = true, features = [
+    "std",
+    "NSArray",
+    "NSNotification",
+    "NSString",
+    "NSURL",
+    "NSUserDefaults",
+] }
+block2.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true, features = [
+    "Foundation",
+    "UI_ViewManagement",
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus.workspace = true
+smithay-client-toolkit = { workspace = true, features = ["calloop"] }
+tray-icon = { workspace = true, features = ["ksni"] }

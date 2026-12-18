@@ -1,0 +1,36 @@
+[package]
+name = "rui"
+description = "Single-dependency facade for rust-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+inspect = ["dep:rui-inspect"]
+hot-reload = ["dep:rui-template"]
+
+[dependencies]
+rui-core.workspace = true
+rui-style.workspace = true
+rui-macros.workspace = true
+rui-layout.workspace = true
+rui-text.workspace = true
+rui-render.workspace = true
+rui-platform.workspace = true
+rui-primitives.workspace = true
+rui-inspect = { workspace = true, optional = true }
+rui-template = { workspace = true, optional = true, features = ["source-scan"] }
+rui-test.workspace = true
+
+[dev-dependencies]
+# Enables `hot-reload` and `inspect` for the integration tests so that
+# `cargo test --workspace` runs them; regular builds stay without the
+# features.
+rui = { path = ".", features = ["hot-reload", "inspect"] }
