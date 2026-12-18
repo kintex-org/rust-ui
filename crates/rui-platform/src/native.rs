@@ -1,0 +1,360 @@
+//! Isolated operating-system calls that require `unsafe`.
+//!
+//! The rest of the crate uses the safe wrappers in this module. Each unsafe
+//! block documents the handle, thread, and lifetime guarantees it relies on.
+
+#![allow(unsafe_code)]
+
+#[cfg(target_os = "macos")]
+pub(crate) fn app_kit_window(
+    window: &winit::window::Window,
+) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+    use objc2::rc::Retained;
+    use objc2_app_kit::NSView;
+    use raw_window_handle::HasWindowHandle as _;
+
+    let handle = window.window_handle().ok()?;
+    match handle.as_raw() {
+        raw_window_handle::RawWindowHandle::AppKit(handle) => {
+            // SAFETY: the handle comes from a live winit window. Retaining the
+            // view and its window keeps both alive for the dialog parent.
+            let view: Retained<NSView> =
+                unsafe { Retained::retain(handle.ns_view.as_ptr().cast()) }?;
+            view.window()
+        }
+        _ => None,
+    }
+}
+
+/// Wraps the display owned by winit in a guest Wayland connection.
+#[cfg(target_os = "linux")]
+pub(crate) fn wayland_connection(
+    display: &winit::event_loop::OwnedDisplayHandle,
+) -> Option<smithay_client_toolkit::reexports::client::Connection> {
+    use raw_window_handle::HasDisplayHandle as _;
+    use smithay_client_toolkit::reexports::client::Connection;
+    use smithay_client_toolkit::reexports::client::backend::Backend;
+
+    let handle = display.display_handle().ok()?;
+    let raw_window_handle::RawDisplayHandle::Wayland(handle) = handle.as_raw() else {
+        return None;
+    };
+    // SAFETY: winit enables the client_system backend and owns this display.
+    // The caller keeps an OwnedDisplayHandle clone in the worker until its
+    // Wayland state is dropped and joins the worker before dropping the last
+    // handle. The guest backend never disconnects the foreign display.
+    let backend = unsafe { Backend::from_foreign_display(handle.display.as_ptr().cast()) };
+    Some(Connection::from_backend(backend))
+}
+
+/// Translates one winit message against the current application menu.
+#[cfg(target_os = "windows")]
+pub(crate) fn translate_accelerator(message: *const core::ffi::c_void, accelerator: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{HACCEL, MSG, TranslateAcceleratorW};
+
+    if message.is_null() || accelerator == 0 {
+        return false;
+    }
+    // SAFETY: winit supplies a valid `MSG` for the duration of this hook. The
+    // shared slot is cleared before its menu is dropped and set only after the
+    // replacement menu is attached, so the HACCEL is alive here.
+    unsafe {
+        let message = &*message.cast::<MSG>();
+        TranslateAcceleratorW(
+            message.hwnd,
+            HACCEL(accelerator as *mut core::ffi::c_void),
+            message,
+        ) != 0
+    }
+}
+
+/// Attaches a menu to a window HWND.
+#[cfg(target_os = "windows")]
+pub(crate) fn attach_hwnd(
+    menu: &muda::Menu,
+    hwnd: isize,
+) -> Result<(), rui_core::traits::PlatformError> {
+    use rui_core::traits::PlatformError;
+
+    // SAFETY: `hwnd` comes from `window_handle()` of a live winit window, and
+    // the caller detaches the menu before the window is destroyed.
+    unsafe { menu.init_for_hwnd(hwnd) }
+        .map_err(|error| PlatformError::Menu(format!("attach menu to window: {error}")))
+}
+
+/// Detaches a menu from a window HWND.
+#[cfg(target_os = "windows")]
+pub(crate) fn detach_hwnd(
+    menu: &muda::Menu,
+    hwnd: isize,
+) -> Result<(), rui_core::traits::PlatformError> {
+    use rui_core::traits::PlatformError;
+
+    // SAFETY: the HWND belongs to a live winit window and this is the matching
+    // detach for a previous `attach_hwnd` call.
+    unsafe { menu.remove_for_hwnd(hwnd) }
+        .map_err(|error| PlatformError::Menu(format!("detach menu from window: {error}")))
+}
+
+#[cfg(target_os = "windows")]
+mod com {
+    use std::marker::PhantomData;
+    use std::path::{Path, PathBuf};
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use raw_window_handle::HasWindowHandle as _;
+    use rui_core::traits::{FileFilter, OpenDialogOptions, PlatformError, SaveDialogOptions};
+    use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+        CoInitializeEx, CoTaskMemFree, CoUninitialize, IBindCtx,
+    };
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{
+        FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT,
+        FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileDialog,
+        IFileOpenDialog, IFileSaveDialog, IShellItem, SHCreateItemFromParsingName,
+        SIGDN_FILESYSPATH,
+    };
+    use windows::core::{GUID, HRESULT, IUnknown, Interface, PCWSTR};
+
+    use crate::dialogs::windows_filter_specs;
+
+    pub(crate) struct DialogParent {
+        hwnd: isize,
+        _window: Arc<winit::window::Window>,
+    }
+
+    pub(crate) fn dialog_parent(window: &Arc<winit::window::Window>) -> Option<DialogParent> {
+        let handle = window.window_handle().ok()?;
+        match handle.as_raw() {
+            raw_window_handle::RawWindowHandle::Win32(handle) => Some(DialogParent {
+                hwnd: handle.hwnd.get(),
+                _window: Arc::clone(window),
+            }),
+            _ => None,
+        }
+    }
+
+    struct ComApartment(PhantomData<Rc<()>>);
+
+    impl ComApartment {
+        fn new() -> Result<Self, PlatformError> {
+            // SAFETY: this worker thread has no other COM initialization. The
+            // guard is !Send and uninitializes COM on this same thread.
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }
+                .ok()
+                .map_err(|error| com_error("initialize COM", error))?;
+            Ok(Self(PhantomData))
+        }
+    }
+
+    impl Drop for ComApartment {
+        fn drop(&mut self) {
+            // SAFETY: `new` succeeded and this !Send guard stays on that thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+
+    fn create_dialog<T: Interface>(class: &GUID) -> Result<T, PlatformError> {
+        // SAFETY: COM is initialized by the caller's `ComApartment`; the class
+        // identifiers are the system open/save dialog classes and T is the
+        // matching interface requested from `CoCreateInstance`.
+        unsafe { CoCreateInstance(class, None::<&IUnknown>, CLSCTX_INPROC_SERVER) }
+            .map_err(|error| com_error("create file dialog", error))
+    }
+
+    fn configure_dialog(
+        dialog: &IFileDialog,
+        title: &str,
+        directory: Option<&Path>,
+        default_name: Option<&str>,
+        filters: &[FileFilter],
+        flags: windows::Win32::UI::Shell::FILEOPENDIALOGOPTIONS,
+    ) -> Result<(), PlatformError> {
+        // SAFETY: COM is initialized on this STA thread. Every interface and
+        // null-terminated buffer stays live and immutable for its call.
+        unsafe {
+            let options = dialog
+                .GetOptions()
+                .map_err(|error| com_error("get dialog options", error))?;
+            dialog
+                .SetOptions(options | flags)
+                .map_err(|error| com_error("set dialog options", error))?;
+            let title = wide(title);
+            dialog
+                .SetTitle(PCWSTR(title.as_ptr()))
+                .map_err(|error| com_error("set dialog title", error))?;
+            if let Some(default_name) = default_name {
+                let name = wide(default_name);
+                dialog
+                    .SetFileName(PCWSTR(name.as_ptr()))
+                    .map_err(|error| com_error("set dialog file name", error))?;
+            }
+            if let Some(directory) = directory {
+                use std::os::windows::ffi::OsStrExt;
+
+                let path = directory
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect::<Vec<_>>();
+                let folder: IShellItem =
+                    SHCreateItemFromParsingName(PCWSTR(path.as_ptr()), None::<&IBindCtx>)
+                        .map_err(|error| com_error("open initial dialog folder", error))?;
+                dialog
+                    .SetDefaultFolder(&folder)
+                    .map_err(|error| com_error("set initial dialog folder", error))?;
+            }
+            let filters = windows_filter_specs(filters)
+                .iter()
+                .map(|(name, spec)| (wide(name), wide(spec)))
+                .collect::<Vec<_>>();
+            if !filters.is_empty() {
+                let specs = filters
+                    .iter()
+                    .map(|(name, spec)| COMDLG_FILTERSPEC {
+                        pszName: PCWSTR(name.as_ptr()),
+                        pszSpec: PCWSTR(spec.as_ptr()),
+                    })
+                    .collect::<Vec<_>>();
+                dialog
+                    .SetFileTypes(&specs)
+                    .map_err(|error| com_error("set dialog filters", error))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn show_dialog(
+        dialog: &IFileDialog,
+        parent: Option<&DialogParent>,
+    ) -> Result<bool, PlatformError> {
+        // SAFETY: `dialog` is a live interface on the initializing STA thread.
+        // The parent's Arc keeps its HWND alive for the whole modal Show call.
+        let owner = parent.map(|parent| HWND(parent.hwnd as *mut core::ffi::c_void));
+        match unsafe { dialog.Show(owner) } {
+            Ok(()) => Ok(true),
+            Err(error) if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => Ok(false),
+            Err(error) => Err(com_error("show file dialog", error)),
+        }
+    }
+
+    fn shell_item_path(item: &IShellItem) -> Result<PathBuf, PlatformError> {
+        // SAFETY: `item` is a live shell item. `GetDisplayName` allocates a
+        // null-terminated string with `CoTaskMemAlloc`, freed exactly once below.
+        unsafe {
+            let value = item
+                .GetDisplayName(SIGDN_FILESYSPATH)
+                .map_err(|error| com_error("read dialog result", error))?;
+            let result = value
+                .to_string()
+                .map(PathBuf::from)
+                .map_err(|error| PlatformError::Dialog(format!("invalid dialog path: {error}")));
+            CoTaskMemFree(Some(value.0.cast()));
+            result
+        }
+    }
+
+    fn open_result(
+        dialog: &IFileOpenDialog,
+        multiple: bool,
+    ) -> Result<Vec<PathBuf>, PlatformError> {
+        // SAFETY: the dialog completed successfully and remains alive while its
+        // result items are read on the same STA thread.
+        unsafe {
+            if multiple {
+                let items = dialog
+                    .GetResults()
+                    .map_err(|error| com_error("get dialog results", error))?;
+                let count = items
+                    .GetCount()
+                    .map_err(|error| com_error("count dialog results", error))?;
+                (0..count)
+                    .map(|index| {
+                        let item = items
+                            .GetItemAt(index)
+                            .map_err(|error| com_error("get dialog result item", error))?;
+                        shell_item_path(&item)
+                    })
+                    .collect()
+            } else {
+                let item = dialog
+                    .GetResult()
+                    .map_err(|error| com_error("get dialog result", error))?;
+                Ok(vec![shell_item_path(&item)?])
+            }
+        }
+    }
+
+    fn save_result(dialog: &IFileSaveDialog) -> Result<PathBuf, PlatformError> {
+        // SAFETY: the dialog completed successfully and remains alive while its
+        // result item is read on the same STA thread.
+        let item = unsafe { dialog.GetResult() }
+            .map_err(|error| com_error("get save dialog result", error))?;
+        shell_item_path(&item)
+    }
+
+    pub(crate) fn show_open(
+        options: &OpenDialogOptions,
+        parent: Option<&DialogParent>,
+    ) -> Result<Option<Vec<PathBuf>>, PlatformError> {
+        let _com = ComApartment::new()?;
+        let dialog: IFileOpenDialog = create_dialog(&FileOpenDialog)?;
+        let mut flags = FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM;
+        if options.multiple {
+            flags |= FOS_ALLOWMULTISELECT;
+        }
+        if options.select_directories {
+            flags |= FOS_PICKFOLDERS;
+        }
+        configure_dialog(
+            &dialog,
+            &options.title,
+            options.directory.as_deref(),
+            None,
+            &options.filters,
+            flags,
+        )?;
+        if !show_dialog(&dialog, parent)? {
+            return Ok(None);
+        }
+        open_result(&dialog, options.multiple).map(Some)
+    }
+
+    pub(crate) fn show_save(
+        options: &SaveDialogOptions,
+        parent: Option<&DialogParent>,
+    ) -> Result<Option<PathBuf>, PlatformError> {
+        let _com = ComApartment::new()?;
+        let dialog: IFileSaveDialog = create_dialog(&FileSaveDialog)?;
+        configure_dialog(
+            &dialog,
+            &options.title,
+            options.directory.as_deref(),
+            options.default_name.as_deref(),
+            &options.filters,
+            FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM,
+        )?;
+        if !show_dialog(&dialog, parent)? {
+            return Ok(None);
+        }
+        save_result(&dialog).map(Some)
+    }
+
+    fn wide(value: &str) -> Vec<u16> {
+        value
+            .encode_utf16()
+            .filter(|unit| *unit != 0)
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn com_error(context: &str, error: windows::core::Error) -> PlatformError {
+        PlatformError::Dialog(format!("{context}: {error}"))
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) use com::{DialogParent as WindowsDialogParent, dialog_parent, show_open, show_save};

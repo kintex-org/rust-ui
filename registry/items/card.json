@@ -1,0 +1,22 @@
+{
+  "name": "card",
+  "type": "component",
+  "description": "Container card with header, title, description, content, and footer slots",
+  "version": "0.1.0",
+  "crates": [],
+  "registry_dependencies": [],
+  "files": [{ "path": "card.rs", "target": "src/ui/card.rs" }],
+  "tokens": {
+    "light": {
+      "card": "oklch(1 0 0)",
+      "card-foreground": "oklch(0.141 0.005 285.823)",
+      "muted-foreground": "oklch(0.552 0.016 285.938)"
+    },
+    "dark": {
+      "card": "oklch(0.21 0.006 285.885)",
+      "card-foreground": "oklch(0.985 0 0)",
+      "muted-foreground": "oklch(0.705 0.015 286.067)"
+    }
+  },
+  "categories": ["layout"]
+}

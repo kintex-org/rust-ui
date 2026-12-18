@@ -1,0 +1,18 @@
+{
+  "name": "label",
+  "type": "component",
+  "description": "Accessible form label with consistent shadcn typography",
+  "version": "0.1.0",
+  "crates": [],
+  "registry_dependencies": [],
+  "files": [{ "path": "label.rs", "target": "src/ui/label.rs" }],
+  "tokens": {
+    "light": {
+      "muted-foreground": "oklch(0.552 0.016 285.938)"
+    },
+    "dark": {
+      "muted-foreground": "oklch(0.705 0.015 286.067)"
+    }
+  },
+  "categories": ["form"]
+}

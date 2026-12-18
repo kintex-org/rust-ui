@@ -1,0 +1,10 @@
+{
+  "name": "radio-group",
+  "type": "component",
+  "description": "Radio group with circular shadcn indicators and roving arrow-key navigation",
+  "version": "0.1.0",
+  "crates": [],
+  "registry_dependencies": [],
+  "files": [{ "path": "radio-group.rs", "target": "src/ui/radio_group.rs" }],
+  "categories": ["form"]
+}

@@ -1,0 +1,14 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended"
+  ],
+  "packageRules": [
+    {
+      "description": "winit 0.30 depends on smithay-client-toolkit 0.19; a newer version here would be built twice on Linux. Lift this together with the winit 0.31 update.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["smithay-client-toolkit"],
+      "allowedVersions": "<0.20"
+    }
+  ]
+}

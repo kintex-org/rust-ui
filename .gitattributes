@@ -1,0 +1,2 @@
+*.rs text eol=lf
+apps/hello/tests/fixtures/positions_crlf.rs -text !eol

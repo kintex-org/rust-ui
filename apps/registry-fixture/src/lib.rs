@@ -1,0 +1,2652 @@
+//! Compiles the reference registry components from `registry/items/` against
+//! the real macros, and exercises the prop kinds registry code relies on:
+//! `#[prop(default)]` for plain value props, static props, and reactive
+//! `Prop<T>` props.
+//!
+//! The components are included verbatim from the registry, so this crate
+//! fails to build when a registry component stops compiling — the same
+//! proof a copied component gives in a user project.
+
+// Copied components offer more variants and parts than one crate uses.
+#![allow(dead_code)]
+
+/// The button component, included verbatim from the registry.
+mod button {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../registry/items/button.rs"
+    ));
+}
+
+/// The card components, included verbatim from the registry.
+mod card {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../registry/items/card.rs"
+    ));
+}
+
+/// The input component, included verbatim from the registry.
+mod input {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../registry/items/input.rs"
+    ));
+}
+
+/// The switch component, included verbatim from the registry.
+mod switch {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../registry/items/switch.rs"
+    ));
+}
+
+/// The tabs components, included verbatim from the registry.
+mod tabs {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../registry/items/tabs.rs"
+    ));
+}
+
+/// The settings page block, included verbatim from the registry.
+mod settings_page {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../registry/items/settings-page.rs"
+    ));
+}
+
+/// The dialog component, included verbatim from the registry.
+mod dialog {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../registry/items/dialog.rs"
+    ));
+}
+
+/// The dropdown menu component, included verbatim from the registry.
+mod dropdown_menu {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../registry/items/dropdown-menu.rs"
+    ));
+}
+
+/// The select component, included verbatim from the registry.
+mod select {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../registry/items/select.rs"
+    ));
+}
+
+/// The tooltip component, included verbatim from the registry.
+mod tooltip {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../registry/items/tooltip.rs"
+    ));
+}
+
+/// The toast component, included verbatim from the registry.
+mod toast {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../registry/items/toast.rs"
+    ));
+}
+
+/// The app shell block, included verbatim from the registry.
+mod app_shell {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../registry/items/app-shell.rs"
+    ));
+}
+
+/// The badge component, included verbatim from the registry.
+mod badge {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../registry/items/badge.rs"
+    ));
+}
+
+/// The separator component, included verbatim from the registry.
+mod separator {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../registry/items/separator.rs"
+    ));
+}
+
+/// The label component, included verbatim from the registry.
+mod label {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../registry/items/label.rs"
+    ));
+}
+
+/// The checkbox component, included verbatim from the registry.
+mod checkbox {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../registry/items/checkbox.rs"
+    ));
+}
+
+/// The radio group component, included verbatim from the registry.
+mod radio_group {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../registry/items/radio-group.rs"
+    ));
+}
+
+/// The slider component, included verbatim from the registry.
+mod slider {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../registry/items/slider.rs"
+    ));
+}
+
+/// The textarea component, included verbatim from the registry.
+mod textarea {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../registry/items/textarea.rs"
+    ));
+}
+
+/// The alert dialog component, included verbatim from the registry.
+mod alert_dialog {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../registry/items/alert-dialog.rs"
+    ));
+}
+
+/// The popover component, included verbatim from the registry.
+mod popover {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../registry/items/popover.rs"
+    ));
+}
+
+/// The context menu component, included verbatim from the registry.
+mod context_menu {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../registry/items/context-menu.rs"
+    ));
+}
+
+/// The combobox component, included verbatim from the registry.
+mod combobox {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../registry/items/combobox.rs"
+    ));
+}
+
+/// The scroll area component, included verbatim from the registry.
+mod scroll_area {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../registry/items/scroll-area.rs"
+    ));
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use rui::core::events::{PointerKind, PointerPhase};
+    use rui::core::geom::{Point, Rect};
+    use rui::prelude::*;
+    use rui::style::Rgba;
+    use rui::test::{HeadlessApp, Query};
+    use rui::tree::NodeId;
+    use rui::tree::UiTree;
+    use rui::{AccessRole, Callback};
+
+    use super::{
+        alert_dialog, app_shell, badge, button, card, checkbox, combobox, context_menu, dialog,
+        dropdown_menu, input, label, popover, radio_group, scroll_area, select, separator,
+        settings_page, slider, switch, tabs, textarea, toast, tooltip,
+    };
+
+    fn headless_app(root: impl View) -> Option<HeadlessApp> {
+        match HeadlessApp::new(rui::Size::new(640.0, 480.0), 1.0, root) {
+            Ok(app) => Some(app),
+            Err(error) => {
+                if std::env::var_os("CI").is_some() || std::env::var_os("RUI_REQUIRE_GPU").is_some()
+                {
+                    panic!("registry fixture headless test requires a wgpu adapter: {error}");
+                }
+                eprintln!("skipping headless test: {error}");
+                None
+            }
+        }
+    }
+
+    fn theme() -> rui::style::Theme {
+        rui::style::Theme::from_toml(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/theme.toml"
+        )))
+        .expect("fixture theme")
+    }
+
+    fn token_rgba(name: &str, dark: bool) -> [u8; 4] {
+        theme()
+            .get_color(name)
+            .unwrap_or_else(|| panic!("missing theme token {name}"))
+            .resolve(dark)
+            .to_u8()
+    }
+
+    fn token_color(name: &str, dark: bool) -> Rgba {
+        let [r, g, b, a] = token_rgba(name, dark);
+        Rgba::from_u8(r, g, b, a)
+    }
+
+    fn over(top: Rgba, bottom: Rgba) -> Rgba {
+        let a = top.a.clamp(0.0, 1.0);
+        Rgba::new(
+            top.r * a + bottom.r * (1.0 - a),
+            top.g * a + bottom.g * (1.0 - a),
+            top.b * a + bottom.b * (1.0 - a),
+            1.0,
+        )
+    }
+
+    fn check(label: &str, fg: Rgba, bg: Rgba, page: Rgba, failures: &mut Vec<String>) {
+        let base = over(bg, page);
+        let ratio = fg.contrast_ratio(&base);
+        let rendered = over(fg, base);
+        let text = rendered.to_u8();
+        let background = base.to_u8();
+        eprintln!(
+            "{label}: #{:02x}{:02x}{:02x} on #{:02x}{:02x}{:02x} = {ratio:.2}:1",
+            text[0], text[1], text[2], background[0], background[1], background[2]
+        );
+        if ratio < 4.5 {
+            failures.push(format!("{label}: {ratio:.2}:1"));
+        }
+    }
+
+    fn node_with_class(app: &HeadlessApp, needle: &str) -> NodeId {
+        app.tree()
+            .nodes()
+            .find(|node| {
+                node.classes()
+                    .iter()
+                    .any(|class| class.source().contains(needle))
+            })
+            .unwrap_or_else(|| panic!("no node with class {needle}"))
+            .id()
+    }
+
+    fn attr(app: &HeadlessApp, node: NodeId, name: &str) -> Option<String> {
+        app.tree().node(node).and_then(|node| {
+            node.attributes()
+                .into_iter()
+                .find(|(key, _)| key.as_ref() == name)
+                .map(|(_, value)| value.to_string())
+        })
+    }
+
+    /// Bounds of the first node that carries the attribute.
+    fn bounds_with_attr(app: &HeadlessApp, name: &str) -> Rect {
+        app.tree()
+            .nodes()
+            .find(|node| attr(app, node.id(), name).is_some())
+            .unwrap_or_else(|| panic!("no node with {name}"))
+            .bounds()
+    }
+
+    fn focused(app: &mut HeadlessApp) -> Option<rui::test::Element> {
+        app.query(&Query::new())
+            .expect("query all")
+            .into_iter()
+            .find(|element| element.focused)
+    }
+
+    fn app_class_sources(app: &HeadlessApp) -> Vec<String> {
+        app.tree()
+            .nodes()
+            .flat_map(|node| node.classes())
+            .map(|class| class.source().to_string())
+            .collect()
+    }
+
+    fn class_sources(tree: &UiTree) -> Vec<String> {
+        let mut sources = Vec::new();
+        for node in tree.nodes() {
+            for class in node.classes() {
+                sources.push(class.source().to_string());
+            }
+        }
+        sources
+    }
+
+    #[test]
+    fn registry_button_mounts_with_defaults_and_props() {
+        // Defaults only: variant/size fall back to their #[prop(default)].
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(rui::view! {
+            <button::Button>"Ok"</button::Button>
+        });
+        assert!(tree.node(root).is_some());
+        let sources = class_sources(&tree);
+        assert!(
+            sources.iter().any(|source| source.contains("bg-primary")),
+            "{sources:?}"
+        );
+
+        // All props set: static class prop, callback, children.
+        let pressed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let flag = pressed.clone();
+        let on_press = Callback::new(move |()| flag.set(true));
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(rui::view! {
+            <button::Button
+                variant=button::Variant::Outline
+                size=button::Size::Lg
+                class="mt-4"
+                on_press=on_press
+            >
+                {rui::text("Click")}
+            </button::Button>
+        });
+        assert!(tree.node(root).is_some());
+        let sources = class_sources(&tree);
+        assert!(
+            sources.iter().any(|source| source.contains("border")),
+            "{sources:?}"
+        );
+        assert!(
+            sources.iter().any(|source| source.contains("h-10")),
+            "{sources:?}"
+        );
+        assert!(
+            sources.iter().any(|source| source.contains("mt-4")),
+            "{sources:?}"
+        );
+
+        // The remaining generated variants compile and mount, too.
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(rui::view! {
+            <button::Button variant=button::Variant::Ghost size=button::Size::Md />
+        });
+        assert!(tree.node(root).is_some());
+        let sources = class_sources(&tree);
+        assert!(
+            sources
+                .iter()
+                .any(|source| source.contains("hover:bg-accent")),
+            "{sources:?}"
+        );
+        assert!(
+            sources.iter().any(|source| source.contains("h-9")),
+            "{sources:?}"
+        );
+    }
+
+    #[test]
+    fn registry_card_mounts_with_slots() {
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(rui::view! {
+            <card::Card class="w-64">
+                <card::CardHeader>"Title"</card::CardHeader>
+                <card::CardContent>"Body"</card::CardContent>
+                <card::CardFooter>"Foot"</card::CardFooter>
+            </card::Card>
+        });
+        assert!(tree.node(root).is_some());
+        let sources = class_sources(&tree);
+        assert!(
+            sources.iter().any(|source| source.contains("bg-card")),
+            "{sources:?}"
+        );
+        assert!(
+            sources.iter().any(|source| source.contains("w-64")),
+            "{sources:?}"
+        );
+    }
+
+    /// A plain prop is static: it takes a plain value, not a signal.
+    #[component]
+    fn StaticLabel(label: String) -> impl View {
+        rui::view! { <span>{label}</span> }
+    }
+
+    /// A `Prop<T>` prop is reactive: it accepts a signal.
+    #[component]
+    fn ReactiveLabel(label: Prop<String>) -> impl View {
+        rui::view! { <span>{label.get()}</span> }
+    }
+
+    #[test]
+    fn plain_props_are_static_and_prop_props_are_reactive() {
+        let mut tree = UiTree::new();
+        tree.mount_view(rui::view! { <StaticLabel label="static" /> });
+        let texts: Vec<String> = tree
+            .nodes()
+            .filter_map(|node| match node.kind() {
+                rui::tree::NodeKind::Text { content } => Some(content.get()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["static"]);
+
+        let label = signal(String::from("one"));
+        let mut tree = UiTree::new();
+        tree.mount_view(rui::view! { <ReactiveLabel label=label /> });
+        label.set(String::from("two"));
+        let mut tree = UiTree::new();
+        tree.mount_view(rui::view! { <ReactiveLabel label=label /> });
+        let texts: Vec<String> = tree
+            .nodes()
+            .filter_map(|node| match node.kind() {
+                rui::tree::NodeKind::Text { content } => Some(content.get()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["two"]);
+    }
+
+    #[test]
+    fn component_children_prop_defaults_to_empty() {
+        #[component]
+        fn Empty(children: rui::Children) -> impl View {
+            rui::view! { <div>{children}</div> }
+        }
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(rui::view! { <Empty /> });
+        assert!(tree.node(root).is_some());
+    }
+
+    #[test]
+    fn registry_button_click_keyboard_and_disabled() {
+        let presses = Rc::new(Cell::new(0_u32));
+        let target = presses.clone();
+        let on_press = Callback::new(move |()| target.set(target.get() + 1));
+        let Some(mut app) = headless_app(view! {
+            <div class="p-4">
+                <button::Button on_press=on_press>"Save"</button::Button>
+            </div>
+        }) else {
+            return;
+        };
+        let button = app
+            .query_one(&Query::by_role(AccessRole::Button).name("Save"))
+            .expect("button role and name");
+        assert_eq!(button.name.as_deref(), Some("Save"));
+        app.click(Query::by_role(AccessRole::Button).name("Save"))
+            .expect("click");
+        assert_eq!(presses.get(), 1);
+        assert_eq!(
+            focused(&mut app).and_then(|element| element.name),
+            Some(String::from("Save"))
+        );
+        app.key("Enter").expect("enter");
+        assert_eq!(presses.get(), 2);
+        app.key("Space").expect("space");
+        assert_eq!(presses.get(), 3);
+
+        // A static disabled button blocks pointer and keyboard activation.
+        let presses = Rc::new(Cell::new(0_u32));
+        let target = presses.clone();
+        let on_press = Callback::new(move |()| target.set(target.get() + 1));
+        let Some(mut app) = headless_app(view! {
+            <div class="p-4">
+                <button::Button disabled={true} on_press=on_press>"Blocked"</button::Button>
+            </div>
+        }) else {
+            return;
+        };
+        let disabled = app
+            .query_one(&Query::by_role(AccessRole::Button).name("Blocked"))
+            .expect("disabled button");
+        assert!(disabled.disabled);
+        app.click(Query::by_role(AccessRole::Button).name("Blocked"))
+            .expect("click");
+        app.key("Enter").expect("enter");
+        app.key("Space").expect("space");
+        assert_eq!(presses.get(), 0);
+
+        // The disabled prop is reactive.
+        let presses = Rc::new(Cell::new(0_u32));
+        let target = presses.clone();
+        let on_press = Callback::new(move |()| target.set(target.get() + 1));
+        let disabled = signal(false);
+        let Some(mut app) = headless_app(view! {
+            <div class="p-4">
+                <button::Button disabled={disabled} on_press=on_press>"Toggle"</button::Button>
+            </div>
+        }) else {
+            return;
+        };
+        app.click(Query::by_role(AccessRole::Button).name("Toggle"))
+            .expect("click");
+        assert_eq!(presses.get(), 1);
+        disabled.set(true);
+        app.advance_time(Duration::ZERO).expect("frame");
+        let element = app
+            .query_one(&Query::by_role(AccessRole::Button).name("Toggle"))
+            .expect("button");
+        assert!(element.disabled);
+        app.click(Query::by_role(AccessRole::Button).name("Toggle"))
+            .expect("click");
+        app.key("Enter").expect("enter");
+        app.key("Space").expect("space");
+        assert_eq!(presses.get(), 1, "disabled blocks after the signal flips");
+    }
+
+    #[test]
+    fn registry_input_types_into_bound_value_and_reports_invalid() {
+        let value = signal(String::new());
+        let write = value;
+        let invalid = signal(false);
+        let Some(mut app) = headless_app(view! {
+            <div class="w-64 p-4">
+                <input::Input
+                    label="Email"
+                    placeholder="you@example.com"
+                    value={value}
+                    invalid={invalid}
+                    on:change={move |text: String| write.set(text)}
+                />
+            </div>
+        }) else {
+            return;
+        };
+        let field = app
+            .query_one(&Query::by_role(AccessRole::TextInput).name("Email"))
+            .expect("textbox role and accessible label");
+        assert!(field.bounds.size.width > 100.0);
+        let id = field.node_id();
+        assert_eq!(attr(&app, id, "aria-invalid").as_deref(), Some("false"));
+        app.click(Query::by_role(AccessRole::TextInput).name("Email"))
+            .expect("click");
+        app.type_text("ada@example.com").expect("type");
+        assert_eq!(value.get(), "ada@example.com");
+        let field = app
+            .query_one(&Query::by_role(AccessRole::TextInput).name("Email"))
+            .expect("field");
+        assert_eq!(field.value.as_deref(), Some("ada@example.com"));
+        invalid.set(true);
+        app.advance_time(Duration::ZERO).expect("frame");
+        assert_eq!(attr(&app, id, "aria-invalid").as_deref(), Some("true"));
+        assert_eq!(attr(&app, id, "data-invalid").as_deref(), Some("true"));
+        let style = app.tree().node(id).expect("field node").computed_style();
+        assert_eq!(
+            style.border_color.to_u8(),
+            token_rgba("destructive", false),
+            "invalid switches the border to the destructive token"
+        );
+
+        // A disabled input ignores clicks and typing.
+        let value = signal(String::from("locked"));
+        let write = value;
+        let Some(mut app) = headless_app(view! {
+            <div class="w-64 p-4">
+                <input::Input
+                    label="Locked"
+                    disabled={true}
+                    value={value}
+                    on:change={move |text: String| write.set(text)}
+                />
+            </div>
+        }) else {
+            return;
+        };
+        let field = app
+            .query_one(&Query::by_role(AccessRole::TextInput).name("Locked"))
+            .expect("disabled field");
+        assert!(field.disabled);
+        app.click(Query::by_role(AccessRole::TextInput).name("Locked"))
+            .expect("click");
+        app.type_text("nope").expect("type");
+        assert_eq!(value.get(), "locked");
+    }
+
+    #[test]
+    fn registry_switch_click_space_and_disabled() {
+        let checked = signal(false);
+        let write = checked;
+        let Some(mut app) = headless_app(view! {
+            <div class="p-4">
+                <switch::Switch
+                    label="Wi-Fi"
+                    checked={checked}
+                    on:change={move |next: bool| write.set(next)}
+                />
+            </div>
+        }) else {
+            return;
+        };
+        let element = app
+            .query_one(&Query::by_role(AccessRole::Switch).name("Wi-Fi"))
+            .expect("switch role and label");
+        let id = element.node_id();
+        assert_eq!(attr(&app, id, "aria-checked").as_deref(), Some("false"));
+        assert_eq!(attr(&app, id, "data-state").as_deref(), Some("unchecked"));
+        app.click(Query::by_role(AccessRole::Switch).name("Wi-Fi"))
+            .expect("click");
+        assert!(checked.get());
+        assert_eq!(attr(&app, id, "aria-checked").as_deref(), Some("true"));
+        assert_eq!(attr(&app, id, "data-state").as_deref(), Some("checked"));
+        app.key("Space").expect("space");
+        assert!(!checked.get());
+        assert_eq!(attr(&app, id, "aria-checked").as_deref(), Some("false"));
+        let sources = app_class_sources(&app);
+        assert!(
+            sources
+                .iter()
+                .any(|source| source.contains("data-[state=checked]:bg-primary")),
+            "{sources:?}"
+        );
+        assert!(
+            sources.iter().any(|source| {
+                source.contains("transition-all")
+                    && source.contains("motion-reduce:transition-none")
+            }),
+            "transitions must respect motion-reduce: {sources:?}"
+        );
+
+        let checked = signal(false);
+        let write = checked;
+        let Some(mut app) = headless_app(view! {
+            <div class="p-4">
+                <switch::Switch
+                    label="Locked switch"
+                    disabled={true}
+                    checked={checked}
+                    on:change={move |next: bool| write.set(next)}
+                />
+            </div>
+        }) else {
+            return;
+        };
+        let element = app
+            .query_one(&Query::by_role(AccessRole::Switch).name("Locked switch"))
+            .expect("disabled switch");
+        assert!(element.disabled);
+        app.click(Query::by_role(AccessRole::Switch).name("Locked switch"))
+            .expect("click");
+        app.key("Space").expect("space");
+        assert!(!checked.get(), "disabled switch does not toggle");
+    }
+
+    #[test]
+    fn registry_switch_thumb_keeps_the_same_gap_on_both_sides() {
+        for on in [false, true] {
+            let Some(mut app) = headless_app(view! {
+                <div class="p-4">
+                    <switch::Switch label="Wi-Fi" checked={on} />
+                </div>
+            }) else {
+                return;
+            };
+            let track = app
+                .query_one(&Query::by_role(AccessRole::Switch).name("Wi-Fi"))
+                .expect("switch");
+            // Component wrappers have no attributes; the thumb carries the state.
+            let mut node = app.tree().node(track.node_id()).expect("track");
+            loop {
+                node = app.tree().node(node.children()[0]).expect("thumb");
+                if attr(&app, node.id(), "data-state").is_some() {
+                    break;
+                }
+            }
+            let bounds = node.bounds();
+            let rui::Length::Px(shift) = node.computed_style().transform.translate_x else {
+                panic!("thumb offset in pixels");
+            };
+            let before = bounds.left() + shift - track.bounds.left();
+            let after = track.bounds.right() - bounds.right() - shift;
+            let expected = if on { (15.0, 1.0) } else { (1.0, 15.0) };
+            assert_eq!((before, after), expected, "checked: {on}");
+            let above = bounds.top() - track.bounds.top();
+            let below = track.bounds.bottom() - bounds.bottom();
+            assert!((above - below).abs() < 0.01, "{above} above, {below} below");
+        }
+    }
+
+    #[test]
+    fn registry_scroll_thumb_stays_inside_the_scrollbar() {
+        let Some(mut app) = headless_app(view! {
+            <div class="bg-background p-4 text-foreground">{scroll_area::default()}</div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("measured frame");
+        let bar = bounds_with_attr(&app, "data-scroll-area-scrollbar");
+        let thumb = bounds_with_attr(&app, "data-scroll-area-thumb");
+        assert!(thumb.left() > bar.left(), "{thumb:?} in {bar:?}");
+        assert!(thumb.right() < bar.right(), "{thumb:?} in {bar:?}");
+        assert!(thumb.size.width >= 7.0, "{thumb:?}");
+    }
+
+    #[test]
+    fn registry_focus_ring_follows_the_input_like_in_a_browser() {
+        let Some(mut app) = headless_app(view! {
+            <div class="flex flex-col gap-4 bg-background p-4 text-foreground">
+                {input::default()}
+                {alert_dialog::default()}
+                {select::default()}
+            </div>
+        }) else {
+            return;
+        };
+        app.click(Query::by_role(AccessRole::TextInput))
+            .expect("click field");
+        assert!(app.tree().focus().focus_visible(), "clicked text field");
+
+        app.click(Query::by_role(AccessRole::ComboBox))
+            .expect("open select");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        assert!(!app.tree().focus().focus_visible(), "clicked select");
+        app.key("Escape").expect("close select");
+        app.advance_time(Duration::from_millis(500))
+            .expect("settle select");
+
+        let trigger = Query::by_role(AccessRole::Button);
+        app.click(trigger.clone()).expect("open alert dialog");
+        app.advance_time(Duration::ZERO).expect("dialog frame");
+        assert!(
+            !app.tree().focus().focus_visible(),
+            "dialog opened by pointer"
+        );
+        app.key("Escape").expect("close alert dialog");
+        app.advance_time(Duration::from_millis(500))
+            .expect("settle dialog");
+        app.key("Enter").expect("reopen from the trigger");
+        app.advance_time(Duration::ZERO).expect("dialog frame");
+        app.query_one(&Query::by_role(AccessRole::Button).name("Cancel"))
+            .expect("dialog is open again");
+        assert!(
+            app.tree().focus().focus_visible(),
+            "dialog opened by keyboard"
+        );
+    }
+
+    #[test]
+    fn registry_tabs_arrow_keys_and_roles() {
+        let Some(mut app) = headless_app(view! {
+            <div class="w-96 p-4">
+                <tabs::Tabs default_value="account">
+                    <tabs::TabsList label="Settings">
+                        <tabs::TabsTrigger value="account">"Account"</tabs::TabsTrigger>
+                        <tabs::TabsTrigger value="password">"Password"</tabs::TabsTrigger>
+                    </tabs::TabsList>
+                    <tabs::TabsContent value="account">"Account content"</tabs::TabsContent>
+                    <tabs::TabsContent value="password">"Password content"</tabs::TabsContent>
+                </tabs::Tabs>
+            </div>
+        }) else {
+            return;
+        };
+        app.query_one(&Query::by_role(AccessRole::TabList).name("Settings"))
+            .expect("tablist role and label");
+        let account = app
+            .query_one(&Query::by_role(AccessRole::Tab).name("Account"))
+            .expect("account tab");
+        let password = app
+            .query_one(&Query::by_role(AccessRole::Tab).name("Password"))
+            .expect("password tab");
+        assert_eq!(
+            attr(&app, account.node_id(), "data-state").as_deref(),
+            Some("active")
+        );
+        assert_eq!(
+            attr(&app, password.node_id(), "data-state").as_deref(),
+            Some("inactive")
+        );
+        assert_eq!(
+            app.query(&Query::by_text("Account content"))
+                .expect("query")
+                .len(),
+            1
+        );
+        assert_eq!(
+            app.query(&Query::by_text("Password content"))
+                .expect("query")
+                .len(),
+            0
+        );
+        let sources = app_class_sources(&app);
+        assert!(
+            sources
+                .iter()
+                .any(|source| source.contains("data-[state=active]:bg-background")),
+            "{sources:?}"
+        );
+
+        app.click(Query::by_role(AccessRole::Tab).name("Account"))
+            .expect("focus account");
+        app.key("ArrowRight").expect("arrow right");
+        let password = app
+            .query_one(&Query::by_role(AccessRole::Tab).name("Password"))
+            .expect("password tab");
+        assert!(password.focused, "arrow key moves focus");
+        assert_eq!(
+            attr(&app, password.node_id(), "data-state").as_deref(),
+            Some("active")
+        );
+        assert_eq!(
+            app.query(&Query::by_text("Password content"))
+                .expect("query")
+                .len(),
+            1
+        );
+        assert_eq!(
+            app.query(&Query::by_text("Account content"))
+                .expect("query")
+                .len(),
+            0
+        );
+        app.key("ArrowLeft").expect("arrow left");
+        let account = app
+            .query_one(&Query::by_role(AccessRole::Tab).name("Account"))
+            .expect("account tab");
+        assert!(account.focused);
+        assert_eq!(
+            attr(&app, account.node_id(), "aria-selected").as_deref(),
+            Some("true")
+        );
+        app.query_one(&Query::by_role(AccessRole::TabPanel))
+            .expect("active panel role");
+    }
+
+    #[test]
+    fn registry_focus_order_with_tab() {
+        let Some(mut app) = headless_app(view! {
+            <div class="flex flex-col gap-4 p-4">
+                <button::Button>"Go"</button::Button>
+                <input::Input label="Name" value="" />
+                <switch::Switch label="Enabled" />
+                <tabs::Tabs default_value="one">
+                    <tabs::TabsList label="Sections">
+                        <tabs::TabsTrigger value="one">"One"</tabs::TabsTrigger>
+                        <tabs::TabsTrigger value="two">"Two"</tabs::TabsTrigger>
+                    </tabs::TabsList>
+                    <tabs::TabsContent value="one">"One content"</tabs::TabsContent>
+                    <tabs::TabsContent value="two">"Two content"</tabs::TabsContent>
+                </tabs::Tabs>
+                <button::Button disabled={true}>"Skipped"</button::Button>
+            </div>
+        }) else {
+            return;
+        };
+        let mut order = Vec::new();
+        for _ in 0..4 {
+            app.key("Tab").expect("tab");
+            let element = focused(&mut app).expect("focus moves");
+            order.push((element.role, element.name));
+        }
+        assert_eq!(
+            order,
+            vec![
+                (AccessRole::Button, Some(String::from("Go"))),
+                (AccessRole::TextInput, Some(String::from("Name"))),
+                (AccessRole::Switch, Some(String::from("Enabled"))),
+                (AccessRole::Tab, Some(String::from("One"))),
+            ]
+        );
+    }
+
+    #[test]
+    fn registry_components_render_readable_theme_colors_in_light_and_dark() {
+        let Some(mut app) = headless_app(view! {
+            <div class="flex flex-col gap-4 bg-background p-4">
+                <button::Button>"Default Action"</button::Button>
+                <card::Card>
+                    <card::CardHeader>
+                        <card::CardTitle>"Card title"</card::CardTitle>
+                        <card::CardDescription>"Card description"</card::CardDescription>
+                    </card::CardHeader>
+                </card::Card>
+                <input::Input label="Email" placeholder="you@example.com" />
+                <switch::Switch label="Notify" checked={true} />
+                <tabs::Tabs default_value="account">
+                    <tabs::TabsList label="Settings">
+                        <tabs::TabsTrigger value="account">"Account"</tabs::TabsTrigger>
+                        <tabs::TabsTrigger value="password">"Password"</tabs::TabsTrigger>
+                    </tabs::TabsList>
+                    <tabs::TabsContent value="account">"Account content"</tabs::TabsContent>
+                    <tabs::TabsContent value="password">"Password content"</tabs::TabsContent>
+                </tabs::Tabs>
+            </div>
+        }) else {
+            return;
+        };
+        app.query_one(&Query::by_role(AccessRole::Heading).name("Card title"))
+            .expect("card title heading");
+        let button_id = app
+            .query_one(&Query::by_role(AccessRole::Button).name("Default Action"))
+            .expect("button")
+            .node_id();
+        let card_id = node_with_class(&app, "bg-card");
+        let description_id = node_with_class(&app, "text-muted-foreground");
+        let input_id = app
+            .query_one(&Query::by_role(AccessRole::TextInput).name("Email"))
+            .expect("input")
+            .node_id();
+        let switch_id = app
+            .query_one(&Query::by_role(AccessRole::Switch).name("Notify"))
+            .expect("switch")
+            .node_id();
+        let tab_id = app
+            .query_one(&Query::by_role(AccessRole::Tab).name("Account"))
+            .expect("active tab")
+            .node_id();
+
+        let node_style = |app: &HeadlessApp, id: NodeId| {
+            app.tree().node(id).expect("node").computed_style().clone()
+        };
+        let light_button = node_style(&app, button_id);
+        assert_eq!(
+            light_button.background_color.to_u8(),
+            token_rgba("primary", false)
+        );
+        assert_eq!(
+            light_button.foreground.to_u8(),
+            token_rgba("primary-foreground", false)
+        );
+        assert!(
+            light_button
+                .foreground
+                .contrast_ratio(&light_button.background_color)
+                >= 4.5
+        );
+
+        let light_card = node_style(&app, card_id);
+        assert_eq!(
+            light_card.background_color.to_u8(),
+            token_rgba("card", false)
+        );
+        assert_eq!(light_card.border_color.to_u8(), token_rgba("border", false));
+        assert_ne!(
+            light_card.border_color.to_u8(),
+            light_card.foreground.to_u8(),
+            "border-border must not follow the text color"
+        );
+        let light_description = node_style(&app, description_id);
+        assert_eq!(
+            light_description.foreground.to_u8(),
+            token_rgba("muted-foreground", false)
+        );
+        assert!(
+            light_description
+                .foreground
+                .contrast_ratio(&light_card.background_color)
+                >= 4.5
+        );
+
+        let light_input = node_style(&app, input_id);
+        assert_eq!(
+            light_input.background_color.a, 0.0,
+            "the page shows through the field"
+        );
+        assert_eq!(
+            light_input.foreground.to_u8(),
+            token_rgba("foreground", false)
+        );
+        assert_eq!(light_input.border_color.to_u8(), token_rgba("input", false));
+        assert!(
+            light_input
+                .foreground
+                .contrast_ratio(&token_color("background", false))
+                >= 4.5
+        );
+
+        let light_switch = node_style(&app, switch_id);
+        assert_eq!(
+            light_switch.background_color.to_u8(),
+            token_rgba("primary", false)
+        );
+        let light_tab = node_style(&app, tab_id);
+        assert_eq!(
+            light_tab.background_color.to_u8(),
+            token_rgba("background", false)
+        );
+        assert_eq!(
+            light_tab.foreground.to_u8(),
+            token_rgba("foreground", false)
+        );
+        assert!(
+            light_tab
+                .foreground
+                .contrast_ratio(&light_tab.background_color)
+                >= 4.5
+        );
+
+        let sources = app_class_sources(&app);
+        for source in &sources {
+            assert!(
+                !source.contains('#') && !source.contains("rgb(") && !source.contains("oklch("),
+                "registry classes must not contain fixed colors: {source}"
+            );
+        }
+
+        app.set_dark_mode(true).expect("dark mode");
+        let dark_button = node_style(&app, button_id);
+        assert_eq!(
+            dark_button.background_color.to_u8(),
+            token_rgba("primary", true)
+        );
+        assert_ne!(
+            dark_button.background_color.to_u8(),
+            light_button.background_color.to_u8()
+        );
+        assert!(
+            dark_button
+                .foreground
+                .contrast_ratio(&dark_button.background_color)
+                >= 4.5
+        );
+
+        let dark_card = node_style(&app, card_id);
+        assert_eq!(dark_card.background_color.to_u8(), token_rgba("card", true));
+        assert_eq!(dark_card.border_color.to_u8(), token_rgba("border", true));
+        assert_ne!(
+            dark_card.background_color.to_u8(),
+            light_card.background_color.to_u8()
+        );
+        let dark_description = node_style(&app, description_id);
+        assert_eq!(
+            dark_description.foreground.to_u8(),
+            token_rgba("muted-foreground", true)
+        );
+        assert!(
+            dark_description
+                .foreground
+                .contrast_ratio(&dark_card.background_color)
+                >= 4.5
+        );
+
+        let dark_input = node_style(&app, input_id);
+        assert_eq!(
+            dark_input.background_color.to_u8()[..3],
+            token_rgba("input", true)[..3],
+            "a translucent layer of the input token"
+        );
+        assert_ne!(
+            dark_input.background_color.to_u8(),
+            light_input.background_color.to_u8()
+        );
+        assert!(
+            dark_input.foreground.contrast_ratio(&over(
+                dark_input.background_color,
+                token_color("background", true)
+            )) >= 4.5
+        );
+
+        let dark_switch = node_style(&app, switch_id);
+        assert_eq!(
+            dark_switch.background_color.to_u8(),
+            token_rgba("primary", true)
+        );
+        assert_ne!(
+            dark_switch.background_color.to_u8(),
+            light_switch.background_color.to_u8()
+        );
+        let dark_tab = node_style(&app, tab_id);
+        assert_eq!(
+            dark_tab.background_color.to_u8()[..3],
+            token_rgba("input", true)[..3],
+            "a translucent layer of the input token"
+        );
+        assert_ne!(
+            dark_tab.background_color.to_u8(),
+            light_tab.background_color.to_u8()
+        );
+        assert!(
+            dark_tab
+                .foreground
+                .contrast_ratio(&over(dark_tab.background_color, token_color("muted", true)))
+                >= 4.5
+        );
+
+        app.set_dark_mode(false).expect("light mode");
+        assert_eq!(
+            node_style(&app, button_id).background_color.to_u8(),
+            token_rgba("primary", false),
+            "switching the theme back restores the light colors"
+        );
+    }
+
+    #[test]
+    fn registry_contrast_for_button_variants_tabs_and_placeholder() {
+        let mut failures = Vec::new();
+        for dark in [false, true] {
+            let mode = if dark { "dark" } else { "light" };
+            let Some(mut app) = headless_app(view! {
+                <div class="flex flex-col gap-4 bg-background p-4 text-foreground">
+                    <div class="flex gap-2">
+                        <button::Button>"Default"</button::Button>
+                        <button::Button variant={button::Variant::Outline}>"Outline"</button::Button>
+                        <button::Button variant={button::Variant::Ghost}>"Ghost"</button::Button>
+                        <button::Button variant={button::Variant::Destructive}>"Destructive"</button::Button>
+                    </div>
+                    <tabs::Tabs default_value="account">
+                        <tabs::TabsList label="Settings">
+                            <tabs::TabsTrigger value="account">"Account"</tabs::TabsTrigger>
+                            <tabs::TabsTrigger value="password">"Password"</tabs::TabsTrigger>
+                        </tabs::TabsList>
+                        <tabs::TabsContent value="account">"Account content"</tabs::TabsContent>
+                        <tabs::TabsContent value="password">"Password content"</tabs::TabsContent>
+                    </tabs::Tabs>
+                    <input::Input label="Email" placeholder="you@example.com" />
+                </div>
+            }) else {
+                return;
+            };
+            if dark {
+                app.set_dark_mode(true).expect("dark mode");
+            }
+            let page = token_color("background", dark);
+            let node_style = |app: &HeadlessApp, id: NodeId| {
+                app.tree().node(id).expect("node").computed_style().clone()
+            };
+
+            let buttons: Vec<(&str, NodeId)> = ["Default", "Outline", "Ghost", "Destructive"]
+                .into_iter()
+                .map(|name| {
+                    let element = app
+                        .query_one(&Query::by_role(AccessRole::Button).name(name))
+                        .unwrap_or_else(|_| panic!("missing button {name}"));
+                    (name, element.node_id())
+                })
+                .collect();
+            for (name, id) in &buttons {
+                let style = node_style(&app, *id);
+                check(
+                    &format!("{mode} button {} normal", name.to_lowercase()),
+                    style.foreground,
+                    style.background_color,
+                    page,
+                    &mut failures,
+                );
+            }
+
+            let list_id = app
+                .query_one(&Query::by_role(AccessRole::TabList).name("Settings"))
+                .expect("tab list")
+                .node_id();
+            let active_id = app
+                .query_one(&Query::by_role(AccessRole::Tab).name("Account"))
+                .expect("active tab")
+                .node_id();
+            let inactive_id = app
+                .query_one(&Query::by_role(AccessRole::Tab).name("Password"))
+                .expect("inactive tab")
+                .node_id();
+            let list_style = node_style(&app, list_id);
+            let list_bg = over(list_style.background_color, page);
+            for (label, id) in [("active", active_id), ("inactive", inactive_id)] {
+                let style = node_style(&app, id);
+                check(
+                    &format!("{mode} tabs {label} on muted"),
+                    style.foreground,
+                    style.background_color,
+                    list_bg,
+                    &mut failures,
+                );
+            }
+
+            let input_id = app
+                .query_one(&Query::by_role(AccessRole::TextInput).name("Email"))
+                .expect("input")
+                .node_id();
+            let input = node_style(&app, input_id);
+            // The editor paints placeholders as foreground at 60% alpha
+            // (crates/rui-core/src/pipeline.rs, `paint_editor_content`).
+            let placeholder = Rgba::new(
+                input.foreground.r,
+                input.foreground.g,
+                input.foreground.b,
+                input.foreground.a * 0.60,
+            );
+            check(
+                &format!("{mode} input placeholder"),
+                placeholder,
+                input.background_color,
+                page,
+                &mut failures,
+            );
+
+            for (name, id) in &buttons {
+                app.hover(Query::by_role(AccessRole::Button).name(*name))
+                    .expect("hover");
+                let style = node_style(&app, *id);
+                check(
+                    &format!("{mode} button {} hover", name.to_lowercase()),
+                    style.foreground,
+                    style.background_color,
+                    page,
+                    &mut failures,
+                );
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "contrast below 4.5:1:\n{}",
+            failures.join("\n")
+        );
+    }
+    #[test]
+    fn registry_user_classes_win_and_stay_reactive() {
+        let button_class = signal(tw!("bg-red-500"));
+        let card_class = signal(tw!("border-red-500"));
+        let input_class = signal(tw!("bg-orange-500"));
+        let switch_class = signal(tw!("data-[state=unchecked]:bg-green-500"));
+        let tab_class = signal(tw!("px-8"));
+        let Some(mut app) = headless_app(view! {
+            <div class="flex flex-col gap-4 p-4">
+                <button::Button class={button_class}>"Styled"</button::Button>
+                <card::Card class={card_class}>
+                    <card::CardContent>"Styled card"</card::CardContent>
+                </card::Card>
+                <input::Input label="Styled input" class={input_class} />
+                <switch::Switch label="Styled switch" class={switch_class} />
+                <tabs::Tabs default_value="one">
+                    <tabs::TabsList label="Styled tabs">
+                        <tabs::TabsTrigger value="one" class={tab_class}>"One"</tabs::TabsTrigger>
+                    </tabs::TabsList>
+                    <tabs::TabsContent value="one">"One content"</tabs::TabsContent>
+                </tabs::Tabs>
+            </div>
+        }) else {
+            return;
+        };
+        let button_id = app
+            .query_one(&Query::by_role(AccessRole::Button).name("Styled"))
+            .expect("button")
+            .node_id();
+        let card_id = node_with_class(&app, "border-red-500");
+        let input_id = app
+            .query_one(&Query::by_role(AccessRole::TextInput).name("Styled input"))
+            .expect("input")
+            .node_id();
+        let switch_id = app
+            .query_one(&Query::by_role(AccessRole::Switch).name("Styled switch"))
+            .expect("switch")
+            .node_id();
+        let tab_id = app
+            .query_one(&Query::by_role(AccessRole::Tab).name("One"))
+            .expect("tab")
+            .node_id();
+
+        let style = |app: &HeadlessApp, id: NodeId| {
+            app.tree().node(id).expect("node").computed_style().clone()
+        };
+        assert_eq!(
+            style(&app, button_id).background_color.to_u8(),
+            token_rgba("red-500", false)
+        );
+        assert_eq!(
+            style(&app, card_id).border_color.to_u8(),
+            token_rgba("red-500", false)
+        );
+        assert_eq!(
+            style(&app, input_id).background_color.to_u8(),
+            token_rgba("orange-500", false)
+        );
+        assert_eq!(
+            style(&app, switch_id).background_color.to_u8(),
+            token_rgba("green-500", false)
+        );
+        assert_eq!(style(&app, tab_id).padding_left, rui::px(32.0));
+
+        button_class.set(tw!("bg-blue-500"));
+        card_class.set(tw!("border-blue-500"));
+        input_class.set(tw!("bg-purple-500"));
+        switch_class.set(tw!("data-[state=unchecked]:bg-yellow-500"));
+        tab_class.set(tw!("px-2"));
+        app.advance_time(Duration::ZERO).expect("frame");
+
+        assert_eq!(
+            style(&app, button_id).background_color.to_u8(),
+            token_rgba("blue-500", false)
+        );
+        assert_eq!(
+            style(&app, card_id).border_color.to_u8(),
+            token_rgba("blue-500", false)
+        );
+        assert_eq!(
+            style(&app, input_id).background_color.to_u8(),
+            token_rgba("purple-500", false)
+        );
+        assert_eq!(
+            style(&app, switch_id).background_color.to_u8(),
+            token_rgba("yellow-500", false)
+        );
+        assert_eq!(style(&app, tab_id).padding_left, rui::px(8.0));
+    }
+
+    #[test]
+    fn registry_settings_page_renders_tabs_fields_switches_and_actions() {
+        let Some(mut app) = headless_app(view! {
+            <div class="w-full bg-background p-4">
+                <settings_page::SettingsPage />
+            </div>
+        }) else {
+            return;
+        };
+        app.query_one(&Query::by_role(AccessRole::Heading).name("Settings"))
+            .expect("page title");
+        app.query_one(&Query::by_role(AccessRole::TabList).name("Settings sections"))
+            .expect("tab list");
+        let general = app
+            .query_one(&Query::by_role(AccessRole::Tab).name("General"))
+            .expect("general tab");
+        assert_eq!(
+            attr(&app, general.node_id(), "data-state").as_deref(),
+            Some("active")
+        );
+        app.query_one(&Query::by_role(AccessRole::Heading).name("Profile"))
+            .expect("profile card title");
+        let email = app
+            .query_one(&Query::by_role(AccessRole::TextInput).name("Email"))
+            .expect("email field");
+        assert_eq!(email.value.as_deref(), Some("ada@example.com"));
+        assert_eq!(
+            attr(&app, email.node_id(), "aria-invalid").as_deref(),
+            Some("false")
+        );
+        app.query_one(&Query::by_role(AccessRole::TextInput).name("Display name"))
+            .expect("name field");
+        assert_eq!(
+            app.query(&Query::by_role(AccessRole::Switch))
+                .expect("query")
+                .len(),
+            0,
+            "the notification switches live in their own panel"
+        );
+
+        app.click(Query::by_role(AccessRole::Tab).name("Notifications"))
+            .expect("notification tab");
+        let product = app
+            .query_one(&Query::by_role(AccessRole::Switch).name("Product updates"))
+            .expect("product switch");
+        assert_eq!(
+            attr(&app, product.node_id(), "aria-checked").as_deref(),
+            Some("true")
+        );
+        app.click(Query::by_role(AccessRole::Switch).name("Product updates"))
+            .expect("toggle");
+        assert_eq!(
+            attr(&app, product.node_id(), "aria-checked").as_deref(),
+            Some("false")
+        );
+
+        app.click(Query::by_role(AccessRole::Tab).name("Account"))
+            .expect("account tab");
+        app.query_one(&Query::by_role(AccessRole::Switch).name("Two-factor authentication"))
+            .expect("two-factor switch");
+        app.query_one(&Query::by_text("Sign-in alerts go to ada@example.com."))
+            .expect("reactive account hint");
+        app.query_one(&Query::by_role(AccessRole::Button).name("Cancel"))
+            .expect("cancel button");
+        app.query_one(&Query::by_role(AccessRole::Button).name("Save"))
+            .expect("save button");
+    }
+
+    #[test]
+    fn registry_settings_page_validates_saves_and_cancels() {
+        let saves = Rc::new(Cell::new(0_u32));
+        let target = saves.clone();
+        let on_save = Callback::new(move |()| target.set(target.get() + 1));
+        let cancels = Rc::new(Cell::new(0_u32));
+        let target = cancels.clone();
+        let on_cancel = Callback::new(move |()| target.set(target.get() + 1));
+        let Some(mut app) = headless_app(view! {
+            <div class="w-full bg-background p-4">
+                <settings_page::SettingsPage on_save=on_save on_cancel=on_cancel />
+            </div>
+        }) else {
+            return;
+        };
+
+        // The default address is valid, so saving reports directly.
+        app.click(Query::by_role(AccessRole::Button).name("Save"))
+            .expect("save");
+        assert_eq!(saves.get(), 1);
+
+        // A trailing dot breaks the domain and blocks the save.
+        app.click(Query::by_role(AccessRole::TextInput).name("Email"))
+            .expect("focus email");
+        app.key("End").expect("end");
+        app.type_text(".").expect("type");
+        app.click(Query::by_role(AccessRole::Button).name("Save"))
+            .expect("save");
+        assert_eq!(saves.get(), 1, "an invalid address does not save");
+        let email = app
+            .query_one(&Query::by_role(AccessRole::TextInput).name("Email"))
+            .expect("email field");
+        let id = email.node_id();
+        assert_eq!(email.value.as_deref(), Some("ada@example.com."));
+        assert_eq!(attr(&app, id, "aria-invalid").as_deref(), Some("true"));
+        assert_eq!(attr(&app, id, "data-invalid").as_deref(), Some("true"));
+        let errors = app
+            .query(&Query::by_text("Enter a valid email address."))
+            .expect("query");
+        assert_eq!(errors.len(), 1, "the error text is shown");
+        let style = app
+            .tree()
+            .node(errors[0].node_id())
+            .expect("error node")
+            .computed_style();
+        assert_eq!(
+            style.foreground.to_u8(),
+            token_rgba("destructive-text", false)
+        );
+
+        // Editing clears the error, cancelling restores the defaults.
+        // Clicking save moved focus to the button, so refocus the field.
+        app.click(Query::by_role(AccessRole::TextInput).name("Email"))
+            .expect("focus email");
+        app.key("End").expect("end");
+        app.key("Backspace").expect("backspace");
+        assert_eq!(
+            app.query(&Query::by_text("Enter a valid email address.",))
+                .expect("query")
+                .len(),
+            0
+        );
+        app.click(Query::by_role(AccessRole::Button).name("Cancel"))
+            .expect("cancel");
+        assert_eq!(cancels.get(), 1);
+        let email = app
+            .query_one(&Query::by_role(AccessRole::TextInput).name("Email"))
+            .expect("email field");
+        assert_eq!(email.value.as_deref(), Some("ada@example.com"));
+        assert_eq!(
+            attr(&app, email.node_id(), "aria-invalid").as_deref(),
+            Some("false")
+        );
+    }
+
+    #[test]
+    fn registry_settings_page_text_meets_contrast_in_light_and_dark() {
+        let mut failures = Vec::new();
+        for dark in [false, true] {
+            let mode = if dark { "dark" } else { "light" };
+            let Some(mut app) = headless_app(view! {
+                <div class="w-full bg-background p-4">
+                    <settings_page::SettingsPage />
+                </div>
+            }) else {
+                return;
+            };
+            if dark {
+                app.set_dark_mode(true).expect("dark mode");
+            }
+            let page = token_color("background", dark);
+            let node_style = |app: &HeadlessApp, id: NodeId| {
+                app.tree().node(id).expect("node").computed_style().clone()
+            };
+
+            let title = app
+                .query_one(&Query::by_role(AccessRole::Heading).name("Settings"))
+                .expect("title")
+                .node_id();
+            let style = node_style(&app, title);
+            check(
+                &format!("{mode} page title"),
+                style.foreground,
+                style.background_color,
+                page,
+                &mut failures,
+            );
+            let lead = app
+                .query_one(&Query::by_text(
+                    "Manage your profile, notifications and account.",
+                ))
+                .expect("lead text")
+                .node_id();
+            let style = node_style(&app, lead);
+            check(
+                &format!("{mode} page lead"),
+                style.foreground,
+                style.background_color,
+                page,
+                &mut failures,
+            );
+
+            let card = node_style(&app, node_with_class(&app, "bg-card"));
+            let card_bg = over(card.background_color, page);
+            let card_title = app
+                .query_one(&Query::by_role(AccessRole::Heading).name("Profile"))
+                .expect("card title")
+                .node_id();
+            let style = node_style(&app, card_title);
+            check(
+                &format!("{mode} card title"),
+                style.foreground,
+                style.background_color,
+                card_bg,
+                &mut failures,
+            );
+            let description = app
+                .query_one(&Query::by_text("The name and email address others see."))
+                .expect("card description")
+                .node_id();
+            let style = node_style(&app, description);
+            check(
+                &format!("{mode} card description"),
+                style.foreground,
+                style.background_color,
+                card_bg,
+                &mut failures,
+            );
+            let label = app
+                .query_one(&Query::by_text("Email"))
+                .expect("field label")
+                .node_id();
+            let style = node_style(&app, label);
+            check(
+                &format!("{mode} field label"),
+                style.foreground,
+                style.background_color,
+                card_bg,
+                &mut failures,
+            );
+            let input = app
+                .query_one(&Query::by_role(AccessRole::TextInput).name("Email"))
+                .expect("email field")
+                .node_id();
+            let style = node_style(&app, input);
+            check(
+                &format!("{mode} input text"),
+                style.foreground,
+                style.background_color,
+                card_bg,
+                &mut failures,
+            );
+
+            // The error text is the element that depends on a token pair
+            // other than foreground on background.
+            app.click(Query::by_role(AccessRole::TextInput).name("Email"))
+                .expect("focus email");
+            app.key("End").expect("end");
+            app.type_text(".").expect("type");
+            app.click(Query::by_role(AccessRole::Button).name("Save"))
+                .expect("save");
+            let error = app
+                .query_one(&Query::by_text("Enter a valid email address."))
+                .expect("error text")
+                .node_id();
+            let style = node_style(&app, error);
+            assert_eq!(
+                style.foreground.to_u8(),
+                token_rgba("destructive-text", dark),
+                "{mode} error text must use the destructive-text token"
+            );
+            check(
+                &format!("{mode} field error"),
+                style.foreground,
+                style.background_color,
+                card_bg,
+                &mut failures,
+            );
+
+            // The hint of a notification row and the save button.
+            app.click(Query::by_role(AccessRole::Tab).name("Notifications"))
+                .expect("notification tab");
+            let hint = app
+                .query_one(&Query::by_text("New features and tips."))
+                .expect("row hint")
+                .node_id();
+            let style = node_style(&app, hint);
+            let card = node_style(&app, node_with_class(&app, "bg-card"));
+            let tab_card_bg = over(card.background_color, page);
+            check(
+                &format!("{mode} row hint"),
+                style.foreground,
+                style.background_color,
+                tab_card_bg,
+                &mut failures,
+            );
+            let save = app
+                .query_one(&Query::by_role(AccessRole::Button).name("Save"))
+                .expect("save button")
+                .node_id();
+            let style = node_style(&app, save);
+            check(
+                &format!("{mode} save button"),
+                style.foreground,
+                style.background_color,
+                page,
+                &mut failures,
+            );
+        }
+        assert!(
+            failures.is_empty(),
+            "contrast below 4.5:1:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    /// Mounts a dialog with a controlled open signal.
+    fn dialog_app(open: Signal<bool>) -> impl View {
+        view! {
+            <div class="p-4">
+                <dialog::Dialog open={open} on_open_change={move |next: bool| open.set(next)}>
+                    <dialog::DialogTrigger label="Open dialog">"Open"</dialog::DialogTrigger>
+                    <dialog::DialogOverlay />
+                    <dialog::DialogContent content={move || view! {
+                        <>
+                            <dialog::DialogTitle>"Delete project"</dialog::DialogTitle>
+                            <dialog::DialogDescription>
+                                "Cannot be undone."
+                            </dialog::DialogDescription>
+                            <dialog::DialogClose label="Cancel">"Cancel"</dialog::DialogClose>
+                        </>
+                    }} />
+                </dialog::Dialog>
+            </div>
+        }
+    }
+
+    #[test]
+    fn registry_dialog_opens_closes_and_returns_focus() {
+        let open = signal(false);
+        let Some(mut app) = headless_app(dialog_app(open)) else {
+            return;
+        };
+        assert_eq!(
+            app.query(&Query::by_role(AccessRole::Dialog))
+                .expect("query")
+                .len(),
+            0,
+            "no dialog while closed"
+        );
+        app.click(Query::by_role(AccessRole::Button).name("Open dialog"))
+            .expect("click trigger");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        let dialog = app
+            .query_one(&Query::by_role(AccessRole::Dialog))
+            .expect("dialog open");
+        let id = dialog.node_id();
+        assert_eq!(attr(&app, id, "aria-modal").as_deref(), Some("true"));
+        assert_eq!(attr(&app, id, "data-state").as_deref(), Some("open"));
+        let labelled = attr(&app, id, "aria-labelledby").expect("labelledby");
+        assert!(!labelled.is_empty(), "title is linked");
+        let described = attr(&app, id, "aria-describedby").expect("describedby");
+        assert!(!described.is_empty(), "description is linked");
+
+        // Escape closes the dialog; the exit fade is declared with
+        // `data-[state=closed]:` and respects `motion-reduce:`.
+        let sources = app_class_sources(&app);
+        assert!(
+            sources.iter().any(|source| {
+                source.contains("data-[state=closed]:animate-out")
+                    && source.contains("motion-reduce:animate-none")
+            }),
+            "the exit fade respects motion-reduce: {sources:?}"
+        );
+        app.key("Escape").expect("escape");
+        app.advance_time(Duration::from_millis(500))
+            .expect("settle frame");
+        assert_eq!(
+            app.query(&Query::by_role(AccessRole::Dialog))
+                .expect("query")
+                .len(),
+            0,
+            "dialog unmounts after Escape"
+        );
+        let focused = focused(&mut app).expect("focus returns");
+        assert_eq!(focused.name.as_deref(), Some("Open dialog"));
+
+        // The close button closes, too.
+        app.click(Query::by_role(AccessRole::Button).name("Open dialog"))
+            .expect("reopen");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        app.query_one(&Query::by_role(AccessRole::Dialog))
+            .expect("dialog open again");
+        app.click(Query::by_role(AccessRole::Button).name("Cancel"))
+            .expect("click close");
+        app.advance_time(Duration::from_millis(500))
+            .expect("settle frame");
+        assert_eq!(
+            app.query(&Query::by_role(AccessRole::Dialog))
+                .expect("query")
+                .len(),
+            0,
+            "close button closes the dialog"
+        );
+    }
+
+    #[test]
+    fn registry_dropdown_menu_opens_selects_and_toggles() {
+        let selected = Rc::new(RefCell::new(String::new()));
+        let target = selected.clone();
+        let on_select = Callback::new(move |value: String| *target.borrow_mut() = value);
+        let wrap = signal(false);
+        let theme = signal(String::from("system"));
+        let Some(mut app) = headless_app(view! {
+            <div class="p-4">
+                <dropdown_menu::DropdownMenu>
+                    <dropdown_menu::DropdownMenuTrigger label="Open menu">
+                        "Options"
+                    </dropdown_menu::DropdownMenuTrigger>
+                    <dropdown_menu::DropdownMenuContent>
+                        <dropdown_menu::DropdownMenuLabel>"Account"</dropdown_menu::DropdownMenuLabel>
+                        <dropdown_menu::DropdownMenuSeparator />
+                        <dropdown_menu::DropdownMenuItem
+                            value="profile"
+                            label="Profile"
+                            on_select={on_select}
+                        />
+                        <dropdown_menu::DropdownMenuCheckboxItem
+                            value="wrap"
+                            label="Word wrap"
+                            checked={wrap}
+                            on_checked_change={move |next: bool| wrap.set(next)}
+                        />
+                        <dropdown_menu::DropdownMenuRadioGroup
+                            label="Theme"
+                            value={theme}
+                            on_value_change={move |next: String| theme.set(next)}
+                        >
+                            <dropdown_menu::DropdownMenuRadioItem value="light" label="Light" />
+                            <dropdown_menu::DropdownMenuRadioItem value="dark" label="Dark" />
+                        </dropdown_menu::DropdownMenuRadioGroup>
+                    </dropdown_menu::DropdownMenuContent>
+                </dropdown_menu::DropdownMenu>
+            </div>
+        }) else {
+            return;
+        };
+        let trigger = app
+            .query_one(&Query::by_role(AccessRole::Button).name("Open menu"))
+            .expect("trigger");
+        assert_eq!(
+            attr(&app, trigger.node_id(), "aria-expanded").as_deref(),
+            Some("false")
+        );
+        app.click(Query::by_role(AccessRole::Button).name("Open menu"))
+            .expect("open menu");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        let trigger = app
+            .query_one(&Query::by_role(AccessRole::Button).name("Open menu"))
+            .expect("trigger");
+        assert_eq!(
+            attr(&app, trigger.node_id(), "aria-expanded").as_deref(),
+            Some("true"),
+            "trigger reports the open menu"
+        );
+        app.query_one(&Query::by_role(AccessRole::Menu))
+            .expect("menu role");
+
+        // Activating an item fires on_select with its value and closes.
+        app.click(Query::by_role(AccessRole::MenuItem).name("Profile"))
+            .expect("click item");
+        app.advance_time(Duration::ZERO).expect("select frame");
+        assert_eq!(selected.borrow().as_str(), "profile");
+        let trigger = app
+            .query_one(&Query::by_role(AccessRole::Button).name("Open menu"))
+            .expect("trigger");
+        assert_eq!(
+            attr(&app, trigger.node_id(), "aria-expanded").as_deref(),
+            Some("false"),
+            "selecting an item closes the menu"
+        );
+
+        // The checkbox item toggles its checked state.
+        app.click(Query::by_role(AccessRole::Button).name("Open menu"))
+            .expect("reopen");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        let checkbox = app
+            .query_one(&Query::by_role(AccessRole::MenuItemCheckbox).name("Word wrap"))
+            .expect("checkbox item");
+        assert_eq!(
+            attr(&app, checkbox.node_id(), "aria-checked").as_deref(),
+            Some("false")
+        );
+        app.click(Query::by_role(AccessRole::MenuItemCheckbox).name("Word wrap"))
+            .expect("toggle");
+        app.advance_time(Duration::ZERO).expect("toggle frame");
+        assert!(wrap.get(), "checkbox item toggles the bound signal");
+
+        // The radio item selects its value in the group.
+        app.click(Query::by_role(AccessRole::Button).name("Open menu"))
+            .expect("reopen");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        app.click(Query::by_role(AccessRole::MenuItemRadio).name("Dark"))
+            .expect("select radio");
+        app.advance_time(Duration::ZERO).expect("radio frame");
+        assert_eq!(theme.get(), "dark");
+    }
+
+    #[test]
+    fn registry_select_changes_value_and_marks_the_option() {
+        let value = signal(String::from("personal"));
+        let Some(mut app) = headless_app(view! {
+            <div class="w-64 p-4">
+                <select::Select
+                    placeholder="Pick a workspace"
+                    value={value}
+                    on_change={move |next: String| value.set(next)}
+                >
+                    <select::SelectTrigger label="Workspace">
+                        <select::SelectValue />
+                    </select::SelectTrigger>
+                    <select::SelectContent>
+                        <select::SelectItem value="personal" label="Personal" />
+                        <select::SelectItem value="team" label="Team" />
+                    </select::SelectContent>
+                </select::Select>
+            </div>
+        }) else {
+            return;
+        };
+        let trigger = app
+            .query_one(&Query::by_role(AccessRole::ComboBox).name("Workspace"))
+            .expect("trigger");
+        assert_eq!(
+            attr(&app, trigger.node_id(), "aria-expanded").as_deref(),
+            Some("false")
+        );
+        // The options stay out of the accessibility tree while the list is
+        // closed; opening the list exposes them with their checked state.
+        assert_eq!(
+            app.query(&Query::by_role(AccessRole::Option))
+                .expect("query")
+                .len(),
+            0,
+            "options are hidden while the list is closed"
+        );
+        app.click(Query::by_role(AccessRole::ComboBox).name("Workspace"))
+            .expect("open list");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        app.query_one(&Query::by_role(AccessRole::ListBox))
+            .expect("listbox open");
+        let personal = app
+            .query_one(&Query::by_role(AccessRole::Option).name("Personal"))
+            .expect("selected option");
+        assert_eq!(
+            attr(&app, personal.node_id(), "data-state").as_deref(),
+            Some("checked")
+        );
+        let team = app
+            .query_one(&Query::by_role(AccessRole::Option).name("Team"))
+            .expect("option");
+        assert_eq!(
+            attr(&app, team.node_id(), "data-state").as_deref(),
+            Some("unchecked")
+        );
+
+        app.click(Query::by_role(AccessRole::Option).name("Team"))
+            .expect("pick team");
+        app.advance_time(Duration::ZERO).expect("select frame");
+        assert_eq!(value.get(), "team", "selecting an option changes the value");
+        let trigger = app
+            .query_one(&Query::by_role(AccessRole::ComboBox).name("Workspace"))
+            .expect("trigger");
+        assert_eq!(
+            attr(&app, trigger.node_id(), "aria-expanded").as_deref(),
+            Some("false"),
+            "the list closes after selection"
+        );
+        // Reopening shows the new option as checked.
+        app.click(Query::by_role(AccessRole::ComboBox).name("Workspace"))
+            .expect("reopen list");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        let team = app
+            .query_one(&Query::by_role(AccessRole::Option).name("Team"))
+            .expect("option");
+        assert_eq!(
+            attr(&app, team.node_id(), "data-state").as_deref(),
+            Some("checked"),
+            "the new option is checked"
+        );
+    }
+
+    #[test]
+    fn registry_tooltip_opens_on_keyboard_focus_and_closes_on_escape() {
+        let Some(mut app) = headless_app(view! {
+            <div class="p-4">
+                <tooltip::TooltipProvider>
+                    <tooltip::Tooltip>
+                        <tooltip::TooltipTrigger label="Help">"Help"</tooltip::TooltipTrigger>
+                        <tooltip::TooltipContent content={move || view! {
+                            <span>"Opens the help panel"</span>
+                        }} />
+                    </tooltip::Tooltip>
+                </tooltip::TooltipProvider>
+            </div>
+        }) else {
+            return;
+        };
+        assert_eq!(
+            app.query(&Query::by_role(AccessRole::Tooltip))
+                .expect("query")
+                .len(),
+            0,
+            "no tooltip before focus"
+        );
+        // Keyboard focus opens the tooltip without the hover delay.
+        app.key("Tab").expect("tab");
+        app.advance_time(Duration::ZERO).expect("focus frame");
+        let tooltip = app
+            .query_one(&Query::by_role(AccessRole::Tooltip))
+            .expect("tooltip open on focus");
+        assert_eq!(
+            attr(&app, tooltip.node_id(), "data-state").as_deref(),
+            Some("open")
+        );
+        let trigger = app
+            .query_one(&Query::by_role(AccessRole::Button).name("Help"))
+            .expect("trigger");
+        let described = attr(&app, trigger.node_id(), "aria-describedby").expect("describedby");
+        assert!(!described.is_empty(), "trigger points at the tooltip");
+        app.key("Escape").expect("escape");
+        app.advance_time(Duration::from_millis(500))
+            .expect("settle frame");
+        assert_eq!(
+            app.query(&Query::by_role(AccessRole::Tooltip))
+                .expect("query")
+                .len(),
+            0,
+            "Escape closes the tooltip"
+        );
+    }
+
+    #[test]
+    fn registry_toast_appears_in_variants_and_dismisses() {
+        let queue = toast::Queue::new();
+        let push = queue.clone();
+        let Some(mut app) = headless_app(view! {
+            <div class="p-4">
+                <toast::ToastProvider queue={queue.clone()}>
+                    <button
+                        class="rounded-md bg-primary px-3 py-2 text-sm text-primary-foreground"
+                        on:click={move |_cx: &mut EventCtx<'_>| {
+                            push.push(toast::ToastData::info("Saved"));
+                        }}
+                    >
+                        "Notify"
+                    </button>
+                    <toast::ToastViewport />
+                </toast::ToastProvider>
+            </div>
+        }) else {
+            return;
+        };
+        assert_eq!(
+            app.query(&Query::by_role(AccessRole::Status))
+                .expect("query")
+                .len(),
+            0
+        );
+        app.click(Query::by_role(AccessRole::Button).name("Notify"))
+            .expect("notify");
+        app.advance_time(Duration::ZERO).expect("toast frame");
+        app.query_one(&Query::by_role(AccessRole::Status))
+            .expect("info toast with status role");
+        app.query_one(&Query::by_text("Saved"))
+            .expect("toast title");
+
+        // An error toast takes the alert role and the destructive variant.
+        queue.push(toast::ToastData::error("Upload failed"));
+        app.advance_time(Duration::from_millis(500))
+            .expect("toasts slid in");
+        let alert = app
+            .query_one(&Query::by_role(AccessRole::Alert))
+            .expect("error toast with alert role");
+        assert_eq!(
+            attr(&app, alert.node_id(), "data-kind").as_deref(),
+            Some("error")
+        );
+
+        // The close button dismisses the oldest toast; both toasts carry one,
+        // so click the first one's center directly.
+        let buttons = app
+            .query(&Query::by_role(AccessRole::Button).name("Dismiss"))
+            .expect("query");
+        assert_eq!(buttons.len(), 2, "each toast has a close button");
+        let first = buttons.first().expect("one close button");
+        let center = Point::new(
+            first.bounds.origin.x + first.bounds.size.width / 2.0,
+            first.bounds.origin.y + first.bounds.size.height / 2.0,
+        );
+        app.click(center).expect("dismiss");
+        app.advance_time(Duration::ZERO).expect("dismiss frame");
+        assert_eq!(
+            app.query(&Query::by_role(AccessRole::Status))
+                .expect("query")
+                .len(),
+            0,
+            "the close button removes the toast"
+        );
+        assert_eq!(
+            app.query(&Query::by_role(AccessRole::Alert))
+                .expect("query")
+                .len(),
+            1,
+            "the error toast remains"
+        );
+    }
+
+    #[test]
+    fn registry_app_shell_runs_dialog_select_and_toast() {
+        let Some(mut app) = headless_app(view! {
+            <div class="w-full">
+                <app_shell::AppShell />
+            </div>
+        }) else {
+            return;
+        };
+        app.query_one(&Query::by_role(AccessRole::Heading).name("Overview"))
+            .expect("section title");
+        app.query_one(&Query::by_text("Workspace: personal"))
+            .expect("workspace in header");
+
+        // The workspace select changes the header.
+        app.click(Query::by_role(AccessRole::ComboBox).name("Workspace"))
+            .expect("open workspace select");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        app.click(Query::by_role(AccessRole::Option).name("Team"))
+            .expect("pick team");
+        app.advance_time(Duration::ZERO).expect("select frame");
+        app.query_one(&Query::by_text("Workspace: team"))
+            .expect("header follows the workspace");
+
+        // The new-project dialog opens, takes a name, and creates a toast.
+        app.click(Query::by_role(AccessRole::Button).name("New project"))
+            .expect("open dialog");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        app.query_one(&Query::by_role(AccessRole::Dialog))
+            .expect("dialog open");
+        app.click(Query::by_role(AccessRole::TextInput).name("Project name"))
+            .expect("focus name");
+        app.type_text("Demo").expect("type name");
+        app.click(Query::by_role(AccessRole::Button).name("Create"))
+            .expect("create");
+        app.advance_time(Duration::from_millis(500))
+            .expect("settle frame");
+        assert_eq!(
+            app.query(&Query::by_role(AccessRole::Dialog))
+                .expect("query")
+                .len(),
+            0,
+            "creating closes the dialog"
+        );
+        app.query_one(&Query::by_role(AccessRole::Status))
+            .expect("toast after creating");
+        app.query_one(&Query::by_text("Project \"Demo\" created"))
+            .expect("toast names the project");
+
+        // The user menu opens from the header.
+        app.click(Query::by_role(AccessRole::Button).name("User menu"))
+            .expect("open user menu");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        app.query_one(&Query::by_role(AccessRole::Menu))
+            .expect("user menu open");
+        app.query_one(&Query::by_role(AccessRole::MenuItem).name("Log out"))
+            .expect("user menu item");
+    }
+
+    #[test]
+    fn registry_app_shell_toggles_the_sidebar() {
+        let Some(mut app) = headless_app(view! {
+            <div class="w-full">
+                <app_shell::AppShell />
+            </div>
+        }) else {
+            return;
+        };
+        let shortcut = rui::events::Modifiers {
+            meta: cfg!(target_os = "macos"),
+            control: !cfg!(target_os = "macos"),
+            ..Default::default()
+        };
+        let toggle = Query::by_role(AccessRole::Button).name("Toggle sidebar");
+        let brand = Query::by_text("Acme Inc");
+        let workspace = Query::by_role(AccessRole::ComboBox).name("Workspace");
+        let expect = |app: &mut HeadlessApp, open: bool, step: &str| {
+            app.advance_time(Duration::ZERO).expect("toggle frame");
+            let shown = app.query(&brand).expect("query sidebar").len();
+            assert_eq!(shown, usize::from(open), "{step}");
+            let id = app.query_one(&toggle).expect("toggle stays").node_id();
+            assert_eq!(app.access_map()[&id].expanded, Some(open), "{step}");
+            app.query_one(&toggle).expect("toggle").bounds.origin.x
+        };
+        let open_x = expect(&mut app, true, "open at first");
+
+        // The selected workspace survives hiding the sidebar.
+        app.click(workspace.clone()).expect("open select");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        app.click(Query::by_role(AccessRole::Option).name("Team"))
+            .expect("pick team");
+        app.advance_time(Duration::from_millis(500))
+            .expect("select frame");
+
+        app.click(toggle.clone()).expect("hide");
+        let closed_x = expect(&mut app, false, "click hides the sidebar");
+        assert!(
+            (open_x - closed_x - 240.0).abs() < 1.0,
+            "the content takes the space: {open_x} -> {closed_x}"
+        );
+        app.key("Enter").expect("show by keyboard");
+        expect(&mut app, true, "Enter on the toggle shows the sidebar");
+        app.query_one(&Query::by_text("Workspace: team"))
+            .expect("workspace kept");
+
+        // With the focus inside the sidebar the shortcut still works twice.
+        app.click(Query::by_text("Settings"))
+            .expect("focus a navigation item");
+        app.key_with("b", shortcut).expect("shortcut");
+        expect(&mut app, false, "shortcut hides the sidebar");
+        app.key_with("b", shortcut).expect("shortcut");
+        expect(&mut app, true, "shortcut shows the sidebar again");
+        app.key("b").expect("plain key");
+        expect(&mut app, true, "a plain b does nothing");
+    }
+
+    #[test]
+    fn registry_overlay_text_meets_contrast_in_light_and_dark() {
+        let mut failures = Vec::new();
+        for dark in [false, true] {
+            let mode = if dark { "dark" } else { "light" };
+            let queue = toast::Queue::new();
+            queue.push(toast::ToastData::info("Saved"));
+            queue.push(toast::ToastData::error("Upload failed"));
+            let Some(mut app) = headless_app(view! {
+                <div class="bg-background p-4 text-foreground">
+                    <dialog::Dialog open={true}>
+                        <dialog::DialogOverlay />
+                        <dialog::DialogContent content={move || view! {
+                            <>
+                                <dialog::DialogTitle>"Delete project"</dialog::DialogTitle>
+                                <dialog::DialogDescription>
+                                    "Cannot be undone."
+                                </dialog::DialogDescription>
+                            </>
+                        }} />
+                    </dialog::Dialog>
+                    <dropdown_menu::DropdownMenu open={true}>
+                        <dropdown_menu::DropdownMenuTrigger label="Open menu">
+                            "Options"
+                        </dropdown_menu::DropdownMenuTrigger>
+                        <dropdown_menu::DropdownMenuContent>
+                            <dropdown_menu::DropdownMenuLabel>
+                                "Account"
+                            </dropdown_menu::DropdownMenuLabel>
+                            <dropdown_menu::DropdownMenuItem value="profile" label="Profile" />
+                        </dropdown_menu::DropdownMenuContent>
+                    </dropdown_menu::DropdownMenu>
+                    <tooltip::TooltipProvider>
+                        <tooltip::Tooltip open={true}>
+                            <tooltip::TooltipTrigger label="Help">"Help"</tooltip::TooltipTrigger>
+                            <tooltip::TooltipContent content={move || view! {
+                                <span>"Opens the help panel"</span>
+                            }} />
+                        </tooltip::Tooltip>
+                    </tooltip::TooltipProvider>
+                    <toast::ToastProvider queue={queue.clone()}>
+                        <toast::ToastViewport />
+                    </toast::ToastProvider>
+                </div>
+            }) else {
+                return;
+            };
+            if dark {
+                app.set_dark_mode(true).expect("dark mode");
+                app.advance_time(Duration::ZERO).expect("dark frame");
+            }
+            let page = token_color("background", dark);
+            let node_style = |app: &HeadlessApp, id: NodeId| {
+                app.tree().node(id).expect("node").computed_style().clone()
+            };
+
+            // Dialog box: foreground on background.
+            let box_id = node_with_class(&app, "max-w-lg");
+            let style = node_style(&app, box_id);
+            check(
+                &format!("{mode} dialog box text"),
+                style.foreground,
+                style.background_color,
+                page,
+                &mut failures,
+            );
+            let description = app
+                .query_one(&Query::by_text("Cannot be undone."))
+                .expect("dialog description");
+            let style = node_style(&app, description.node_id());
+            let box_bg = over(node_style(&app, box_id).background_color, page);
+            check(
+                &format!("{mode} dialog description"),
+                style.foreground,
+                style.background_color,
+                box_bg,
+                &mut failures,
+            );
+
+            // Menu panel: popover-foreground on popover, label in
+            // muted-foreground on popover.
+            let panel_id = node_with_class(&app, "bg-popover");
+            let style = node_style(&app, panel_id);
+            assert_eq!(
+                style.background_color.to_u8(),
+                token_rgba("popover", dark),
+                "{mode} menu panel uses the popover token"
+            );
+            assert_eq!(
+                style.foreground.to_u8(),
+                token_rgba("popover-foreground", dark),
+                "{mode} menu panel uses the popover-foreground token"
+            );
+            let panel_bg = over(style.background_color, page);
+            check(
+                &format!("{mode} menu item text"),
+                style.foreground,
+                style.background_color,
+                page,
+                &mut failures,
+            );
+            // The menu label inherits the panel foreground; it is
+            // aria-hidden, so find it by its class instead of a query.
+            let label_id = node_with_class(&app, "px-2 py-1.5 text-sm font-medium");
+            let style = node_style(&app, label_id);
+            assert_eq!(
+                style.foreground.to_u8(),
+                token_rgba("popover-foreground", dark),
+                "{mode} menu label inherits the panel foreground"
+            );
+            check(
+                &format!("{mode} menu label"),
+                style.foreground,
+                style.background_color,
+                panel_bg,
+                &mut failures,
+            );
+
+            // Tooltip: background on foreground.
+            let tooltip = app
+                .query_one(&Query::by_role(AccessRole::Tooltip))
+                .expect("tooltip");
+            let style = node_style(&app, tooltip.node_id());
+            assert_eq!(
+                style.background_color.to_u8(),
+                token_rgba("foreground", dark),
+                "{mode} tooltip uses the foreground token"
+            );
+            check(
+                &format!("{mode} tooltip text"),
+                style.foreground,
+                style.background_color,
+                page,
+                &mut failures,
+            );
+
+            // Toasts: popover-foreground on popover for every kind.
+            let status = app
+                .query_one(&Query::by_role(AccessRole::Status))
+                .expect("info toast");
+            let style = node_style(&app, status.node_id());
+            check(
+                &format!("{mode} info toast text"),
+                style.foreground,
+                style.background_color,
+                page,
+                &mut failures,
+            );
+            let alert = app
+                .query_one(&Query::by_role(AccessRole::Alert))
+                .expect("error toast");
+            let style = node_style(&app, alert.node_id());
+            assert_eq!(
+                style.background_color.to_u8(),
+                token_rgba("popover", dark),
+                "{mode} error toast uses the popover token"
+            );
+            assert_eq!(
+                style.foreground.to_u8(),
+                token_rgba("popover-foreground", dark),
+                "{mode} error toast uses the popover-foreground token"
+            );
+            check(
+                &format!("{mode} error toast text"),
+                style.foreground,
+                style.background_color,
+                page,
+                &mut failures,
+            );
+        }
+        assert!(
+            failures.is_empty(),
+            "contrast below 4.5:1:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    #[test]
+    fn registry_tooltip_arrow_points_at_the_trigger() {
+        let Some(mut app) = headless_app(view! {
+            <div class="flex items-center justify-center bg-background p-20 text-foreground">
+                <tooltip::Tooltip open={true}>
+                    <tooltip::TooltipTrigger label="Help">"Help"</tooltip::TooltipTrigger>
+                    <tooltip::TooltipContent content={move || view! {
+                        <span>"Opens the help panel"</span>
+                    }} />
+                </tooltip::Tooltip>
+            </div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::from_millis(500))
+            .expect("opened");
+        let trigger = named_bounds(&mut app, AccessRole::Button, "Help");
+        let content = app
+            .query_one(&Query::by_role(AccessRole::Tooltip))
+            .expect("tooltip")
+            .bounds;
+        let arrow = bounds_with_attr(&app, "data-popper-arrow");
+        assert_eq!(trigger.top() - content.bottom(), 10.0);
+        assert!((arrow.center().x - trigger.center().x).abs() < 0.5);
+        assert!((arrow.bottom() - content.bottom()).abs() < 0.5);
+    }
+
+    #[test]
+    fn registry_additional_shadcn_components_mount_and_interact() {
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(view! {
+            <div class="flex flex-col gap-4 bg-background p-4 text-foreground">
+                {badge::default()}
+                {label::default()}
+                {separator::default()}
+                {checkbox::default()}
+                {radio_group::default()}
+                {slider::default()}
+                {textarea::default()}
+                {alert_dialog::default()}
+                {popover::default()}
+                {context_menu::default()}
+                {combobox::default()}
+                {scroll_area::default()}
+            </div>
+        });
+        assert!(tree.node(root).is_some());
+
+        // Interactive headless verification for checkbox, radio group, slider, and popover.
+        let checked = signal(checkbox::CheckState::Unchecked);
+        let density = signal(String::from("default"));
+        let volume = signal(slider::SliderValue::Single(40.0));
+        let Some(mut app) = headless_app(view! {
+            <div class="flex flex-col gap-4 bg-background p-4 text-foreground">
+                <checkbox::Checkbox
+                    label="Accept terms"
+                    checked={checked}
+                    on:change={move |next: checkbox::CheckState| checked.set(next)}
+                />
+                <radio_group::RadioGroup
+                    label="Density"
+                    value={density}
+                    on:change={move |next: String| density.set(next)}
+                >
+                    <radio_group::RadioGroupItem value="default" label="Default" />
+                    <radio_group::RadioGroupItem value="compact" label="Compact" />
+                </radio_group::RadioGroup>
+                <slider::Slider
+                    label="Volume"
+                    value={volume}
+                    on:change={move |next: slider::SliderValue| volume.set(next)}
+                />
+                {popover::default()}
+                {alert_dialog::default()}
+                {combobox::default()}
+            </div>
+        }) else {
+            return;
+        };
+
+        app.click(Query::by_role(AccessRole::Checkbox).name("Accept terms"))
+            .expect("toggle checkbox");
+        assert_eq!(checked.get(), checkbox::CheckState::Checked);
+
+        app.click(Query::by_role(AccessRole::Radio).name("Compact"))
+            .expect("pick radio");
+        assert_eq!(density.get(), "compact");
+
+        app.click(Query::by_name("Volume")).expect("focus slider");
+        app.key("ArrowRight").expect("step slider");
+        assert_eq!(volume.get().thumb(0), 41.0);
+
+        app.click(Query::by_role(AccessRole::Button).name("Open popover"))
+            .expect("open popover");
+        app.advance_time(Duration::ZERO).expect("popover frame");
+        app.query_one(&Query::by_text("Dimensions"))
+            .expect("popover body visible");
+        app.key("Escape").expect("close popover");
+        app.advance_time(Duration::from_millis(500))
+            .expect("settle popover");
+    }
+
+    fn move_to(app: &mut HeadlessApp, point: Point) {
+        app.pointer_event(PointerPhase::Move, point, None, PointerKind::Mouse)
+            .expect("move pointer");
+    }
+
+    fn named_bounds(app: &mut HeadlessApp, role: AccessRole, name: &str) -> Rect {
+        app.query_one(&Query::by_role(role).name(name))
+            .unwrap_or_else(|error| panic!("{name}: {error}"))
+            .bounds
+    }
+
+    fn is_highlighted(app: &mut HeadlessApp, role: AccessRole, name: &str) -> bool {
+        let node = app
+            .query_one(&Query::by_role(role).name(name))
+            .unwrap_or_else(|error| panic!("{name}: {error}"))
+            .node_id();
+        attr(app, node, "data-highlighted").as_deref() == Some("true")
+    }
+
+    #[test]
+    fn registry_dropdown_submenu_survives_a_diagonal_pointer_path() {
+        let Some(mut app) = headless_app(view! {
+            <div class="p-4">
+                <dropdown_menu::DropdownMenu>
+                    <dropdown_menu::DropdownMenuTrigger label="Open menu">
+                        "Options"
+                    </dropdown_menu::DropdownMenuTrigger>
+                    <dropdown_menu::DropdownMenuContent>
+                        <dropdown_menu::DropdownMenuSub>
+                            <dropdown_menu::DropdownMenuSubTrigger label="More">
+                                "More"
+                            </dropdown_menu::DropdownMenuSubTrigger>
+                            <dropdown_menu::DropdownMenuSubContent>
+                                <dropdown_menu::DropdownMenuItem value="one" label="One" />
+                                <dropdown_menu::DropdownMenuItem value="two" label="Two" />
+                                <dropdown_menu::DropdownMenuItem value="three" label="Three" />
+                            </dropdown_menu::DropdownMenuSubContent>
+                        </dropdown_menu::DropdownMenuSub>
+                        <dropdown_menu::DropdownMenuItem value="copy" label="Copy" />
+                        <dropdown_menu::DropdownMenuItem value="paste" label="Paste" />
+                    </dropdown_menu::DropdownMenuContent>
+                </dropdown_menu::DropdownMenu>
+            </div>
+        }) else {
+            return;
+        };
+        let item = AccessRole::MenuItem;
+        app.click(Query::by_role(AccessRole::Button).name("Open menu"))
+            .expect("open menu");
+        app.advance_time(Duration::from_millis(200))
+            .expect("menu opened");
+        let more = named_bounds(&mut app, item, "More");
+        let copy = named_bounds(&mut app, item, "Copy");
+        let paste = named_bounds(&mut app, item, "Paste");
+        let start = Point::new(more.right() - 30.0, more.bottom() - 2.0);
+
+        move_to(&mut app, start);
+        app.advance_time(Duration::from_millis(150))
+            .expect("open submenu");
+        app.advance_time(Duration::from_millis(200))
+            .expect("submenu opened");
+        let two = named_bounds(&mut app, item, "Two");
+        assert!(two.left() > copy.right(), "the submenu opens to the right");
+
+        // Diagonally across "Copy" to "Two": the submenu stays, and "Copy"
+        // does not flash up on the way.
+        let end = Point::new(two.left() + 8.0, two.center().y);
+        for step in 1..=10 {
+            let t = step as f32 / 10.0;
+            let point = Point::new(
+                start.x + (end.x - start.x) * t,
+                start.y + (end.y - start.y) * t,
+            );
+            move_to(&mut app, point);
+            app.advance_time(Duration::from_millis(10)).expect("step");
+            assert!(!is_highlighted(&mut app, item, "Copy"), "step {step}");
+        }
+        app.advance_time(Duration::from_millis(500)).expect("rest");
+        assert!(is_highlighted(&mut app, item, "Two"));
+        assert!(is_highlighted(&mut app, item, "More"));
+
+        // Back to a sibling: the submenu closes at once.
+        move_to(&mut app, paste.center());
+        app.advance_time(Duration::ZERO).expect("sibling frame");
+        assert!(is_highlighted(&mut app, item, "Paste"));
+        assert!(!is_highlighted(&mut app, item, "More"));
+        assert!(
+            app.query_one(&Query::by_role(item).name("Two")).is_err(),
+            "the submenu is closed"
+        );
+
+        // Resting on a sibling inside the path hands the highlight over when
+        // the submenu closes.
+        move_to(&mut app, start);
+        app.advance_time(Duration::from_millis(150))
+            .expect("reopen submenu");
+        move_to(&mut app, Point::new(start.x + 8.0, copy.top() + 2.0));
+        assert!(!is_highlighted(&mut app, item, "Copy"));
+        app.advance_time(Duration::from_millis(350)).expect("close");
+        app.advance_time(Duration::ZERO).expect("closed frame");
+        assert!(is_highlighted(&mut app, item, "Copy"));
+        assert!(app.query_one(&Query::by_role(item).name("Two")).is_err());
+    }
+
+    fn background(app: &HeadlessApp, node: NodeId) -> Rgba {
+        app.tree()
+            .node(node)
+            .expect("node")
+            .computed_style()
+            .background_color
+    }
+
+    #[test]
+    fn registry_list_highlights_switch_without_a_trailing_fade() {
+        let Some(mut app) = headless_app(view! {
+            <div class="flex flex-col gap-4 bg-background p-4 text-foreground">
+                {combobox::default()}
+            </div>
+        }) else {
+            return;
+        };
+        app.click(Query::by_role(AccessRole::ComboBox))
+            .expect("open combobox");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        let option = AccessRole::Option;
+        let names = ["Berlin", "Bremen", "Hamburg", "Leipzig", "Munich"];
+        // Let the field's own hover transition end before watching the list.
+        let first = named_bounds(&mut app, option, "Berlin").center();
+        move_to(&mut app, first);
+        app.advance_time(Duration::from_millis(500))
+            .expect("settle");
+        app.advance_time(Duration::ZERO).expect("settled frame");
+        for name in names.iter().chain(names.iter().rev()) {
+            let center = named_bounds(&mut app, option, name).center();
+            move_to(&mut app, center);
+            app.advance_time(Duration::from_millis(8)).expect("frame");
+            assert!(app.animations_idle(), "{name} must switch at once");
+            for other in names {
+                let node = app
+                    .query_one(&Query::by_role(option).name(other))
+                    .expect("option")
+                    .node_id();
+                assert_eq!(
+                    background(&app, node).a > 0.0,
+                    other == *name,
+                    "{other} while hovering {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn registry_combobox_shows_every_option_when_it_opens_again() {
+        let Some(mut app) = headless_app(view! {
+            <div class="bg-background p-4 text-foreground">{combobox::default()}</div>
+        }) else {
+            return;
+        };
+        let options = |app: &mut HeadlessApp| {
+            app.advance_time(Duration::from_secs(1)).expect("settle");
+            app.query(&Query::by_role(AccessRole::Option))
+                .expect("options")
+                .len()
+        };
+        let field = Query::by_role(AccessRole::ComboBox);
+        app.click(field.clone()).expect("open combobox");
+        assert_eq!(options(&mut app), 5);
+        app.type_text("br").expect("filter");
+        assert_eq!(options(&mut app), 1);
+        app.key("ArrowDown").expect("highlight Bremen");
+        app.key("Enter").expect("commit");
+        assert_eq!(options(&mut app), 0, "closed after the choice");
+        let value = app.query_one(&field).expect("field").value;
+        assert_eq!(value.as_deref(), Some("Bremen"));
+
+        app.click(Query::by_name("Show options"))
+            .expect("open again");
+        assert_eq!(options(&mut app), 5, "the choice is no filter");
+        app.type_text("xyz").expect("no match");
+        assert_eq!(options(&mut app), 0);
+        app.query_one(&Query::by_text("No city found."))
+            .expect("empty message");
+    }
+
+    #[test]
+    fn registry_combobox_keeps_the_highlight_when_filtering_moves_the_list() {
+        let Some(mut app) = headless_app(view! {
+            <div class="flex flex-col gap-4 bg-background p-4 text-foreground">
+                {combobox::default()}
+            </div>
+        }) else {
+            return;
+        };
+        let option = AccessRole::Option;
+        app.click(Query::by_role(AccessRole::ComboBox))
+            .expect("open combobox");
+        app.type_text("br").expect("filter");
+        app.advance_time(Duration::ZERO).expect("filtered frame");
+        let bremen = named_bounds(&mut app, option, "Bremen");
+        move_to(&mut app, bremen.center());
+        assert!(is_highlighted(&mut app, option, "Bremen"));
+
+        // The shorter text brings Berlin back, which lands under the pointer.
+        app.key("Backspace").expect("widen the filter");
+        app.advance_time(Duration::ZERO).expect("widened frame");
+        let berlin = named_bounds(&mut app, option, "Berlin");
+        assert!(berlin.contains(bremen.center()), "Berlin took the place");
+        assert!(
+            is_highlighted(&mut app, option, "Bremen"),
+            "only a pointer move may move the highlight"
+        );
+    }
+}

@@ -1,0 +1,13 @@
+# Custom theme fixture for compile-time class checking.
+[color]
+brand = "#112233"
+
+[color.dark]
+brand = "oklch(0.8 0.1 250)"
+
+[animate]
+flash = "flash 200ms linear"
+
+[keyframes.flash]
+"0%" = { opacity = "0" }
+"100%" = { opacity = "1" }

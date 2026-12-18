@@ -1,0 +1,364 @@
+name: Release
+
+# Every push to main runs the CI and publishes a beta, a prerelease of the next
+# version such as 0.2.0-beta.41. release-please keeps a release pull request
+# open; the push that merges it publishes the real release (0.2.0) instead.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-please:
+    name: Release pull request
+    # Skipped until the release app is set up (docs/content/5.reference/releasing.md).
+    if: vars.RELEASE_APP_CLIENT_ID != ''
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    concurrency:
+      group: release-please
+      cancel-in-progress: false
+    outputs:
+      released: ${{ steps.release.outputs.release_created }}
+      tag: ${{ steps.release.outputs.tag_name }}
+      sha: ${{ steps.release.outputs.sha }}
+    steps:
+      # A pull request opened with GITHUB_TOKEN would start no CI run.
+      - name: Create the token of the release app
+        id: app
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+
+      - name: Run release-please
+        id: release
+        uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+        with:
+          token: ${{ steps.app.outputs.token }}
+
+  ci:
+    name: CI
+    needs: release-please
+    # Also without the release app: this is the CI of main.
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.release-please.outputs.sha }}
+
+  version:
+    name: Version
+    needs: release-please
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      sha: ${{ steps.version.outputs.sha }}
+      beta: ${{ steps.version.outputs.beta }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-please.outputs.sha }}
+
+      - name: Pick the version
+        id: version
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASED: ${{ needs.release-please.outputs.released }}
+          RELEASE_TAG: ${{ needs.release-please.outputs.tag }}
+          RELEASE_SHA: ${{ needs.release-please.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$RELEASED" = true ]; then
+            version="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' Cargo.toml)"
+            if [ "$RELEASE_TAG" != "$version" ]; then
+              echo "tag ${RELEASE_TAG} does not match workspace version ${version}" >&2
+              exit 1
+            fi
+            tag="$RELEASE_TAG"
+            sha="$RELEASE_SHA"
+            beta=false
+          else
+            # The open release pull request knows the next version. Without one
+            # nothing worth a release was merged since the last, so the beta
+            # leads up to the next patch.
+            branch=release-please--branches--main
+            open="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --state open \
+              --json isCrossRepository --jq 'map(select(.isCrossRepository | not)) | length')"
+            if [ "$open" -gt 0 ]; then
+              next="$(gh api "repos/${GITHUB_REPOSITORY}/contents/.release-please-manifest.json?ref=${branch}" \
+                -H 'Accept: application/vnd.github.raw+json' | jq -er '."."')"
+            else
+              next="$(jq -er '."." | split(".") | .[2] = (.[2] | tonumber + 1 | tostring) | join(".")' .release-please-manifest.json)"
+            fi
+            tag="${next}-beta.${GITHUB_RUN_NUMBER}"
+            sha="$GITHUB_SHA"
+            beta=true
+          fi
+          {
+            echo "tag=$tag"
+            echo "sha=$sha"
+            echo "beta=$beta"
+          } >> "$GITHUB_OUTPUT"
+          echo "### $tag" >> "$GITHUB_STEP_SUMMARY"
+
+  build-linux:
+    name: CLI (${{ matrix.name }})
+    needs: [version]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x64
+            runner: ubuntu-26.04
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x64
+          - name: Linux ARM64
+            runner: ubuntu-26.04-arm
+            target: aarch64-unknown-linux-gnu
+            platform: linux-arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+
+      - name: Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Set the beta version
+        if: needs.version.outputs.beta == 'true'
+        shell: bash
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: python3 scripts/set-version.py "$TAG"
+
+      - name: Build CLI and archive
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          PLATFORM: ${{ matrix.platform }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p cargo-rui --target "$TARGET"
+          stage="cargo-rui-${TAG}-${PLATFORM}"
+          mkdir -p "dist/${stage}"
+          cp "target/${TARGET}/release/cargo-rui" "dist/${stage}/"
+          cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_LICENSES.md "dist/${stage}/"
+          tar -czf "dist/${stage}.tar.gz" -C dist "$stage"
+
+      - name: Upload CLI archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cargo-rui-${{ matrix.platform }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  build-macos:
+    name: CLI (macOS Universal)
+    needs: [version]
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+
+      - name: Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - name: Add macOS targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-universal-apple-darwin
+
+      - name: Set the beta version
+        if: needs.version.outputs.beta == 'true'
+        shell: bash
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: python3 scripts/set-version.py "$TAG"
+
+      - name: Build universal CLI and archive
+        shell: bash
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p cargo-rui --target aarch64-apple-darwin
+          cargo build --release --locked -p cargo-rui --target x86_64-apple-darwin
+          stage="cargo-rui-${TAG}-macos-universal"
+          mkdir -p "dist/${stage}"
+          lipo -create \
+            "target/aarch64-apple-darwin/release/cargo-rui" \
+            "target/x86_64-apple-darwin/release/cargo-rui" \
+            -output "dist/${stage}/cargo-rui"
+          cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_LICENSES.md "dist/${stage}/"
+          tar -czf "dist/${stage}.tar.gz" -C dist "$stage"
+
+      - name: Upload CLI archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cargo-rui-macos-universal
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  build-windows:
+    name: CLI (Windows x64)
+    needs: [version]
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+
+      - name: Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-x86_64-pc-windows-msvc
+
+      - name: Set the beta version
+        if: needs.version.outputs.beta == 'true'
+        shell: bash
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: python scripts/set-version.py "$TAG"
+
+      - name: Build CLI and archive
+        shell: pwsh
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --release --locked -p cargo-rui
+          $tag = $env:TAG
+          $stage = "cargo-rui-$tag-windows-x64"
+          New-Item -ItemType Directory -Force -Path "dist/$stage" | Out-Null
+          Copy-Item "target/release/cargo-rui.exe" "dist/$stage/cargo-rui.exe"
+          Copy-Item "LICENSE-MIT" "dist/$stage/LICENSE-MIT"
+          Copy-Item "LICENSE-APACHE" "dist/$stage/LICENSE-APACHE"
+          Copy-Item "THIRD_PARTY_LICENSES.md" "dist/$stage/THIRD_PARTY_LICENSES.md"
+          Compress-Archive -Path "dist/$stage/*" -DestinationPath "dist/$stage.zip"
+
+      - name: Upload CLI archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cargo-rui-windows-x64
+          path: dist/*.zip
+          if-no-files-found: error
+
+  build-registry:
+    name: Registry archive
+    needs: [version]
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+
+      - name: Rust toolchain (stable)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-registry
+
+      - name: Build registry and archive
+        shell: bash
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cargo run --release --locked -p cargo-rui -- registry build registry --out build/registry
+          stage="rust-ui-registry-${TAG}"
+          mkdir -p "dist/${stage}"
+          cp -R build/registry/. "dist/${stage}/"
+          cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_LICENSES.md "dist/${stage}/"
+          tar -czf "dist/${stage}.tar.gz" -C dist "$stage"
+
+      - name: Upload registry archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-ui-registry
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    needs: [version, ci, build-linux, build-macos, build-windows, build-registry]
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create checksums
+        shell: bash
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          sha256sum -- *.tar.gz *.zip | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      # A beta creates its tag together with the release. For a real release
+      # release-please created the tag and a draft with the changelog, which
+      # stays a draft when a job above fails; rerun the failed jobs then.
+      - name: Publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.version.outputs.tag }}
+          SHA: ${{ needs.version.outputs.sha }}
+          BETA: ${{ needs.version.outputs.beta }}
+        run: |
+          set -euo pipefail
+          if [ "$BETA" = true ]; then
+            gh release create "$TAG" dist/* --target "$SHA" --title "$TAG" --prerelease --generate-notes
+            exit 0
+          fi
+          if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" != "true" ]; then
+            echo "release $TAG is already published; refusing to replace its assets" >&2
+            exit 1
+          fi
+          gh release upload "$TAG" dist/* --clobber
+          gh release edit "$TAG" --draft=false --latest

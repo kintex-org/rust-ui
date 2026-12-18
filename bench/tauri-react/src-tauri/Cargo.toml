@@ -1,0 +1,19 @@
+[package]
+name = "tauri-react-perf"
+version = "0.1.0"
+description = "Tauri 2 + React benchmark counterpart to apps/perf and apps/bench-rui"
+edition = "2021"
+publish = false
+
+# Own empty workspace table: keeps this crate out of the rust-ui workspace
+# (the root workspace only globs crates/*, cli/* and apps/*), so it gets its
+# own Cargo.lock and target directory and never touches the root lockfile.
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

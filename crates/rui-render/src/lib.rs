@@ -1,0 +1,3589 @@
+//! wgpu instancing renderer implementing [`rui_core::traits::Renderer`].
+//!
+//! # Status (M1)
+//!
+//! `render-core` and `render-effects` are implemented: device and queue
+//! ownership, window surfaces, headless RGBA/PNG capture, instanced quad,
+//! shadow, glyph, image, and layer composite pipelines, scissor and SDF
+//! clipping, offscreen layers for opacity and transforms, multi-stage blur for
+//! `blur-*` and `backdrop-blur-*`, vector paths rasterized via tiny-skia with a
+//! content cache, SVG icons rasterized via resvg with a pixel-size cache and
+//! `currentColor` tinting, and external surface textures registered by the
+//! application.
+//!
+//! # Color space and blending
+//!
+//! Blending matches browsers: scene colors are straight-alpha sRGB
+//! [`rui_style::Rgba`] values, shaders premultiply them in sRGB, and blend with
+//! `One` / `OneMinusSrcAlpha` into non-sRGB `Unorm` targets without automatic
+//! sRGB conversion ([`OFFSCREEN_FORMAT`] for headless capture and offscreen
+//! layers, a non-sRGB surface format or view format for windows; a surface that
+//! offers neither falls back to sRGB so window creation still succeeds, with
+//! backend conversion applying). Gradients interpolate premultiplied in sRGB,
+//! matching CSS. Headless readback unpremultiplies in sRGB and returns
+//! straight-alpha RGBA8.
+//!
+//! # Scale factor
+//!
+//! Geometry is authored in logical pixels. Every instance is scaled by the
+//! target scale factor in the vertex shader; anti-aliasing, scissor rectangles,
+//! and glyph rasterization requests use physical pixels.
+//!
+//! # Pixel snapping of pure translations
+//!
+//! Translation offsets of pure-translation layers are accumulated over the
+//! whole layer chain and rounded once per layer to whole physical pixels before
+//! anything is drawn. Geometry, text, gradients, and clips of a layer use the
+//! same rounded offset. A glyph's physical pen position is therefore
+//! `glyph.x * scale + integer offset`, while the four subpixel bins still come
+//! from `glyph.x * scale` alone. Offscreen layers whose transform is a pure
+//! translation (including an inherited translation) snap their composite
+//! placement to whole physical pixels too, so fading layers at fractional
+//! positions keep sharp edges.
+//!
+//! # Layers and clipping
+//!
+//! Rectangular clips intersect into the hardware scissor rectangle and rounded
+//! clips are evaluated as rounded-box signed distance fields in every fragment
+//! shader. Up to eight rounded clips fit into one clip block; more are resolved
+//! through a chain of offscreen composites instead of rejecting the frame.
+//! Layers are nested through [`SceneItem::Layer`]: items live in the layer's
+//! local space, the transform maps local coordinates into the parent space, clips
+//! stay in the parent space after the transform, and opacity covers the whole
+//! group including child layers. Pure translations at opacity one are drawn
+//! directly in the parent pass. A group that needs isolation renders into a
+//! cleared Unorm texture cropped to the visible content bounds and aligned to 64
+//! pixels, then composites once into the parent pass. Pooled textures are
+//! released after a retention period. Adjacent items of the same kind share one
+//! persistent instance buffer and one draw call. Outer shadows are clipped to
+//! the rounded element shape so CSS box shadows do not paint inside the border
+//! box.
+
+/// Glyph atlas management.
+pub mod atlas;
+/// GPU multi-stage blur for `blur-*` and `backdrop-blur-*`.
+pub mod blur;
+/// GPU device, queue, window surface, and headless capture context.
+pub mod context;
+/// File-based image loading with caching.
+pub mod image_loader;
+/// Intrinsic image sizes for layout measurement.
+pub mod image_size;
+/// Layer composition and clipping.
+pub mod layers;
+/// Vector path tessellation and rendering.
+pub mod path;
+/// Render pipelines, WGSL shaders, and instance encoding.
+pub mod pipelines;
+/// External surface textures.
+pub mod surface;
+/// Surface paint function registry.
+pub mod surface_paint;
+/// SVG rasterization.
+pub mod svg;
+
+pub use context::{GpuContext, HeadlessTarget, OFFSCREEN_FORMAT, image_to_png, png_to_image};
+
+/// Re-export of the wgpu crate so applications can name GPU types without
+/// depending on wgpu directly. The version always matches the renderer.
+pub use wgpu;
+
+use std::cell::Cell;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+
+use rui_core::geom::{Affine, Point, Rect, Size};
+use rui_core::hash::FastSet;
+use rui_core::scene::{
+    Brush, Clip, Gradient, GradientStop, Image, ImagePrimitive, ImageSource, Layer, Quad, Scene,
+    SceneItem, Shadow, Surface,
+};
+use rui_core::traits::{
+    GlyphRasterRequest, RenderError, Renderer, TextSystem, WindowHandle, WindowId, WindowTarget,
+};
+use rui_style::Rgba;
+use wgpu::{
+    BindGroup, BufferDescriptor, BufferUsages, CommandEncoder, CommandEncoderDescriptor, Extent3d,
+    FilterMode, Origin3d, RenderPass, SamplerDescriptor, TexelCopyBufferLayout,
+    TexelCopyTextureInfo, TextureAspect, TextureDescriptor, TextureDimension, TextureFormat,
+    TextureUsages, TextureView, TextureViewDescriptor,
+};
+
+use crate::atlas::{AtlasKind, GlyphAtlas, GlyphKey, subpixel_level};
+use crate::blur::{
+    BLUR_UNIFORM_BYTES, BlurCommand, BlurComposite, BlurPipelines, blur_margin_px,
+    composite_uniform, plan_chain, push_uniform, record_blur_command,
+};
+use crate::context::{SurfaceControl, SurfacePoll, WindowSurface, drive_surface};
+use crate::image_loader::{FileImageCache, FileLoadResult};
+use crate::layers::{
+    BlurAttachment, FramePlan, Kind, OffscreenPlan, OffscreenPool, Run, SceneBindGroups,
+    TextureRef, clamp_radii, clip_limit, push_run_barrier, rounded_offscreen_size,
+};
+use crate::path::{PathCache, path_cache_key, rasterize_path};
+use crate::pipelines::{
+    ClipBlock, ClipShape, CompositeInstance, GlyphInstance, GpuLayouts, ImageInstance, MAX_STOPS,
+    PersistentBuffer, Pipelines, QuadInstance, ShadowInstance, encode_frame_uniform,
+};
+use crate::surface::SurfaceRegistry;
+use crate::svg::{SvgCache, rasterize_svg, svg_cache_key};
+
+/// Maximum number of cached raster images kept across frames.
+const MAX_IMAGE_CACHE: usize = 64;
+
+/// Upper bound for the negative glyph cache of missing or empty glyphs.
+const MAX_MISSING_GLYPHS: usize = 8192;
+
+/// Bind groups for the grayscale and color glyph atlas pages.
+struct GlyphBindGroups {
+    gray: Vec<BindGroup>,
+    color: Vec<BindGroup>,
+}
+
+/// Cached GPU texture for one raster image.
+struct ImageEntry {
+    /// Held so the pointer used as cache key cannot be reused while cached.
+    _image: Arc<Image>,
+    bind_group: BindGroup,
+    last_used: u64,
+}
+
+/// Persistent instance buffers, one per primitive kind plus the clip buffer.
+#[derive(Default)]
+struct InstanceBuffers {
+    quads: PersistentBuffer,
+    shadows: PersistentBuffer,
+    glyph_gray: PersistentBuffer,
+    glyph_color: PersistentBuffer,
+    images: PersistentBuffer,
+    composites: PersistentBuffer,
+    clips: PersistentBuffer,
+}
+
+/// Physical dimensions of the render pass currently being planned.
+#[derive(Clone, Copy)]
+struct PassSize {
+    width_px: u32,
+    height_px: u32,
+}
+
+/// Active clip state in the coordinate space of one render pass.
+#[derive(Clone)]
+struct ActiveClip {
+    scissor: [u32; 4],
+    rounded: Vec<ClipShape>,
+    clip_index: u32,
+}
+
+/// A backdrop blur chain planned in the enclosing pass for an offscreen
+/// layer, plus the mapping that draws its result into the layer's slot.
+struct BackdropDraw {
+    /// Pool slot holding the blurred backdrop in enclosing-pass pixels.
+    result_slot: usize,
+    /// Aligned pixel size of the result slot texture.
+    result_size: (u32, u32),
+    /// Origin of the copied region in enclosing-pass pixels.
+    region_origin: (f32, f32),
+    /// Element rect in enclosing-pass pixels `[x0, y0, x1, y1]`.
+    parent_rect: [f32; 4],
+}
+
+/// A texture the renderer created for a registered surface paint function.
+struct PaintedTexture {
+    texture: Arc<wgpu::Texture>,
+    width: u32,
+    height: u32,
+}
+
+/// wgpu-backed UI renderer.
+///
+/// The renderer owns a [`GpuContext`] unless one is shared with the application
+/// through [`WgpuRenderer::with_context`]. Instance buffers, glyph atlases, and
+/// image textures persist across frames.
+///
+/// # Example
+///
+/// ```no_run
+/// use rui_render::WgpuRenderer;
+///
+/// let _renderer = WgpuRenderer::new();
+/// ```
+pub struct WgpuRenderer {
+    context: GpuContext,
+    layouts: GpuLayouts,
+    sampler: wgpu::Sampler,
+    frame_buffer: wgpu::Buffer,
+    frame_buffer_capacity: u64,
+    frame_bind_group: BindGroup,
+    frame_slot_stride: u64,
+    pipelines: HashMap<TextureFormat, Pipelines>,
+    buffers: InstanceBuffers,
+    scene_bind_groups: SceneBindGroups,
+    atlas: GlyphAtlas,
+    glyph_bind_groups: GlyphBindGroups,
+    glyph_bind_group_revision: u64,
+    missing_glyphs: FastSet<GlyphKey>,
+    missing_order: VecDeque<GlyphKey>,
+    /// Glyphs already requested this frame, so repeated lookups (bounds,
+    /// pre-pass, planning) never request the same glyph twice per frame even
+    /// when the bounded negative cache evicts entries mid-frame.
+    requested_glyphs: FastSet<GlyphKey>,
+    images: HashMap<usize, ImageEntry>,
+    path_cache: PathCache,
+    svg_cache: SvgCache,
+    file_cache: FileImageCache,
+    surface_registry: SurfaceRegistry,
+    /// Bind groups for external surface textures used in the current frame.
+    surface_bind_groups: HashMap<usize, BindGroup>,
+    /// Textures created for registered surface paint functions.
+    paint_textures: HashMap<rui_core::scene::SurfaceId, PaintedTexture>,
+    offscreen: OffscreenPool,
+    surfaces: HashMap<WindowId, WindowSurface>,
+    headless: Option<HeadlessTarget>,
+    frame_index: u64,
+    blur_pipelines: BlurPipelines,
+    blur_uniform_buffer: wgpu::Buffer,
+    blur_uniform_capacity: u64,
+    blur_uniform_stride: u64,
+    blur_uniform_bind_group: BindGroup,
+    /// Render passes begun while recording the most recent frame.
+    frame_pass_count: Cell<u32>,
+}
+
+impl WgpuRenderer {
+    /// Creates a renderer and initializes the wgpu device and pipelines.
+    ///
+    /// Panics when no wgpu adapter is available; use [`WgpuRenderer::try_new`] to
+    /// handle that case without panicking.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui_render::WgpuRenderer;
+    ///
+    /// let _renderer = WgpuRenderer::new();
+    /// ```
+    pub fn new() -> Self {
+        match Self::try_new() {
+            Ok(renderer) => renderer,
+            Err(error) => panic!("failed to create WgpuRenderer: {error}"),
+        }
+    }
+
+    /// Creates a renderer, returning an error when no wgpu adapter is available.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui_render::WgpuRenderer;
+    ///
+    /// match WgpuRenderer::try_new() {
+    ///     Ok(_renderer) => {}
+    ///     Err(error) => eprintln!("skipping GPU test: {error}"),
+    /// }
+    /// ```
+    pub fn try_new() -> Result<Self, RenderError> {
+        let context = GpuContext::new()?;
+        Ok(Self::with_context(context))
+    }
+
+    /// Creates a renderer on top of an existing [`GpuContext`].
+    ///
+    /// This shares the device and queue with the application, for example an
+    /// engine rendering its own scene into textures that rust-ui displays.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui_render::{GpuContext, WgpuRenderer};
+    ///
+    /// let context = GpuContext::new().unwrap();
+    /// let renderer = WgpuRenderer::with_context(context);
+    /// let _device = renderer.device();
+    /// ```
+    pub fn with_context(context: GpuContext) -> Self {
+        let device = context.device().clone();
+        let sampler = device.create_sampler(&SamplerDescriptor {
+            label: Some("rui-render sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            ..Default::default()
+        });
+        let layouts = GpuLayouts::new(&device);
+        let alignment = u64::from(device.limits().min_uniform_buffer_offset_alignment.max(16));
+        let frame_slot_stride = 16u64.div_ceil(alignment) * alignment;
+        let frame_buffer = device.create_buffer(&BufferDescriptor {
+            label: Some("rui-render frame uniform"),
+            size: frame_slot_stride,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let frame_bind_group = layouts.frame_bind_group(&device, &frame_buffer);
+        let mut pipelines = HashMap::new();
+        pipelines.insert(
+            OFFSCREEN_FORMAT,
+            Pipelines::new(&device, &layouts, OFFSCREEN_FORMAT),
+        );
+        let atlas = GlyphAtlas::new(&device);
+        let glyph_bind_groups = build_glyph_bind_groups(&layouts, &device, &sampler, &atlas);
+        let mut blur_pipelines = BlurPipelines::new(&device, &layouts);
+        blur_pipelines.ensure_composite(&device, OFFSCREEN_FORMAT);
+        let blur_uniform_stride = BLUR_UNIFORM_BYTES.div_ceil(alignment) * alignment;
+        let blur_uniform_buffer = device.create_buffer(&BufferDescriptor {
+            label: Some("rui-render blur uniforms"),
+            size: blur_uniform_stride,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let blur_uniform_bind_group = create_blur_uniform_bind_group(
+            &device,
+            blur_pipelines.uniform_layout(),
+            &blur_uniform_buffer,
+        );
+        Self {
+            context,
+            layouts,
+            sampler,
+            frame_buffer,
+            frame_buffer_capacity: frame_slot_stride,
+            frame_bind_group,
+            frame_slot_stride,
+            pipelines,
+            buffers: InstanceBuffers::default(),
+            scene_bind_groups: SceneBindGroups::default(),
+            glyph_bind_group_revision: atlas.revision(),
+            atlas,
+            glyph_bind_groups,
+            missing_glyphs: FastSet::default(),
+            missing_order: VecDeque::new(),
+            requested_glyphs: FastSet::default(),
+            images: HashMap::new(),
+            path_cache: PathCache::default(),
+            svg_cache: SvgCache::default(),
+            file_cache: FileImageCache::default(),
+            surface_registry: SurfaceRegistry::default(),
+            surface_bind_groups: HashMap::new(),
+            paint_textures: HashMap::new(),
+            offscreen: OffscreenPool::default(),
+            surfaces: HashMap::new(),
+            headless: None,
+            frame_index: 0,
+            blur_pipelines,
+            blur_uniform_buffer,
+            blur_uniform_capacity: blur_uniform_stride,
+            blur_uniform_stride,
+            blur_uniform_bind_group,
+            frame_pass_count: Cell::new(0),
+        }
+    }
+
+    /// Returns the shared GPU context (device, queue, instance, and adapter).
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui_render::WgpuRenderer;
+    ///
+    /// let renderer = WgpuRenderer::new();
+    /// let _queue = renderer.context().queue();
+    /// ```
+    pub fn context(&self) -> &GpuContext {
+        &self.context
+    }
+
+    /// Returns the wgpu device used by this renderer.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui_render::WgpuRenderer;
+    ///
+    /// let renderer = WgpuRenderer::new();
+    /// let _device = renderer.device();
+    /// ```
+    pub fn device(&self) -> &wgpu::Device {
+        self.context.device()
+    }
+
+    /// Returns the wgpu queue used by this renderer.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui_render::WgpuRenderer;
+    ///
+    /// let renderer = WgpuRenderer::new();
+    /// let _queue = renderer.queue();
+    /// ```
+    pub fn queue(&self) -> &wgpu::Queue {
+        self.context.queue()
+    }
+
+    /// Registers an external wgpu texture for display via [`SceneItem::Surface`].
+    ///
+    /// The texture must have been created with the same device as this renderer
+    /// (see [`WgpuRenderer::with_context`]) and include `TEXTURE_BINDING` in its
+    /// usage flags. The renderer keeps the texture alive until it is replaced or
+    /// removed with [`WgpuRenderer::remove_surface`].
+    ///
+    /// Returns an error when the texture format is not filterable or the usage
+    /// flags are missing `TEXTURE_BINDING`.
+    ///
+    /// # Synchronization
+    ///
+    /// The application must submit its rendering commands to the shared queue
+    /// before the renderer submits the frame that displays the texture. wgpu
+    /// executes queue submissions in order, so no additional synchronization is
+    /// needed. The application signals a new frame by requesting a redraw
+    /// through the normal frame-request mechanism.
+    ///
+    /// # Color convention
+    ///
+    /// The UI blends in sRGB space with premultiplied alpha. Write straight-alpha
+    /// sRGB values into the texture; the renderer creates a non-sRGB view for
+    /// sRGB formats.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui_core::scene::SurfaceId;
+    /// use rui_render::WgpuRenderer;
+    /// use std::sync::Arc;
+    ///
+    /// let mut renderer = WgpuRenderer::new();
+    /// let device = renderer.device().clone();
+    /// let texture = Arc::new(device.create_texture(&wgpu::TextureDescriptor {
+    ///     label: Some("app texture"),
+    ///     size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+    ///     mip_level_count: 1,
+    ///     sample_count: 1,
+    ///     dimension: wgpu::TextureDimension::D2,
+    ///     format: wgpu::TextureFormat::Rgba8Unorm,
+    ///     usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+    ///     view_formats: &[],
+    ///     texture_binding_view_dimension: None,
+    /// }));
+    /// renderer.register_surface(SurfaceId(1), texture).unwrap();
+    /// ```
+    pub fn register_surface(
+        &mut self,
+        id: rui_core::scene::SurfaceId,
+        texture: Arc<wgpu::Texture>,
+    ) -> Result<(), RenderError> {
+        let frame = self.frame_index;
+        let device = self.context.device().clone();
+        let layouts = &self.layouts;
+        let sampler = &self.sampler;
+        self.surface_registry
+            .register(id, texture, &device, layouts, sampler, frame)?;
+        Ok(())
+    }
+
+    /// Removes a previously registered external texture.
+    ///
+    /// Returns `true` when a texture was registered under `id`.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui_core::scene::SurfaceId;
+    /// use rui_render::WgpuRenderer;
+    ///
+    /// let mut renderer = WgpuRenderer::new();
+    /// assert!(!renderer.remove_surface(SurfaceId(1)));
+    /// ```
+    pub fn remove_surface(&mut self, id: rui_core::scene::SurfaceId) -> bool {
+        self.surface_registry.remove(id)
+    }
+
+    /// Returns whether a texture is registered under `id`.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui_core::scene::SurfaceId;
+    /// use rui_render::WgpuRenderer;
+    ///
+    /// let renderer = WgpuRenderer::new();
+    /// assert!(!renderer.has_surface(SurfaceId(1)));
+    /// ```
+    pub fn has_surface(&self, id: rui_core::scene::SurfaceId) -> bool {
+        self.surface_registry.contains(id)
+    }
+
+    /// Renders a scene headlessly and encodes the result as PNG.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui_core::geom::Size;
+    /// use rui_core::scene::Scene;
+    /// use rui_core::traits::TextSystem;
+    /// use rui_render::WgpuRenderer;
+    ///
+    /// fn screenshot(renderer: &mut WgpuRenderer, text: &mut dyn TextSystem) -> Vec<u8> {
+    ///     renderer
+    ///         .capture_png(&Scene::new(), Size::new(64.0, 64.0), 1.0, text)
+    ///         .unwrap_or_default()
+    /// }
+    /// ```
+    pub fn capture_png(
+        &mut self,
+        scene: &Scene,
+        size: Size,
+        scale: f32,
+        text: &mut dyn TextSystem,
+    ) -> Result<Vec<u8>, RenderError> {
+        let image = self.render_headless(scene, size, scale, text)?;
+        image_to_png(&image)
+    }
+
+    /// Number of glyphs currently cached in the glyph atlases.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui_render::WgpuRenderer;
+    ///
+    /// let renderer = WgpuRenderer::new();
+    /// assert_eq!(renderer.cached_glyph_count(), 0);
+    /// ```
+    pub fn cached_glyph_count(&self) -> usize {
+        self.atlas.cached_len()
+    }
+
+    /// Total number of glyphs evicted from the atlases so far.
+    ///
+    /// Before a page grows beyond 2048 pixels or a new page is added, glyphs
+    /// that were unused for at least 120 frames are evicted and the page is
+    /// repacked. Glyphs used in the current frame are never evicted.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui_render::WgpuRenderer;
+    ///
+    /// let renderer = WgpuRenderer::new();
+    /// let evicted: u64 = renderer.glyph_evictions();
+    /// let _ = evicted;
+    /// ```
+    pub fn glyph_evictions(&self) -> u64 {
+        self.atlas.evictions()
+    }
+
+    /// Number of offscreen layer textures currently pooled.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui_render::WgpuRenderer;
+    ///
+    /// let renderer = WgpuRenderer::new();
+    /// assert_eq!(renderer.offscreen_layer_count(), 0);
+    /// ```
+    pub fn offscreen_layer_count(&self) -> usize {
+        self.offscreen.len()
+    }
+
+    /// Physical pixel sizes of all pooled offscreen layer textures.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui_render::WgpuRenderer;
+    ///
+    /// let renderer = WgpuRenderer::new();
+    /// assert!(renderer.offscreen_texture_sizes().is_empty());
+    /// ```
+    pub fn offscreen_texture_sizes(&self) -> Vec<(u32, u32)> {
+        self.offscreen.sizes()
+    }
+
+    fn ensure_pipelines(&mut self, format: TextureFormat) {
+        if !self.pipelines.contains_key(&format) {
+            let pipelines = Pipelines::new(self.context.device(), &self.layouts, format);
+            self.pipelines.insert(format, pipelines);
+        }
+        self.blur_pipelines
+            .ensure_composite(self.context.device(), format);
+    }
+
+    /// Returns diagnostics for the most recently recorded frame: the number of
+    /// render passes begun and the number of pooled offscreen textures
+    /// allocated. A scene without blur or offscreen layers uses exactly one
+    /// pass and no additional textures.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui_render::WgpuRenderer;
+    ///
+    /// let renderer = WgpuRenderer::new();
+    /// let (passes, textures) = renderer.frame_diagnostics();
+    /// assert_eq!((passes, textures), (0, 0));
+    /// ```
+    pub fn frame_diagnostics(&self) -> (u32, usize) {
+        (self.frame_pass_count.get(), self.offscreen.len())
+    }
+
+    /// Rebuilds the glyph atlas bind groups after pages were resized or added.
+    fn rebuild_glyph_bind_groups(&mut self) {
+        let revision = self.atlas.revision();
+        if revision == self.glyph_bind_group_revision {
+            return;
+        }
+        let device = self.context.device().clone();
+        self.glyph_bind_groups =
+            build_glyph_bind_groups(&self.layouts, &device, &self.sampler, &self.atlas);
+        self.glyph_bind_group_revision = revision;
+    }
+
+    /// Returns whether one glyph is available in the atlas at `scale`,
+    /// rasterizing it on demand when missing. Planning calls this wherever a
+    /// glyph is looked up, so every consumer (bounds, draw runs) uses the same
+    /// rasterization scale and cache key.
+    fn ensure_glyph(
+        &mut self,
+        run: &rui_core::scene::GlyphRun,
+        glyph: &rui_core::scene::PositionedGlyph,
+        scale: f32,
+        frame: u64,
+        text: &mut dyn TextSystem,
+    ) -> bool {
+        let size_px = run.font_size * scale;
+        if size_px <= 0.0 {
+            return false;
+        }
+        let pen_x_px = glyph.x * scale;
+        let level = subpixel_level(pen_x_px);
+        let key = GlyphKey::new(run.font, size_px, glyph.glyph_id, level);
+        if self.atlas.lookup(&key, frame).is_some() {
+            return true;
+        }
+        if self.missing_glyphs.contains(&key) {
+            return false;
+        }
+        if !self.requested_glyphs.insert(key) {
+            return false;
+        }
+        let request = GlyphRasterRequest {
+            font: run.font,
+            size_px,
+            glyph_id: glyph.glyph_id,
+            subpixel_x: f32::from(level) * 0.25,
+            synthetic_oblique: None,
+            variations: &[],
+        };
+        match text.rasterize_glyph(&request) {
+            None => {
+                self.remember_missing_glyph(key);
+                false
+            }
+            Some(bitmap) => {
+                if bitmap.width == 0
+                    || bitmap.height == 0
+                    || bitmap.data.is_empty()
+                    || !self.atlas.insert(key, &bitmap, frame)
+                {
+                    self.remember_missing_glyph(key);
+                    false
+                } else {
+                    true
+                }
+            }
+        }
+    }
+
+    /// Records a missing or empty glyph in the bounded negative cache.
+    fn remember_missing_glyph(&mut self, key: GlyphKey) {
+        if self.missing_glyphs.contains(&key) {
+            return;
+        }
+        if self.missing_glyphs.len() >= MAX_MISSING_GLYPHS {
+            while let Some(oldest) = self.missing_order.pop_front() {
+                if self.missing_glyphs.remove(&oldest) {
+                    break;
+                }
+            }
+        }
+        self.missing_glyphs.insert(key);
+        self.missing_order.push_back(key);
+    }
+
+    /// Uploads an image to a cached texture and returns its cache key.
+    fn ensure_image(
+        &mut self,
+        source: &Arc<Image>,
+        frame: u64,
+    ) -> Result<Option<usize>, RenderError> {
+        let key = Arc::as_ptr(source) as usize;
+        if let Some(entry) = self.images.get_mut(&key) {
+            entry.last_used = frame;
+            return Ok(Some(key));
+        }
+        if source.width == 0 || source.height == 0 {
+            return Ok(None);
+        }
+        let max = self.context.device().limits().max_texture_dimension_2d;
+        if source.width > max || source.height > max {
+            return Err(RenderError::Other(format!(
+                "image size {}x{} exceeds max texture dimension {max}",
+                source.width, source.height
+            )));
+        }
+        let expected = source.width as usize * source.height as usize * 4;
+        if source.data.len() < expected {
+            return Ok(None);
+        }
+        let device = self.context.device();
+        let texture = device.create_texture(&TextureDescriptor {
+            label: Some("rui-render image"),
+            size: Extent3d {
+                width: source.width,
+                height: source.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&TextureViewDescriptor::default());
+        self.context.queue().write_texture(
+            TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            &source.data[..expected],
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(source.width * 4),
+                rows_per_image: Some(source.height),
+            },
+            Extent3d {
+                width: source.width,
+                height: source.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let bind_group = self
+            .layouts
+            .texture_bind_group(device, &view, &self.sampler);
+        self.images.insert(
+            key,
+            ImageEntry {
+                _image: Arc::clone(source),
+                bind_group,
+                last_used: frame,
+            },
+        );
+        if self.images.len() > MAX_IMAGE_CACHE {
+            let mut stale: Vec<(u64, usize)> = self
+                .images
+                .iter()
+                .filter(|(_, entry)| entry.last_used < frame)
+                .map(|(key, entry)| (entry.last_used, *key))
+                .collect();
+            stale.sort_unstable();
+            for (_, stale_key) in stale {
+                if self.images.len() <= MAX_IMAGE_CACHE {
+                    break;
+                }
+                self.images.remove(&stale_key);
+            }
+        }
+        Ok(Some(key))
+    }
+
+    /// Paints registered surface paint functions into renderer-owned textures.
+    ///
+    /// Runs at the start of `prepare_frame`, before the UI pass is planned, so
+    /// window rendering and headless capture share the behavior without extra
+    /// wiring. A surface repaints when its texture is missing, its physical
+    /// size (logical rect times scale) changed, or a repaint was requested
+    /// through a tracked signal change or `request_surface_repaint`. Textures
+    /// whose paint registration was removed are freed.
+    fn paint_surfaces(&mut self, scene: &Scene, scale: f32) {
+        let targets = surface_paint::collect_paint_targets(scene);
+        let stale: Vec<rui_core::scene::SurfaceId> = self
+            .paint_textures
+            .keys()
+            .filter(|id| !surface_paint::is_registered(**id))
+            .copied()
+            .collect();
+        for id in stale {
+            if let Some(painted) = self.paint_textures.remove(&id)
+                && self.surface_registry.holds(id, &painted.texture)
+            {
+                self.surface_registry.remove(id);
+            }
+        }
+        for (id, rect) in targets {
+            if !surface_paint::is_registered(id) {
+                continue;
+            }
+            let width = (rect.size.width.max(0.0) * scale).round().max(1.0) as u32;
+            let height = (rect.size.height.max(0.0) * scale).round().max(1.0) as u32;
+            let size_changed = self
+                .paint_textures
+                .get(&id)
+                .is_none_or(|painted| painted.width != width || painted.height != height);
+            let requested = surface_paint::take_repaint_request(id);
+            if !size_changed && !requested {
+                continue;
+            }
+            if size_changed {
+                let texture = Arc::new(self.device().create_texture(&wgpu::TextureDescriptor {
+                    label: Some("surface paint target"),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                }));
+                if let Err(error) = self.register_surface(id, Arc::clone(&texture)) {
+                    eprintln!("surface paint target for {id:?} rejected: {error}");
+                    continue;
+                }
+                self.paint_textures.insert(
+                    id,
+                    PaintedTexture {
+                        texture,
+                        width,
+                        height,
+                    },
+                );
+            }
+            let Some(painted) = self.paint_textures.get(&id) else {
+                continue;
+            };
+            let format = painted.texture.format();
+            let view = painted
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            let mut encoder =
+                self.device()
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("surface paint"),
+                    });
+            let result = {
+                let mut cx = surface_paint::SurfacePaintCx {
+                    device: self.device(),
+                    queue: self.queue(),
+                    encoder: &mut encoder,
+                    target: &view,
+                    format,
+                    width,
+                    height,
+                };
+                surface_paint::paint_surface(id, &mut cx)
+            };
+            match result {
+                Some(Ok(())) => {
+                    self.queue().submit([encoder.finish()]);
+                }
+                Some(Err(error)) => {
+                    eprintln!("surface paint for {id:?} failed: {error}");
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// Validates the scene and builds all instance bytes and draw runs for a frame.
+    fn prepare_frame(
+        &mut self,
+        scene: &Scene,
+        _size: Size,
+        width_px: u32,
+        height_px: u32,
+        scale: f32,
+        text: &mut dyn TextSystem,
+    ) -> Result<FramePlan, RenderError> {
+        self.frame_index += 1;
+        let frame = self.frame_index;
+        self.requested_glyphs.clear();
+        self.offscreen.begin_frame(frame);
+        self.surface_bind_groups.clear();
+        self.paint_surfaces(scene, scale);
+        // Rasterize every glyph at the scale planning will look it up, so the
+        // atlas stays stable while instances are encoded. A growing atlas
+        // repacks and moves earlier placements, so all inserts happen here,
+        // before planning encodes anything.
+        self.prepare_glyphs(scene, scale, frame, text);
+
+        let pass = PassSize {
+            width_px,
+            height_px,
+        };
+        let plan = self.plan_scene(scene, pass, scale, frame)?;
+        let device = self.context.device().clone();
+        let queue = self.context.queue().clone();
+        self.atlas.upload(&device, &queue);
+        self.rebuild_glyph_bind_groups();
+        Ok(plan)
+    }
+
+    /// Builds the instance bytes and draw runs for one frame.
+    fn plan_scene(
+        &mut self,
+        scene: &Scene,
+        pass: PassSize,
+        scale: f32,
+        frame: u64,
+    ) -> Result<FramePlan, RenderError> {
+        let mut plan = FramePlan::default();
+        // Clip index 0 is always the empty block without rounded clips.
+        let _ = plan.push_clip_block(&ClipBlock::default());
+        let root_clip = ActiveClip {
+            scissor: [0, 0, pass.width_px, pass.height_px],
+            rounded: Vec::new(),
+            clip_index: 0,
+        };
+        let mut target_runs = Vec::new();
+        let mut target_blurs = Vec::new();
+        for layer in scene.layers() {
+            self.plan_layer(
+                &mut plan,
+                layer,
+                (0.0, 0.0),
+                &root_clip,
+                pass,
+                scale,
+                frame,
+                &mut target_runs,
+                &mut target_blurs,
+            )?;
+        }
+        plan.target_runs = target_runs;
+        plan.target_blurs = target_blurs;
+        Ok(plan)
+    }
+
+    /// Rasterizes every glyph at the scale planning will look it up. The
+    /// first phase caches each layer's own glyphs at the unreduced scale so
+    /// bounds are accurate; the second phase applies the quantized step
+    /// (reduced by the texture limit) and caches at the final scale. Both
+    /// phases thread the same render scale to child layers as planning does.
+    fn prepare_glyphs(&mut self, scene: &Scene, scale: f32, frame: u64, text: &mut dyn TextSystem) {
+        for layer in scene.layers() {
+            self.prepare_layer_glyphs(layer, scale, frame, text, false);
+        }
+        // Only magnified layers can have their scale reduced; without one the
+        // second phase would look up every glyph again at the same scale.
+        if !scene.layers().iter().any(has_magnified_layer) {
+            return;
+        }
+        for layer in scene.layers() {
+            self.prepare_layer_glyphs(layer, scale, frame, text, true);
+        }
+    }
+
+    fn prepare_layer_glyphs(
+        &mut self,
+        layer: &Layer,
+        scale: f32,
+        frame: u64,
+        text: &mut dyn TextSystem,
+        final_scale: bool,
+    ) {
+        let render_scale = if final_scale {
+            let Ok((render_scale, _)) = self.layer_render_scale(layer, scale, frame) else {
+                return;
+            };
+            render_scale
+        } else {
+            scale * quantize_scale_step(transform_scale(layer.transform))
+        };
+        for item in &layer.items {
+            match item {
+                SceneItem::GlyphRun(run) => {
+                    for glyph in &run.glyphs {
+                        self.ensure_glyph(run, glyph, render_scale, frame, text);
+                    }
+                }
+                SceneItem::Layer(child) => {
+                    self.prepare_layer_glyphs(child, render_scale, frame, text, final_scale);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Computes the render scale for a layer's offscreen content: the pass
+    /// scale times the quantized supersampling step of the layer transform,
+    /// reduced so the layer bounds fit the device texture limit. Returns the
+    /// scale and the layer's local bounds at the unreduced scale.
+    fn layer_render_scale(
+        &mut self,
+        layer: &Layer,
+        scale: f32,
+        frame: u64,
+    ) -> Result<(f32, Option<[f32; 4]>), RenderError> {
+        let step0 = quantize_scale_step(transform_scale(layer.transform));
+        let render_scale0 = scale * step0;
+        let bounds = self.layer_local_bounds(layer, render_scale0, frame)?;
+        let Some(bounds) = bounds else {
+            return Ok((render_scale0, None));
+        };
+        let max_texture = self.context.device().limits().max_texture_dimension_2d;
+        let align = crate::layers::OFFSCREEN_ALIGN;
+        let max_aligned = (max_texture / align * align) as f32;
+        let mut step = step0;
+        while step > 1.0 {
+            let width = bounds[2] - bounds[0];
+            let height = bounds[3] - bounds[1];
+            if width * scale * step <= max_aligned && height * scale * step <= max_aligned {
+                break;
+            }
+            step = lower_scale_step(step);
+        }
+        Ok((scale * step, Some(bounds)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_layer(
+        &mut self,
+        plan: &mut FramePlan,
+        layer: &Layer,
+        parent_offset_px: (f32, f32),
+        parent_clip: &ActiveClip,
+        pass: PassSize,
+        scale: f32,
+        frame: u64,
+        runs_out: &mut Vec<Run>,
+        blurs_out: &mut Vec<BlurAttachment>,
+    ) -> Result<(), RenderError> {
+        let opacity = layer.opacity.clamp(0.0, 1.0);
+        if opacity.is_nan() || opacity <= 0.0 {
+            return Ok(());
+        }
+        let clips_offset_px = snap_offset_px(parent_offset_px);
+        let Some((clip_scissor, clip_rounded)) =
+            layer_clip_in_pass(&layer.clips, scale, pass, clips_offset_px)
+        else {
+            return Ok(());
+        };
+        let Some(scissor) = intersect_scissor(parent_clip.scissor, clip_scissor) else {
+            return Ok(());
+        };
+        // A lone quad cannot overlap anything else in its group, so fading its
+        // color equals fading the group and saves an offscreen pass. A border
+        // blends over its own fill and still needs the group.
+        if opacity < 1.0
+            && is_pure_translation(layer.transform)
+            && let [SceneItem::Quad(quad)] = layer.items.as_slice()
+            && quad.border.is_none()
+        {
+            let mut faded = layer.clone();
+            faded.opacity = 1.0;
+            faded.items = vec![SceneItem::Quad(faded_quad(quad, opacity))];
+            return self.plan_layer(
+                plan,
+                &faded,
+                parent_offset_px,
+                parent_clip,
+                pass,
+                scale,
+                frame,
+                runs_out,
+                blurs_out,
+            );
+        }
+        let mut combined_rounded = parent_clip.rounded.clone();
+        combined_rounded.extend(clip_rounded.iter().copied());
+        // A `blur-*` item blurs the layer's own content, so the layer must be
+        // rendered offscreen and blurred before it is composited.
+        let own_blur = layer.items.iter().find_map(|item| match item {
+            SceneItem::Blur(blur) if !blur.backdrop && blur.radius * scale >= 0.5 => Some(*blur),
+            _ => None,
+        });
+        // A backdrop blur inside an offscreen layer must sample what lies
+        // behind the layer in the enclosing pass, so the layer is recorded
+        // inline (see `deferred` below). The fast path draws directly into
+        // the enclosing pass and needs no deferral.
+        let backdrop_blur = layer.items.iter().find_map(|item| match item {
+            SceneItem::Blur(blur) if blur.backdrop => Some(*blur),
+            _ => None,
+        });
+        if opacity >= 1.0
+            && is_pure_translation(layer.transform)
+            && combined_rounded.len() <= clip_limit()
+            && own_blur.is_none()
+        {
+            let layer_offset_px = (
+                parent_offset_px.0 + layer.transform.m31 * scale,
+                parent_offset_px.1 + layer.transform.m32 * scale,
+            );
+            let clip_index = if clip_rounded.is_empty() {
+                parent_clip.clip_index
+            } else {
+                plan.push_clip_block(&ClipBlock {
+                    shapes: combined_rounded.clone(),
+                })
+            };
+            let active = ActiveClip {
+                scissor,
+                rounded: combined_rounded,
+                clip_index,
+            };
+            return self.plan_items(
+                plan,
+                layer,
+                layer_offset_px,
+                &active,
+                pass,
+                scale,
+                frame,
+                None,
+                runs_out,
+                blurs_out,
+            );
+        }
+
+        // Scaled layers render offscreen at a quantized supersampling step so
+        // the composite downscales instead of upscaling. The step stays
+        // constant within its range, so scale animations do not re-raster.
+        let (render_scale, local_bounds) = self.layer_render_scale(layer, scale, frame)?;
+        let Some(local_bounds) = local_bounds else {
+            return Ok(());
+        };
+        let max_texture = self.context.device().limits().max_texture_dimension_2d;
+        let align = crate::layers::OFFSCREEN_ALIGN;
+        let max_aligned = max_texture / align * align;
+        let Some(inverse) = invert_affine(layer.transform) else {
+            return Ok(());
+        };
+        let parent_x0 = (scissor[0] as f32 - parent_offset_px.0) / scale;
+        let parent_y0 = (scissor[1] as f32 - parent_offset_px.1) / scale;
+        let parent_x1 = ((scissor[0] + scissor[2]) as f32 - parent_offset_px.0) / scale;
+        let parent_y1 = ((scissor[1] + scissor[3]) as f32 - parent_offset_px.1) / scale;
+        let Some(visible_local) =
+            transform_rect_aabb(inverse, parent_x0, parent_y0, parent_x1, parent_y1)
+        else {
+            return Ok(());
+        };
+        // Own-layer blurs may bleed past the element bounds, so the crop grows
+        // by the blur margin on every side.
+        let blur_margin = own_blur
+            .map(|blur| blur_margin_px(blur.radius * render_scale) / render_scale)
+            .unwrap_or(0.0);
+        let min_x = local_bounds[0].max(visible_local[0]) - blur_margin;
+        let min_y = local_bounds[1].max(visible_local[1]) - blur_margin;
+        let max_x = local_bounds[2].min(visible_local[2]) + blur_margin;
+        let max_y = local_bounds[3].min(visible_local[3]) + blur_margin;
+        if max_x <= min_x || max_y <= min_y {
+            return Ok(());
+        }
+        let origin_x = (min_x * render_scale).floor();
+        let origin_y = (min_y * render_scale).floor();
+        let end_x = (max_x * render_scale).ceil();
+        let end_y = (max_y * render_scale).ceil();
+        if !origin_x.is_finite()
+            || !origin_y.is_finite()
+            || !end_x.is_finite()
+            || !end_y.is_finite()
+        {
+            return Ok(());
+        }
+        let raw_width = (end_x - origin_x).max(1.0) as u32;
+        let raw_height = (end_y - origin_y).max(1.0) as u32;
+        // Clamp to the device texture limit before rounding, so the pooled
+        // allocation never exceeds the limit. The scissor already restricts
+        // drawing to the visible area; content beyond the clamped texture is
+        // simply not rasterized. This only matters for extreme minification
+        // transforms where the visible area in local space exceeds the limit.
+        let raw_width = raw_width.min(max_aligned);
+        let raw_height = raw_height.min(max_aligned);
+        let (alloc_w, alloc_h) = rounded_offscreen_size(raw_width, raw_height);
+        let origin_logical = (origin_x / render_scale, origin_y / render_scale);
+        let content_pass = PassSize {
+            width_px: alloc_w,
+            height_px: alloc_h,
+        };
+        let content_clip = ActiveClip {
+            scissor: [0, 0, alloc_w, alloc_h],
+            rounded: Vec::new(),
+            clip_index: 0,
+        };
+        let content_offset_px = (-origin_x, -origin_y);
+        // A backdrop blur in this layer must sample what lies behind the
+        // layer in the enclosing pass, not this layer's own texture. Plan
+        // the copy out of the enclosing pass and the blur chain here; the
+        // content pass draws the chain result into its own slot at the blur
+        // item's position, so the blurred backdrop sits at the bottom of the
+        // layer's group and fades with the layer's opacity. The layer is
+        // recorded inline in the enclosing pass (`deferred` below). The
+        // element rect maps through the layer transform; under rotation the
+        // axis-aligned bounding box approximates it (documented).
+        let mut backdrop_cmd = None;
+        let mut backdrop_draw = None;
+        if let Some(blur) = backdrop_blur {
+            let sigma_px = blur.radius * scale * transform_scale(layer.transform);
+            if sigma_px >= 0.5
+                && let Some([lx0, ly0, lx1, ly1]) = transform_rect_aabb(
+                    layer.transform,
+                    blur.rect.origin.x,
+                    blur.rect.origin.y,
+                    blur.rect.origin.x + blur.rect.size.width,
+                    blur.rect.origin.y + blur.rect.size.height,
+                )
+            {
+                let ex0 = lx0 * scale + parent_offset_px.0;
+                let ey0 = ly0 * scale + parent_offset_px.1;
+                let ex1 = lx1 * scale + parent_offset_px.0;
+                let ey1 = ly1 * scale + parent_offset_px.1;
+                if ex0.is_finite() && ey0.is_finite() && ex1 > ex0 && ey1 > ey0 {
+                    let margin = blur_margin_px(sigma_px);
+                    let rx0 = (ex0 - margin).floor().max(scissor[0] as f32).max(0.0);
+                    let ry0 = (ey0 - margin).floor().max(scissor[1] as f32).max(0.0);
+                    let rx1 = (ex1 + margin)
+                        .ceil()
+                        .min((scissor[0] + scissor[2]) as f32)
+                        .min(pass.width_px as f32);
+                    let ry1 = (ey1 + margin)
+                        .ceil()
+                        .min((scissor[1] + scissor[3]) as f32)
+                        .min(pass.height_px as f32);
+                    if rx1 > rx0 && ry1 > ry0 {
+                        let region_w = ((rx1 - rx0) as u32).min(max_aligned);
+                        let region_h = ((ry1 - ry0) as u32).min(max_aligned);
+                        let mut next_uniform = plan.blur_uniform_count;
+                        let (passes, result_slot, copy_target) = plan_chain(
+                            &mut self.offscreen,
+                            self.context.device(),
+                            &self.layouts,
+                            &self.sampler,
+                            &mut plan.blur_uniforms,
+                            self.blur_uniform_stride,
+                            &mut next_uniform,
+                            None,
+                            region_w,
+                            region_h,
+                            sigma_px,
+                        );
+                        plan.blur_uniform_count = next_uniform;
+                        if let Some(copy_target) = copy_target {
+                            let (chain_w, chain_h) = rounded_offscreen_size(region_w, region_h);
+                            backdrop_cmd = Some(BlurCommand {
+                                copy: Some((
+                                    [rx0 as u32, ry0 as u32, region_w, region_h],
+                                    copy_target,
+                                )),
+                                passes,
+                                result_slot,
+                                composite: None,
+                            });
+                            backdrop_draw = Some(BackdropDraw {
+                                result_slot,
+                                result_size: (chain_w, chain_h),
+                                region_origin: (rx0, ry0),
+                                parent_rect: [ex0, ey0, ex1, ey1],
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let deferred = backdrop_cmd.is_some();
+        let mut content_runs = Vec::new();
+        let mut content_blurs = Vec::new();
+        self.plan_items(
+            plan,
+            layer,
+            content_offset_px,
+            &content_clip,
+            content_pass,
+            render_scale,
+            frame,
+            backdrop_draw.as_ref(),
+            &mut content_runs,
+            &mut content_blurs,
+        )?;
+        if content_runs.is_empty() && content_blurs.is_empty() {
+            return Ok(());
+        }
+        let slot = self.acquire_offscreen(raw_width, raw_height)?;
+        // Blur the layer's own content in place after the content pass; the
+        // chain result lands back in the same slot the composite reads.
+        let mut post = Vec::new();
+        if let Some(blur) = own_blur {
+            let mut next_uniform = plan.blur_uniform_count;
+            let (passes, result_slot, _) = plan_chain(
+                &mut self.offscreen,
+                self.context.device(),
+                &self.layouts,
+                &self.sampler,
+                &mut plan.blur_uniforms,
+                self.blur_uniform_stride,
+                &mut next_uniform,
+                Some(slot),
+                raw_width,
+                raw_height,
+                blur.radius * render_scale,
+            );
+            plan.blur_uniform_count = next_uniform;
+            debug_assert_eq!(result_slot, slot);
+            post.push(BlurCommand {
+                copy: None,
+                passes,
+                result_slot,
+                composite: None,
+            });
+        }
+        let content_index = plan.offscreen.len();
+        plan.offscreen.push(OffscreenPlan {
+            slot,
+            width_px: alloc_w,
+            height_px: alloc_h,
+            scale: render_scale,
+            runs: content_runs,
+            blurs: content_blurs,
+            post,
+            inline: deferred,
+        });
+
+        let tex_size = (alloc_w as f32 / render_scale, alloc_h as f32 / render_scale);
+        let parent_logical = (parent_offset_px.0 / scale, parent_offset_px.1 / scale);
+        let affine = layer.transform;
+        let mut pass_x = affine.m11 * origin_logical.0
+            + affine.m21 * origin_logical.1
+            + affine.m31
+            + parent_logical.0;
+        let mut pass_y = affine.m12 * origin_logical.0
+            + affine.m22 * origin_logical.1
+            + affine.m32
+            + parent_logical.1;
+        if is_pure_translation(affine) {
+            // Snap pure translations (including inherited ones) so the
+            // offscreen texture lands on whole physical pixels and stays sharp.
+            pass_x = (pass_x * scale).round() / scale;
+            pass_y = (pass_y * scale).round() / scale;
+        }
+        if combined_rounded.len() <= clip_limit() {
+            let clip_index = if combined_rounded.is_empty() {
+                0
+            } else {
+                plan.push_clip_block(&ClipBlock {
+                    shapes: combined_rounded,
+                })
+            };
+            let instance =
+                composite_instance(affine, (pass_x, pass_y), opacity, tex_size, clip_index);
+            let start = plan.composite_count;
+            instance.encode(&mut plan.composites);
+            plan.composite_count += 1;
+            if let Some(cmd) = backdrop_cmd {
+                // Record the copy out of the enclosing pass and this layer's
+                // content pass right before the composite run.
+                blurs_out.push(BlurAttachment {
+                    at: runs_out.len(),
+                    cmd,
+                    then: vec![content_index],
+                });
+            }
+            push_run_barrier(
+                runs_out,
+                blurs_out,
+                Kind::Composite,
+                start,
+                1,
+                Some(TextureRef::Composite(slot)),
+                scissor,
+            );
+            return Ok(());
+        }
+
+        // More than eight rounded clips: resolve them through an offscreen chain
+        // in parent pass space, split into chunks of at most eight shapes.
+        let Some(region) = transformed_quad_pixel_bounds(affine, (pass_x, pass_y), tex_size, scale)
+        else {
+            return Ok(());
+        };
+        let region_x0 = (region[0].floor() as i64).max(scissor[0] as i64);
+        let region_y0 = (region[1].floor() as i64).max(scissor[1] as i64);
+        let region_x1 = (region[2].ceil() as i64)
+            .min(scissor[0] as i64 + scissor[2] as i64)
+            .min(pass.width_px as i64);
+        let region_y1 = (region[3].ceil() as i64)
+            .min(scissor[1] as i64 + scissor[3] as i64)
+            .min(pass.height_px as i64);
+        if region_x1 <= region_x0 || region_y1 <= region_y0 {
+            return Ok(());
+        }
+        let region_origin = (region_x0 as u32, region_y0 as u32);
+        let raw_region_w = (region_x1 - region_x0) as u32;
+        let raw_region_h = (region_y1 - region_y0) as u32;
+        // Clamp before rounding so the pooled allocation never exceeds the
+        // device texture limit.
+        let align = crate::layers::OFFSCREEN_ALIGN;
+        let max_aligned = max_texture / align * align;
+        let raw_region_w = raw_region_w.min(max_aligned);
+        let raw_region_h = raw_region_h.min(max_aligned);
+        let (region_alloc_w, region_alloc_h) = rounded_offscreen_size(raw_region_w, raw_region_h);
+        let region_logical = (
+            region_origin.0 as f32 / scale,
+            region_origin.1 as f32 / scale,
+        );
+        let rel_x0 = (scissor[0] as i64 - region_x0).max(0);
+        let rel_y0 = (scissor[1] as i64 - region_y0).max(0);
+        let rel_x1 = (scissor[0] as i64 + scissor[2] as i64 - region_x0).min(region_alloc_w as i64);
+        let rel_y1 = (scissor[1] as i64 + scissor[3] as i64 - region_y0).min(region_alloc_h as i64);
+        if rel_x1 <= rel_x0 || rel_y1 <= rel_y0 {
+            return Ok(());
+        }
+        let rel_scissor = [
+            rel_x0 as u32,
+            rel_y0 as u32,
+            (rel_x1 - rel_x0) as u32,
+            (rel_y1 - rel_y0) as u32,
+        ];
+        let region_size = (region_alloc_w as f32 / scale, region_alloc_h as f32 / scale);
+        let chunks: Vec<Vec<ClipShape>> = combined_rounded
+            .chunks(clip_limit().max(1))
+            .map(|chunk| chunk.to_vec())
+            .collect();
+        let chunk_count = chunks.len();
+        let shift_shapes = |shapes: &[ClipShape]| -> Vec<ClipShape> {
+            shapes
+                .iter()
+                .map(|shape| ClipShape {
+                    rect: [
+                        shape.rect[0] - region_logical.0,
+                        shape.rect[1] - region_logical.1,
+                        shape.rect[2],
+                        shape.rect[3],
+                    ],
+                    radii: shape.radii,
+                })
+                .collect()
+        };
+        let first_clip = plan.push_clip_block(&ClipBlock {
+            shapes: shift_shapes(&chunks[0]),
+        });
+        let first = composite_instance(
+            affine,
+            (pass_x - region_logical.0, pass_y - region_logical.1),
+            opacity,
+            tex_size,
+            first_clip,
+        );
+        let first_start = plan.composite_count;
+        first.encode(&mut plan.composites);
+        plan.composite_count += 1;
+        let first_slot = self.acquire_offscreen(raw_region_w, raw_region_h)?;
+        let mut chain_plans = vec![OffscreenPlan {
+            slot: first_slot,
+            width_px: region_alloc_w,
+            height_px: region_alloc_h,
+            scale,
+            runs: vec![Run {
+                kind: Kind::Composite,
+                start: first_start,
+                count: 1,
+                texture: Some(TextureRef::Composite(slot)),
+                scissor: rel_scissor,
+            }],
+            blurs: Vec::new(),
+            post: Vec::new(),
+            inline: false,
+        }];
+        let mut previous_slot = first_slot;
+        for chunk in &chunks[1..chunk_count - 1] {
+            let clip_index = plan.push_clip_block(&ClipBlock {
+                shapes: shift_shapes(chunk),
+            });
+            let instance =
+                composite_instance(Affine::IDENTITY, (0.0, 0.0), 1.0, region_size, clip_index);
+            let start = plan.composite_count;
+            instance.encode(&mut plan.composites);
+            plan.composite_count += 1;
+            let next_slot = self.acquire_offscreen(raw_region_w, raw_region_h)?;
+            chain_plans.push(OffscreenPlan {
+                slot: next_slot,
+                width_px: region_alloc_w,
+                height_px: region_alloc_h,
+                scale,
+                runs: vec![Run {
+                    kind: Kind::Composite,
+                    start,
+                    count: 1,
+                    texture: Some(TextureRef::Composite(previous_slot)),
+                    scissor: rel_scissor,
+                }],
+                blurs: Vec::new(),
+                post: Vec::new(),
+                inline: false,
+            });
+            previous_slot = next_slot;
+        }
+        let last_clip = plan.push_clip_block(&ClipBlock {
+            shapes: chunks[chunk_count - 1].clone(),
+        });
+        let last = composite_instance(
+            Affine::IDENTITY,
+            region_logical,
+            1.0,
+            region_size,
+            last_clip,
+        );
+        let last_start = plan.composite_count;
+        last.encode(&mut plan.composites);
+        plan.composite_count += 1;
+        let chain_start = plan.offscreen.len();
+        if let Some(cmd) = backdrop_cmd {
+            // The chain samples this layer's slot, so it records inline right
+            // after the content pass, before the final composite run.
+            let mut then = vec![content_index];
+            then.extend(chain_start..chain_start + chain_plans.len());
+            blurs_out.push(BlurAttachment {
+                at: runs_out.len(),
+                cmd,
+                then,
+            });
+        }
+        for mut chain in chain_plans {
+            chain.inline = deferred;
+            plan.offscreen.push(chain);
+        }
+        push_run_barrier(
+            runs_out,
+            blurs_out,
+            Kind::Composite,
+            last_start,
+            1,
+            Some(TextureRef::Composite(previous_slot)),
+            scissor,
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_items(
+        &mut self,
+        plan: &mut FramePlan,
+        layer: &Layer,
+        local_offset_px: (f32, f32),
+        clip: &ActiveClip,
+        pass: PassSize,
+        scale: f32,
+        frame: u64,
+        backdrop: Option<&BackdropDraw>,
+        runs_out: &mut Vec<Run>,
+        blurs_out: &mut Vec<BlurAttachment>,
+    ) -> Result<(), RenderError> {
+        let snapped = snap_offset_px(local_offset_px);
+        let offset = (snapped.0 / scale, snapped.1 / scale);
+        for item in &layer.items {
+            match item {
+                SceneItem::Quad(quad) => {
+                    let instance = quad_instance(quad, clip.clip_index, offset);
+                    let start = plan.quad_count;
+                    instance.encode(&mut plan.quads);
+                    plan.quad_count += 1;
+                    push_run_barrier(
+                        runs_out,
+                        blurs_out,
+                        Kind::Quad,
+                        start,
+                        1,
+                        None,
+                        clip.scissor,
+                    );
+                }
+                SceneItem::Shadow(shadow) => {
+                    let Some(instance) = shadow_instance(shadow, scale, clip.clip_index, offset)
+                    else {
+                        continue;
+                    };
+                    let start = plan.shadow_count;
+                    instance.encode(&mut plan.shadows);
+                    plan.shadow_count += 1;
+                    push_run_barrier(
+                        runs_out,
+                        blurs_out,
+                        Kind::Shadow,
+                        start,
+                        1,
+                        None,
+                        clip.scissor,
+                    );
+                }
+                SceneItem::GlyphRun(run) => {
+                    let size_px = run.font_size * scale;
+                    if size_px <= 0.0 {
+                        continue;
+                    }
+                    let color = rgba_array(run.color);
+                    for glyph in &run.glyphs {
+                        let pen_x_key = glyph.x * scale;
+                        let level = subpixel_level(pen_x_key);
+                        let key = GlyphKey::new(run.font, size_px, glyph.glyph_id, level);
+                        let Some(placement) = self.atlas.lookup(&key, frame) else {
+                            continue;
+                        };
+                        let region = placement.region;
+                        if region.width == 0 || region.height == 0 {
+                            continue;
+                        }
+                        let glyph_x_px = pen_x_key.floor() + snapped.0 + placement.left as f32;
+                        let baseline_y_px = (glyph.y * scale).round() + snapped.1;
+                        let page_width = placement.page_width as f32;
+                        let page_height = placement.page_height as f32;
+                        let instance = GlyphInstance {
+                            rect: [
+                                glyph_x_px,
+                                baseline_y_px + placement.top as f32,
+                                region.width as f32,
+                                region.height as f32,
+                            ],
+                            uv: [
+                                region.x as f32 / page_width,
+                                region.y as f32 / page_height,
+                                (region.x + region.width) as f32 / page_width,
+                                (region.y + region.height) as f32 / page_height,
+                            ],
+                            color,
+                            clip_index: clip.clip_index,
+                        };
+                        match placement.kind {
+                            AtlasKind::Grayscale => {
+                                let start = plan.glyph_gray_count;
+                                instance.encode(&mut plan.glyph_gray);
+                                plan.glyph_gray_count += 1;
+                                push_run_barrier(
+                                    runs_out,
+                                    blurs_out,
+                                    Kind::GlyphGray,
+                                    start,
+                                    1,
+                                    Some(TextureRef::GrayAtlas(placement.page)),
+                                    clip.scissor,
+                                );
+                            }
+                            AtlasKind::Color => {
+                                let start = plan.glyph_color_count;
+                                instance.encode(&mut plan.glyph_color);
+                                plan.glyph_color_count += 1;
+                                push_run_barrier(
+                                    runs_out,
+                                    blurs_out,
+                                    Kind::GlyphColor,
+                                    start,
+                                    1,
+                                    Some(TextureRef::ColorAtlas(placement.page)),
+                                    clip.scissor,
+                                );
+                            }
+                        }
+                    }
+                }
+                SceneItem::Image(image) => {
+                    let source = match &image.source {
+                        ImageSource::Rgba(source) => Arc::clone(source),
+                        ImageSource::Svg(svg_source) => {
+                            // Rasterize SVG at the target pixel size.
+                            let width_px = (image.rect.size.width * scale).round().max(1.0) as u32;
+                            let height_px =
+                                (image.rect.size.height * scale).round().max(1.0) as u32;
+                            let key = svg_cache_key(svg_source, width_px, height_px, image.tint);
+                            if self.svg_cache.is_failed(key) {
+                                continue;
+                            }
+                            match self.svg_cache.get(key, frame) {
+                                Some(entry) => Arc::clone(&entry.image),
+                                None => {
+                                    let Some(entry) =
+                                        rasterize_svg(svg_source, width_px, height_px, image.tint)
+                                    else {
+                                        self.svg_cache.record_failure(key);
+                                        continue;
+                                    };
+                                    let image = Arc::clone(&entry.image);
+                                    self.svg_cache.insert(key, entry, frame);
+                                    image
+                                }
+                            }
+                        }
+                        ImageSource::File(path) => {
+                            // Load the file (cached; failures are cached too).
+                            match self.file_cache.load(path, frame) {
+                                FileLoadResult::Loaded(img) => img,
+                                FileLoadResult::Svg(svg_text) => {
+                                    // Rasterize the SVG file at the target size.
+                                    let width_px =
+                                        (image.rect.size.width * scale).round().max(1.0) as u32;
+                                    let height_px =
+                                        (image.rect.size.height * scale).round().max(1.0) as u32;
+                                    let key =
+                                        svg_cache_key(&svg_text, width_px, height_px, image.tint);
+                                    if self.svg_cache.is_failed(key) {
+                                        continue;
+                                    }
+                                    match self.svg_cache.get(key, frame) {
+                                        Some(entry) => Arc::clone(&entry.image),
+                                        None => {
+                                            let Some(entry) = rasterize_svg(
+                                                &svg_text, width_px, height_px, image.tint,
+                                            ) else {
+                                                self.svg_cache.record_failure(key);
+                                                continue;
+                                            };
+                                            let img = Arc::clone(&entry.image);
+                                            self.svg_cache.insert(key, entry, frame);
+                                            img
+                                        }
+                                    }
+                                }
+                                FileLoadResult::Failed => continue,
+                            }
+                        }
+                    };
+                    let Some(key) = self.ensure_image(&source, frame)? else {
+                        continue;
+                    };
+                    let instance = image_instance(image, &source, clip.clip_index, offset);
+                    let start = plan.image_count;
+                    instance.encode(&mut plan.images);
+                    plan.image_count += 1;
+                    push_run_barrier(
+                        runs_out,
+                        blurs_out,
+                        Kind::Image,
+                        start,
+                        1,
+                        Some(TextureRef::Image(key)),
+                        clip.scissor,
+                    );
+                }
+                SceneItem::Path(path) => {
+                    let key = path_cache_key(path, scale);
+                    let entry = match self.path_cache.get(key, frame) {
+                        Some(entry) => {
+                            let image = Arc::clone(&entry.image);
+                            let origin_x = entry.origin_x;
+                            let origin_y = entry.origin_y;
+                            let logical_width = entry.logical_width;
+                            let logical_height = entry.logical_height;
+                            (image, origin_x, origin_y, logical_width, logical_height)
+                        }
+                        None => {
+                            let Some(entry) = rasterize_path(path, scale) else {
+                                continue;
+                            };
+                            let image = Arc::clone(&entry.image);
+                            let origin_x = entry.origin_x;
+                            let origin_y = entry.origin_y;
+                            let logical_width = entry.logical_width;
+                            let logical_height = entry.logical_height;
+                            self.path_cache.insert(key, entry, frame);
+                            (image, origin_x, origin_y, logical_width, logical_height)
+                        }
+                    };
+                    let (source, origin_x, origin_y, logical_width, logical_height) = entry;
+                    let Some(tex_key) = self.ensure_image(&source, frame)? else {
+                        continue;
+                    };
+                    // Draw the rasterized path at its bounds origin.
+                    let path_image = ImagePrimitive {
+                        rect: Rect::new(
+                            origin_x + offset.0,
+                            origin_y + offset.1,
+                            logical_width,
+                            logical_height,
+                        ),
+                        radii: rui_core::geom::Corners::ZERO,
+                        source: ImageSource::Rgba(Arc::clone(&source)),
+                        fit: rui_style::ObjectFit::Fill,
+                        tint: None,
+                    };
+                    let instance =
+                        image_instance(&path_image, &source, clip.clip_index, (0.0, 0.0));
+                    let start = plan.image_count;
+                    instance.encode(&mut plan.images);
+                    plan.image_count += 1;
+                    push_run_barrier(
+                        runs_out,
+                        blurs_out,
+                        Kind::Image,
+                        start,
+                        1,
+                        Some(TextureRef::Image(tex_key)),
+                        clip.scissor,
+                    );
+                }
+                SceneItem::Surface(surface) => {
+                    let Some((bind_group, tex_width, tex_height)) =
+                        self.surface_registry.get(surface.id, frame)
+                    else {
+                        // Surface not registered; skip drawing.
+                        continue;
+                    };
+                    let bind_group = bind_group.clone();
+                    let instance =
+                        surface_instance(surface, tex_width, tex_height, clip.clip_index, offset);
+                    let start = plan.image_count;
+                    instance.encode(&mut plan.images);
+                    plan.image_count += 1;
+                    // Store the bind group key for the draw phase.
+                    let key = surface.id.0 as usize;
+                    self.surface_bind_groups.insert(key, bind_group);
+                    push_run_barrier(
+                        runs_out,
+                        blurs_out,
+                        Kind::Image,
+                        start,
+                        1,
+                        Some(TextureRef::Surface(key)),
+                        clip.scissor,
+                    );
+                }
+                SceneItem::Blur(blur) => {
+                    if blur.backdrop {
+                        match backdrop {
+                            Some(draw) => self.plan_backdrop_draw(
+                                plan,
+                                blur,
+                                draw,
+                                offset,
+                                clip,
+                                pass,
+                                scale,
+                                runs_out.len(),
+                                blurs_out,
+                            ),
+                            None => self.plan_backdrop_blur(
+                                plan,
+                                blur,
+                                offset,
+                                clip,
+                                pass,
+                                scale,
+                                runs_out.len(),
+                                blurs_out,
+                            ),
+                        }
+                    }
+                    // Own-layer blurs are handled when planning the layer.
+                    continue;
+                }
+                SceneItem::Layer(child) => {
+                    self.plan_layer(
+                        plan,
+                        child,
+                        local_offset_px,
+                        clip,
+                        pass,
+                        scale,
+                        frame,
+                        runs_out,
+                        blurs_out,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Plans a backdrop blur: copies the region behind the element out of the
+    /// current pass, blurs it in a chain, and attaches the command that
+    /// composites the result back with the rounded element shape as mask.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_backdrop_blur(
+        &mut self,
+        plan: &mut FramePlan,
+        blur: &rui_core::scene::Blur,
+        offset: (f32, f32),
+        clip: &ActiveClip,
+        pass: PassSize,
+        scale: f32,
+        runs_len: usize,
+        blurs_out: &mut Vec<BlurAttachment>,
+    ) {
+        let sigma_px = blur.radius * scale;
+        if sigma_px < 0.5 {
+            return;
+        }
+        // Element rect in pass pixels.
+        let ex0 = (blur.rect.origin.x + offset.0) * scale;
+        let ey0 = (blur.rect.origin.y + offset.1) * scale;
+        let ex1 = ex0 + blur.rect.size.width * scale;
+        let ey1 = ey0 + blur.rect.size.height * scale;
+        if !ex0.is_finite()
+            || !ey0.is_finite()
+            || !ex1.is_finite()
+            || !ey1.is_finite()
+            || ex1 <= ex0
+            || ey1 <= ey0
+        {
+            return;
+        }
+        // Copy region: element rect plus the blur margin, clamped to the pass
+        // and the active scissor.
+        let margin = blur_margin_px(sigma_px);
+        let scissor_x0 = clip.scissor[0] as f32;
+        let scissor_y0 = clip.scissor[1] as f32;
+        let scissor_x1 = scissor_x0 + clip.scissor[2] as f32;
+        let scissor_y1 = scissor_y0 + clip.scissor[3] as f32;
+        let rx0 = (ex0 - margin).floor().max(scissor_x0).max(0.0);
+        let ry0 = (ey0 - margin).floor().max(scissor_y0).max(0.0);
+        let rx1 = (ex1 + margin)
+            .ceil()
+            .min(scissor_x1)
+            .min(pass.width_px as f32);
+        let ry1 = (ey1 + margin)
+            .ceil()
+            .min(scissor_y1)
+            .min(pass.height_px as f32);
+        if rx1 <= rx0 || ry1 <= ry0 {
+            return;
+        }
+        // Clamp before rounding so the pooled allocation never exceeds the
+        // device texture limit.
+        let max_texture = self.context.device().limits().max_texture_dimension_2d;
+        let align = crate::layers::OFFSCREEN_ALIGN;
+        let max_aligned = max_texture / align * align;
+        let region_w = ((rx1 - rx0) as u32).min(max_aligned);
+        let region_h = ((ry1 - ry0) as u32).min(max_aligned);
+        let mut next_uniform = plan.blur_uniform_count;
+        let (passes, result_slot, copy_target) = plan_chain(
+            &mut self.offscreen,
+            self.context.device(),
+            &self.layouts,
+            &self.sampler,
+            &mut plan.blur_uniforms,
+            self.blur_uniform_stride,
+            &mut next_uniform,
+            None,
+            region_w,
+            region_h,
+            sigma_px,
+        );
+        let Some(copy_target) = copy_target else {
+            return;
+        };
+        // Composite the blurred region back over the element rect, masked by
+        // the rounded element shape. UVs address the aligned pool texture.
+        let (alloc_w, alloc_h) = rounded_offscreen_size(region_w, region_h);
+        let uv = [
+            (ex0 - rx0) / alloc_w as f32,
+            (ey0 - ry0) / alloc_h as f32,
+            (ex1 - rx0) / alloc_w as f32,
+            (ey1 - ry0) / alloc_h as f32,
+        ];
+        let radii = clamp_radii(blur.radii, blur.rect.size.width, blur.rect.size.height);
+        let radii_px = [
+            radii[0] * scale,
+            radii[1] * scale,
+            radii[2] * scale,
+            radii[3] * scale,
+        ];
+        let element = [ex0, ey0, ex1 - ex0, ey1 - ey0];
+        let uniform = composite_uniform(
+            uv,
+            element,
+            [pass.width_px as f32, pass.height_px as f32],
+            element,
+            radii_px,
+        );
+        let uniform_slot = push_uniform(
+            &mut plan.blur_uniforms,
+            self.blur_uniform_stride,
+            &mut next_uniform,
+            &uniform,
+        );
+        plan.blur_uniform_count = next_uniform;
+        blurs_out.push(BlurAttachment {
+            at: runs_len,
+            cmd: BlurCommand {
+                copy: Some(([rx0 as u32, ry0 as u32, region_w, region_h], copy_target)),
+                passes,
+                result_slot,
+                composite: Some(BlurComposite {
+                    uniform_slot,
+                    scissor: clip.scissor,
+                }),
+            },
+            then: Vec::new(),
+        });
+    }
+
+    /// Plans the draw of a pre-blurred backdrop into this pass's own slot.
+    ///
+    /// Used for offscreen layers with a backdrop blur: the chain result was
+    /// copied out of the enclosing pass (see [`Self::plan_layer`]), and this
+    /// command draws it into the layer's slot at the blur item's position,
+    /// masked by the element's rounded box in the layer's local space. The
+    /// layer composite then applies the transform and opacity to the whole
+    /// group, so the backdrop fades with the element like in CSS. The UV to
+    /// destination mapping is linear per axis, which is exact for
+    /// translation and scale; under rotation the enclosing-side rect is the
+    /// transformed bounding box, so the sampled image does not rotate.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_backdrop_draw(
+        &mut self,
+        plan: &mut FramePlan,
+        blur: &rui_core::scene::Blur,
+        draw: &BackdropDraw,
+        offset: (f32, f32),
+        clip: &ActiveClip,
+        pass: PassSize,
+        scale: f32,
+        runs_len: usize,
+        blurs_out: &mut Vec<BlurAttachment>,
+    ) {
+        // Element rect in this pass's pixels.
+        let ex0 = (blur.rect.origin.x + offset.0) * scale;
+        let ey0 = (blur.rect.origin.y + offset.1) * scale;
+        let ex1 = ex0 + blur.rect.size.width * scale;
+        let ey1 = ey0 + blur.rect.size.height * scale;
+        if !ex0.is_finite()
+            || !ey0.is_finite()
+            || !ex1.is_finite()
+            || !ey1.is_finite()
+            || ex1 <= ex0
+            || ey1 <= ey0
+        {
+            return;
+        }
+        // Source UV rect within the chain result: the element's rect in the
+        // enclosing pass, mapped onto the aligned pool texture.
+        let uv = [
+            (draw.parent_rect[0] - draw.region_origin.0) / draw.result_size.0 as f32,
+            (draw.parent_rect[1] - draw.region_origin.1) / draw.result_size.1 as f32,
+            (draw.parent_rect[2] - draw.region_origin.0) / draw.result_size.0 as f32,
+            (draw.parent_rect[3] - draw.region_origin.1) / draw.result_size.1 as f32,
+        ];
+        let radii = clamp_radii(blur.radii, blur.rect.size.width, blur.rect.size.height);
+        let radii_px = [
+            radii[0] * scale,
+            radii[1] * scale,
+            radii[2] * scale,
+            radii[3] * scale,
+        ];
+        let element = [ex0, ey0, ex1 - ex0, ey1 - ey0];
+        let uniform = composite_uniform(
+            uv,
+            element,
+            [pass.width_px as f32, pass.height_px as f32],
+            element,
+            radii_px,
+        );
+        let mut next_uniform = plan.blur_uniform_count;
+        let uniform_slot = push_uniform(
+            &mut plan.blur_uniforms,
+            self.blur_uniform_stride,
+            &mut next_uniform,
+            &uniform,
+        );
+        plan.blur_uniform_count = next_uniform;
+        blurs_out.push(BlurAttachment {
+            at: runs_len,
+            cmd: BlurCommand {
+                copy: None,
+                passes: Vec::new(),
+                result_slot: draw.result_slot,
+                composite: Some(BlurComposite {
+                    uniform_slot,
+                    scissor: clip.scissor,
+                }),
+            },
+            then: Vec::new(),
+        });
+    }
+
+    fn layer_local_bounds(
+        &mut self,
+        layer: &Layer,
+        scale: f32,
+        frame: u64,
+    ) -> Result<Option<[f32; 4]>, RenderError> {
+        let mut bounds = None;
+        for item in &layer.items {
+            let item_bounds = match item {
+                SceneItem::Quad(quad) => rect_bounds(
+                    quad.rect.origin.x,
+                    quad.rect.origin.y,
+                    quad.rect.size.width,
+                    quad.rect.size.height,
+                ),
+                SceneItem::Image(image) => rect_bounds(
+                    image.rect.origin.x,
+                    image.rect.origin.y,
+                    image.rect.size.width,
+                    image.rect.size.height,
+                ),
+                SceneItem::Shadow(shadow) => {
+                    shadow_instance(shadow, scale, 0, (0.0, 0.0)).map(|instance| instance.bounds)
+                }
+                SceneItem::GlyphRun(run) => self.glyph_run_bounds(run, scale, frame),
+                SceneItem::Layer(child) => {
+                    let opacity = child.opacity.clamp(0.0, 1.0);
+                    if opacity.is_nan() || opacity <= 0.0 {
+                        None
+                    } else if let Some(child_bounds) =
+                        self.layer_local_bounds(child, scale, frame)?
+                    {
+                        transform_rect_aabb(
+                            child.transform,
+                            child_bounds[0],
+                            child_bounds[1],
+                            child_bounds[2],
+                            child_bounds[3],
+                        )
+                    } else {
+                        None
+                    }
+                }
+                SceneItem::Path(path) => {
+                    // Use the path's command bounds as a conservative estimate.
+                    let mut min_x = f32::INFINITY;
+                    let mut min_y = f32::INFINITY;
+                    let mut max_x = f32::NEG_INFINITY;
+                    let mut max_y = f32::NEG_INFINITY;
+                    for command in &path.commands {
+                        let points: &[Point] = match command {
+                            rui_core::scene::PathCommand::MoveTo(p) => std::slice::from_ref(p),
+                            rui_core::scene::PathCommand::LineTo(p) => std::slice::from_ref(p),
+                            rui_core::scene::PathCommand::QuadTo(c, p) => &[*c, *p],
+                            rui_core::scene::PathCommand::CubicTo(c0, c1, p) => &[*c0, *c1, *p],
+                            rui_core::scene::PathCommand::Close => &[],
+                        };
+                        for point in points {
+                            min_x = min_x.min(point.x);
+                            min_y = min_y.min(point.y);
+                            max_x = max_x.max(point.x);
+                            max_y = max_y.max(point.y);
+                        }
+                    }
+                    if min_x.is_finite() && min_y.is_finite() && max_x > min_x && max_y > min_y {
+                        let pad = path.stroke.as_ref().map(|s| s.width * 0.5).unwrap_or(0.0);
+                        Some([min_x - pad, min_y - pad, max_x + pad, max_y + pad])
+                    } else {
+                        None
+                    }
+                }
+                SceneItem::Surface(surface) => rect_bounds(
+                    surface.rect.origin.x,
+                    surface.rect.origin.y,
+                    surface.rect.size.width,
+                    surface.rect.size.height,
+                ),
+                SceneItem::Blur(blur) => rect_bounds(
+                    blur.rect.origin.x,
+                    blur.rect.origin.y,
+                    blur.rect.size.width,
+                    blur.rect.size.height,
+                ),
+            };
+            if let Some(item_bounds) = item_bounds
+                && item_bounds[2] > item_bounds[0]
+                && item_bounds[3] > item_bounds[1]
+            {
+                bounds = Some(match bounds {
+                    Some(existing) => union_bounds(existing, item_bounds),
+                    None => item_bounds,
+                });
+            }
+        }
+        Ok(bounds)
+    }
+
+    fn glyph_run_bounds(
+        &mut self,
+        run: &rui_core::scene::GlyphRun,
+        scale: f32,
+        frame: u64,
+    ) -> Option<[f32; 4]> {
+        if scale <= 0.0 {
+            return None;
+        }
+        let size_px = run.font_size * scale;
+        if size_px <= 0.0 {
+            return None;
+        }
+        let mut bounds = None;
+        for glyph in &run.glyphs {
+            let pen_x_px = glyph.x * scale;
+            let level = subpixel_level(pen_x_px);
+            let key = GlyphKey::new(run.font, size_px, glyph.glyph_id, level);
+            let Some(placement) = self.atlas.lookup(&key, frame) else {
+                continue;
+            };
+            let region = placement.region;
+            if region.width == 0 || region.height == 0 {
+                continue;
+            }
+            let x_px = pen_x_px.floor() + placement.left as f32;
+            let y_px = (glyph.y * scale).round() + placement.top as f32;
+            let glyph_bounds = [
+                x_px / scale,
+                y_px / scale,
+                (x_px + region.width as f32) / scale,
+                (y_px + region.height as f32) / scale,
+            ];
+            bounds = Some(match bounds {
+                Some(existing) => union_bounds(existing, glyph_bounds),
+                None => glyph_bounds,
+            });
+        }
+        bounds
+    }
+
+    fn acquire_offscreen(&mut self, width: u32, height: u32) -> Result<usize, RenderError> {
+        let device = self.context.device().clone();
+        Ok(self
+            .offscreen
+            .acquire(&device, &self.layouts, &self.sampler, width, height))
+    }
+
+    /// Writes the frame uniforms, clip blocks, and instance buffers to the GPU
+    /// and rebuilds the scene bind groups for the frame.
+    fn upload_plan(&mut self, plan: &FramePlan, width_px: u32, height_px: u32, scale: f32) {
+        let device = self.context.device().clone();
+        let queue = self.context.queue().clone();
+        let slots = 1 + plan.offscreen.len();
+        let needed = self.frame_slot_stride * slots as u64;
+        if self.frame_buffer_capacity < needed {
+            let capacity = needed.next_power_of_two().max(self.frame_slot_stride);
+            self.frame_buffer = device.create_buffer(&BufferDescriptor {
+                label: Some("rui-render frame uniform"),
+                size: capacity,
+                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.frame_buffer_capacity = capacity;
+            self.frame_bind_group = self.layouts.frame_bind_group(&device, &self.frame_buffer);
+        }
+        queue.write_buffer(
+            &self.frame_buffer,
+            0,
+            &encode_frame_uniform(width_px, height_px, scale),
+        );
+        for (index, offscreen) in plan.offscreen.iter().enumerate() {
+            let offset = self.frame_slot_stride * (index as u64 + 1);
+            queue.write_buffer(
+                &self.frame_buffer,
+                offset,
+                &encode_frame_uniform(offscreen.width_px, offscreen.height_px, offscreen.scale),
+            );
+        }
+        let blur_needed = self.blur_uniform_stride * u64::from(plan.blur_uniform_count.max(1));
+        if self.blur_uniform_capacity < blur_needed {
+            let capacity = blur_needed
+                .next_power_of_two()
+                .max(self.blur_uniform_stride);
+            self.blur_uniform_buffer = device.create_buffer(&BufferDescriptor {
+                label: Some("rui-render blur uniforms"),
+                size: capacity,
+                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.blur_uniform_capacity = capacity;
+            self.blur_uniform_bind_group = create_blur_uniform_bind_group(
+                &device,
+                self.blur_pipelines.uniform_layout(),
+                &self.blur_uniform_buffer,
+            );
+        }
+        if !plan.blur_uniforms.is_empty() {
+            queue.write_buffer(&self.blur_uniform_buffer, 0, &plan.blur_uniforms);
+        }
+        self.buffers
+            .clips
+            .write(&device, &queue, "rui-render clips", &plan.clips);
+        self.buffers
+            .quads
+            .write(&device, &queue, "rui-render quads", &plan.quads);
+        self.buffers
+            .shadows
+            .write(&device, &queue, "rui-render shadows", &plan.shadows);
+        self.buffers
+            .glyph_gray
+            .write(&device, &queue, "rui-render glyph gray", &plan.glyph_gray);
+        self.buffers.glyph_color.write(
+            &device,
+            &queue,
+            "rui-render glyph color",
+            &plan.glyph_color,
+        );
+        self.buffers
+            .images
+            .write(&device, &queue, "rui-render images", &plan.images);
+        self.buffers
+            .composites
+            .write(&device, &queue, "rui-render composites", &plan.composites);
+
+        self.scene_bind_groups = SceneBindGroups::default();
+        let Some(clips) = self.buffers.clips.buffer() else {
+            return;
+        };
+        let kinds: [(Kind, &PersistentBuffer); 6] = [
+            (Kind::Quad, &self.buffers.quads),
+            (Kind::Shadow, &self.buffers.shadows),
+            (Kind::GlyphGray, &self.buffers.glyph_gray),
+            (Kind::GlyphColor, &self.buffers.glyph_color),
+            (Kind::Image, &self.buffers.images),
+            (Kind::Composite, &self.buffers.composites),
+        ];
+        for (kind, buffer) in kinds {
+            let Some(instances) = buffer.buffer() else {
+                continue;
+            };
+            let group = self.layouts.scene_bind_group(&device, instances, clips);
+            self.scene_bind_groups.set(kind, Some(group));
+        }
+    }
+
+    /// Encodes all offscreen layer passes followed by the target pass.
+    fn record(
+        &self,
+        encoder: &mut CommandEncoder,
+        plan: &FramePlan,
+        target_view: &TextureView,
+        target_texture: &wgpu::Texture,
+        target_format: TextureFormat,
+    ) {
+        self.frame_pass_count.set(0);
+        for index in 0..plan.offscreen.len() {
+            if plan.offscreen[index].inline {
+                // Recorded inline through a blur attachment of the enclosing
+                // pass, after that pass's earlier draws.
+                continue;
+            }
+            self.record_offscreen_plan(encoder, plan, index);
+        }
+        self.record_pass_ops(
+            encoder,
+            plan,
+            &plan.target_runs,
+            &plan.target_blurs,
+            target_view,
+            target_texture,
+            target_format,
+            0,
+            "rui-render target",
+        );
+    }
+
+    /// Records one offscreen pass and its own-layer blur chains.
+    fn record_offscreen_plan(&self, encoder: &mut CommandEncoder, plan: &FramePlan, index: usize) {
+        let offscreen = &plan.offscreen[index];
+        let Some(slot) = self.offscreen.get(offscreen.slot) else {
+            return;
+        };
+        self.record_pass_ops(
+            encoder,
+            plan,
+            &offscreen.runs,
+            &offscreen.blurs,
+            &slot.view,
+            &slot.texture,
+            OFFSCREEN_FORMAT,
+            (index + 1) as u32,
+            "rui-render offscreen layer",
+        );
+        for cmd in &offscreen.post {
+            record_blur_command(
+                encoder,
+                cmd,
+                &slot.texture,
+                &slot.view,
+                OFFSCREEN_FORMAT,
+                &self.offscreen,
+                &self.blur_pipelines,
+                &self.blur_uniform_bind_group,
+                self.blur_uniform_stride,
+                &self.frame_pass_count,
+            );
+        }
+    }
+
+    /// Records one pass worth of runs, splitting the pass around blur commands.
+    ///
+    /// The first segment clears the target; later segments load it so blur
+    /// composites and earlier draws stay intact. Without blur commands this
+    /// is exactly one pass, so scenes without blur pay nothing. After each
+    /// command, the passes listed in its `then` field record inline; they
+    /// sample this pass and must run after its earlier draws.
+    #[allow(clippy::too_many_arguments)]
+    fn record_pass_ops(
+        &self,
+        encoder: &mut CommandEncoder,
+        plan: &FramePlan,
+        runs: &[Run],
+        blurs: &[BlurAttachment],
+        view: &TextureView,
+        texture: &wgpu::Texture,
+        format: TextureFormat,
+        frame_slot: u32,
+        label: &str,
+    ) {
+        let pipelines = self
+            .pipelines
+            .get(&format)
+            .expect("pipelines are created before recording");
+        let mut run_index = 0usize;
+        let mut first = true;
+        for attachment in blurs {
+            let stop = attachment.at.min(runs.len()).max(run_index);
+            self.record_segment(
+                encoder,
+                &runs[run_index..stop],
+                view,
+                pipelines,
+                frame_slot,
+                first,
+                label,
+            );
+            first = false;
+            run_index = stop;
+            record_blur_command(
+                encoder,
+                &attachment.cmd,
+                texture,
+                view,
+                format,
+                &self.offscreen,
+                &self.blur_pipelines,
+                &self.blur_uniform_bind_group,
+                self.blur_uniform_stride,
+                &self.frame_pass_count,
+            );
+            for &index in &attachment.then {
+                self.record_offscreen_plan(encoder, plan, index);
+            }
+        }
+        self.record_segment(
+            encoder,
+            &runs[run_index..],
+            view,
+            pipelines,
+            frame_slot,
+            first,
+            label,
+        );
+    }
+
+    /// Records one render pass drawing `runs`; `clear` selects the load op.
+    #[allow(clippy::too_many_arguments)]
+    fn record_segment(
+        &self,
+        encoder: &mut CommandEncoder,
+        runs: &[Run],
+        view: &TextureView,
+        pipelines: &Pipelines,
+        frame_slot: u32,
+        clear: bool,
+        label: &str,
+    ) {
+        self.frame_pass_count.set(self.frame_pass_count.get() + 1);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: if clear {
+                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                    } else {
+                        wgpu::LoadOp::Load
+                    },
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        self.draw_runs(&mut pass, runs, pipelines, frame_slot);
+    }
+
+    fn glyph_group(&self, kind: AtlasKind, page: u32) -> Option<&BindGroup> {
+        let groups = match kind {
+            AtlasKind::Grayscale => &self.glyph_bind_groups.gray,
+            AtlasKind::Color => &self.glyph_bind_groups.color,
+        };
+        groups.get(page as usize)
+    }
+
+    fn draw_runs<'a>(
+        &'a self,
+        pass: &mut RenderPass<'a>,
+        runs: &[Run],
+        pipelines: &'a Pipelines,
+        uniform_slot: u32,
+    ) {
+        let uniform_offset = (u64::from(uniform_slot) * self.frame_slot_stride) as u32;
+        pass.set_bind_group(0, &self.frame_bind_group, &[uniform_offset]);
+        let mut current_scissor: Option<[u32; 4]> = None;
+        for run in runs {
+            let Some(scene_group) = self.scene_bind_groups.get(run.kind) else {
+                continue;
+            };
+            let pipeline = match run.kind {
+                Kind::Quad => &pipelines.quad,
+                Kind::Shadow => &pipelines.shadow,
+                Kind::GlyphGray => &pipelines.glyph_gray,
+                Kind::GlyphColor => &pipelines.glyph_color,
+                Kind::Image => &pipelines.image,
+                Kind::Composite => &pipelines.composite,
+            };
+            let texture_group: &BindGroup = match run.texture {
+                // The shared pipeline layout declares group 2 even for
+                // untextured pipelines; bind the grayscale atlas as a valid
+                // placeholder so every draw has all three groups set.
+                None => match self.glyph_bind_groups.gray.first() {
+                    Some(group) => group,
+                    None => continue,
+                },
+                Some(TextureRef::GrayAtlas(page)) => {
+                    match self.glyph_group(AtlasKind::Grayscale, page) {
+                        Some(group) => group,
+                        None => continue,
+                    }
+                }
+                Some(TextureRef::ColorAtlas(page)) => {
+                    match self.glyph_group(AtlasKind::Color, page) {
+                        Some(group) => group,
+                        None => continue,
+                    }
+                }
+                Some(TextureRef::Image(key)) => match self.images.get(&key) {
+                    Some(entry) => &entry.bind_group,
+                    None => continue,
+                },
+                Some(TextureRef::Composite(slot)) => match self.offscreen.get(slot) {
+                    Some(entry) => &entry.bind_group,
+                    None => continue,
+                },
+                Some(TextureRef::Surface(key)) => match self.surface_bind_groups.get(&key) {
+                    Some(group) => group,
+                    None => continue,
+                },
+            };
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(1, scene_group, &[]);
+            pass.set_bind_group(2, texture_group, &[]);
+            if current_scissor != Some(run.scissor) {
+                pass.set_scissor_rect(
+                    run.scissor[0],
+                    run.scissor[1],
+                    run.scissor[2],
+                    run.scissor[3],
+                );
+                current_scissor = Some(run.scissor);
+            }
+            pass.draw(0..6, run.start..run.start + run.count);
+        }
+    }
+
+    fn render_headless(
+        &mut self,
+        scene: &Scene,
+        size: Size,
+        scale: f32,
+        text: &mut dyn TextSystem,
+    ) -> Result<Image, RenderError> {
+        let (width_px, height_px) = physical_size(size, scale)?;
+        self.check_target_size(width_px, height_px)?;
+        let plan = self.prepare_frame(scene, size, width_px, height_px, scale, text)?;
+        self.upload_plan(&plan, width_px, height_px, scale);
+        self.ensure_pipelines(OFFSCREEN_FORMAT);
+        let needs_target = match &self.headless {
+            Some(target) => target.width != width_px || target.height != height_px,
+            None => true,
+        };
+        if needs_target {
+            self.headless = Some(HeadlessTarget::new(
+                self.context.device(),
+                width_px,
+                height_px,
+            )?);
+        }
+        let mut encoder = self
+            .context
+            .device()
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("rui-render capture"),
+            });
+        {
+            let target = self
+                .headless
+                .as_ref()
+                .expect("headless target was created above");
+            self.record(
+                &mut encoder,
+                &plan,
+                target.view(),
+                target.texture(),
+                OFFSCREEN_FORMAT,
+            );
+        }
+        self.context.queue().submit([encoder.finish()]);
+        let target = self
+            .headless
+            .as_ref()
+            .expect("headless target was created above");
+        target.read_rgba(self.context.device(), self.context.queue())
+    }
+
+    /// Returns an error when the physical target exceeds the device texture limit.
+    fn check_target_size(&self, width_px: u32, height_px: u32) -> Result<(), RenderError> {
+        let max = self.context.device().limits().max_texture_dimension_2d;
+        if width_px > max || height_px > max {
+            return Err(RenderError::Other(format!(
+                "target size {width_px}x{height_px} exceeds max texture dimension {max}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Acquires the next surface texture, reconfiguring or recreating the surface once.
+    fn acquire_surface_texture(
+        &mut self,
+        window: WindowId,
+        handle: &Arc<dyn WindowHandle>,
+        width_px: u32,
+        height_px: u32,
+        transparent: bool,
+    ) -> Result<Option<wgpu::SurfaceTexture>, RenderError> {
+        let mut control = LiveSurfaceControl {
+            surfaces: &mut self.surfaces,
+            context: &self.context,
+            window,
+            handle,
+            width: width_px,
+            height: height_px,
+            transparent,
+        };
+        drive_surface(&mut control)
+    }
+}
+
+/// Surface control backed by the renderer's cached window surface.
+struct LiveSurfaceControl<'a> {
+    surfaces: &'a mut HashMap<WindowId, WindowSurface>,
+    context: &'a GpuContext,
+    window: WindowId,
+    handle: &'a Arc<dyn WindowHandle>,
+    width: u32,
+    height: u32,
+    transparent: bool,
+}
+
+impl SurfaceControl for LiveSurfaceControl<'_> {
+    type Frame = wgpu::SurfaceTexture;
+
+    fn acquire(&mut self) -> SurfacePoll<Self::Frame> {
+        match self.surfaces.get(&self.window) {
+            Some(surface) => surface.acquire(),
+            None => SurfacePoll::Lost,
+        }
+    }
+
+    fn reconfigure(&mut self) {
+        if let Some(surface) = self.surfaces.get_mut(&self.window) {
+            surface.reconfigure(self.context.device());
+        }
+    }
+
+    fn drop_surface(&mut self) {
+        self.surfaces.remove(&self.window);
+    }
+
+    fn recreate(&mut self) -> Result<(), RenderError> {
+        let surface = WindowSurface::create(
+            self.context,
+            Arc::clone(self.handle),
+            self.width,
+            self.height,
+            self.transparent,
+        )?;
+        self.surfaces.insert(self.window, surface);
+        Ok(())
+    }
+}
+
+impl Default for WgpuRenderer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// # Example
+///
+/// ```no_run
+/// use rui_core::geom::Size;
+/// use rui_core::scene::Scene;
+/// use rui_core::traits::{Renderer, TextSystem};
+/// use rui_render::WgpuRenderer;
+///
+/// fn capture(renderer: &mut WgpuRenderer, text: &mut dyn TextSystem) {
+///     let image = renderer.capture(&Scene::new(), Size::new(64.0, 64.0), 1.0, text);
+///     let _ = image.map(|image| (image.width, image.height));
+/// }
+/// ```
+impl Renderer for WgpuRenderer {
+    fn render(
+        &mut self,
+        scene: &Scene,
+        target: &WindowTarget,
+        text: &mut dyn TextSystem,
+    ) -> Result<(), RenderError> {
+        let (width_px, height_px) = physical_size(target.size, target.scale)?;
+        self.check_target_size(width_px, height_px)?;
+
+        let device = self.context.device().clone();
+        if !self.surfaces.contains_key(&target.window) {
+            let surface = WindowSurface::create(
+                &self.context,
+                Arc::clone(&target.handle),
+                width_px,
+                height_px,
+                target.transparent,
+            )?;
+            self.surfaces.insert(target.window, surface);
+        }
+        if let Some(surface) = self.surfaces.get_mut(&target.window) {
+            surface.resize(&device, width_px, height_px);
+        }
+        let Some(format) = self
+            .surfaces
+            .get(&target.window)
+            .map(|surface| surface.format)
+        else {
+            return Err(RenderError::SurfaceLost);
+        };
+        self.ensure_pipelines(format);
+
+        let mut plan =
+            self.prepare_frame(scene, target.size, width_px, height_px, target.scale, text)?;
+
+        let copy_src = self
+            .surfaces
+            .get(&target.window)
+            .is_some_and(|surface| surface.config.usage.contains(TextureUsages::COPY_SRC));
+        let transfer = self.plan_transfer(
+            &mut plan,
+            format,
+            copy_src,
+            width_px,
+            height_px,
+            target.scale,
+        )?;
+        self.upload_plan(&plan, width_px, height_px, target.scale);
+
+        let Some(frame) = self.acquire_surface_texture(
+            target.window,
+            &target.handle,
+            width_px,
+            height_px,
+            target.transparent,
+        )?
+        else {
+            return Ok(());
+        };
+        let Some(surface) = self.surfaces.get(&target.window) else {
+            return Err(RenderError::SurfaceLost);
+        };
+        let view = surface.texture_view(&frame.texture);
+        let mut encoder = self
+            .context
+            .device()
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("rui-render window frame"),
+            });
+        self.record_target(
+            &mut encoder,
+            &plan,
+            transfer,
+            &view,
+            &frame.texture,
+            format,
+            width_px,
+            height_px,
+        )?;
+        self.context.queue().submit([encoder.finish()]);
+        self.context.queue().present(frame);
+        Ok(())
+    }
+
+    fn capture(
+        &mut self,
+        scene: &Scene,
+        size: Size,
+        scale: f32,
+        text: &mut dyn TextSystem,
+    ) -> Result<Image, RenderError> {
+        self.render_headless(scene, size, scale, text)
+    }
+
+    fn window_closed(&mut self, window: WindowId) {
+        self.surfaces.remove(&window);
+    }
+}
+
+/// An external render target for [`WgpuRenderer::render_to_texture`]: a
+/// caller-provided texture plus the properties the window path derives from
+/// a surface configuration.
+pub struct ExternalTarget<'a> {
+    /// Texture to render into.
+    pub texture: &'a wgpu::Texture,
+    /// View of the texture in `format`.
+    pub view: &'a wgpu::TextureView,
+    /// Format of the view; drives pipeline selection and the copy check.
+    pub format: wgpu::TextureFormat,
+    /// Whether the target may be copied out of (the surface configuration's
+    /// `COPY_SRC` usage). Backdrop blurs copy out of the current target;
+    /// without this the scene renders into an intermediate texture first.
+    pub copy_src: bool,
+}
+
+impl WgpuRenderer {
+    /// Renders a scene into a caller-provided target texture through the same
+    /// target path as [`Renderer::render`]: pipelines are selected for
+    /// `target.format`, and when the scene contains backdrop blurs while the
+    /// target cannot be copied (its format differs from [`OFFSCREEN_FORMAT`]
+    /// or `copy_src` is false), the scene renders into an intermediate
+    /// texture that is transferred to the target at the end. Nothing is
+    /// presented; the caller reads the target back through its own copy
+    /// usage.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui_core::geom::Size;
+    /// use rui_core::scene::Scene;
+    /// use rui_core::traits::{RenderError, TextSystem};
+    /// use rui_render::wgpu::{Texture, TextureFormat, TextureView};
+    /// use rui_render::{ExternalTarget, WgpuRenderer};
+    ///
+    /// fn demo(
+    ///     renderer: &mut WgpuRenderer,
+    ///     texture: &Texture,
+    ///     view: &TextureView,
+    ///     text: &mut dyn TextSystem,
+    /// ) -> Result<(), RenderError> {
+    ///     let target = ExternalTarget {
+    ///         texture,
+    ///         view,
+    ///         format: TextureFormat::Bgra8Unorm,
+    ///         copy_src: false,
+    ///     };
+    ///     renderer.render_to_texture(&Scene::new(), &target, Size::new(64.0, 64.0), 1.0, text)?;
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn render_to_texture(
+        &mut self,
+        scene: &Scene,
+        target: &ExternalTarget<'_>,
+        size: Size,
+        scale: f32,
+        text: &mut dyn TextSystem,
+    ) -> Result<(), RenderError> {
+        let (width_px, height_px) = physical_size(size, scale)?;
+        self.check_target_size(width_px, height_px)?;
+        self.ensure_pipelines(target.format);
+        let mut plan = self.prepare_frame(scene, size, width_px, height_px, scale, text)?;
+        let transfer = self.plan_transfer(
+            &mut plan,
+            target.format,
+            target.copy_src,
+            width_px,
+            height_px,
+            scale,
+        )?;
+        self.upload_plan(&plan, width_px, height_px, scale);
+        let mut encoder = self
+            .context
+            .device()
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("rui-render external target"),
+            });
+        self.record_target(
+            &mut encoder,
+            &plan,
+            transfer,
+            target.view,
+            target.texture,
+            target.format,
+            width_px,
+            height_px,
+        )?;
+        self.context.queue().submit([encoder.finish()]);
+        Ok(())
+    }
+
+    /// Decides whether the scene renders into an intermediate texture first.
+    ///
+    /// Backdrop blurs copy out of the current target. When the target cannot
+    /// be copied (format mismatch with [`OFFSCREEN_FORMAT`] or no `COPY_SRC`),
+    /// the whole scene renders into an intermediate texture that is
+    /// transferred to the target at the end. Returns the intermediate slot
+    /// and the encoded transfer composite instance when a transfer is needed.
+    fn plan_transfer(
+        &mut self,
+        plan: &mut FramePlan,
+        format: TextureFormat,
+        copy_src: bool,
+        width_px: u32,
+        height_px: u32,
+        scale: f32,
+    ) -> Result<Option<(usize, u32)>, RenderError> {
+        let has_blur = !plan.target_blurs.is_empty()
+            || plan
+                .offscreen
+                .iter()
+                .any(|offscreen| !offscreen.blurs.is_empty() || !offscreen.post.is_empty());
+        let copyable = format == OFFSCREEN_FORMAT && copy_src;
+        if !has_blur || copyable {
+            return Ok(None);
+        }
+        // The intermediate target must match the frame viewport exactly: an
+        // aligned pool texture would stretch the clip-space mapping, the
+        // scissors, and the blur viewports relative to the direct path.
+        let device = self.context.device().clone();
+        let slot = self.offscreen.acquire_exact(
+            &device,
+            &self.layouts,
+            &self.sampler,
+            width_px,
+            height_px,
+        );
+        let instance = composite_instance(
+            Affine::IDENTITY,
+            (0.0, 0.0),
+            1.0,
+            (width_px as f32 / scale, height_px as f32 / scale),
+            0,
+        );
+        let start = plan.composite_count;
+        instance.encode(&mut plan.composites);
+        plan.composite_count += 1;
+        Ok(Some((slot, start)))
+    }
+
+    /// Records the plan into the target, through an intermediate texture
+    /// when `transfer` is set.
+    #[allow(clippy::too_many_arguments)]
+    fn record_target(
+        &self,
+        encoder: &mut CommandEncoder,
+        plan: &FramePlan,
+        transfer: Option<(usize, u32)>,
+        view: &TextureView,
+        texture: &wgpu::Texture,
+        format: TextureFormat,
+        width_px: u32,
+        height_px: u32,
+    ) -> Result<(), RenderError> {
+        match transfer {
+            Some((slot, start)) => {
+                let Some(entry) = self.offscreen.get(slot) else {
+                    return Err(RenderError::Other(String::from(
+                        "intermediate blur texture missing",
+                    )));
+                };
+                self.record(encoder, plan, &entry.view, &entry.texture, OFFSCREEN_FORMAT);
+                // Transfer the intermediate image to the target. Blending is
+                // premultiplied over a cleared target, so transparent targets
+                // keep their alpha.
+                let pipelines = self
+                    .pipelines
+                    .get(&format)
+                    .expect("target pipelines are created before recording");
+                self.frame_pass_count.set(self.frame_pass_count.get() + 1);
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("rui-render target transfer"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                let run = Run {
+                    kind: Kind::Composite,
+                    start,
+                    count: 1,
+                    texture: Some(TextureRef::Composite(slot)),
+                    scissor: [0, 0, width_px, height_px],
+                };
+                self.draw_runs(&mut pass, &[run], pipelines, 0);
+            }
+            None => self.record(encoder, plan, view, texture, format),
+        }
+        Ok(())
+    }
+}
+
+/// Converts a logical size and scale factor into physical pixels.
+fn physical_size(size: Size, scale: f32) -> Result<(u32, u32), RenderError> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(RenderError::Other(format!("invalid scale factor: {scale}")));
+    }
+    let width = (size.width.max(0.0) * scale).round().max(1.0) as u32;
+    let height = (size.height.max(0.0) * scale).round().max(1.0) as u32;
+    Ok((width, height))
+}
+
+fn rgba_array(color: Rgba) -> [f32; 4] {
+    [color.r, color.g, color.b, color.a]
+}
+
+/// Builds the bind group for the blur uniform buffer. The binding size is one
+/// uniform slot so dynamic offsets can address every slot in the buffer.
+fn create_blur_uniform_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    buffer: &wgpu::Buffer,
+) -> BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("rui-render blur uniform bind group"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer,
+                offset: 0,
+                size: std::num::NonZeroU64::new(BLUR_UNIFORM_BYTES),
+            }),
+        }],
+    })
+}
+
+/// Builds one texture bind group per glyph atlas page.
+fn build_glyph_bind_groups(
+    layouts: &GpuLayouts,
+    device: &wgpu::Device,
+    sampler: &wgpu::Sampler,
+    atlas: &GlyphAtlas,
+) -> GlyphBindGroups {
+    let mut gray = Vec::with_capacity(atlas.gray_page_count());
+    for page in 0..atlas.gray_page_count() {
+        if let Some(view) = atlas.gray_view(page) {
+            gray.push(layouts.texture_bind_group(device, view, sampler));
+        }
+    }
+    let mut color = Vec::with_capacity(atlas.color_page_count());
+    for page in 0..atlas.color_page_count() {
+        if let Some(view) = atlas.color_view(page) {
+            color.push(layouts.texture_bind_group(device, view, sampler));
+        }
+    }
+    GlyphBindGroups { gray, color }
+}
+
+/// Snaps a physical pixel offset to whole physical pixels.
+fn snap_offset_px(offset: (f32, f32)) -> (f32, f32) {
+    (offset.0.round(), offset.1.round())
+}
+
+/// Returns whether a transform only translates.
+/// Fixed supersampling steps for scaled layers.
+const SCALE_STEPS: [f32; 4] = [1.5, 2.0, 3.0, 4.0];
+
+/// Quantizes a layer scale to the fixed supersampling steps: one for scales
+/// up to one, otherwise the smallest step covering the scale, capped at four.
+/// Within one step the rasterization scale stays constant, so a running scale
+/// animation does not re-raster paths, SVGs, canvases, or glyphs.
+fn quantize_scale_step(scale: f32) -> f32 {
+    if !scale.is_finite() || scale <= 1.0 {
+        return 1.0;
+    }
+    for step in SCALE_STEPS {
+        if scale <= step {
+            return step;
+        }
+    }
+    SCALE_STEPS[SCALE_STEPS.len() - 1]
+}
+
+/// Returns the next lower supersampling step (4 → 3 → 2 → 1.5 → 1).
+fn lower_scale_step(step: f32) -> f32 {
+    let mut lower = 1.0;
+    for candidate in SCALE_STEPS {
+        if candidate < step {
+            lower = candidate;
+        } else {
+            break;
+        }
+    }
+    lower
+}
+
+/// Scale component of an affine transform: the longer axis length.
+fn transform_scale(transform: Affine) -> f32 {
+    let x = (transform.m11 * transform.m11 + transform.m12 * transform.m12).sqrt();
+    let y = (transform.m21 * transform.m21 + transform.m22 * transform.m22).sqrt();
+    x.max(y)
+}
+
+fn is_pure_translation(transform: Affine) -> bool {
+    (transform.m11 - 1.0).abs() <= 1.0e-6
+        && transform.m12.abs() <= 1.0e-6
+        && transform.m21.abs() <= 1.0e-6
+        && (transform.m22 - 1.0).abs() <= 1.0e-6
+        && transform.m31.is_finite()
+        && transform.m32.is_finite()
+}
+
+/// Inverts an affine transform, returning `None` when singular or non-finite.
+fn invert_affine(transform: Affine) -> Option<Affine> {
+    let det = transform.m11 * transform.m22 - transform.m12 * transform.m21;
+    if !det.is_finite() || det.abs() < 1.0e-9 {
+        return None;
+    }
+    let m11 = transform.m22 / det;
+    let m12 = -transform.m12 / det;
+    let m21 = -transform.m21 / det;
+    let m22 = transform.m11 / det;
+    let m31 = -(m11 * transform.m31 + m21 * transform.m32);
+    let m32 = -(m12 * transform.m31 + m22 * transform.m32);
+    let inverse = Affine::new(m11, m12, m21, m22, m31, m32);
+    if [
+        inverse.m11,
+        inverse.m12,
+        inverse.m21,
+        inverse.m22,
+        inverse.m31,
+        inverse.m32,
+    ]
+    .iter()
+    .all(|value| value.is_finite())
+    {
+        Some(inverse)
+    } else {
+        None
+    }
+}
+
+/// Axis-aligned bounding box of the transformed corners of a rectangle.
+fn transform_rect_aabb(transform: Affine, x0: f32, y0: f32, x1: f32, y1: f32) -> Option<[f32; 4]> {
+    let corners = [
+        Point::new(x0, y0),
+        Point::new(x1, y0),
+        Point::new(x0, y1),
+        Point::new(x1, y1),
+    ];
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for corner in corners {
+        let mapped = transform.transform_point(corner);
+        if !mapped.x.is_finite() || !mapped.y.is_finite() {
+            return None;
+        }
+        min_x = min_x.min(mapped.x);
+        min_y = min_y.min(mapped.y);
+        max_x = max_x.max(mapped.x);
+        max_y = max_y.max(mapped.y);
+    }
+    Some([min_x, min_y, max_x, max_y])
+}
+
+/// Pixel-space AABB of a transformed texture rectangle in pass coordinates.
+fn transformed_quad_pixel_bounds(
+    affine: Affine,
+    translate: (f32, f32),
+    size: (f32, f32),
+    scale: f32,
+) -> Option<[f32; 4]> {
+    let corners = [(0.0, 0.0), (size.0, 0.0), (0.0, size.1), (size.0, size.1)];
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for (x, y) in corners {
+        let px = (affine.m11 * x + affine.m21 * y + translate.0) * scale;
+        let py = (affine.m12 * x + affine.m22 * y + translate.1) * scale;
+        if !px.is_finite() || !py.is_finite() {
+            return None;
+        }
+        min_x = min_x.min(px);
+        min_y = min_y.min(py);
+        max_x = max_x.max(px);
+        max_y = max_y.max(py);
+    }
+    Some([min_x, min_y, max_x, max_y])
+}
+
+/// Intersects two pixel scissor rectangles, returning `None` when empty.
+fn intersect_scissor(a: [u32; 4], b: [u32; 4]) -> Option<[u32; 4]> {
+    let ax0 = i64::from(a[0]);
+    let ay0 = i64::from(a[1]);
+    let ax1 = ax0 + i64::from(a[2]);
+    let ay1 = ay0 + i64::from(a[3]);
+    let bx0 = i64::from(b[0]);
+    let by0 = i64::from(b[1]);
+    let bx1 = bx0 + i64::from(b[2]);
+    let by1 = by0 + i64::from(b[3]);
+    let x0 = ax0.max(bx0);
+    let y0 = ay0.max(by0);
+    let x1 = ax1.min(bx1);
+    let y1 = ay1.min(by1);
+    if x1 <= x0 || y1 <= y0 {
+        None
+    } else {
+        Some([x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32])
+    }
+}
+
+/// Converts a layer's clips from parent space into pass space and intersects
+/// them into a scissor rectangle plus rounded SDF shapes.
+///
+/// `offset_px` is the snapped physical offset of the parent space in the pass.
+fn layer_clip_in_pass(
+    clips: &[Clip],
+    scale: f32,
+    pass: PassSize,
+    offset_px: (f32, f32),
+) -> Option<([u32; 4], Vec<ClipShape>)> {
+    let mut x0 = 0.0f32;
+    let mut y0 = 0.0f32;
+    let mut x1 = pass.width_px as f32;
+    let mut y1 = pass.height_px as f32;
+    let mut rounded = Vec::new();
+    for clip in clips {
+        let width = clip.rect.size.width.max(0.0);
+        let height = clip.rect.size.height.max(0.0);
+        if width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        let left_px = clip.rect.origin.x * scale + offset_px.0;
+        let top_px = clip.rect.origin.y * scale + offset_px.1;
+        let width_px = width * scale;
+        let height_px = height * scale;
+        x0 = x0.max(left_px.floor());
+        y0 = y0.max(top_px.floor());
+        x1 = x1.min((left_px + width_px).ceil());
+        y1 = y1.min((top_px + height_px).ceil());
+        let radii = clamp_radii(clip.radii, width, height);
+        if radii.iter().any(|radius| *radius > 0.0) {
+            rounded.push(ClipShape {
+                rect: [left_px / scale, top_px / scale, width, height],
+                radii,
+            });
+        }
+    }
+    x0 = x0.clamp(0.0, pass.width_px as f32);
+    y0 = y0.clamp(0.0, pass.height_px as f32);
+    x1 = x1.clamp(0.0, pass.width_px as f32);
+    y1 = y1.clamp(0.0, pass.height_px as f32);
+    if x1 - x0 < 1.0 || y1 - y0 < 1.0 {
+        return None;
+    }
+    let scissor = [x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32];
+    Some((scissor, rounded))
+}
+
+/// Returns bounds for a non-empty rectangle in local logical coordinates.
+fn rect_bounds(x: f32, y: f32, width: f32, height: f32) -> Option<[f32; 4]> {
+    if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite() {
+        return None;
+    }
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    Some([x, y, x + width, y + height])
+}
+
+/// Union of two bounding boxes.
+fn union_bounds(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
+}
+
+/// Returns the quad with the alpha of its fill multiplied by `opacity`.
+fn faded_quad(quad: &Quad, opacity: f32) -> Quad {
+    let mut faded = quad.clone();
+    match &mut faded.fill {
+        Brush::Solid(color) => color.a *= opacity,
+        Brush::LinearGradient(gradient) => {
+            for stop in &mut gradient.stops {
+                stop.color.a *= opacity;
+            }
+        }
+    }
+    faded
+}
+
+/// Returns whether the layer or a nested one renders supersampled.
+fn has_magnified_layer(layer: &Layer) -> bool {
+    quantize_scale_step(transform_scale(layer.transform)) > 1.0
+        || layer
+            .items
+            .iter()
+            .any(|item| matches!(item, SceneItem::Layer(child) if has_magnified_layer(child)))
+}
+
+/// Builds a composite instance with the given texture placement.
+fn composite_instance(
+    affine: Affine,
+    translate: (f32, f32),
+    opacity: f32,
+    size: (f32, f32),
+    clip_index: u32,
+) -> CompositeInstance {
+    CompositeInstance {
+        affine: [affine.m11, affine.m12, affine.m21, affine.m22],
+        translate: [translate.0, translate.1, opacity, 0.0],
+        size: [size.0, size.1, 0.0, 0.0],
+        clip_index,
+    }
+}
+
+/// Builds the quad instance, resampling gradients with more than eight stops and
+/// sorting stops by offset. `offset` translates geometry and gradient endpoints
+/// from local space into the destination pass space.
+fn quad_instance(quad: &Quad, clip_index: u32, offset: (f32, f32)) -> QuadInstance {
+    let x = quad.rect.origin.x + offset.0;
+    let y = quad.rect.origin.y + offset.1;
+    let width = quad.rect.size.width;
+    let height = quad.rect.size.height;
+    let radii = clamp_radii(quad.radii, width, height);
+
+    let mut fill_color = [0.0f32; 4];
+    let mut grad = [0.0f32; 4];
+    let mut grad_meta = [0.0f32; 4];
+    let mut stop_offsets = [0.0f32; MAX_STOPS];
+    let mut stop_colors = [[0.0f32; 4]; MAX_STOPS];
+    match &quad.fill {
+        Brush::Solid(color) => {
+            fill_color = rgba_array(*color);
+        }
+        Brush::LinearGradient(gradient) => {
+            grad = [
+                gradient.start.x + offset.0,
+                gradient.start.y + offset.1,
+                gradient.end.x + offset.0,
+                gradient.end.y + offset.1,
+            ];
+            let (offsets, colors, count) = gradient_stops(gradient);
+            grad_meta = [1.0, count as f32, 0.0, 0.0];
+            stop_offsets = offsets;
+            stop_colors = colors;
+        }
+    }
+
+    let (border, border_color) = match quad.border {
+        Some(border) => (
+            [
+                border.widths.top.max(0.0),
+                border.widths.right.max(0.0),
+                border.widths.bottom.max(0.0),
+                border.widths.left.max(0.0),
+            ],
+            rgba_array(border.color),
+        ),
+        None => ([0.0; 4], [0.0; 4]),
+    };
+
+    QuadInstance {
+        rect: [x, y, width, height],
+        radii,
+        border,
+        border_color,
+        fill_color,
+        grad,
+        grad_meta,
+        stop_offsets,
+        stop_colors,
+        clip_index,
+    }
+}
+
+/// Sorts gradient stops and resamples to at most [`MAX_STOPS`] entries.
+fn gradient_stops(gradient: &Gradient) -> ([f32; MAX_STOPS], [[f32; 4]; MAX_STOPS], usize) {
+    let mut offsets = [0.0f32; MAX_STOPS];
+    let mut colors = [[0.0f32; 4]; MAX_STOPS];
+    let mut sorted: Vec<GradientStop> = gradient.stops.clone();
+    sorted.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+    for stop in &mut sorted {
+        stop.offset = stop.offset.clamp(0.0, 1.0);
+    }
+    if sorted.is_empty() {
+        return (offsets, colors, 0);
+    }
+    if sorted.len() <= MAX_STOPS {
+        for (index, stop) in sorted.iter().enumerate() {
+            offsets[index] = stop.offset;
+            colors[index] = rgba_array(stop.color);
+        }
+        return (offsets, colors, sorted.len());
+    }
+    for index in 0..MAX_STOPS {
+        let t = index as f32 / (MAX_STOPS - 1) as f32;
+        offsets[index] = t;
+        colors[index] = sample_stops(&sorted, t);
+    }
+    (offsets, colors, MAX_STOPS)
+}
+
+/// Samples a sorted gradient at `t` with premultiplied sRGB interpolation.
+fn sample_stops(sorted: &[GradientStop], t: f32) -> [f32; 4] {
+    let first = sorted[0];
+    if t <= first.offset {
+        return rgba_array(first.color);
+    }
+    for pair in sorted.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if t <= b.offset {
+            let span = b.offset - a.offset;
+            let f = if span <= 1.0e-6 {
+                1.0
+            } else {
+                ((t - a.offset) / span).clamp(0.0, 1.0)
+            };
+            let alpha = a.color.a + (b.color.a - a.color.a) * f;
+            if alpha <= 1.0e-5 {
+                return [0.0, 0.0, 0.0, 0.0];
+            }
+            let channel = |ca: f32, cb: f32| {
+                let premul = ca * a.color.a + (cb * b.color.a - ca * a.color.a) * f;
+                (premul / alpha).clamp(0.0, 1.0)
+            };
+            return [
+                channel(a.color.r, b.color.r),
+                channel(a.color.g, b.color.g),
+                channel(a.color.b, b.color.b),
+                alpha.clamp(0.0, 1.0),
+            ];
+        }
+    }
+    rgba_array(sorted[sorted.len() - 1].color)
+}
+
+fn shadow_instance(
+    shadow: &Shadow,
+    scale: f32,
+    clip_index: u32,
+    offset: (f32, f32),
+) -> Option<ShadowInstance> {
+    if shadow.color.a <= 0.0 {
+        return None;
+    }
+    let x = shadow.rect.origin.x + offset.0;
+    let y = shadow.rect.origin.y + offset.1;
+    let width = shadow.rect.size.width;
+    let height = shadow.rect.size.height;
+    let radii = clamp_radii(shadow.radii, width, height);
+    let blur = shadow.blur.max(0.0);
+    let bounds = if shadow.inset {
+        if width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        let pad = 1.0 / scale;
+        [x - pad, y - pad, width + pad * 2.0, height + pad * 2.0]
+    } else {
+        let sigma_px = blur * 0.5 * scale;
+        let pad = (3.0 * sigma_px + 1.0) / scale;
+        let shape_width = width + shadow.spread * 2.0;
+        let shape_height = height + shadow.spread * 2.0;
+        if shape_width <= 0.0 || shape_height <= 0.0 {
+            return None;
+        }
+        let shape_x = x - shadow.spread + shadow.offset.x;
+        let shape_y = y - shadow.spread + shadow.offset.y;
+        [
+            shape_x - pad,
+            shape_y - pad,
+            shape_width + pad * 2.0,
+            shape_height + pad * 2.0,
+        ]
+    };
+    Some(ShadowInstance {
+        rect: [x, y, width, height],
+        radii,
+        bounds,
+        offset_blur_spread: [shadow.offset.x, shadow.offset.y, blur, shadow.spread],
+        color: rgba_array(shadow.color),
+        inset: shadow.inset,
+        clip_index,
+    })
+}
+
+fn image_instance(
+    image: &ImagePrimitive,
+    source: &Image,
+    clip_index: u32,
+    offset: (f32, f32),
+) -> ImageInstance {
+    let fit_code = match image.fit {
+        rui_style::ObjectFit::Fill => 0.0,
+        rui_style::ObjectFit::Contain => 1.0,
+        rui_style::ObjectFit::Cover => 2.0,
+        rui_style::ObjectFit::None => 3.0,
+        rui_style::ObjectFit::ScaleDown => 4.0,
+    };
+    ImageInstance {
+        rect: [
+            image.rect.origin.x + offset.0,
+            image.rect.origin.y + offset.1,
+            image.rect.size.width,
+            image.rect.size.height,
+        ],
+        radii: clamp_radii(image.radii, image.rect.size.width, image.rect.size.height),
+        image_size: [source.width as f32, source.height as f32, 0.0, 0.0],
+        fit_code,
+        clip_index,
+    }
+}
+
+/// Builds an image instance for an external surface texture.
+fn surface_instance(
+    surface: &Surface,
+    tex_width: u32,
+    tex_height: u32,
+    clip_index: u32,
+    offset: (f32, f32),
+) -> ImageInstance {
+    ImageInstance {
+        rect: [
+            surface.rect.origin.x + offset.0,
+            surface.rect.origin.y + offset.1,
+            surface.rect.size.width,
+            surface.rect.size.height,
+        ],
+        radii: clamp_radii(
+            surface.radii,
+            surface.rect.size.width,
+            surface.rect.size.height,
+        ),
+        image_size: [tex_width as f32, tex_height as f32, 0.0, 0.0],
+        fit_code: 0.0,
+        clip_index,
+    }
+}

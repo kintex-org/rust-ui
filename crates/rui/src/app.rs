@@ -1,0 +1,1453 @@
+//! Native application bootstrap: window options, root view, and backend wiring.
+//!
+//! [`App`](struct.App.html) wires [`TaffyLayoutEngine`](rui_layout::TaffyLayoutEngine),
+//! [`ParleyTextSystem`](rui_text::ParleyTextSystem),
+//! [`WgpuRenderer`](rui_render::WgpuRenderer), and
+//! [`WinitPlatform`](rui_platform::WinitPlatform) behind the `rui-core` traits.
+//! An application that already owns a wgpu device can pass its
+//! [`GpuContext`](rui_render::GpuContext) so textures can be shared with the UI.
+//!
+//! The application renders only when the tree requests a frame. Reactive
+//! updates wake the event loop through the platform waker and the frame request
+//! callback, so an idle window does not draw new frames.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use rui_core::FrameServices;
+use rui_core::access::AccessAction;
+use rui_core::dialog::{DialogQueueGuard, drain_dialog_requests};
+use rui_core::events::{AccessEvent, InputEvent, WindowEvent};
+use rui_core::geom::Size;
+use rui_core::reactive::{register_platform_waker, run_ready_tasks};
+use rui_core::traits::{
+    AppHandler, MenuSpec, Platform, PlatformError, RenderError, Renderer, TraySpec, WindowCommand,
+    WindowId, WindowOptions, WindowTarget,
+};
+use rui_core::tree::{NodeId, TreeHandle, UiTree};
+use rui_core::view::View;
+use rui_layout::TaffyLayoutEngine;
+use rui_platform::WinitPlatform;
+use rui_render::{GpuContext, WgpuRenderer};
+use rui_text::ParleyTextSystem;
+
+use crate::hot_reload::DevHook;
+
+type MenuHandler = Box<dyn FnMut(&str) -> bool>;
+
+/// Handler run after each rendered frame with the renderer, a tree handle,
+/// and the elapsed time.
+type FrameHandler = Box<dyn FnMut(&mut WgpuRenderer, &TreeHandle, Duration)>;
+
+/// Handler run after each rendered frame with the measured frame statistics
+/// and a tree handle. Returns whether the event loop keeps running.
+type FrameStatsHandler = Box<dyn FnMut(FrameStats, &TreeHandle) -> bool>;
+
+/// Per-frame timing measured by the event loop.
+///
+/// One value is produced per rendered frame when a handler is installed with
+/// [`App::on_frame_stats`]. All durations are wall-clock measurements on the
+/// UI thread.
+///
+/// # Example
+///
+/// ```rust
+/// use std::time::Duration;
+/// use rui::app::FrameStats;
+///
+/// let stats = FrameStats {
+///     index: 2,
+///     interval: Duration::from_millis(16),
+///     work: Duration::from_millis(3),
+///     wakeups: 7,
+/// };
+/// assert_eq!(stats.index, 2);
+/// assert_eq!(stats.wakeups, 7);
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct FrameStats {
+    /// Index of the frame, starting at 1 for the first rendered frame.
+    pub index: u64,
+    /// Wall time between the start of this frame and the start of the previous
+    /// one; zero for the first frame. On a vsynced display this is bounded
+    /// below by the display refresh interval.
+    pub interval: Duration,
+    /// Time spent inside the frame: tree update, layout, paint, platform
+    /// updates, and render submission, measured before application frame
+    /// handlers run.
+    pub work: Duration,
+    /// Total number of event-loop wakeups processed since the loop started.
+    pub wakeups: u64,
+}
+
+/// Accumulates per-frame timing for [`App::on_frame_stats`].
+#[derive(Debug, Default)]
+struct FrameMeter {
+    last_start: Option<Instant>,
+    frames: u64,
+}
+
+impl FrameMeter {
+    fn record(&mut self, start: Instant, work: Duration, wakeups: u64) -> FrameStats {
+        let interval = self
+            .last_start
+            .map_or(Duration::ZERO, |previous| start.duration_since(previous));
+        self.last_start = Some(start);
+        self.frames += 1;
+        FrameStats {
+            index: self.frames,
+            interval,
+            work,
+            wakeups,
+        }
+    }
+}
+
+/// Builder and entry point for a native rust-ui application.
+///
+/// # Example
+///
+/// ```no_run
+/// use rui::app::App;
+/// use rui::{Size, div, text};
+///
+/// App::window("Hello", Size::new(640.0, 480.0))
+///     .run(|| div().child(text("Hello")))
+///     .expect("event loop");
+/// ```
+pub struct App {
+    options: WindowOptions,
+    gpu_context: Option<GpuContext>,
+    system_fonts: bool,
+    close_handler: Option<Box<dyn FnMut() -> bool>>,
+    menu: Option<MenuSpec>,
+    menu_handler: Option<MenuHandler>,
+    tray: Option<TraySpec>,
+    frame_handler: Option<FrameHandler>,
+    frame_stats_handler: Option<FrameStatsHandler>,
+}
+
+impl App {
+    /// Creates an app builder with the given window options.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui::app::App;
+    /// use rui::WindowOptions;
+    ///
+    /// let app = App::new(WindowOptions::default());
+    /// let _ = app;
+    /// ```
+    pub fn new(options: WindowOptions) -> Self {
+        Self {
+            options,
+            gpu_context: None,
+            system_fonts: true,
+            close_handler: None,
+            menu: None,
+            menu_handler: None,
+            tray: None,
+            frame_handler: None,
+            frame_stats_handler: None,
+        }
+    }
+
+    /// Creates an app builder with a title and initial logical size.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui::Size;
+    /// use rui::app::App;
+    ///
+    /// let app = App::window("Demo", Size::new(800.0, 600.0));
+    /// let _ = app;
+    /// ```
+    pub fn window(title: impl Into<String>, size: Size) -> Self {
+        Self::new(WindowOptions::new(title, size))
+    }
+
+    /// Shares an existing [`GpuContext`] with the renderer.
+    ///
+    /// The context's device and queue are used for glyph atlases, instance
+    /// buffers, and window surfaces, so the application can display textures it
+    /// rendered with the same device.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui::app::App;
+    /// use rui::render::GpuContext;
+    ///
+    /// let context = GpuContext::new().expect("wgpu adapter");
+    /// let app = App::window("Shared", rui::Size::new(400.0, 300.0))
+    ///     .with_gpu_context(context);
+    /// ```
+    pub fn with_gpu_context(mut self, context: GpuContext) -> Self {
+        self.gpu_context = Some(context);
+        self
+    }
+
+    /// Enables or disables system font discovery.
+    ///
+    /// System fonts are enabled by default for native apps. Disabling them keeps
+    /// rendering restricted to the bundled Inter, JetBrains Mono, and Twemoji
+    /// fonts for deterministic output.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui::Size;
+    /// use rui::app::App;
+    ///
+    /// let app = App::window("Bundled", Size::new(400.0, 300.0)).with_system_fonts(false);
+    /// let _ = app;
+    /// ```
+    pub fn with_system_fonts(mut self, enabled: bool) -> Self {
+        self.system_fonts = enabled;
+        self
+    }
+
+    /// Sets the handler that decides whether a window close request closes the
+    /// window.
+    ///
+    /// The platform never closes a window on its own: after `CloseRequested`
+    /// reached the tree, this handler runs and the window closes only when it
+    /// returns `true`. Returning `false` vetoes the close so the app can react
+    /// (for example with a confirmation dialog). The default closes the window.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui::Size;
+    /// use rui::app::App;
+    ///
+    /// let app = App::window("Demo", Size::new(320.0, 200.0)).on_close_requested(|| false);
+    /// let _ = app;
+    /// ```
+    pub fn on_close_requested(mut self, handler: impl FnMut() -> bool + 'static) -> Self {
+        self.close_handler = Some(Box::new(handler));
+        self
+    }
+
+    /// Installs an application menu and sets its activation handler.
+    ///
+    /// The handler receives the stable item id. It returns `true` to request
+    /// closing through `CloseRequested` and the configured close handler, or
+    /// `false` to keep the window open. Item ids share one namespace with the
+    /// tray context menu of [`tray`](Self::tray), whose activations run through
+    /// the same handler.
+    ///
+    /// On Linux/BSD winit exposes no native menu bar handle, so installing a
+    /// menu reports `PlatformError::Unsupported`: [`run`](Self::run) prints a
+    /// single warning to stderr and starts without a native menu bar. Draw the
+    /// menu bar as a UI component on those platforms. Every other installation
+    /// error stays fatal and is returned by [`run`](Self::run).
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui::Size;
+    /// use rui::app::App;
+    /// use rui::MenuSpec;
+    ///
+    /// let app = App::window("Demo", Size::new(320.0, 200.0))
+    ///     .on_menu(MenuSpec::default(), |id| id == "quit");
+    /// let _ = app;
+    /// ```
+    pub fn on_menu(mut self, menu: MenuSpec, handler: impl FnMut(&str) -> bool + 'static) -> Self {
+        self.menu = Some(menu);
+        self.menu_handler = Some(Box::new(handler));
+        self
+    }
+
+    /// Installs a tray icon with a context menu.
+    ///
+    /// Context-menu activations are delivered to the [`on_menu`](Self::on_menu)
+    /// handler like application-menu ids; item ids share one namespace across
+    /// both menus. Installation behaves like [`on_menu`](Self::on_menu):
+    /// `PlatformError::Unsupported` prints a single warning to stderr and
+    /// startup continues, while every other error is returned by
+    /// [`run`](Self::run).
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui::Size;
+    /// use rui::app::App;
+    /// use rui::{MenuSpec, TraySpec};
+    ///
+    /// let tray = TraySpec::new("Status", 1, 1, vec![0, 0, 0, 255]);
+    /// let app = App::window("Demo", Size::new(320.0, 200.0))
+    ///     .on_menu(MenuSpec::default(), |id| id == "quit")
+    ///     .tray(tray);
+    /// let _ = app;
+    /// ```
+    pub fn tray(mut self, spec: TraySpec) -> Self {
+        self.tray = Some(spec);
+        self
+    }
+
+    /// Runs a handler after each rendered frame.
+    ///
+    /// The handler receives the renderer, a tree handle, and the time elapsed
+    /// since the app started. Applications use it to render their own content
+    /// into textures displayed through viewports: render with the shared
+    /// device, re-register the texture via `WgpuRenderer::register_surface`,
+    /// and call `TreeHandle::request_frame` to schedule the next frame. The
+    /// handler runs after the UI frame was rendered, so the registered
+    /// texture is displayed from the next frame on.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui::Size;
+    /// use rui::app::App;
+    ///
+    /// let app = App::window("Demo", Size::new(400.0, 300.0)).on_frame(
+    ///     |renderer, handle, elapsed| {
+    ///         let _ = (renderer, elapsed);
+    ///         handle.request_frame();
+    ///     },
+    /// );
+    /// ```
+    pub fn on_frame(
+        mut self,
+        handler: impl FnMut(&mut WgpuRenderer, &TreeHandle, Duration) + 'static,
+    ) -> Self {
+        self.frame_handler = Some(Box::new(handler));
+        self
+    }
+
+    /// Runs a handler after each rendered frame with measured frame timing.
+    ///
+    /// The handler receives the [`FrameStats`] of the frame and a tree handle,
+    /// and returns whether the event loop keeps running. Returning `false`
+    /// queues a window close through the regular close path after this frame,
+    /// so measurement runs can exit on their own; a redraw that was already
+    /// requested may still render one more frame before the close is
+    /// processed.
+    ///
+    /// The measurements are wall-clock times on the UI thread. `interval`
+    /// includes waiting for the display (vsync), so on a 60 Hz display it
+    /// cannot fall below ~16.7 ms even when the frame work is fast; `work` is
+    /// the display-independent measure of frame cost.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui::Size;
+    /// use rui::app::App;
+    ///
+    /// let app = App::window("Demo", Size::new(400.0, 300.0)).on_frame_stats(
+    ///     |stats, handle| {
+    ///         eprintln!("frame {}: {:?} work", stats.index, stats.work);
+    ///         let _ = handle;
+    ///         stats.index < 60
+    ///     },
+    /// );
+    /// ```
+    pub fn on_frame_stats(
+        mut self,
+        handler: impl FnMut(FrameStats, &TreeHandle) -> bool + 'static,
+    ) -> Self {
+        self.frame_stats_handler = Some(Box::new(handler));
+        self
+    }
+
+    /// Opens the window, mounts `root`, and runs the event loop until the last
+    /// window closes.
+    ///
+    /// Setting the environment variable `RUI_SMOKE_FRAMES` to a positive
+    /// frame count closes the window through the regular close path after
+    /// that many drawn frames, which lets smoke runs start a real window
+    /// without a display and exit cleanly on their own.
+    ///
+    /// While `run` executes, the thread-local dialog queue of
+    /// [`rui_core::dialog`] is active: [`rui_core::dialog::open_file_dialog`]
+    /// and [`rui_core::dialog::save_file_dialog`] queue requests that the
+    /// runner dispatches wherever it flushes window commands and after
+    /// wakeups. Requests still queued when the loop exits fail with
+    /// [`PlatformError::Dialog`].
+    ///
+    /// Font discovery and GPU initialization run on background threads and
+    /// overlap with each other, with platform setup, and with window
+    /// creation. The text system is awaited before the root view mounts (so
+    /// no text renders with missing fonts), the renderer before the first
+    /// frame. A renderer initialization failure closes the window and is
+    /// returned as [`PlatformError::Other`].
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui::app::App;
+    /// use rui::{div, text};
+    ///
+    /// App::window("Run", rui::Size::new(320.0, 200.0))
+    ///     .run(|| div().child(text("Hello")))
+    ///     .expect("event loop");
+    /// ```
+    pub fn run<V: View>(self, root: impl FnOnce() -> V + 'static) -> Result<(), PlatformError> {
+        // Active before mounting so view constructors can queue dialogs; the
+        // guard fails still-queued requests when the event loop has exited.
+        let _dialog_guard = DialogQueueGuard::new();
+        // Font discovery and GPU initialization are the most expensive
+        // startup steps. Both start on background threads right away so they
+        // overlap with each other, with platform setup, and with window
+        // creation. The text system is joined before mounting (mounted views
+        // may create editors), the renderer on first use in `redraw`.
+        let pending_text = self
+            .system_fonts
+            .then(ParleyTextSystem::start_with_system_fonts);
+        let pending_renderer = self
+            .gpu_context
+            .is_none()
+            .then(|| std::thread::spawn(WgpuRenderer::try_new));
+        let mut platform = WinitPlatform::new();
+        let text = match pending_text {
+            Some(pending) => pending.finish(),
+            None => ParleyTextSystem::without_system_fonts(),
+        };
+        let renderer = self.gpu_context.map(WgpuRenderer::with_context);
+        let mut tree = UiTree::new();
+        tree.set_image_sizer(rui_render::image_size::image_sizer());
+        tree.set_editor_factory(text.editor_factory());
+        let _root = tree.mount_view(root());
+        let size = self.options.size;
+        let init_error = Rc::new(RefCell::new(None::<PlatformError>));
+        let runner = AppRunner {
+            tree,
+            layout: TaffyLayoutEngine::new(),
+            text,
+            renderer,
+            pending_renderer,
+            init_error: Rc::clone(&init_error),
+            window: None,
+            size,
+            scale: 1.0,
+            options: Some(self.options),
+            close_handler: self.close_handler,
+            menu_handler: self.menu_handler,
+            frame_handler: self.frame_handler,
+            frame_stats_handler: self.frame_stats_handler,
+            frame_meter: FrameMeter::default(),
+            wakeups: 0,
+            hot_reload: DevHook::from_env(),
+            started: Instant::now(),
+            next_wakeup: None,
+            smoke_frame_limit: std::env::var("RUI_SMOKE_FRAMES")
+                .ok()
+                .and_then(|value| value.parse::<u32>().ok())
+                .filter(|limit| *limit > 0),
+            frames_drawn: 0,
+            #[cfg(all(debug_assertions, feature = "inspect"))]
+            inspect: None,
+            #[cfg(all(debug_assertions, feature = "inspect"))]
+            inspect_requested: crate::inspect::env_requested(),
+        };
+        if let Some(menu) = self.menu
+            && let Err(error) = platform.set_menu(Some(menu))
+        {
+            warn_unsupported_or_propagate(error)?;
+        }
+        if let Some(tray) = self.tray
+            && let Err(error) = platform.set_tray(Some(tray))
+        {
+            warn_unsupported_or_propagate(error)?;
+        }
+        platform.run(runner)?;
+        match init_error.borrow_mut().take() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Runs an app with the given window options and root view.
+///
+/// Shorthand for `App::new(options).run(root)`.
+///
+/// # Example
+///
+/// ```no_run
+/// use rui::app;
+/// use rui::{WindowOptions, div, text};
+///
+/// app::run(WindowOptions::new("Demo", rui::Size::new(480.0, 320.0)), || {
+///     div().child(text("Hello"))
+/// })
+/// .expect("event loop");
+/// ```
+pub fn run<V: View>(
+    options: WindowOptions,
+    root: impl FnOnce() -> V + 'static,
+) -> Result<(), PlatformError> {
+    App::new(options).run(root)
+}
+
+struct AppRunner {
+    tree: UiTree,
+    layout: TaffyLayoutEngine,
+    text: ParleyTextSystem,
+    /// The renderer, installed synchronously when a GPU context was shared or
+    /// joined from `pending_renderer` on first use.
+    renderer: Option<WgpuRenderer>,
+    /// Background renderer initialization, joined on first use in `redraw` so
+    /// it overlaps platform setup and window creation.
+    pending_renderer: Option<JoinHandle<Result<WgpuRenderer, RenderError>>>,
+    /// Renderer initialization failure, reported by `run` after the loop exits.
+    init_error: Rc<RefCell<Option<PlatformError>>>,
+    window: Option<WindowId>,
+    size: Size,
+    scale: f32,
+    options: Option<WindowOptions>,
+    close_handler: Option<Box<dyn FnMut() -> bool>>,
+    menu_handler: Option<MenuHandler>,
+    frame_handler: Option<FrameHandler>,
+    frame_stats_handler: Option<FrameStatsHandler>,
+    frame_meter: FrameMeter,
+    /// Event-loop wakeups processed since the loop started.
+    wakeups: u64,
+    hot_reload: DevHook,
+    started: Instant,
+    /// Frame wakeup reported by the last frame (for example a caret blink).
+    next_wakeup: Option<Instant>,
+    /// Frame limit from `RUI_SMOKE_FRAMES` for smoke runs without a display.
+    smoke_frame_limit: Option<u32>,
+    /// Frames drawn since the event loop started.
+    frames_drawn: u32,
+    /// Running inspect server, started in [`AppHandler::ready`] when requested.
+    #[cfg(all(debug_assertions, feature = "inspect"))]
+    inspect: Option<crate::inspect::WindowInspect>,
+    /// Whether `RUI_INSPECT` asked for an inspect server.
+    #[cfg(all(debug_assertions, feature = "inspect"))]
+    inspect_requested: bool,
+}
+
+/// Decides whether a close request closes the window: the default closes, a
+/// handler returning `false` vetoes.
+fn close_allowed(handler: &mut Option<Box<dyn FnMut() -> bool>>) -> bool {
+    handler.as_mut().is_none_or(|handler| handler())
+}
+
+fn menu_requests_close(handler: &mut Option<MenuHandler>, id: &str) -> Option<bool> {
+    handler.as_mut().map(|handler| handler(id))
+}
+
+/// Maps a menu or tray installation error to a single stderr warning when the
+/// platform lacks the feature, so startup continues without it. Every other
+/// error stays fatal.
+fn warn_unsupported_or_propagate(error: PlatformError) -> Result<(), PlatformError> {
+    match error {
+        PlatformError::Unsupported(message) => {
+            eprintln!("rust-ui: unsupported platform operation: {message}");
+            Ok(())
+        }
+        other => Err(other),
+    }
+}
+
+fn flush_tree_commands(tree: &mut UiTree, platform: &mut dyn Platform, window: WindowId) {
+    // Dialog requests queued by event handlers and tasks are dispatched
+    // wherever window commands flush.
+    drain_dialog_requests(platform);
+    for command in tree.take_window_commands() {
+        platform.window_command(window, command);
+    }
+}
+
+impl AppRunner {
+    fn flush_commands(&mut self, platform: &mut dyn Platform, window: WindowId) {
+        flush_tree_commands(&mut self.tree, platform, window);
+    }
+
+    fn close(&mut self, platform: &mut dyn Platform, window: WindowId) {
+        let _ = platform.close_window(window);
+        if let Some(renderer) = &mut self.renderer {
+            renderer.window_closed(window);
+        }
+        self.window = None;
+    }
+
+    /// Drains queued inspect tool calls into the tree and flushes their
+    /// side effects (accessibility updates, redraw) to the platform.
+    #[cfg(all(debug_assertions, feature = "inspect"))]
+    fn poll_inspect(&mut self, platform: &mut dyn Platform) {
+        // Tool calls such as `screenshot` need the renderer; join the
+        // background initialization when it is still pending so the first
+        // tool call does not fail spuriously. A failure records the error
+        // for `run` and closes the window, exactly like the first redraw.
+        if self.inspect.is_some()
+            && self.renderer.is_none()
+            && self.pending_renderer.is_some()
+            && let Some(window) = self.window
+            && !self.ensure_renderer(platform, window)
+        {
+            return;
+        }
+        let Some(inspect) = self.inspect.as_mut() else {
+            return;
+        };
+        let mut frame = crate::inspect::WindowFrame {
+            tree: &mut self.tree,
+            layout: &mut self.layout,
+            text: &mut self.text,
+            renderer: &mut self.renderer,
+            size: self.size,
+            scale: self.scale,
+        };
+        let outcome = inspect.poll(&mut frame);
+        if outcome.handled == 0 {
+            return;
+        }
+        let Some(window) = self.window else {
+            return;
+        };
+        if !outcome.a11y.is_empty() {
+            platform.update_access(window, outcome.a11y);
+        }
+        if outcome.redraw {
+            platform.request_redraw(window);
+        }
+    }
+
+    /// Installs the renderer built on the background initialization thread.
+    ///
+    /// Returns false when initialization failed: the error is recorded for
+    /// `run` and the window closes so the event loop exits.
+    fn ensure_renderer(&mut self, platform: &mut dyn Platform, window: WindowId) -> bool {
+        if self.renderer.is_some() {
+            return true;
+        }
+        let Some(handle) = self.pending_renderer.take() else {
+            return false;
+        };
+        match join_pending_renderer(handle) {
+            Ok(renderer) => {
+                self.renderer = Some(renderer);
+                true
+            }
+            Err(message) => {
+                *self.init_error.borrow_mut() = Some(PlatformError::Other(message));
+                self.close(platform, window);
+                false
+            }
+        }
+    }
+}
+
+/// Waits for the background renderer initialization and maps its result to a
+/// renderer or an error message.
+fn join_pending_renderer(
+    handle: JoinHandle<Result<WgpuRenderer, RenderError>>,
+) -> Result<WgpuRenderer, String> {
+    match handle.join() {
+        Ok(Ok(renderer)) => Ok(renderer),
+        Ok(Err(error)) => Err(format!("renderer: {error}")),
+        Err(_) => Err(String::from("renderer: initialization thread panicked")),
+    }
+}
+
+/// Forwards the focused editor's IME state to the platform after a frame.
+///
+/// The session id changes when focus moves to another editor, so the window
+/// restarts IME for the new field; leaving a text field clears allowed and area
+/// so the window disables IME. The session is recorded before area and allowed
+/// because the window applies the combined state on either of those updates.
+fn drive_ime(
+    tree: &UiTree,
+    platform: &mut dyn Platform,
+    window: WindowId,
+    ime_area: Option<rui_core::geom::Rect>,
+) {
+    let ime_allowed = tree.ime_allowed();
+    if !ime_allowed {
+        // Disable first so leaving an editable field for a read-only field
+        // (which still reports an ime_area) cannot trigger a transient restart.
+        platform.set_ime_allowed(window, false);
+        platform.set_ime_session(window, 0);
+        platform.set_ime_area(window, None);
+        return;
+    }
+    let ime_session = tree.focus().focused().map_or(0, |id| id.0);
+    platform.set_ime_session(window, ime_session);
+    platform.set_ime_area(window, ime_area);
+    platform.set_ime_allowed(window, true);
+}
+
+fn drive_wakeup(
+    tree: &mut UiTree,
+    platform: &mut dyn Platform,
+    window: Option<WindowId>,
+    next_wakeup: Option<Instant>,
+    now: Instant,
+) {
+    // A due frame wakeup (for example a caret blink toggle) must mark the
+    // tree dirty, otherwise no redraw would be requested.
+    if next_wakeup.is_some_and(|deadline| deadline <= now) {
+        tree.handle().request_frame();
+    } else if let Some(deadline) = next_wakeup {
+        // The platform consumes its deadline when firing; restore a future one.
+        platform.schedule_wakeup(deadline);
+    }
+    if let Some(window) = window {
+        flush_tree_commands(tree, platform, window);
+        // A scheduled wakeup from `FrameOutput::next_wakeup` fires when an
+        // animation delay elapses; at that point `needs_frame()` is still
+        // false because the animation has not produced a new value yet.
+        // `has_pending_animations()` covers that case so the redraw runs
+        // and the animation starts.
+        if tree.needs_frame() || tree.has_pending_animations() {
+            platform.request_redraw(window);
+        }
+    }
+}
+
+impl AppHandler for AppRunner {
+    fn ready(&mut self, platform: &mut dyn Platform) {
+        let options = self.options.take().unwrap_or_default();
+        self.tree.set_clipboard(platform.clipboard());
+        let waker = platform.waker();
+        register_platform_waker(waker.clone());
+        self.hot_reload.start(waker.clone());
+        self.tree
+            .set_frame_request_callback(Rc::new(move || waker.wake_by_ref()));
+        match platform.create_window(options) {
+            Ok(window) => {
+                self.window = Some(window);
+                if let Some(size) = platform.window_size(window) {
+                    self.size = size;
+                }
+                self.scale = platform.scale_factor(window);
+                platform.request_redraw(window);
+            }
+            Err(error) => eprintln!("rust-ui: failed to request window: {error}"),
+        }
+        // Views mounted before the event loop started may have queued dialogs.
+        drain_dialog_requests(platform);
+        #[cfg(all(debug_assertions, feature = "inspect"))]
+        if self.inspect_requested && self.inspect.is_none() {
+            self.inspect = crate::inspect::start_window_inspect(platform.waker());
+        }
+    }
+
+    fn event(&mut self, platform: &mut dyn Platform, window: WindowId, event: InputEvent) {
+        #[cfg(all(debug_assertions, feature = "inspect"))]
+        self.poll_inspect(platform);
+        if self.window != Some(window) {
+            return;
+        }
+        if let InputEvent::Window(WindowEvent::CloseRequested) = &event {
+            // The platform closes a window only when the app calls
+            // close_window: the request reaches the tree first so handlers can
+            // react, then the close handler (default: close) may veto.
+            self.tree.handle_event(event);
+            self.flush_commands(platform, window);
+            if close_allowed(&mut self.close_handler) {
+                self.close(platform, window);
+            } else if self.tree.needs_frame() {
+                platform.request_redraw(window);
+            }
+            return;
+        }
+        match &event {
+            InputEvent::Window(WindowEvent::CreateFailed(message)) => {
+                eprintln!("rust-ui: window creation failed: {message}");
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.window_closed(window);
+                }
+                self.window = None;
+                return;
+            }
+            InputEvent::Window(WindowEvent::Resized(size)) => self.size = *size,
+            InputEvent::Window(WindowEvent::ScaleFactorChanged(scale)) => self.scale = *scale,
+            _ => {}
+        }
+        self.tree.handle_event(event);
+        self.flush_commands(platform, window);
+        if self.tree.needs_frame() {
+            platform.request_redraw(window);
+        }
+    }
+
+    fn redraw(&mut self, platform: &mut dyn Platform, target: &WindowTarget) {
+        if self.window != Some(target.window) {
+            return;
+        }
+        // The renderer is joined here, on first use, so its background
+        // initialization overlapped platform setup and window creation.
+        if !self.ensure_renderer(platform, target.window) {
+            return;
+        }
+        self.size = target.size;
+        self.scale = target.scale;
+        let now = Instant::now();
+        let output = {
+            let mut services = FrameServices::new(&mut self.layout, &mut self.text);
+            self.tree
+                .frame(&mut services, target.size, target.scale, now)
+        };
+        if !output.a11y.is_empty() {
+            #[cfg(all(debug_assertions, feature = "inspect"))]
+            if let Some(inspect) = &mut self.inspect {
+                // Keep the inspect map in sync with frames the app drives
+                // itself, so tool calls never answer from a stale tree.
+                inspect.merge_access_update(&output.a11y);
+            }
+            platform.update_access(target.window, output.a11y);
+        }
+        platform.set_cursor(target.window, output.cursor);
+        drive_ime(&self.tree, platform, target.window, output.ime_area);
+        self.next_wakeup = output.next_wakeup;
+        if let Some(deadline) = output.next_wakeup {
+            platform.schedule_wakeup(deadline);
+        }
+        let render = match &mut self.renderer {
+            Some(renderer) => renderer.render(&output.scene, target, &mut self.text),
+            None => return,
+        };
+        if let Err(error) = render {
+            eprintln!("rust-ui: render failed: {error}");
+        }
+        if let Some(handler) = &mut self.frame_stats_handler {
+            let stats = self.frame_meter.record(now, now.elapsed(), self.wakeups);
+            let handle = self.tree.handle();
+            if !handler(stats, &handle) {
+                // Same close path as the smoke-frame limit: the platform
+                // queues CloseRequested asynchronously.
+                platform.window_command(target.window, WindowCommand::Close);
+            }
+        }
+        if let Some(handler) = &mut self.frame_handler {
+            let handle = self.tree.handle();
+            if let Some(renderer) = &mut self.renderer {
+                handler(renderer, &handle, now.duration_since(self.started));
+            }
+        }
+        self.flush_commands(platform, target.window);
+        if let Some(limit) = self.smoke_frame_limit {
+            self.frames_drawn += 1;
+            if self.frames_drawn >= limit {
+                // Smoke runs close through the regular close path, so close
+                // handlers and cleanup see the same sequence as a native
+                // close. The platform queues CloseRequested asynchronously.
+                platform.window_command(target.window, WindowCommand::Close);
+            }
+        }
+        // A smoke run keeps requesting redraws until the frame limit is
+        // reached, even when the tree is clean, so the run always terminates.
+        let smoke_pending = self
+            .smoke_frame_limit
+            .is_some_and(|limit| self.frames_drawn < limit);
+        if self.tree.needs_frame() || smoke_pending {
+            platform.request_redraw(target.window);
+        }
+    }
+
+    fn wakeup(&mut self, platform: &mut dyn Platform) {
+        self.wakeups = self.wakeups.wrapping_add(1);
+        // Hot-reload updates wait in a queue filled by the listener threads;
+        // applying them here keeps the tree on the UI thread between frames.
+        self.hot_reload.poll(&mut self.tree);
+        #[cfg(all(debug_assertions, feature = "inspect"))]
+        self.poll_inspect(platform);
+        run_ready_tasks();
+        // Tasks and cross-thread signals may have queued dialog requests;
+        // dispatch them even without a window so a parent-less dialog can open.
+        drain_dialog_requests(platform);
+        drive_wakeup(
+            &mut self.tree,
+            platform,
+            self.window,
+            self.next_wakeup,
+            Instant::now(),
+        );
+    }
+
+    fn menu_event(&mut self, platform: &mut dyn Platform, id: &str) {
+        let Some(close) = menu_requests_close(&mut self.menu_handler, id) else {
+            eprintln!("rust-ui: menu event without a handler: {id}");
+            return;
+        };
+        if close {
+            if let Some(window) = self.window {
+                self.event(
+                    platform,
+                    window,
+                    InputEvent::Window(WindowEvent::CloseRequested),
+                );
+            }
+            return;
+        }
+        if let Some(window) = self.window {
+            self.flush_commands(platform, window);
+            if self.tree.needs_frame() {
+                platform.request_redraw(window);
+            }
+        }
+    }
+
+    fn access_action(
+        &mut self,
+        platform: &mut dyn Platform,
+        window: WindowId,
+        node: NodeId,
+        action: AccessAction,
+    ) {
+        self.event(
+            platform,
+            window,
+            InputEvent::Access(AccessEvent::new(node, action)),
+        );
+    }
+}
+
+impl App {
+    /// Returns the initial size the window was configured with.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui::Size;
+    /// use rui::app::App;
+    ///
+    /// let app = App::window("Size", Size::new(320.0, 180.0));
+    /// assert_eq!(app.initial_size(), Size::new(320.0, 180.0));
+    /// ```
+    pub fn initial_size(&self) -> Size {
+        self.options.size
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::task::Waker;
+
+    use rui_core::access::AccessUpdate;
+    use rui_core::geom::Rect;
+    use rui_core::overlay::Portal;
+    use rui_core::traits::{
+        Cursor, OpenDialogCallback, OpenDialogOptions, SaveDialogCallback, SaveDialogOptions,
+        WindowCommand,
+    };
+    use rui_core::view::{NodeRef, div};
+    use rui_primitives::text_input::{TextInput, TextInputProps};
+
+    use super::*;
+
+    #[derive(Clone, Debug, PartialEq)]
+    enum ImeCall {
+        Session(u64),
+        Area(Option<Rect>),
+        Allowed(bool),
+    }
+
+    #[derive(Default)]
+    struct DeadlinePlatform {
+        next_wakeup: Option<Instant>,
+        redraws: Vec<WindowId>,
+        ime: Vec<ImeCall>,
+    }
+
+    impl DeadlinePlatform {
+        fn fire_due(&mut self, now: Instant) -> bool {
+            if self.next_wakeup.is_some_and(|deadline| deadline <= now) {
+                self.next_wakeup = None;
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    impl Platform for DeadlinePlatform {
+        fn create_window(&mut self, _options: WindowOptions) -> Result<WindowId, PlatformError> {
+            Ok(WindowId(1))
+        }
+
+        fn close_window(&mut self, _id: WindowId) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn window_ids(&self) -> Vec<WindowId> {
+            Vec::new()
+        }
+
+        fn window_size(&self, _id: WindowId) -> Option<Size> {
+            None
+        }
+
+        fn scale_factor(&self, _id: WindowId) -> f32 {
+            1.0
+        }
+
+        fn clipboard_write(&mut self, _text: &str) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn clipboard_read(&mut self) -> Result<Option<String>, PlatformError> {
+            Ok(None)
+        }
+
+        fn primary_selection_write(&mut self, _text: &str) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn primary_selection_read(&mut self) -> Result<Option<String>, PlatformError> {
+            Ok(None)
+        }
+
+        fn set_cursor(&mut self, _id: WindowId, _cursor: Cursor) {}
+
+        fn set_ime_area(&mut self, _id: WindowId, area: Option<Rect>) {
+            self.ime.push(ImeCall::Area(area));
+        }
+
+        fn set_ime_allowed(&mut self, _id: WindowId, allowed: bool) {
+            self.ime.push(ImeCall::Allowed(allowed));
+        }
+
+        fn set_ime_session(&mut self, _id: WindowId, session: u64) {
+            self.ime.push(ImeCall::Session(session));
+        }
+
+        fn update_access(&mut self, _id: WindowId, _update: AccessUpdate) {}
+
+        fn request_redraw(&mut self, id: WindowId) {
+            self.redraws.push(id);
+        }
+
+        fn open_file_dialog(&mut self, _options: OpenDialogOptions, _callback: OpenDialogCallback) {
+        }
+
+        fn save_file_dialog(&mut self, _options: SaveDialogOptions, _callback: SaveDialogCallback) {
+        }
+
+        fn set_menu(&mut self, _menu: Option<MenuSpec>) -> Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn schedule_wakeup(&mut self, deadline: Instant) {
+            self.next_wakeup = Some(match self.next_wakeup {
+                Some(existing) => existing.min(deadline),
+                None => deadline,
+            });
+        }
+
+        fn waker(&self) -> Waker {
+            Waker::noop().clone()
+        }
+
+        fn window_command(&mut self, _id: WindowId, _command: WindowCommand) {}
+    }
+
+    #[test]
+    fn builder_keeps_window_configuration() {
+        let app = App::window("Hello", Size::new(640.0, 400.0));
+        assert_eq!(app.initial_size(), Size::new(640.0, 400.0));
+        assert_eq!(app.options.title, "Hello");
+    }
+
+    #[test]
+    fn frame_meter_reports_index_interval_work_and_wakeups() {
+        let start = Instant::now();
+        let mut meter = FrameMeter::default();
+        let first = meter.record(start, Duration::from_millis(3), 0);
+        assert_eq!(first.index, 1);
+        assert_eq!(first.interval, Duration::ZERO);
+        assert_eq!(first.work, Duration::from_millis(3));
+        assert_eq!(first.wakeups, 0);
+
+        let second = meter.record(
+            start + Duration::from_millis(16),
+            Duration::from_millis(2),
+            5,
+        );
+        assert_eq!(second.index, 2);
+        assert_eq!(second.interval, Duration::from_millis(16));
+        assert_eq!(second.work, Duration::from_millis(2));
+        assert_eq!(second.wakeups, 5);
+    }
+
+    #[test]
+    fn join_pending_renderer_maps_errors_to_messages() {
+        let failed = std::thread::spawn(|| Err(RenderError::Other(String::from("no adapter"))));
+        assert_eq!(
+            join_pending_renderer(failed)
+                .err()
+                .expect("expected an error"),
+            "renderer: renderer error: no adapter"
+        );
+
+        let panicked = std::thread::spawn(|| -> Result<WgpuRenderer, RenderError> {
+            panic!("device lost");
+        });
+        assert_eq!(
+            join_pending_renderer(panicked)
+                .err()
+                .expect("expected an error"),
+            "renderer: initialization thread panicked"
+        );
+    }
+
+    #[test]
+    fn ensure_renderer_failure_records_error_and_closes_window() {
+        let init_error = Rc::new(RefCell::new(None::<PlatformError>));
+        let mut runner = AppRunner {
+            tree: UiTree::new(),
+            layout: TaffyLayoutEngine::new(),
+            text: ParleyTextSystem::without_system_fonts(),
+            renderer: None,
+            pending_renderer: Some(std::thread::spawn(|| {
+                Err(RenderError::Other(String::from("no adapter")))
+            })),
+            init_error: Rc::clone(&init_error),
+            window: Some(WindowId(1)),
+            size: Size::new(320.0, 200.0),
+            scale: 1.0,
+            options: None,
+            close_handler: None,
+            menu_handler: None,
+            frame_handler: None,
+            frame_stats_handler: None,
+            frame_meter: FrameMeter::default(),
+            wakeups: 0,
+            hot_reload: DevHook::from_env(),
+            started: Instant::now(),
+            next_wakeup: None,
+            smoke_frame_limit: None,
+            frames_drawn: 0,
+            #[cfg(all(debug_assertions, feature = "inspect"))]
+            inspect: None,
+            #[cfg(all(debug_assertions, feature = "inspect"))]
+            inspect_requested: false,
+        };
+        let mut platform = DeadlinePlatform::default();
+        assert!(!runner.ensure_renderer(&mut platform, WindowId(1)));
+        assert_eq!(runner.window, None, "the window must close on failure");
+        assert!(
+            matches!(&*init_error.borrow(), Some(PlatformError::Other(message)) if message == "renderer: renderer error: no adapter"),
+            "the initialization error must be recorded for run"
+        );
+        // A second call without a pending handle stays failed without
+        // overwriting the recorded error.
+        assert!(!runner.ensure_renderer(&mut platform, WindowId(1)));
+    }
+
+    #[test]
+    fn close_handler_defaults_to_close_and_can_veto() {
+        assert!(close_allowed(&mut None));
+        let mut veto: Option<Box<dyn FnMut() -> bool>> = Some(Box::new(|| false));
+        assert!(!close_allowed(&mut veto));
+        let mut allow: Option<Box<dyn FnMut() -> bool>> = Some(Box::new(|| true));
+        assert!(close_allowed(&mut allow));
+    }
+
+    #[test]
+    fn menu_handler_receives_ids_and_can_request_close() {
+        let mut app = App::window("Hello", Size::new(640.0, 400.0))
+            .on_menu(MenuSpec::default(), |id| id == "quit");
+        assert_eq!(app.menu, Some(MenuSpec::default()));
+        assert_eq!(
+            menu_requests_close(&mut app.menu_handler, "open"),
+            Some(false)
+        );
+        assert_eq!(
+            menu_requests_close(&mut app.menu_handler, "quit"),
+            Some(true)
+        );
+
+        let mut missing: Option<MenuHandler> = None;
+        assert_eq!(menu_requests_close(&mut missing, "quit"), None);
+    }
+
+    #[test]
+    fn unsupported_install_warns_and_other_errors_stay_fatal() {
+        assert!(
+            warn_unsupported_or_propagate(PlatformError::Unsupported(String::from("menu bar")))
+                .is_ok()
+        );
+        let error =
+            warn_unsupported_or_propagate(PlatformError::Menu(String::from("duplicate id")))
+                .unwrap_err();
+        assert!(matches!(error, PlatformError::Menu(message) if message == "duplicate id"));
+        let error =
+            warn_unsupported_or_propagate(PlatformError::Window(String::from("no display")))
+                .unwrap_err();
+        assert!(matches!(error, PlatformError::Window(_)));
+    }
+
+    #[test]
+    fn builder_keeps_the_tray_spec() {
+        let tray = TraySpec::new("Status", 1, 1, vec![0, 0, 0, 255]);
+        let app = App::window("Hello", Size::new(640.0, 400.0)).tray(tray.clone());
+        assert_eq!(app.tray, Some(tray));
+        assert_eq!(app.menu, None);
+    }
+
+    #[test]
+    fn tray_context_menu_ids_run_through_the_on_menu_handler() {
+        let mut app = App::window("Hello", Size::new(640.0, 400.0))
+            .on_menu(MenuSpec::default(), |id| id == "quit")
+            .tray(TraySpec::new("Status", 1, 1, vec![0, 0, 0, 255]));
+        assert!(app.tray.is_some());
+        // Tray context-menu activations arrive as menu events with their item id:
+        assert_eq!(
+            menu_requests_close(&mut app.menu_handler, "tray-open"),
+            Some(false)
+        );
+        assert_eq!(
+            menu_requests_close(&mut app.menu_handler, "quit"),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn wakeup_rearms_only_a_future_deadline() {
+        let start = Instant::now();
+        let first = start + Duration::from_millis(500);
+        let second = start + Duration::from_millis(800);
+        let window = WindowId(1);
+        let mut tree = UiTree::new();
+        let mut platform = DeadlinePlatform::default();
+
+        platform.schedule_wakeup(first);
+        platform.schedule_wakeup(second);
+        assert_eq!(platform.next_wakeup, Some(first));
+
+        // An unrelated task or tray wakeup must not lose the newer deadline.
+        drive_wakeup(
+            &mut tree,
+            &mut platform,
+            Some(window),
+            Some(second),
+            start + Duration::from_millis(400),
+        );
+        assert!(platform.fire_due(first));
+        drive_wakeup(&mut tree, &mut platform, Some(window), Some(second), first);
+        assert_eq!(
+            platform.next_wakeup,
+            Some(second),
+            "the future frame deadline was not re-armed"
+        );
+        assert!(platform.redraws.is_empty());
+
+        assert!(platform.fire_due(second));
+        drive_wakeup(&mut tree, &mut platform, Some(window), Some(second), second);
+        assert!(tree.needs_frame());
+        assert_eq!(platform.redraws, vec![window]);
+        assert_eq!(
+            platform.next_wakeup, None,
+            "a due deadline must not be re-armed into a busy loop"
+        );
+        assert!(!platform.fire_due(second));
+    }
+
+    fn frame_focus(
+        tree: &mut UiTree,
+        layout: &mut TaffyLayoutEngine,
+        text: &mut ParleyTextSystem,
+        target: &NodeRef,
+        epoch: Instant,
+    ) -> rui_core::FrameOutput {
+        let id = target.id().expect("node ref is bound");
+        tree.handle().request_focus(id, true);
+        let mut services = FrameServices::new(layout, text);
+        tree.frame(
+            &mut services,
+            Size::new(320.0, 200.0),
+            1.0,
+            epoch + Duration::from_secs(1),
+        )
+    }
+
+    #[test]
+    fn ime_follows_focus_between_fields_buttons_and_overlay_roots() {
+        let mut text = ParleyTextSystem::without_system_fonts();
+        let mut layout = TaffyLayoutEngine::new();
+        let mut tree = UiTree::new();
+        tree.set_editor_factory(text.editor_factory());
+        let first = NodeRef::new();
+        let second = NodeRef::new();
+        let readonly = NodeRef::new();
+        let button = NodeRef::new();
+        let overlay = NodeRef::new();
+        let root = div()
+            .child(TextInput(
+                TextInputProps::builder()
+                    .node_ref(first.clone())
+                    .test_id("first")
+                    .build(),
+            ))
+            .child(
+                div()
+                    .role(rui_core::access::AccessRole::Button)
+                    .attr("tabindex", "0")
+                    .node_ref(button.clone()),
+            )
+            .child(TextInput(
+                TextInputProps::builder()
+                    .node_ref(second.clone())
+                    .test_id("second")
+                    .build(),
+            ))
+            .child(TextInput(
+                TextInputProps::builder()
+                    .readonly(true)
+                    .node_ref(readonly.clone())
+                    .test_id("readonly")
+                    .build(),
+            ))
+            .child(
+                Portal::new()
+                    .dismiss_on_focus_outside(false)
+                    .child(TextInput(
+                        TextInputProps::builder()
+                            .node_ref(overlay.clone())
+                            .test_id("overlay")
+                            .build(),
+                    )),
+            );
+        tree.mount_view(root);
+        let epoch = Instant::now();
+        {
+            let mut services = FrameServices::new(&mut layout, &mut text);
+            let _ = tree.frame(&mut services, Size::new(320.0, 200.0), 1.0, epoch);
+        }
+        let first_id = first.id().expect("first bound").0;
+        let second_id = second.id().expect("second bound").0;
+        let overlay_id = overlay.id().expect("overlay bound").0;
+        assert_ne!(first_id, second_id);
+        assert_ne!(second_id, overlay_id);
+        let window = WindowId(1);
+        let mut platform = DeadlinePlatform::default();
+
+        // None -> field: enables IME for the focused field's session.
+        let output = frame_focus(&mut tree, &mut layout, &mut text, &first, epoch);
+        drive_ime(&tree, &mut platform, window, output.ime_area);
+        assert_eq!(
+            platform.ime,
+            vec![
+                ImeCall::Session(first_id),
+                ImeCall::Area(output.ime_area),
+                ImeCall::Allowed(true),
+            ]
+        );
+        assert!(output.ime_area.is_some());
+        platform.ime.clear();
+
+        // Field -> field: the new session restarts IME at the new caret area.
+        let output = frame_focus(&mut tree, &mut layout, &mut text, &second, epoch);
+        drive_ime(&tree, &mut platform, window, output.ime_area);
+        assert_eq!(
+            platform.ime,
+            vec![
+                ImeCall::Session(second_id),
+                ImeCall::Area(output.ime_area),
+                ImeCall::Allowed(true),
+            ],
+            "moving directly between two fields changes the IME session"
+        );
+        assert!(output.ime_area.is_some());
+        platform.ime.clear();
+
+        // Field -> button: IME is disabled before clearing session/area.
+        let output = frame_focus(&mut tree, &mut layout, &mut text, &button, epoch);
+        drive_ime(&tree, &mut platform, window, output.ime_area);
+        assert_eq!(
+            platform.ime,
+            vec![
+                ImeCall::Allowed(false),
+                ImeCall::Session(0),
+                ImeCall::Area(None),
+            ],
+            "leaving a text field disables IME"
+        );
+        platform.ime.clear();
+
+        // Button -> field: IME is enabled for the field's session.
+        let output = frame_focus(&mut tree, &mut layout, &mut text, &first, epoch);
+        drive_ime(&tree, &mut platform, window, output.ime_area);
+        assert_eq!(
+            platform.ime,
+            vec![
+                ImeCall::Session(first_id),
+                ImeCall::Area(output.ime_area),
+                ImeCall::Allowed(true),
+            ]
+        );
+        assert!(output.ime_area.is_some());
+        platform.ime.clear();
+
+        // Main field -> field inside the Portal overlay: IME restarts for it.
+        let output = frame_focus(&mut tree, &mut layout, &mut text, &overlay, epoch);
+        drive_ime(&tree, &mut platform, window, output.ime_area);
+        assert_eq!(
+            platform.ime,
+            vec![
+                ImeCall::Session(overlay_id),
+                ImeCall::Area(output.ime_area),
+                ImeCall::Allowed(true),
+            ],
+            "focus into the overlay root changes the IME session"
+        );
+        assert!(output.ime_area.is_some());
+        platform.ime.clear();
+
+        // Overlay field -> main field: IME restarts back on the main root.
+        let output = frame_focus(&mut tree, &mut layout, &mut text, &second, epoch);
+        drive_ime(&tree, &mut platform, window, output.ime_area);
+        assert_eq!(
+            platform.ime,
+            vec![
+                ImeCall::Session(second_id),
+                ImeCall::Area(output.ime_area),
+                ImeCall::Allowed(true),
+            ],
+            "leaving the overlay root for a main field restores its session"
+        );
+        assert!(output.ime_area.is_some());
+        platform.ime.clear();
+
+        // Editable field -> read-only field: disables IME without emitting an area.
+        let output = frame_focus(&mut tree, &mut layout, &mut text, &readonly, epoch);
+        drive_ime(&tree, &mut platform, window, output.ime_area);
+        assert_eq!(
+            platform.ime,
+            vec![
+                ImeCall::Allowed(false),
+                ImeCall::Session(0),
+                ImeCall::Area(None),
+            ],
+            "read-only fields must disable IME before clearing area"
+        );
+        platform.ime.clear();
+
+        // Read-only field -> overlay field -> button: enable then disable.
+        let output = frame_focus(&mut tree, &mut layout, &mut text, &overlay, epoch);
+        drive_ime(&tree, &mut platform, window, output.ime_area);
+        assert_eq!(
+            platform.ime,
+            vec![
+                ImeCall::Session(overlay_id),
+                ImeCall::Area(output.ime_area),
+                ImeCall::Allowed(true),
+            ]
+        );
+        platform.ime.clear();
+
+        let output = frame_focus(&mut tree, &mut layout, &mut text, &button, epoch);
+        drive_ime(&tree, &mut platform, window, output.ime_area);
+        assert_eq!(
+            platform.ime,
+            vec![
+                ImeCall::Allowed(false),
+                ImeCall::Session(0),
+                ImeCall::Area(None),
+            ]
+        );
+    }
+}

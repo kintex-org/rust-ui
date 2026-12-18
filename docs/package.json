@@ -1,0 +1,33 @@
+{
+  "name": "rust-ui-docs",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "nuxt build",
+    "dev": "nuxt dev",
+    "generate": "nuxt generate",
+    "preview": "nuxt preview",
+    "postinstall": "nuxt prepare",
+    "sync:registry": "node scripts/sync-registry.mjs"
+  },
+  "dependencies": {
+    "@nuxt/content": "^3.0.0",
+    "@nuxtjs/color-mode": "^3.5.2",
+    "better-sqlite3": "^12.0.0",
+    "lucide-vue-next": "^0.511.0",
+    "nuxt": "^4.0.0",
+    "vue": "^3.5.13",
+    "vue-router": "^4.5.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.0",
+    "tailwindcss": "^4.1.0"
+  },
+  "overrides": {
+    "tar": "^8.1.10",
+    "readdir-glob": {
+      "minimatch": "^11.0.18"
+    },
+    "zod": "^4.6.7"
+  }
+}

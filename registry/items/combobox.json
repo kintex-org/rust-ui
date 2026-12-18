@@ -1,0 +1,22 @@
+{
+  "name": "combobox",
+  "type": "component",
+  "description": "Searchable combobox with text field, chevron button, filtered list, empty message, and selection checkmark",
+  "version": "0.1.0",
+  "crates": [],
+  "registry_dependencies": [],
+  "files": [{ "path": "combobox.rs", "target": "src/ui/combobox.rs" }],
+  "tokens": {
+    "light": {
+      "popover": "oklch(1 0 0)",
+      "popover-foreground": "oklch(0.141 0.005 285.823)",
+      "muted-foreground": "oklch(0.552 0.016 285.938)"
+    },
+    "dark": {
+      "popover": "oklch(0.21 0.006 285.885)",
+      "popover-foreground": "oklch(0.985 0 0)",
+      "muted-foreground": "oklch(0.705 0.015 286.067)"
+    }
+  },
+  "categories": ["form", "overlay"]
+}
