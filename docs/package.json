@@ -22,5 +22,12 @@
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.0",
     "tailwindcss": "^4.1.0"
+  },
+  "overrides": {
+    "tar": "^8.1.10",
+    "readdir-glob": {
+      "minimatch": "^11.0.18"
+    },
+    "zod": "^4.6.7"
   }
 }
