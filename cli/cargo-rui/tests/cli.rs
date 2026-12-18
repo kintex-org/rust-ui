@@ -189,6 +189,32 @@ fn registry_module_names() -> Vec<String> {
     modules
 }
 
+/// Writes a test registry whose items request the given facade features.
+fn feature_registry(dir: &TempDir, items: &[(&str, &str)]) {
+    let entries: Vec<String> = items
+        .iter()
+        .map(|(name, _)| {
+            format!(
+                r#"{{"name":"{name}","type":"component","description":"needs features","version":"0.1.0","item":"items/{name}.json"}}"#
+            )
+        })
+        .collect();
+    dir.write(
+        "reg/index.json",
+        &format!(r#"{{"schema":1,"items":[{}]}}"#, entries.join(",")),
+    );
+    for (name, features) in items {
+        dir.write(
+            &format!("reg/items/{name}.json"),
+            &format!(
+                r#"{{"name":"{name}","type":"component","version":"0.1.0","features":{features},"files":[{{"path":"{name}.rs","target":"src/ui/{name}.rs"}}]}}"#
+            ),
+        );
+        dir.write(&format!("reg/items/{name}.rs"), &format!("// {name}\n"));
+    }
+    add_namespace(dir);
+}
+
 #[test]
 fn init_creates_project_and_refuses_second_run() {
     let dir = TempDir::new("init");
@@ -476,6 +502,248 @@ fn add_refuses_foreign_crates() {
     // Nothing was written.
     assert!(!dir.join("src/ui/greedy.rs").exists());
     assert!(!dir.read("Cargo.toml").contains("serde"));
+}
+
+#[test]
+fn add_enables_features_on_version_string_dependency() {
+    let dir = project("features-version");
+    feature_registry(
+        &dir,
+        &[
+            ("featured", r#"["icons","code"]"#),
+            ("extra", r#"["code","markdown"]"#),
+        ],
+    );
+    let manifest = "[package]\nname = \"test-app\"\nversion = \"0.1.0\"\n\n# keep comment\n[dependencies]\nrui = \"0.1\"\nother = \"1\"\n";
+    dir.write("Cargo.toml", manifest);
+    let (code, text, _) = run(dir.path(), &["add", "@test/featured"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("added features: icons, code"), "{text}");
+    let cargo = dir.read("Cargo.toml");
+    assert_eq!(
+        cargo,
+        "[package]\nname = \"test-app\"\nversion = \"0.1.0\"\n\n# keep comment\n[dependencies]\nrui = { version = \"0.1\", features = [\"icons\", \"code\"] }\nother = \"1\"\n"
+    );
+
+    // Re-adding is idempotent and reports the features as kept.
+    let (code, text, json) = run(dir.path(), &["add", "@test/featured", "--json"]);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(dir.read("Cargo.toml"), cargo);
+    let features = json.get("features").expect("features plan");
+    assert!(
+        features
+            .get("added")
+            .and_then(Json::as_array)
+            .expect("added")
+            .is_empty()
+    );
+    let kept: Vec<&str> = features
+        .get("kept")
+        .and_then(Json::as_array)
+        .expect("kept")
+        .iter()
+        .filter_map(Json::as_str)
+        .collect();
+    assert_eq!(kept, ["icons", "code"]);
+    assert!(features.get("manual_line").and_then(Json::as_str).is_none());
+
+    // A second item adds only the missing feature without duplicates.
+    let (code, text, json) = run(dir.path(), &["add", "@test/extra", "--json"]);
+    assert_eq!(code, 0, "{text}");
+    let cargo = dir.read("Cargo.toml");
+    assert!(
+        cargo.contains(
+            "rui = { version = \"0.1\", features = [\"icons\", \"code\", \"markdown\"] }"
+        ),
+        "{cargo}"
+    );
+    assert_eq!(cargo.matches("markdown").count(), 1, "{cargo}");
+    let added: Vec<&str> = json
+        .get("features")
+        .and_then(|features| features.get("added"))
+        .and_then(Json::as_array)
+        .expect("added")
+        .iter()
+        .filter_map(Json::as_str)
+        .collect();
+    assert_eq!(added, ["markdown"]);
+}
+
+#[test]
+fn add_enables_features_on_inline_table_dependency() {
+    let dir = project("features-inline");
+    feature_registry(&dir, &[("featured", r#"["icons","code"]"#)]);
+    dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"test-app\"\nversion = \"0.1.0\"\n\n[dependencies]\n# keep comment\nrui = { git = \"https://example.com/rust-ui\", features = [\"inspect\"] } # keep trailing\nother = \"1\"\n",
+    );
+    let (code, text, _) = run(dir.path(), &["add", "@test/featured"]);
+    assert_eq!(code, 0, "{text}");
+    let cargo = dir.read("Cargo.toml");
+    assert_eq!(
+        cargo,
+        "[package]\nname = \"test-app\"\nversion = \"0.1.0\"\n\n[dependencies]\n# keep comment\nrui = { git = \"https://example.com/rust-ui\", features = [\"inspect\", \"icons\", \"code\"] } # keep trailing\nother = \"1\"\n"
+    );
+
+    // An inline table without a features field gets one appended.
+    let dir = project("features-inline-new");
+    feature_registry(&dir, &[("featured", r#"["icons"]"#)]);
+    dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"test-app\"\nversion = \"0.1.0\"\n\n[dependencies]\nrui = { git = \"https://example.com/rust-ui\", default-features = false }\n",
+    );
+    let (code, text, _) = run(dir.path(), &["add", "@test/featured"]);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(
+        dir.read("Cargo.toml"),
+        "[package]\nname = \"test-app\"\nversion = \"0.1.0\"\n\n[dependencies]\nrui = { git = \"https://example.com/rust-ui\", default-features = false, features = [\"icons\"] }\n"
+    );
+}
+
+#[test]
+fn add_enables_features_on_dependency_subtable() {
+    let dir = project("features-subtable");
+    feature_registry(&dir, &[("featured", r#"["icons"]"#)]);
+    dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"test-app\"\nversion = \"0.1.0\"\n\n[dependencies.rui]\ngit = \"https://example.com/rust-ui\"\nfeatures = [\"inspect\"] # keep comment\n\n[dev-dependencies]\nother = \"1\"\n",
+    );
+    let (code, text, _) = run(dir.path(), &["add", "@test/featured"]);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(
+        dir.read("Cargo.toml"),
+        "[package]\nname = \"test-app\"\nversion = \"0.1.0\"\n\n[dependencies.rui]\ngit = \"https://example.com/rust-ui\"\nfeatures = [\"inspect\", \"icons\"] # keep comment\n\n[dev-dependencies]\nother = \"1\"\n"
+    );
+
+    // A sub-table without a features key gets a new line.
+    let dir = project("features-subtable-new");
+    feature_registry(&dir, &[("featured", r#"["icons"]"#)]);
+    dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"test-app\"\nversion = \"0.1.0\"\n\n[dependencies.rui]\ngit = \"https://example.com/rust-ui\"\n\n[dev-dependencies]\nother = \"1\"\n",
+    );
+    let (code, text, _) = run(dir.path(), &["add", "@test/featured"]);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(
+        dir.read("Cargo.toml"),
+        "[package]\nname = \"test-app\"\nversion = \"0.1.0\"\n\n[dependencies.rui]\ngit = \"https://example.com/rust-ui\"\nfeatures = [\"icons\"]\n\n[dev-dependencies]\nother = \"1\"\n"
+    );
+}
+
+#[test]
+fn add_leaves_uneditable_dependency_form_and_prints_line() {
+    let dir = project("features-workspace");
+    feature_registry(&dir, &[("featured", r#"["icons","code"]"#)]);
+    let manifest = "[package]\nname = \"test-app\"\nversion = \"0.1.0\"\n\n[dependencies]\nrui = { workspace = true }\n";
+    dir.write("Cargo.toml", manifest);
+    let (code, text, _) = run(dir.path(), &["add", "@test/featured"]);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(dir.read("Cargo.toml"), manifest);
+    assert!(
+        text.contains("rui = { workspace = true, features = [\"icons\", \"code\"] }"),
+        "{text}"
+    );
+
+    let (code, text, json) = run(dir.path(), &["add", "@test/featured", "--json"]);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(dir.read("Cargo.toml"), manifest);
+    let features = json.get("features").expect("features plan");
+    let manual: Vec<&str> = features
+        .get("manual")
+        .and_then(Json::as_array)
+        .expect("manual")
+        .iter()
+        .filter_map(Json::as_str)
+        .collect();
+    assert_eq!(manual, ["icons", "code"]);
+    assert_eq!(
+        features.get("manual_line").and_then(Json::as_str),
+        Some("rui = { workspace = true, features = [\"icons\", \"code\"] }")
+    );
+    assert!(
+        features
+            .get("added")
+            .and_then(Json::as_array)
+            .expect("added")
+            .is_empty()
+    );
+
+    // A dotted workspace key and a [dependencies.rui] sub-table stay untouched too.
+    let dir = project("features-dotted");
+    feature_registry(&dir, &[("featured", r#"["icons"]"#)]);
+    let manifest = "[package]\nname = \"test-app\"\nversion = \"0.1.0\"\n\n[dependencies]\nrui.workspace = true\n";
+    dir.write("Cargo.toml", manifest);
+    let (code, text, _) = run(dir.path(), &["add", "@test/featured"]);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(dir.read("Cargo.toml"), manifest);
+    assert!(
+        text.contains("rui = { workspace = true, features = [\"icons\"] }"),
+        "{text}"
+    );
+
+    let dir = project("features-subtable-workspace");
+    feature_registry(&dir, &[("featured", r#"["icons"]"#)]);
+    let manifest = "[package]\nname = \"test-app\"\nversion = \"0.1.0\"\n\n[dependencies.rui]\nworkspace = true\n";
+    dir.write("Cargo.toml", manifest);
+    let (code, text, _) = run(dir.path(), &["add", "@test/featured"]);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(dir.read("Cargo.toml"), manifest);
+    assert!(text.contains("features = [\"icons\"]"), "{text}");
+}
+
+#[test]
+fn add_refuses_unknown_feature_and_registry_build_validates_features() {
+    let dir = project("features-unknown");
+    feature_registry(&dir, &[("bad", r#"["teleport"]"#)]);
+    let manifest =
+        "[package]\nname = \"test-app\"\nversion = \"0.1.0\"\n\n[dependencies]\nrui = \"0.1\"\n";
+    dir.write("Cargo.toml", manifest);
+    let (code, _, json) = run(dir.path(), &["add", "@test/bad", "--json"]);
+    assert_eq!(code, 1);
+    assert_eq!(json.get("code").and_then(Json::as_str), Some("RUI0013"));
+    assert_eq!(dir.read("Cargo.toml"), manifest);
+    assert!(!dir.join("src/ui/bad.rs").exists());
+
+    let (code, _, json) = run(
+        dir.path(),
+        &["registry", "build", "reg", "--out", "dist", "--json"],
+    );
+    assert_eq!(code, 1);
+    assert_eq!(json.get("code").and_then(Json::as_str), Some("RUI0013"));
+    assert!(!dir.join("dist").exists());
+}
+
+#[test]
+fn registry_build_preserves_features_and_schema_lists_them() {
+    let dir = project("build-features");
+    feature_registry(&dir, &[("featured", r#"["icons","markdown"]"#)]);
+    let (code, text, _) = run(dir.path(), &["registry", "build", "reg", "--out", "dist"]);
+    assert_eq!(code, 0, "{text}");
+    let built = Json::parse(&dir.read("dist/featured.json")).expect("built item json");
+    let features: Vec<&str> = built
+        .get("features")
+        .and_then(Json::as_array)
+        .expect("built features")
+        .iter()
+        .filter_map(Json::as_str)
+        .collect();
+    assert_eq!(features, ["icons", "markdown"]);
+
+    let schema =
+        std::fs::read_to_string(reference_registry_dir().join("registry-item.schema.json"))
+            .expect("read schema");
+    let schema = Json::parse(&schema).expect("parse schema");
+    let allowed: Vec<&str> = schema
+        .get("properties")
+        .and_then(|properties| properties.get("features"))
+        .and_then(|features| features.get("items"))
+        .and_then(|items| items.get("enum"))
+        .and_then(Json::as_array)
+        .expect("schema features enum")
+        .iter()
+        .filter_map(Json::as_str)
+        .collect();
+    assert_eq!(allowed, ["icons", "code", "markdown"]);
 }
 
 #[test]

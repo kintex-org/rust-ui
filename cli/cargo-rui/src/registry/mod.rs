@@ -56,6 +56,8 @@ pub(crate) struct RegistryItem {
     pub(crate) version: String,
     /// Cargo dependencies to add to the project.
     pub(crate) crates: Vec<CrateDep>,
+    /// Facade features the item needs on the `rui` dependency.
+    pub(crate) features: Vec<String>,
     /// Names of items this item depends on.
     pub(crate) registry_dependencies: Vec<String>,
     /// Files to copy into the project.
@@ -552,6 +554,7 @@ impl<'a> Loader<'a> {
             description: item.description,
             version: item.version,
             crates: item.crates,
+            features: item.features,
             registry_dependencies: item.registry_dependencies,
             files,
             tokens_light: item.tokens_light,
@@ -580,6 +583,7 @@ pub(crate) struct RawItem {
     pub(crate) description: String,
     pub(crate) version: String,
     pub(crate) crates: Vec<CrateDep>,
+    pub(crate) features: Vec<String>,
     pub(crate) registry_dependencies: Vec<String>,
     pub(crate) files: Vec<RawItemFile>,
     pub(crate) tokens_light: BTreeMap<String, String>,
@@ -746,6 +750,11 @@ pub(crate) fn validate_item(json: &Json) -> Result<RawItem, Error> {
         });
     }
 
+    let features = string_list(json, "features", &context)?;
+    for feature in &features {
+        crate::project::validate_feature(feature, &context)?;
+    }
+
     let registry_dependencies = string_list(json, "registry_dependencies", &context)?;
     for dependency in &registry_dependencies {
         if dependency.is_empty() || dependency.chars().any(char::is_whitespace) {
@@ -832,6 +841,7 @@ pub(crate) fn validate_item(json: &Json) -> Result<RawItem, Error> {
         description,
         version,
         crates,
+        features,
         registry_dependencies,
         files,
         tokens_light,
@@ -957,6 +967,12 @@ pub(crate) fn item_to_json(item: &RegistryItem) -> Json {
                     })
                     .collect(),
             ),
+        ));
+    }
+    if !item.features.is_empty() {
+        fields.push((
+            "features".to_string(),
+            Json::array(item.features.iter().map(Json::string).collect()),
         ));
     }
     if !item.registry_dependencies.is_empty() {
@@ -1136,6 +1152,32 @@ mod tests {
         .expect("json");
         let item = validate_item(&json).expect("valid item");
         assert_eq!(item.crates[0].version.as_deref(), Some("^0.1.0"));
+    }
+
+    #[test]
+    fn validates_features_against_the_allow_list() {
+        let json = Json::parse(
+            r#"{"name":"x","type":"component","files":[{"path":"a.rs","target":"a.rs"}],"features":["icons","code"]}"#,
+        )
+        .expect("json");
+        let item = validate_item(&json).expect("allowed features");
+        assert_eq!(item.features, ["icons", "code"]);
+
+        let json = Json::parse(
+            r#"{"name":"x","type":"component","files":[{"path":"a.rs","target":"a.rs"}],"features":["teleport"]}"#,
+        )
+        .expect("json");
+        let error = match validate_item(&json) {
+            Ok(_) => panic!("unknown feature must be refused"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, codes::DEPENDENCY_REFUSED);
+
+        let json = Json::parse(
+            r#"{"name":"x","type":"component","files":[{"path":"a.rs","target":"a.rs"}],"features":"icons"}"#,
+        )
+        .expect("json");
+        assert!(validate_item(&json).is_err());
     }
 
     #[test]
