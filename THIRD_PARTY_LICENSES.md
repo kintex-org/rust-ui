@@ -38,11 +38,34 @@ SOFTWARE.
 The constants in [`crates/rui-icons/src/generated.rs`](crates/rui-icons/src/generated.rs)
 contain the icons of [Lucide](https://github.com/lucide-icons/lucide), release
 [1.94.0](https://github.com/lucide-icons/lucide/releases/tag/1.94.0). The
-drawings are unchanged; the markup is normalized. Lucide is licensed under the
-ISC License, and the icons derived from
+drawings are unchanged; the markup is normalized.
+
+These files embed drawings that match icons of that release:
+
+| File | Lucide icons |
+| --- | --- |
+| `registry/items/alert.rs` | `circle-exclamation-point` |
+| `registry/items/avatar.rs` | `plus` |
+| `registry/items/checkbox.rs` | `check`, `minus` |
+| `registry/items/combobox.rs` | `check`, `chevron-down` |
+| `registry/items/dialog.rs` | `x` |
+| `registry/items/dropdown-menu.rs` | `check`, `chevron-right` |
+| `registry/items/empty.rs` | `folder` |
+| `registry/items/select.rs` | `check`, `chevron-down` |
+| `registry/items/spinner.rs` | `loader-circle` |
+| `registry/items/toast.rs` | `circle-check`, `info`, `loader-circle`, `octagon-x`, `triangle-exclamation-point` |
+| `apps/agent-desktop/src/icons.rs` | `arrow-up`, `chevron-down` |
+| `apps/notes-api/src/icons.rs` | `plus` |
+| `apps/showcase/src/items.rs` | `folder` |
+
+The component pages in `docs/content/3.components/` repeat the source of the
+registry items.
+
+Lucide is licensed under the ISC License, and the icons derived from
 [Feather](https://github.com/feathericons/feather) under the MIT License.
-Applications that enable the feature `icons` must include this text, which is
-also in [`crates/rui-icons/assets/Lucide-LICENSE.txt`](crates/rui-icons/assets/Lucide-LICENSE.txt):
+Applications that enable the feature `icons` and projects that copy one of the
+registry items above must include this text, which is also in
+[`crates/rui-icons/assets/Lucide-LICENSE.txt`](crates/rui-icons/assets/Lucide-LICENSE.txt):
 
 ```text
 ISC License
