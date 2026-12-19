@@ -50,6 +50,7 @@ registry_item!(scroll_area, "scroll-area.rs");
 registry_item!(kbd, "kbd.rs");
 registry_item!(spinner, "spinner.rs");
 registry_item!(skeleton, "skeleton.rs");
+registry_item!(progress, "progress.rs");
 
 #[cfg(test)]
 mod tests {
@@ -68,8 +69,9 @@ mod tests {
 
     use super::{
         alert_dialog, app_shell, badge, button, card, checkbox, combobox, context_menu, dialog,
-        dropdown_menu, input, kbd, label, popover, radio_group, scroll_area, select, separator,
-        settings_page, skeleton, slider, spinner, switch, tabs, textarea, toast, tooltip,
+        dropdown_menu, input, kbd, label, popover, progress, radio_group, scroll_area, select,
+        separator, settings_page, skeleton, slider, spinner, switch, tabs, textarea, toast,
+        tooltip,
     };
 
     fn headless_app(root: impl View) -> Option<HeadlessApp> {
@@ -2882,5 +2884,84 @@ mod tests {
         let size = app.tree().node(node).expect("skeleton").bounds().size;
         assert_eq!(size, rui::Size::new(160.0, 16.0));
         assert!(!app.access_map().contains_key(&node));
+    }
+
+    #[test]
+    fn registry_progress_publishes_and_sanitizes_its_value() {
+        let value = signal(40.0_f64);
+        let max = signal(200.0_f64);
+        let indeterminate = signal(false);
+        let Some(mut app) = headless_app(view! {
+            <div class="w-80">
+                <progress::Progress
+                    label="Upload"
+                    value={value}
+                    max={max}
+                    indeterminate={indeterminate}
+                />
+            </div>
+        }) else {
+            return;
+        };
+        let bar = Query::by_role(AccessRole::ProgressIndicator).name("Upload");
+        // (value, max, indeterminate) -> (published value, published maximum)
+        let cases = [
+            ((40.0, 200.0, false), (Some(40.0), 200.0)),
+            ((500.0, 200.0, false), (Some(200.0), 200.0)),
+            ((-5.0, 200.0, false), (Some(0.0), 200.0)),
+            ((f64::NAN, 200.0, false), (None, 200.0)),
+            ((f64::INFINITY, 200.0, false), (None, 200.0)),
+            ((50.0, 0.0, false), (Some(50.0), 100.0)),
+            ((50.0, f64::NAN, false), (Some(50.0), 100.0)),
+            ((50.0, -1.0, false), (Some(50.0), 100.0)),
+            ((50.0, 100.0, true), (None, 100.0)),
+            ((25.0, 100.0, false), (Some(25.0), 100.0)),
+        ];
+        for (input, (now, top)) in cases {
+            value.set(input.0);
+            max.set(input.1);
+            indeterminate.set(input.2);
+            app.advance_time(Duration::from_secs(1)).expect("settle");
+            let id = app.query_one(&bar).expect("bar").node_id();
+            let access = &app.access_map()[&id];
+            assert_eq!(access.numeric_value, now, "{input:?}");
+            assert_eq!(access.min_numeric_value, Some(0.0), "{input:?}");
+            assert_eq!(access.max_numeric_value, Some(top), "{input:?}");
+
+            let state = match now {
+                None => "indeterminate",
+                Some(now) if now >= top => "complete",
+                Some(_) => "loading",
+            };
+            assert_eq!(attr(&app, id, "data-state").as_deref(), Some(state));
+            let indicator = app.tree().node(id).expect("bar").children()[0];
+            let shift = app
+                .tree()
+                .node(indicator)
+                .expect("indicator")
+                .computed_style()
+                .transform
+                .translate_x;
+            let expected = now.map_or(75.0, |now| (now / top * 100.0 - 100.0) as f32);
+            assert_eq!(shift, rui::Length::Percent(expected), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn registry_progress_indeterminate_moves_and_rests_without_motion() {
+        let Some(mut app) = headless_app(view! {
+            <div class="w-80"><progress::Progress label="Connecting" indeterminate=true /></div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::from_millis(500)).expect("start");
+        let first = app.screenshot().expect("first");
+        app.advance_time(Duration::from_millis(250)).expect("move");
+        assert_ne!(first.data, app.screenshot().expect("moved").data);
+        app.tree_mut().set_reduced_motion(true);
+        app.advance_time(Duration::from_millis(16)).expect("settle");
+        let still = app.screenshot().expect("still");
+        app.advance_time(Duration::from_millis(250)).expect("wait");
+        assert_eq!(still.data, app.screenshot().expect("later").data);
     }
 }

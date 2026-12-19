@@ -38,6 +38,7 @@ registry_item!(scroll_area, "scroll-area.rs");
 registry_item!(kbd, "kbd.rs");
 registry_item!(spinner, "spinner.rs");
 registry_item!(skeleton, "skeleton.rs");
+registry_item!(progress, "progress.rs");
 
 use rui::prelude::*;
 
@@ -600,6 +601,40 @@ pub(super) fn motion() -> impl View {
                 </badge::Badge>
             </div>
             {switches()}
+        </div>
+    }
+}
+
+pub(super) fn progress_demo() -> impl View {
+    let value = signal(40.0_f64);
+    view! {
+        <div class="flex w-96 flex-col gap-8">
+            <div class="flex flex-col gap-3">
+                <div class="flex items-center justify-between text-sm">
+                    <label::Label>"Uploading files"</label::Label>
+                    <span class="text-muted-foreground">{move || format!("{} %", value.get())}</span>
+                </div>
+                <progress::Progress label="Uploading files" value={value} />
+                <div class="flex gap-2">
+                    <button::Button
+                        size={button::Size::Sm}
+                        variant={button::Variant::Outline}
+                        on_press={move || value.update(|v| *v = (*v - 20.0).max(0.0))}
+                    >
+                        "Back"
+                    </button::Button>
+                    <button::Button
+                        size={button::Size::Sm}
+                        on_press={move || value.update(|v| *v = (*v + 20.0).min(100.0))}
+                    >
+                        "Advance"
+                    </button::Button>
+                </div>
+            </div>
+            <div class="flex flex-col gap-3">
+                <label::Label>"Connecting"</label::Label>
+                <progress::Progress label="Connecting" indeterminate=true />
+            </div>
         </div>
     }
 }

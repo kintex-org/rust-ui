@@ -58,6 +58,7 @@ catalog! {
         "kbd", "Kbd", "Displays keyboard keys and key combinations.", true, false, items::kbd::default;
         "spinner", "Spinner", "Rotating loading indicator announced as a status.", true, false, items::spinner::default;
         "skeleton", "Skeleton", "Pulsing placeholder in the shape of loading content.", true, false, items::skeleton::default;
+        "progress", "Progress", "Progress bar with a reactive value and an indeterminate state.", true, false, items::progress_demo;
     ]
     "Form Controls" => [
         "input", "Input", "Single-line text field with placeholder, validation error, and disabled states.", true, false, items::inputs;

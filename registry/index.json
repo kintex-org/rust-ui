@@ -216,6 +216,14 @@
       "version": "0.1.0",
       "categories": ["feedback"],
       "item": "items/skeleton.json"
+    },
+    {
+      "name": "progress",
+      "type": "component",
+      "description": "Progress bar with a reactive value and an indeterminate state",
+      "version": "0.1.0",
+      "categories": ["feedback"],
+      "item": "items/progress.json"
     }
   ]
 }
