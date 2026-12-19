@@ -19,3 +19,7 @@ tiny-skia.workspace = true
 resvg.workspace = true
 kurbo.workspace = true
 raw-window-handle.workspace = true
+
+[dev-dependencies]
+# Parses every icon with the rasterizer of this crate.
+rui-icons = { workspace = true, features = ["lookup"] }

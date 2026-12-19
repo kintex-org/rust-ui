@@ -509,4 +509,26 @@ mod tests {
         }
         assert!(cache.len() <= MAX_SVG_CACHE);
     }
+
+    #[test]
+    fn every_icon_rasterizes_in_the_tint_color() {
+        let tint = Some(Rgba::new(1.0, 0.0, 0.0, 1.0));
+        for icon in rui_icons::ALL {
+            let entry = rasterize_svg(icon.svg(), 24, 24, tint)
+                .unwrap_or_else(|| panic!("{} does not parse", icon.name()));
+            let pixels = entry.image.data.as_chunks::<4>().0;
+            assert!(
+                pixels.iter().any(|pixel| pixel[3] > 128),
+                "{} is blank",
+                icon.name()
+            );
+            assert!(
+                pixels
+                    .iter()
+                    .all(|pixel| pixel[3] == 0 || (pixel[1], pixel[2]) == (0, 0)),
+                "{} ignores the tint",
+                icon.name()
+            );
+        }
+    }
 }

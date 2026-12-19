@@ -13,6 +13,7 @@ members = [
     "crates/rui-primitives",
     "crates/rui-inspect",
     "crates/rui-test",
+    "crates/rui-icons",
     "cli/cargo-rui",
     "apps/*",
 ]
@@ -40,6 +41,7 @@ rui-platform = { path = "crates/rui-platform", version = "0.1.0" }
 rui-primitives = { path = "crates/rui-primitives", version = "0.1.0" }
 rui-inspect = { path = "crates/rui-inspect", version = "0.1.0" }
 rui-test = { path = "crates/rui-test", version = "0.1.0" }
+rui-icons = { path = "crates/rui-icons", version = "0.1.0" }
 
 # External crates (versions checked against crates.io, December 2026)
 wgpu = "31.0"

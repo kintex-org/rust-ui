@@ -2650,6 +2650,7 @@ version = "0.1.0"
 dependencies = [
  "rui",
  "rui-core",
+ "rui-icons",
  "rui-inspect",
  "rui-layout",
  "rui-macros",
@@ -2669,6 +2670,10 @@ dependencies = [
  "raw-window-handle",
  "rui-style",
 ]
+
+[[package]]
+name = "rui-icons"
+version = "0.1.0"
 
 [[package]]
 name = "rui-inspect"
@@ -2739,6 +2744,7 @@ dependencies = [
  "raw-window-handle",
  "resvg",
  "rui-core",
+ "rui-icons",
  "rui-style",
  "tiny-skia 0.12.0",
  "wgpu",

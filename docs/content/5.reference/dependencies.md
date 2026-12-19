@@ -101,6 +101,12 @@ references to the full license texts are in
 [THIRD_PARTY_LICENSES.md](https://github.com/kintex-org/rust-ui/blob/main/THIRD_PARTY_LICENSES.md); the license files
 lie next to the fonts in `crates/rui-text/assets/`.
 
+`rui-icons` contains the Lucide icons (ISC, parts from Feather under MIT) as generated
+constants. `scripts/generate-icons.py` pins the release version and the SHA-256 of the
+archive and of the license text; `python3 -I scripts/generate-icons.py --check` compares
+the committed files with the pinned release. The license text is in
+`crates/rui-icons/assets/Lucide-LICENSE.txt`. Builds need no network.
+
 ## General exit plan
 
 1. Primary: fork under our own organization once the upstream policy
