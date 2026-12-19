@@ -154,6 +154,8 @@ against it and produces a hostable registry directory with inline contents.
 - Display and feedback components:
   - Kbd (`Kbd` for one key, `KbdGroup` for a combination). It only shows its
     children and registers no shortcut.
+  - Spinner (rotating ring, role `status`, `label` defaults to "Loading").
+    With reduced motion the ring stands still.
 - Overlay components: Dialog (Root, Trigger, Overlay, Content, Header, Title,
   Description, Body, Footer, Close; Body scrolls between a fixed header and
   footer; close cross in the corner, can be disabled via

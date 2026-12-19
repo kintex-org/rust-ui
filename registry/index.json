@@ -200,6 +200,14 @@
       "version": "0.1.0",
       "categories": ["display"],
       "item": "items/kbd.json"
+    },
+    {
+      "name": "spinner",
+      "type": "component",
+      "description": "Rotating loading indicator with an accessible status label",
+      "version": "0.1.0",
+      "categories": ["feedback"],
+      "item": "items/spinner.json"
     }
   ]
 }

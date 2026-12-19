@@ -23,6 +23,7 @@ const GROUP_MAP = {
   separator: ['Components', 5],
   tabs: ['Components', 6],
   kbd: ['Components', 7],
+  spinner: ['Components', 8],
   input: ['Form Controls', 1],
   textarea: ['Form Controls', 2],
   checkbox: ['Form Controls', 3],

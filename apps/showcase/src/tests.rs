@@ -64,8 +64,13 @@ fn all_pages_render() {
         );
         for dark in [false, true] {
             app.set_dark_mode(dark).unwrap();
-            app.wait_for_animations(std::time::Duration::from_secs(2))
-                .unwrap();
+            let settle = std::time::Duration::from_secs(2);
+            // These pages show animations that never end.
+            if matches!(page.id, "spinner") {
+                app.advance_time(settle).unwrap();
+            } else {
+                app.wait_for_animations(settle).unwrap();
+            }
             assert_eq!(app.screenshot().unwrap().height, 640);
         }
     }
@@ -300,9 +305,14 @@ type Story = (&'static str, Size, fn() -> AnyView);
 
 #[test]
 fn display_and_feedback_snapshots() {
-    let stories: &[Story] = &[("kbd", Size::new(240., 120.), || {
-        AnyView::new(items::kbd::default())
-    })];
+    let stories: &[Story] = &[
+        ("kbd", Size::new(240., 120.), || {
+            AnyView::new(items::kbd::default())
+        }),
+        ("spinner", Size::new(320., 160.), || {
+            AnyView::new(items::spinner::default())
+        }),
+    ];
     for (name, size, build) in stories {
         let Some(mut app) = app(
             *size,

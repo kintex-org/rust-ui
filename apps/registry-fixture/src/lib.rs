@@ -48,6 +48,7 @@ registry_item!(context_menu, "context-menu.rs");
 registry_item!(combobox, "combobox.rs");
 registry_item!(scroll_area, "scroll-area.rs");
 registry_item!(kbd, "kbd.rs");
+registry_item!(spinner, "spinner.rs");
 
 #[cfg(test)]
 mod tests {
@@ -67,7 +68,7 @@ mod tests {
     use super::{
         alert_dialog, app_shell, badge, button, card, checkbox, combobox, context_menu, dialog,
         dropdown_menu, input, kbd, label, popover, radio_group, scroll_area, select, separator,
-        settings_page, slider, switch, tabs, textarea, toast, tooltip,
+        settings_page, slider, spinner, switch, tabs, textarea, toast, tooltip,
     };
 
     fn headless_app(root: impl View) -> Option<HeadlessApp> {
@@ -2832,5 +2833,40 @@ mod tests {
             .map(|node| node.bounds().size.height)
             .collect();
         assert_eq!(heights, [20.0, 32.0]);
+    }
+
+    #[test]
+    fn registry_spinner_is_a_named_status_and_stays_visible_without_motion() {
+        let Some(mut app) = headless_app(view! {
+            <div class="flex gap-2">
+                <spinner::Spinner />
+                <spinner::Spinner label="Saving" class="size-6" />
+            </div>
+        }) else {
+            return;
+        };
+        let status = |name| Query::by_role(AccessRole::Status).name(name);
+        app.query_one(&status("Loading")).expect("default label");
+        let saving = app.query_one(&status("Saving")).expect("own label");
+        assert_eq!(saving.bounds.size, rui::Size::new(24.0, 24.0));
+        let first = app.screenshot().expect("first frame");
+        app.advance_time(Duration::from_millis(250)).expect("turn");
+        assert_ne!(first.data, app.screenshot().expect("turned").data);
+
+        app.tree_mut().set_reduced_motion(true);
+        app.advance_time(Duration::from_millis(16)).expect("settle");
+        let still = app.screenshot().expect("still");
+        assert!(
+            still
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel != &still.data[..4]),
+            "the ring must stay visible"
+        );
+        app.advance_time(Duration::from_millis(250)).expect("wait");
+        assert_eq!(still.data, app.screenshot().expect("later").data);
+        app.query_one(&status("Saving")).expect("still announced");
     }
 }
