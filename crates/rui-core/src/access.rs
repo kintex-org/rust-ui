@@ -309,7 +309,8 @@ pub struct AccessNode {
     /// keyboard focus on the container while pointing at an inner item, such
     /// as a combobox input pointing at the highlighted option.
     pub active_descendant: Option<NodeId>,
-    /// Checked state for checkable controls.
+    /// Checked state of checkable controls (ARIA `aria-checked`) and pressed
+    /// state of toggle buttons (ARIA `aria-pressed`).
     pub checked: Option<AccessChecked>,
     /// Orientation of the control (ARIA `aria-orientation`).
     pub orientation: Option<AccessOrientation>,

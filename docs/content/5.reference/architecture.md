@@ -1080,6 +1080,16 @@ other modules use safe wrappers.
   Focus and blur requests via `TreeHandle`/`NodeRef` run through `set_focus` and
   dispatch `Focus`/`Blur`; the frame pipeline removes focus from nodes that
   become `display: none` or `disabled` or lie under a hidden ancestor.
+- Labels: the attribute `for` names a control by its `id`, as in HTML. After a
+  primary click whose default was not prevented, the nearest ancestor with `for`
+  focuses its control and dispatches a `Click` to it when its role is `Button`,
+  `Checkbox`, `Switch` or `Radio`; other controls only take the focus. Focusable
+  content between the click and the label handles its own click, so a label can
+  contain its control. A control that cannot take the focus itself (`RadioGroup`)
+  passes it to its first tab stop without a click, and a disabled control stays
+  untouched.
+  `for` does not make the label focusable and adds no accessibility action; the
+  name comes from `aria-labelledby`.
 - Color scheme at runtime: the tree's effective dark flag starts from the
   platform messages (`WindowEvent::ThemeChanged`/`SettingsChanged`) and can be overridden per
   tree via `UiTree::set_color_scheme(Some(ColorScheme::Dark))`
@@ -1229,6 +1239,9 @@ other modules use safe wrappers.
   synthetic root so that AccessKit discards the old content. Static text
   stands in `value` because AccessKit reads the content of a `Label` from it; an
   explicit `aria-label` remains the accessible name in `label`.
+  An empty label or `aria-label` names nothing, so `aria-labelledby` or the
+  contents follow. `checked` also carries `aria-pressed` of toggle buttons, which
+  keep the role `Button` and offer the `Toggle` action.
   `aria-valuenow`, `-valuemin` and `-valuemax` yield the numeric value range;
   `aria-orientation`, `aria-live` and `aria-modal` the remaining states. A rich
   text node resolves to role `Paragraph` by default. Its paragraph text is
