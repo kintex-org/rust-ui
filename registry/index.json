@@ -224,6 +224,14 @@
       "version": "0.1.0",
       "categories": ["feedback"],
       "item": "items/progress.json"
+    },
+    {
+      "name": "alert",
+      "type": "component",
+      "description": "Alert message with default and destructive variants, icon, title, and description",
+      "version": "0.1.0",
+      "categories": ["feedback"],
+      "item": "items/alert.json"
     }
   ]
 }

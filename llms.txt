@@ -53,7 +53,7 @@
 
 ## Registry
 
-The reference registry under [registry/](registry/README.md) contains 26 shadcn/ui-style components (`button`, `badge`, `card`, `label`, `separator`, `tabs`, `input`, `textarea`, `checkbox`, `radio-group`, `switch`, `slider`, `select`, `combobox`, `dialog`, `alert-dialog`, `popover`, `dropdown-menu`, `context-menu`, `tooltip`, `toast`, `scroll-area`, `kbd`, `spinner`, `skeleton`, `progress`) and 2 blocks (`settings-page`, `app-shell`), machine-readable in [registry/index.json](registry/index.json). `cargo rui add <name>` copies the source code into the project, which then owns the code.
+The reference registry under [registry/](registry/README.md) contains 27 shadcn/ui-style components (`button`, `badge`, `card`, `label`, `separator`, `tabs`, `input`, `textarea`, `checkbox`, `radio-group`, `switch`, `slider`, `select`, `combobox`, `dialog`, `alert-dialog`, `popover`, `dropdown-menu`, `context-menu`, `tooltip`, `toast`, `scroll-area`, `kbd`, `spinner`, `skeleton`, `progress`, `alert`) and 2 blocks (`settings-page`, `app-shell`), machine-readable in [registry/index.json](registry/index.json). `cargo rui add <name>` copies the source code into the project, which then owns the code.
 
 ## Architecture and contracts
 

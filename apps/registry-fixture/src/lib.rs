@@ -51,6 +51,7 @@ registry_item!(kbd, "kbd.rs");
 registry_item!(spinner, "spinner.rs");
 registry_item!(skeleton, "skeleton.rs");
 registry_item!(progress, "progress.rs");
+registry_item!(alert, "alert.rs");
 
 #[cfg(test)]
 mod tests {
@@ -68,9 +69,9 @@ mod tests {
     use rui::{AccessRole, Callback};
 
     use super::{
-        alert_dialog, app_shell, badge, button, card, checkbox, combobox, context_menu, dialog,
-        dropdown_menu, input, kbd, label, popover, progress, radio_group, scroll_area, select,
-        separator, settings_page, skeleton, slider, spinner, switch, tabs, textarea, toast,
+        alert, alert_dialog, app_shell, badge, button, card, checkbox, combobox, context_menu,
+        dialog, dropdown_menu, input, kbd, label, popover, progress, radio_group, scroll_area,
+        select, separator, settings_page, skeleton, slider, spinner, switch, tabs, textarea, toast,
         tooltip,
     };
 
@@ -2963,5 +2964,81 @@ mod tests {
         let still = app.screenshot().expect("still");
         app.advance_time(Duration::from_millis(250)).expect("wait");
         assert_eq!(still.data, app.screenshot().expect("later").data);
+    }
+
+    #[test]
+    fn registry_alert_has_its_role_and_aligns_the_icon_column() {
+        const ICON: &str = "<svg viewBox=\"0 0 8 8\"><path d=\"M0 0h8v8H0z\"/></svg>";
+        let icon = signal(String::new());
+        let Some(mut app) = headless_app(view! {
+            <alert::Alert icon={icon}>
+                <alert::AlertTitle>"Title"</alert::AlertTitle>
+                <alert::AlertDescription>"Description"</alert::AlertDescription>
+            </alert::Alert>
+        }) else {
+            return;
+        };
+        app.query_one(&Query::by_role(AccessRole::Alert))
+            .expect("alert role");
+        let left = |app: &mut HeadlessApp, text: &str| {
+            let bounds = app.query_one(&Query::by_text(text)).expect("text").bounds;
+            bounds.origin.x
+        };
+        // Border (1) and padding (16), then the icon (16) and its gap (12).
+        assert_eq!(left(&mut app, "Title"), 17.0);
+        assert_eq!(left(&mut app, "Description"), 17.0);
+        icon.set(String::from(ICON));
+        app.advance_time(Duration::from_millis(16)).expect("update");
+        assert_eq!(left(&mut app, "Title"), 45.0);
+        assert_eq!(left(&mut app, "Description"), 45.0);
+        icon.set(String::new());
+        app.advance_time(Duration::from_millis(16)).expect("update");
+        assert_eq!(left(&mut app, "Title"), 17.0);
+    }
+
+    #[test]
+    fn registry_display_and_feedback_text_meets_contrast_in_light_and_dark() {
+        let mut failures = Vec::new();
+        for dark in [false, true] {
+            let mode = if dark { "dark" } else { "light" };
+            let Some(mut app) = headless_app(view! {
+                <div class="flex flex-col bg-background text-foreground">
+                    <kbd::Kbd>"Kbd"</kbd::Kbd>
+                    <alert::Alert>
+                        <alert::AlertTitle>"Alert title"</alert::AlertTitle>
+                        <alert::AlertDescription>"Alert description"</alert::AlertDescription>
+                    </alert::Alert>
+                    <alert::Alert variant={alert::Variant::Destructive}>
+                        <alert::AlertTitle>"Destructive title"</alert::AlertTitle>
+                        <alert::AlertDescription>"Destructive description"</alert::AlertDescription>
+                    </alert::Alert>
+                </div>
+            }) else {
+                return;
+            };
+            app.set_dark_mode(dark).expect("mode");
+            for (text, surface) in [
+                ("Kbd", "muted"),
+                ("Alert title", "card"),
+                ("Alert description", "card"),
+                ("Destructive title", "card"),
+                ("Destructive description", "card"),
+            ] {
+                let node = app.query_one(&Query::by_text(text)).expect(text).node_id();
+                let style = app.tree().node(node).expect("node").computed_style();
+                check(
+                    &format!("{mode} {text}"),
+                    style.foreground,
+                    token_color(surface, dark),
+                    token_color("background", dark),
+                    &mut failures,
+                );
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "contrast below 4.5:1:\n{}",
+            failures.join("\n")
+        );
     }
 }

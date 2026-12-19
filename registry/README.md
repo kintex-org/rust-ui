@@ -125,6 +125,7 @@ against it and produces a hostable registry directory with inline contents.
     surrounding tooltip.
   - Progress has an indeterminate state of its own, a segment that travels
     along the track.
+  - Alert takes its icon as a prop instead of an `svg` child.
   - AlertDialog lacks the small size and the media area, Tabs the line
     variant and the vertical orientation, Combobox chips, groups and the
     remove button.
@@ -161,6 +162,8 @@ against it and produces a hostable registry directory with inline contents.
   - Skeleton (pulsing placeholder, hidden from accessibility).
   - Progress (reactive `value`, `max` and `indeterminate`, role `progressbar`
     with the numeric value, limited to `0..=max`).
+  - Alert (variants `default` and `destructive`, `AlertTitle`,
+    `AlertDescription`, `icon` with SVG markup, role `alert`).
 - Overlay components: Dialog (Root, Trigger, Overlay, Content, Header, Title,
   Description, Body, Footer, Close; Body scrolls between a fixed header and
   footer; close cross in the corner, can be disabled via

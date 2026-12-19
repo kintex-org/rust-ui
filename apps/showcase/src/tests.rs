@@ -321,6 +321,9 @@ fn display_and_feedback_snapshots() {
         ("progress-indeterminate", Size::new(400., 100.), || {
             AnyView::new(items::progress::indeterminate())
         }),
+        ("alert", Size::new(560., 320.), || {
+            AnyView::new(items::alert::default())
+        }),
     ];
     for (name, size, build) in stories {
         let Some(mut app) = app(
