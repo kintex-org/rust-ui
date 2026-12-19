@@ -2044,7 +2044,7 @@ fn measured_resize_to_half_width_keeps_anchor_and_contiguous_rows() {
 }
 
 #[test]
-fn scroll_request_clamped_by_tree_clears_override_and_later_wheel_shows_right_rows() {
+fn prepending_at_the_end_keeps_rows_and_later_wheel_shows_right_rows() {
     let items = signal((0_usize..100).collect::<Vec<_>>());
     let Some(mut app) = make_app({
         let container_class = style_class(|s| {
@@ -2074,30 +2074,32 @@ fn scroll_request_clamped_by_tree_clears_override_and_later_wheel_shows_right_ro
     settle(&mut app);
     assert!((app.tree().scroll_offset(container).y - 2100.0).abs() <= 1.0);
 
-    // The new target (2520) is beyond the old layout range, so the tree
-    // clamps the request to the current offset 2100 at frame start.
+    // The new target (2580) is beyond the old scroll range, so it can only be
+    // reached after the new content is laid out, within the same frame.
     let mut next: Vec<usize> = (1000..1020).collect();
     next.extend(items.get());
     items.set(next);
+    pump(&mut app);
+    assert!((app.tree().scroll_offset(container).y - 2580.0).abs() <= 1.0);
     settle(&mut app);
-    assert!((app.tree().scroll_offset(container).y - 2100.0).abs() <= 1.0);
+    assert!((app.tree().scroll_offset(container).y - 2580.0).abs() <= 1.0);
     let indices: Vec<usize> = row_nodes(&app)
         .iter()
         .map(|&n| row_index(&app, n))
         .collect();
-    assert!(indices.contains(&85) && indices.contains(&102));
-    assert!(!indices.contains(&105));
+    assert!(indices.contains(&107) && indices.contains(&119));
+    assert!(!indices.contains(&100));
 
     // A later wheel scroll must not be pinned by a stale override.
     wheel_scroll(&mut app, -120.0);
     settle(&mut app);
-    assert!((app.tree().scroll_offset(container).y - 1980.0).abs() <= 1.0);
+    assert!((app.tree().scroll_offset(container).y - 2460.0).abs() <= 1.0);
     let mut actual: Vec<usize> = row_nodes(&app)
         .iter()
         .map(|&n| row_index(&app, n))
         .collect();
     actual.sort_unstable();
-    let expected: Vec<usize> = (80..98).collect();
+    let expected: Vec<usize> = (100..118).collect();
     assert_eq!(actual, expected);
     assert!(!app.needs_frame());
 }

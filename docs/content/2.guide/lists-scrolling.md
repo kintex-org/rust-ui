@@ -90,14 +90,14 @@ and below. It is suited for long lists; rows carry
 
 Both modes keep the key of the first visible row including its inner
 offset fixed (anchor) when items or measured heights change, so that the
-content does not jump. Focus on a row or a nested element protects the
+content does not jump. At offset zero the list stays at its top. Focus on a row or a nested element protects the
 row: it keeps `NodeId` and row state even when it is outside the
 window. Scrolling without item change does not call the row builder.
 
 The container class sets size and appearance (the container scrolls
 vertically automatically); `row_height`, `row_height_mode`, `overscan`,
 `class`, `role` (default `List`, with `ListBox` rows become `Option`),
-`label` and `handle` are builder methods.
+`label`, `handle` and `follow_end` are builder methods.
 
 ### `VirtualList::new`
 
@@ -176,6 +176,112 @@ You get a `VirtualListHandle` via
 `Rc<RefCell<Option<VirtualListHandle>>>` with `VirtualList::handle`;
 `scroll_to_index(index, align)` scrolls with `ScrollAlign::Start`, `Center`,
 `End` or `Nearest` to the row.
+
+### Following the end (chat)
+
+`follow_end(true)` keeps the list at its end while content grows, for
+example while a chat answer streams in. It is off by default and accepts a
+value, a signal or a closure. The list starts at the end, and the end of the
+content stays at the bottom of the viewport when rows are appended, the last
+row grows, rows are measured again or the viewport resizes, within the same
+frame.
+
+- **Release:** any scroll up by the user releases the list, even by one
+  pixel: wheel, trackpad, keyboard, scrollbar or `scroll_to_index` to a row
+  away from the end. New content then no longer moves the visible rows.
+  `TreeHandle::scroll_to` on the list container counts as a user scroll,
+  because scrollbars use it.
+- **Follow again:** scrolling down to within `FOLLOW_END_THRESHOLD` (8 px) of
+  the end or `VirtualListHandle::scroll_to_end()`. A list also follows again
+  when its content shrinks so far that it rests exactly at the end, for
+  example when everything fits the viewport.
+- **Older messages:** prepended rows keep the visible rows in place. In
+  follow mode this also holds at the very top of the list, where a list
+  without it shows the new first rows.
+- **Switching at runtime:** switching on follows right away only at the end,
+  otherwise as soon as the user returns there. Switching off keeps the
+  position.
+
+The handle provides two signals for a "Jump to latest" button: `following()`
+and `at_end()` (within the threshold of the end, also without `follow_end`).
+Use `VirtualList::reactive` with `RowHeightMode::Measured` for a chat, so
+that a growing message updates its text instead of rebuilding its row:
+
+```rust
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use rui::prelude::*;
+use rui::primitives::virtual_list::{RowHeightMode, RowState, VirtualList, VirtualListHandle};
+use rui::view::Show;
+
+#[derive(Clone, PartialEq)]
+struct Message {
+    id: u64,
+    text: String,
+}
+
+fn chat(messages: Signal<Vec<Message>>) -> impl View {
+    let handle: Rc<RefCell<Option<VirtualListHandle>>> = Rc::new(RefCell::new(None));
+    let list = VirtualList::reactive(
+        messages,
+        |message: &Message| message.id,
+        |row: RowState<Message>| {
+            let message = row.item();
+            div()
+                .class(tw!("px-4 py-2 text-sm"))
+                .child(move || text(message.get().text))
+        },
+    )
+    .row_height_mode(RowHeightMode::Measured { estimated: 48.0 })
+    .follow_end(true)
+    .handle(Rc::clone(&handle))
+    .label("Messages")
+    .class(tw!("h-full w-full"));
+
+    div()
+        .class(tw!("relative h-96 w-80"))
+        .child(list)
+        // Mounted after the list, so the handle is set.
+        .child(move || {
+            let list = handle.borrow().clone().expect("the list is mounted");
+            let at_end = list.at_end();
+            Show::new(
+                move || !at_end.get(),
+                move || {
+                    let list = list.clone();
+                    view! {
+                        <button
+                            class="absolute bottom-4 right-4 rounded-full bg-primary px-3 py-1 text-xs text-primary-foreground"
+                            on:click={move |_| list.scroll_to_end()}
+                        >
+                            "Jump to latest"
+                        </button>
+                    }
+                },
+                div,
+            )
+        })
+}
+
+fn main() {
+    let messages = signal(vec![Message { id: 1, text: String::from("Hello") }]);
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(chat(messages));
+    assert!(tree.node(root).is_some());
+
+    // Streaming: each chunk grows the last message.
+    messages.update(|messages| {
+        if let Some(last) = messages.last_mut() {
+            last.text.push_str(", how are you?");
+        }
+    });
+}
+```
+
+Growing a row keeps the key map and the height index. What still grows with
+the number of rows is cloning the item list and comparing its keys, so keep
+items cheap to clone in very long chats, for example with `Rc<str>`.
 
 ## Which variant when?
 
