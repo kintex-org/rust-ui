@@ -42,6 +42,7 @@ ALLOWED_EXTERNAL_OWNERS: dict[str, set[str]] = {
     "objc2": {"rui-platform"},
     "objc2-app-kit": {"rui-platform"},
     "objc2-foundation": {"rui-platform"},
+    "png": {"rui-platform"},
     "smithay-client-toolkit": {"rui-platform"},
     "tray-icon": {"rui-platform"},
     "windows": {"rui-platform"},

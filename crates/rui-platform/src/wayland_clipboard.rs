@@ -33,7 +33,7 @@
 //! `wl_pointer` (via `smithay-client-toolkit`'s [`PointerHandler`]) and
 //! `wl_keyboard` (via a raw [`Dispatch`] impl, without the xkbcommon feature)
 //! on every seat and records the last enter/press/key serials per seat in
-//! [`SeatSerials`]; [`ClipboardState::write_text`] passes the newest tracked
+//! [`SeatSerials`]; [`ClipboardState::write_payload`] passes the newest tracked
 //! serial **of the same seat** it writes to. Serial 0 is only the documented
 //! fallback when no input serial was ever observed on that seat.
 //! Drag-and-drop offer serials keep feeding the same per-seat tracker.
@@ -65,8 +65,10 @@
 //! naming the protocol (`wl_data_device_manager` or
 //! `zwp_primary_selection_device_manager_v1`). Timeouts, I/O failures, a
 //! stopped worker thread, and a shutdown timeout map to
-//! [`PlatformError::Clipboard`]. No selection offer, an offer without a text
-//! MIME type, and an empty transfer all map to `Ok(None)`. Connecting to the
+//! [`PlatformError::Clipboard`]. No selection offer, an offer without a
+//! matching MIME type, and an empty transfer all map to `Ok(None)`. So does
+//! undecodable image data. An image or file list beyond its transfer limit
+//! ([`MAX_PNG_BYTES`], [`MAX_URI_LIST_BYTES`]) is an error. Connecting to the
 //! display is the caller's responsibility; [`WaylandClipboard::new`] only
 //! reports failures of the worker setup on the passed connection.
 //!
@@ -81,10 +83,13 @@
 
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender as MpscSender};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use rui_core::scene::Image;
 use rui_core::traits::PlatformError;
 use smithay_client_toolkit::data_device_manager::data_device::{DataDevice, DataDeviceHandler};
 use smithay_client_toolkit::data_device_manager::data_offer::{
@@ -131,6 +136,8 @@ use smithay_client_toolkit::{
 };
 use winit::event_loop::OwnedDisplayHandle;
 
+use crate::clipboard_formats::{decode_png, encode_png, parse_uri_list};
+
 /// Name of the core protocol global providing the normal clipboard.
 const DATA_DEVICE_PROTOCOL: &str = "wl_data_device_manager";
 /// Name of the unstable protocol global providing the primary selection.
@@ -143,6 +150,14 @@ const TEXT_MIME_TYPES: &[&str] = &[
     "string",
     "text",
 ];
+/// MIME type offered and read for images.
+const IMAGE_MIME_TYPES: &[&str] = &["image/png"];
+/// MIME type read for copied files.
+const FILE_MIME_TYPES: &[&str] = &["text/uri-list"];
+/// Largest encoded image accepted from another application.
+const MAX_PNG_BYTES: u64 = 128 * 1024 * 1024;
+/// Largest file list accepted from another application.
+const MAX_URI_LIST_BYTES: u64 = 4 * 1024 * 1024;
 /// Maximum time [`WaylandClipboard::new`] waits for the worker thread to initialize.
 const INIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum time [`WaylandClipboard::read`] and [`WaylandClipboard::write`] block.
@@ -164,20 +179,73 @@ const _: fn() = || {
     assert_send::<Connection>();
 };
 
-/// Returns whether `mime` is one of the text MIME types this backend serves.
-fn is_text_mime(mime: &str) -> bool {
-    TEXT_MIME_TYPES
-        .iter()
-        .any(|wanted| wanted.eq_ignore_ascii_case(mime))
+/// What a read asks the selection for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Text,
+    Image,
+    Files,
 }
 
-/// Picks the preferred text MIME type out of the types an offer advertises.
+impl Format {
+    /// Accepted MIME types in preference order.
+    fn mime_types(self) -> &'static [&'static str] {
+        match self {
+            Self::Text => TEXT_MIME_TYPES,
+            Self::Image => IMAGE_MIME_TYPES,
+            Self::Files => FILE_MIME_TYPES,
+        }
+    }
+
+    /// Largest accepted transfer; text is unlimited.
+    fn limit(self) -> Option<u64> {
+        match self {
+            Self::Text => None,
+            Self::Image => Some(MAX_PNG_BYTES),
+            Self::Files => Some(MAX_URI_LIST_BYTES),
+        }
+    }
+}
+
+/// Data this application serves as a selection.
+#[derive(Debug, Clone)]
+struct Payload {
+    mime_types: &'static [&'static str],
+    bytes: Arc<[u8]>,
+}
+
+impl Payload {
+    fn text(text: &str) -> Self {
+        Self {
+            mime_types: TEXT_MIME_TYPES,
+            bytes: Arc::from(text.as_bytes()),
+        }
+    }
+
+    fn png(bytes: Vec<u8>) -> Self {
+        Self {
+            mime_types: IMAGE_MIME_TYPES,
+            bytes: Arc::from(bytes),
+        }
+    }
+
+    /// Returns the bytes for a requested MIME type that was offered.
+    fn serve(&self, mime: &str) -> Option<Arc<[u8]>> {
+        self.mime_types
+            .iter()
+            .any(|offered| offered.eq_ignore_ascii_case(mime))
+            .then(|| Arc::clone(&self.bytes))
+    }
+}
+
+/// Picks the preferred MIME type for `format` out of the types an offer
+/// advertises.
 ///
 /// Returns the offered string (with its original casing) so the `receive`
 /// request names exactly what the source advertised. Returns `None` when the
-/// offer carries no text MIME type.
-fn pick_text_mime(offered: &[String]) -> Option<String> {
-    TEXT_MIME_TYPES.iter().find_map(|wanted| {
+/// offer does not carry the format.
+fn pick_mime(format: Format, offered: &[String]) -> Option<String> {
+    format.mime_types().iter().find_map(|wanted| {
         offered
             .iter()
             .find(|mime| mime.eq_ignore_ascii_case(wanted))
@@ -356,7 +424,7 @@ impl SeatSerials {
     }
 }
 
-/// Pure seat-selection policy for [`ClipboardState::write_text`], kept free of
+/// Pure seat-selection policy for [`ClipboardState::write_payload`], kept free of
 /// Wayland objects so it is deterministically unit-testable.
 ///
 /// `candidates` holds one `(has_device, serials)` pair per seat, in seat order.
@@ -389,20 +457,24 @@ fn select_write_target(candidates: &[(bool, SeatSerials)]) -> Option<(usize, u32
 
 /// A command sent from the UI thread to the worker thread.
 enum Command {
-    /// Store `text` as the selection of the protocol behind `primary`.
+    /// Store `payload` as the selection of the protocol behind `primary`.
     Write {
-        text: String,
+        payload: Payload,
         primary: bool,
         reply: MpscSender<Result<(), Failure>>,
     },
     /// Read the current selection of the protocol behind `primary`.
     Read {
+        format: Format,
         primary: bool,
-        reply: MpscSender<Result<Option<String>, Failure>>,
+        reply: MpscSender<ReadReply>,
     },
     /// Stop the worker thread; sending wakes the dispatch loop.
     Quit,
 }
+
+/// Raw bytes of a read; `None` when the selection does not carry the format.
+type ReadReply = Result<Option<Vec<u8>>, Failure>;
 
 /// The outcome of a drained receive pipe, sent back by a reader thread.
 struct ReadFinished {
@@ -413,19 +485,19 @@ struct ReadFinished {
 /// A read whose data transfer is still in flight.
 struct PendingRead {
     id: u64,
-    reply: MpscSender<Result<Option<String>, Failure>>,
+    reply: MpscSender<ReadReply>,
 }
 
-/// A live copy/paste source and the text it serves.
+/// A live copy/paste source and the data it serves.
 struct ActiveCopy {
     source: CopyPasteSource,
-    text: String,
+    payload: Payload,
 }
 
-/// A live primary selection source and the text it serves.
+/// A live primary selection source and the data it serves.
 struct ActiveSelection {
     source: PrimarySelectionSource,
-    text: String,
+    payload: Payload,
 }
 
 /// The clipboard devices and input bindings created for one seat.
@@ -451,12 +523,12 @@ struct KeyboardSeatData {
 }
 
 /// A selection offer of either protocol, unified for reading.
-enum TextOffer {
+enum Offer {
     Clipboard(SelectionOffer),
     Primary(PrimarySelectionOffer),
 }
 
-impl TextOffer {
+impl Offer {
     /// Runs `callback` with the MIME types the offer advertises.
     fn with_mime_types<T>(&self, callback: impl Fn(&[String]) -> T) -> T {
         match self {
@@ -578,13 +650,25 @@ impl WaylandClipboard {
     /// compositor cancels it. Missing protocols map to
     /// [`PlatformError::Unsupported`], timeouts to [`PlatformError::Clipboard`].
     pub(crate) fn write(&mut self, text: &str, primary: bool) -> Result<(), PlatformError> {
+        self.write_payload(Payload::text(text), primary)
+    }
+
+    /// Stores an image as the normal clipboard, offered as `image/png`.
+    pub(crate) fn write_image(&mut self, image: &Image) -> Result<(), PlatformError> {
+        let bytes = encode_png(image).ok_or_else(|| {
+            PlatformError::Clipboard(String::from("failed to encode the clipboard image"))
+        })?;
+        self.write_payload(Payload::png(bytes), false)
+    }
+
+    fn write_payload(&mut self, payload: Payload, primary: bool) -> Result<(), PlatformError> {
         self.caps
             .check(primary)
             .map_err(Failure::into_platform_error)?;
         let (reply_tx, reply_rx) = mpsc::channel::<Result<(), Failure>>();
         self.commands
             .send(Command::Write {
-                text: text.to_owned(),
+                payload,
                 primary,
                 reply: reply_tx,
             })
@@ -611,12 +695,34 @@ impl WaylandClipboard {
     /// text MIME type, or the transfer is empty. Missing protocols map to
     /// [`PlatformError::Unsupported`], timeouts to [`PlatformError::Clipboard`].
     pub(crate) fn read(&mut self, primary: bool) -> Result<Option<String>, PlatformError> {
+        let bytes = self.read_bytes(Format::Text, primary)?;
+        Ok(bytes.as_deref().and_then(bytes_to_text))
+    }
+
+    /// Reads the normal clipboard as an image from `image/png`.
+    pub(crate) fn read_image(&mut self) -> Result<Option<Image>, PlatformError> {
+        let bytes = self.read_bytes(Format::Image, false)?;
+        Ok(bytes.as_deref().and_then(decode_png))
+    }
+
+    /// Reads the local files of the normal clipboard from `text/uri-list`.
+    pub(crate) fn read_files(&mut self) -> Result<Vec<PathBuf>, PlatformError> {
+        let bytes = self.read_bytes(Format::Files, false)?;
+        Ok(bytes.as_deref().map(parse_uri_list).unwrap_or_default())
+    }
+
+    fn read_bytes(
+        &mut self,
+        format: Format,
+        primary: bool,
+    ) -> Result<Option<Vec<u8>>, PlatformError> {
         self.caps
             .check(primary)
             .map_err(Failure::into_platform_error)?;
-        let (reply_tx, reply_rx) = mpsc::channel::<Result<Option<String>, Failure>>();
+        let (reply_tx, reply_rx) = mpsc::channel::<ReadReply>();
         self.commands
             .send(Command::Read {
+                format,
                 primary,
                 reply: reply_tx,
             })
@@ -869,14 +975,18 @@ impl ClipboardState {
     fn handle_command(&mut self, command: Command) {
         match command {
             Command::Write {
-                text,
+                payload,
                 primary,
                 reply,
             } => {
-                let result = self.write_text(&text, primary);
+                let result = self.write_payload(payload, primary);
                 let _ = reply.send(result);
             }
-            Command::Read { primary, reply } => self.start_read(primary, reply),
+            Command::Read {
+                format,
+                primary,
+                reply,
+            } => self.start_read(format, primary, reply),
             Command::Quit => self.exit = true,
         }
     }
@@ -887,7 +997,7 @@ impl ClipboardState {
     /// The seat and the serial are chosen together by [`select_write_target`]:
     /// the newest tracked input serial wins, and `set_selection` is issued on
     /// the same seat the serial was observed on.
-    fn write_text(&mut self, text: &str, primary: bool) -> Result<(), Failure> {
+    fn write_payload(&mut self, payload: Payload, primary: bool) -> Result<(), Failure> {
         self.caps.check(primary)?;
         let candidates: Vec<(bool, SeatSerials)> = self
             .seats
@@ -919,21 +1029,17 @@ impl ClipboardState {
                     "no wayland seat with a primary selection device is available",
                 )));
             };
-            let source = manager.create_selection_source(&self.qh, TEXT_MIME_TYPES.iter().copied());
+            let source =
+                manager.create_selection_source(&self.qh, payload.mime_types.iter().copied());
             source.set_selection(device, serial);
-            self.selection_sources.push(ActiveSelection {
-                source,
-                text: text.to_owned(),
-            });
+            self.selection_sources
+                .push(ActiveSelection { source, payload });
         } else {
             let source = self
                 .data_device_manager
-                .create_copy_paste_source(&self.qh, TEXT_MIME_TYPES.iter().copied());
+                .create_copy_paste_source(&self.qh, payload.mime_types.iter().copied());
             source.set_selection(&self.seats[index].data_device, serial);
-            self.copy_sources.push(ActiveCopy {
-                source,
-                text: text.to_owned(),
-            });
+            self.copy_sources.push(ActiveCopy { source, payload });
         }
         // Push the set_selection request out before acknowledging the write.
         self.conn.flush().map_err(|error| {
@@ -943,9 +1049,9 @@ impl ClipboardState {
     }
 
     /// Starts reading the current selection; replies `Ok(None)` immediately when
-    /// there is no offer or no text MIME type, otherwise replies when the reader
+    /// there is no offer or no matching MIME type, otherwise replies when the reader
     /// thread finishes the transfer.
-    fn start_read(&mut self, primary: bool, reply: MpscSender<Result<Option<String>, Failure>>) {
+    fn start_read(&mut self, format: Format, primary: bool, reply: MpscSender<ReadReply>) {
         if let Err(failure) = self.caps.check(primary) {
             let _ = reply.send(Err(failure));
             return;
@@ -954,7 +1060,7 @@ impl ClipboardState {
             let _ = reply.send(Ok(None));
             return;
         };
-        let Some(mime) = offer.with_mime_types(pick_text_mime) else {
+        let Some(mime) = offer.with_mime_types(|offered| pick_mime(format, offered)) else {
             let _ = reply.send(Ok(None));
             return;
         };
@@ -980,7 +1086,7 @@ impl ClipboardState {
         let spawn = std::thread::Builder::new()
             .name(String::from("rui-wayland-clipboard-read"))
             .spawn(move || {
-                let result = read_fd_to_end(fd);
+                let result = read_to_limit(std::fs::File::from(fd), format.limit());
                 let _ = result_tx.send(ReadFinished { id, result });
             });
         match spawn {
@@ -998,20 +1104,20 @@ impl ClipboardState {
     }
 
     /// Returns the current selection offer of the protocol behind `primary`.
-    fn current_offer(&self, primary: bool) -> Option<TextOffer> {
+    fn current_offer(&self, primary: bool) -> Option<Offer> {
         if primary {
             self.seats.iter().find_map(|seat| {
                 seat.primary_device
                     .as_ref()
                     .and_then(|device| device.data().selection_offer())
-                    .map(TextOffer::Primary)
+                    .map(Offer::Primary)
             })
         } else {
             self.seats.iter().find_map(|seat| {
                 seat.data_device
                     .data()
                     .selection_offer()
-                    .map(TextOffer::Clipboard)
+                    .map(Offer::Clipboard)
             })
         }
     }
@@ -1030,7 +1136,7 @@ impl ClipboardState {
             return;
         };
         let result = match finished.result {
-            Ok(bytes) => Ok(bytes_to_text(&bytes)),
+            Ok(bytes) => Ok(Some(bytes)),
             Err(message) => Err(Failure::Failed(message)),
         };
         let _ = pending.reply.send(result);
@@ -1152,12 +1258,12 @@ impl DataSourceHandler for ClipboardState {
         mime: String,
         fd: WritePipe,
     ) {
-        let text = self
+        let bytes = self
             .copy_sources
             .iter()
             .find(|active| active.source.inner() == source)
-            .map(|active| active.text.clone());
-        spawn_writer(fd, text.filter(|_| is_text_mime(&mime)));
+            .and_then(|active| active.payload.serve(&mime));
+        spawn_writer(fd, bytes);
     }
 
     fn cancelled(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, source: &WlDataSource) {
@@ -1206,12 +1312,12 @@ impl PrimarySelectionSourceHandler for ClipboardState {
         mime: String,
         write_pipe: WritePipe,
     ) {
-        let text = self
+        let bytes = self
             .selection_sources
             .iter()
             .find(|active| active.source.inner() == source)
-            .map(|active| active.text.clone());
-        spawn_writer(write_pipe, text.filter(|_| is_text_mime(&mime)));
+            .and_then(|active| active.payload.serve(&mime));
+        spawn_writer(write_pipe, bytes);
     }
 
     fn cancelled(
@@ -1374,25 +1480,31 @@ impl ProvidesRegistryState for ClipboardState {
 }
 
 /// Writes a selection on a transfer thread so a full pipe cannot stall dispatch.
-fn spawn_writer(mut pipe: WritePipe, text: Option<String>) {
+fn spawn_writer(mut pipe: WritePipe, bytes: Option<Arc<[u8]>>) {
     let spawn = std::thread::Builder::new()
         .name(String::from("rui-wayland-clipboard-write"))
         .spawn(move || {
-            if let Some(text) = text {
+            if let Some(bytes) = bytes {
                 // The receiver may have gone away; closing the pipe still sends EOF.
-                let _ = pipe.write_all(text.as_bytes());
+                let _ = pipe.write_all(&bytes);
             }
         });
     // Detach on success. On failure the closure and its pipe are dropped here.
     drop(spawn);
 }
 
-/// Drains a receive pipe to EOF on a reader thread.
-fn read_fd_to_end(fd: OwnedFd) -> Result<Vec<u8>, String> {
-    let mut file = std::fs::File::from(fd);
+/// Drains a receive pipe to EOF on a reader thread. A transfer beyond `limit`
+/// fails; closing the pipe then stops the sender.
+fn read_to_limit(source: impl Read, limit: Option<u64>) -> Result<Vec<u8>, String> {
+    let limit = limit.unwrap_or(u64::MAX);
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
+    source
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
         .map_err(|error| format!("failed to read clipboard data: {error}"))?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("clipboard data exceeds {limit} bytes"));
+    }
     Ok(bytes)
 }
 
@@ -1427,13 +1539,13 @@ mod tests {
 
     #[test]
     fn pick_text_mime_returns_none_without_offer() {
-        assert_eq!(pick_text_mime(&[]), None);
+        assert_eq!(pick_mime(Format::Text, &[]), None);
     }
 
     #[test]
     fn pick_text_mime_returns_none_for_non_text() {
         assert_eq!(
-            pick_text_mime(&offered(&["image/png", "application/x-foo"])),
+            pick_mime(Format::Text, &offered(&["image/png", "application/x-foo"])),
             None
         );
     }
@@ -1441,7 +1553,7 @@ mod tests {
     #[test]
     fn pick_text_mime_matches_case_insensitively() {
         assert_eq!(
-            pick_text_mime(&offered(&["TEXT/PLAIN;CHARSET=UTF-8"])),
+            pick_mime(Format::Text, &offered(&["TEXT/PLAIN;CHARSET=UTF-8"])),
             Some(String::from("TEXT/PLAIN;CHARSET=UTF-8"))
         );
     }
@@ -1449,7 +1561,10 @@ mod tests {
     #[test]
     fn pick_text_mime_prefers_utf8_over_legacy_types() {
         assert_eq!(
-            pick_text_mime(&offered(&["STRING", "text/plain;charset=utf-8"])),
+            pick_mime(
+                Format::Text,
+                &offered(&["STRING", "text/plain;charset=utf-8"])
+            ),
             Some(String::from("text/plain;charset=utf-8"))
         );
     }
@@ -1457,18 +1572,44 @@ mod tests {
     #[test]
     fn pick_text_mime_accepts_utf8_string() {
         assert_eq!(
-            pick_text_mime(&offered(&["UTF8_STRING"])),
+            pick_mime(Format::Text, &offered(&["UTF8_STRING"])),
             Some(String::from("UTF8_STRING"))
         );
     }
 
     #[test]
-    fn is_text_mime_accepts_supported_types_only() {
-        assert!(is_text_mime("text/plain"));
-        assert!(is_text_mime("Text/Plain;Charset=UTF-8"));
-        assert!(is_text_mime("UTF8_STRING"));
-        assert!(!is_text_mime("image/png"));
-        assert!(!is_text_mime("text/html"));
+    fn payloads_serve_their_own_types_only() {
+        let text = Payload::text("hi");
+        for mime in ["text/plain", "Text/Plain;Charset=UTF-8", "UTF8_STRING"] {
+            assert_eq!(text.serve(mime).as_deref(), Some(b"hi".as_slice()));
+        }
+        assert_eq!(text.serve("image/png"), None);
+        assert_eq!(text.serve("text/html"), None);
+        let image = Payload::png(vec![1]);
+        assert_eq!(image.serve("image/png").as_deref(), Some([1].as_slice()));
+        assert_eq!(image.serve("text/plain"), None);
+    }
+
+    #[test]
+    fn pick_mime_separates_images_and_files() {
+        let offer = offered(&["text/plain", "text/uri-list", "Image/PNG", "image/jpeg"]);
+        assert_eq!(
+            pick_mime(Format::Image, &offer).as_deref(),
+            Some("Image/PNG")
+        );
+        assert_eq!(
+            pick_mime(Format::Files, &offer).as_deref(),
+            Some("text/uri-list")
+        );
+        assert_eq!(pick_mime(Format::Image, &offered(&["image/jpeg"])), None);
+    }
+
+    #[test]
+    fn transfers_stop_at_their_limit() {
+        assert_eq!(read_to_limit([1, 2].as_slice(), Some(2)), Ok(vec![1, 2]));
+        assert!(read_to_limit([1, 2, 3].as_slice(), Some(2)).is_err());
+        assert_eq!(read_to_limit([1, 2].as_slice(), None), Ok(vec![1, 2]));
+        assert!(read_to_limit(std::io::repeat(0), Some(1024)).is_err());
     }
 
     #[test]

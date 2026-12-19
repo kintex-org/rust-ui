@@ -61,6 +61,11 @@ windows = { workspace = true, features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+png.workspace = true
 zbus.workspace = true
 smithay-client-toolkit = { workspace = true, features = ["calloop"] }
 tray-icon = { workspace = true, features = ["ksni"] }
+
+# The Wayland clipboard formats are tested on every Unix host.
+[target.'cfg(unix)'.dev-dependencies]
+png.workspace = true

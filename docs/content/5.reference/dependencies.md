@@ -70,6 +70,7 @@ As of December 2026.
 | `windows` | `rui-platform` | Microsoft; Windows ecosystem | Low | Encapsulate Win32/COM access; `cargo vendor` |
 | `zbus` | `rui-platform` | dbus2 project; among others accesskit and XDG portal | Medium | Fork; `cargo vendor` |
 | `smithay-client-toolkit` | `rui-platform` | Smithay project; also basis of winit's Wayland backend | Medium | Fork; `cargo vendor` |
+| `png` | `rui-platform` (Linux) | image-rs organization; already used transitively via arboard and resvg | Low | Fork; `cargo vendor` |
 | `raw-window-handle` | `rui-core`, `rui-platform`, `rui-render` (exception) | rust-windowing | Low | Small trait crate; fork or own types; `cargo vendor` |
 | `serde` | `rui-inspect`, `cargo-rui`, `rui-test` (exception) | serde team, David Tolnay | Low | Fork; `cargo vendor` |
 | `serde_json` | `rui-inspect` | serde team, David Tolnay; standard JSON parser, used in many large Rust projects | Low | Fork; `cargo vendor` |
