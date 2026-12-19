@@ -73,7 +73,7 @@ catalog! {
         "dropdown-menu", "Dropdown Menu", "Action menu with checkbox items, radio groups, and submenus.", true, false, items::dropdown_menu::default;
         "context-menu", "Context Menu", "Right-click action menu positioned at the pointer.", true, false, items::context_menu::default;
         "tooltip", "Tooltip", "Short popup hint opened on hover or keyboard focus.", true, false, items::tooltip::default;
-        "toast", "Toast", "Queued status and error notifications with dismiss controls.", true, false, items::toasts;
+        "toast", "Toast", "Queued notifications with kinds, action buttons, and updates in place.", true, false, items::toasts;
     ]
     "Layout" => [
         "scroll-area", "Scroll Area", "Scrollable viewport paired with a subtle draggable scrollbar thumb.", true, false, items::scroll_area::default;

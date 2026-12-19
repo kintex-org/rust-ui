@@ -221,3 +221,64 @@ fn color_transition_keeps_all_texts_in_step() {
         }
     }
 }
+
+/// Compares the view with its light and dark goldens.
+fn assert_themes(app: &mut HeadlessApp, name: &str) {
+    for (mode, dark) in [("light", false), ("dark", true)] {
+        app.set_dark_mode(dark).unwrap();
+        app.advance_time(std::time::Duration::from_secs(1)).unwrap();
+        let image = app.screenshot().unwrap();
+        assert_snapshot_with(
+            &format!("{name}-{mode}"),
+            &image,
+            Tolerance {
+                max_channel_delta: 3,
+                max_different_fraction: 0.002,
+            },
+        );
+    }
+}
+
+#[test]
+fn toast_kinds_and_actions_snapshots() {
+    for (name, height, build) in [
+        (
+            "toast-kinds",
+            460.,
+            (|| AnyView::new(items::toast::kinds())) as fn() -> AnyView,
+        ),
+        ("toast-actions", 220., || {
+            AnyView::new(items::toast::actions())
+        }),
+    ] {
+        let Some(mut app) = app(
+            Size::new(440., height),
+            view! { <div class="h-full w-full bg-background text-foreground">{build()}</div> },
+        ) else {
+            return;
+        };
+        // The spinner turns on the virtual clock, so its angle is fixed.
+        assert_themes(&mut app, name);
+    }
+}
+
+#[test]
+fn upload_toast_turns_into_success() {
+    let Some(mut app) = app(Size::new(920., 640.), items::toasts()) else {
+        return;
+    };
+    let finish = Query::by_role(AccessRole::Button).name("Finish upload");
+    assert!(app.query_one(&finish).unwrap().disabled);
+    app.click(Query::by_name("Start upload")).unwrap();
+    app.advance_time(std::time::Duration::from_secs(60))
+        .unwrap();
+    app.query_one(&Query::by_text("Uploading 3 files")).unwrap();
+    app.click(finish).unwrap();
+    app.advance_time(std::time::Duration::ZERO).unwrap();
+    app.query_one(&Query::by_text("3 files uploaded")).unwrap();
+    assert!(
+        app.query(&Query::by_text("Uploading 3 files"))
+            .unwrap()
+            .is_empty()
+    );
+}

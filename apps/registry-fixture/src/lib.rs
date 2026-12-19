@@ -2495,4 +2495,128 @@ mod tests {
             "only a pointer move may move the highlight"
         );
     }
+
+    #[test]
+    fn registry_toast_actions_work_with_the_keyboard() {
+        let queue = toast::Queue::new();
+        let undone = Rc::new(Cell::new(0_u32));
+        let count = undone.clone();
+        queue.push(
+            toast::ToastData::success("Thread archived")
+                .cancel("Keep open", |event| event.prevent_dismiss())
+                .action("Undo", move |_| count.set(count.get() + 1)),
+        );
+        let Some(mut app) = headless_app(view! {
+            <toast::ToastProvider queue={queue.clone()}>
+                <toast::ToastViewport />
+            </toast::ToastProvider>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::from_millis(500))
+            .expect("slide in");
+        app.key("Tab").expect("cancel");
+        app.key("Enter").expect("keep open");
+        assert_eq!(queue.len(), 1);
+        app.key("Tab").expect("action");
+        assert_eq!(
+            focused(&mut app)
+                .and_then(|element| element.name)
+                .as_deref(),
+            Some("Undo")
+        );
+        app.key("Enter").expect("undo");
+        assert_eq!((undone.get(), queue.len()), (1, 0));
+    }
+
+    #[test]
+    fn registry_toast_spins_while_loading_and_changes_its_icon() {
+        let queue = toast::Queue::new();
+        queue.push(toast::ToastData::loading("Uploading").id(1));
+        let mut tree = UiTree::new();
+        tree.mount_view(view! {
+            <toast::ToastProvider queue={queue.clone()}>
+                <toast::ToastViewport />
+            </toast::ToastProvider>
+        });
+        let spinner = class_sources(&tree)
+            .into_iter()
+            .find(|source| source.contains("animate-spin"))
+            .expect("spinner");
+        assert!(spinner.contains("motion-reduce:animate-none"));
+
+        let Some(mut app) = headless_app(view! {
+            <toast::ToastProvider queue={queue.clone()}>
+                <toast::ToastViewport />
+            </toast::ToastProvider>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::from_secs(60)).expect("wait");
+        assert!(queue.update(1, toast::ToastData::success("Uploaded")));
+        app.advance_time(Duration::ZERO).expect("update");
+        app.query_one(&Query::by_text("Uploaded")).expect("title");
+        assert!(
+            !app_class_sources(&app)
+                .iter()
+                .any(|source| source.contains("animate-spin"))
+        );
+        app.advance_time(Duration::from_secs(5)).expect("timeout");
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn registry_toast_kinds_and_buttons_meet_contrast_in_light_and_dark() {
+        let mut failures = Vec::new();
+        for dark in [false, true] {
+            let mode = if dark { "dark" } else { "light" };
+            for toast in [
+                toast::ToastData::info("Title"),
+                toast::ToastData::success("Title"),
+                toast::ToastData::warning("Title"),
+                toast::ToastData::error("Title"),
+                toast::ToastData::loading("Title"),
+            ] {
+                let kind = toast.kind.as_str();
+                let queue = toast::Queue::new();
+                queue.push(
+                    toast
+                        .id(1)
+                        .description("Description")
+                        .cancel("Cancel", |_| {})
+                        .action("Action", |_| {}),
+                );
+                let Some(mut app) = headless_app(view! {
+                    <toast::ToastProvider queue={queue}><toast::ToastViewport /></toast::ToastProvider>
+                }) else {
+                    return;
+                };
+                app.set_dark_mode(dark).expect("mode");
+                app.advance_time(Duration::from_secs(1)).expect("settle");
+                let surface = over(
+                    token_color("popover", dark),
+                    token_color("background", dark),
+                );
+                for part in ["", "-title", "-description", "-cancel", "-action", "-close"] {
+                    let node = app
+                        .query_one(&Query::by_test_id(format!("toast-1{part}")))
+                        .expect("toast part")
+                        .node_id();
+                    let style = app.tree().node(node).expect("node").computed_style();
+                    check(
+                        &format!("{mode} {kind} toast{part}"),
+                        style.foreground,
+                        style.background_color,
+                        surface,
+                        &mut failures,
+                    );
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "contrast below 4.5:1:\n{}",
+            failures.join("\n")
+        );
+    }
 }
