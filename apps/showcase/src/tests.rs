@@ -66,7 +66,7 @@ fn all_pages_render() {
             app.set_dark_mode(dark).unwrap();
             let settle = std::time::Duration::from_secs(2);
             // These pages show animations that never end.
-            if matches!(page.id, "spinner") {
+            if matches!(page.id, "spinner" | "skeleton") {
                 app.advance_time(settle).unwrap();
             } else {
                 app.wait_for_animations(settle).unwrap();
@@ -311,6 +311,9 @@ fn display_and_feedback_snapshots() {
         }),
         ("spinner", Size::new(320., 160.), || {
             AnyView::new(items::spinner::default())
+        }),
+        ("skeleton", Size::new(400., 120.), || {
+            AnyView::new(items::skeleton::default())
         }),
     ];
     for (name, size, build) in stories {

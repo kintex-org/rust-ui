@@ -156,6 +156,7 @@ against it and produces a hostable registry directory with inline contents.
     children and registers no shortcut.
   - Spinner (rotating ring, role `status`, `label` defaults to "Loading").
     With reduced motion the ring stands still.
+  - Skeleton (pulsing placeholder, hidden from accessibility).
 - Overlay components: Dialog (Root, Trigger, Overlay, Content, Header, Title,
   Description, Body, Footer, Close; Body scrolls between a fixed header and
   footer; close cross in the corner, can be disabled via

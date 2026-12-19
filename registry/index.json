@@ -208,6 +208,14 @@
       "version": "0.1.0",
       "categories": ["feedback"],
       "item": "items/spinner.json"
+    },
+    {
+      "name": "skeleton",
+      "type": "component",
+      "description": "Pulsing placeholder for loading content",
+      "version": "0.1.0",
+      "categories": ["feedback"],
+      "item": "items/skeleton.json"
     }
   ]
 }

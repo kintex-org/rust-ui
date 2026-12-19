@@ -24,6 +24,7 @@ const GROUP_MAP = {
   tabs: ['Components', 6],
   kbd: ['Components', 7],
   spinner: ['Components', 8],
+  skeleton: ['Components', 9],
   input: ['Form Controls', 1],
   textarea: ['Form Controls', 2],
   checkbox: ['Form Controls', 3],

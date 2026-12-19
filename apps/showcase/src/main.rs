@@ -57,6 +57,7 @@ catalog! {
         "tabs", "Tabs", "Layered sections of content navigated with arrow keys or clicks.", true, false, items::tabs_demo;
         "kbd", "Kbd", "Displays keyboard keys and key combinations.", true, false, items::kbd::default;
         "spinner", "Spinner", "Rotating loading indicator announced as a status.", true, false, items::spinner::default;
+        "skeleton", "Skeleton", "Pulsing placeholder in the shape of loading content.", true, false, items::skeleton::default;
     ]
     "Form Controls" => [
         "input", "Input", "Single-line text field with placeholder, validation error, and disabled states.", true, false, items::inputs;

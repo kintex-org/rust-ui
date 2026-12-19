@@ -37,6 +37,7 @@ registry_item!(combobox, "combobox.rs");
 registry_item!(scroll_area, "scroll-area.rs");
 registry_item!(kbd, "kbd.rs");
 registry_item!(spinner, "spinner.rs");
+registry_item!(skeleton, "skeleton.rs");
 
 use rui::prelude::*;
 

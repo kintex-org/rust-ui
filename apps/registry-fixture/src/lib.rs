@@ -49,6 +49,7 @@ registry_item!(combobox, "combobox.rs");
 registry_item!(scroll_area, "scroll-area.rs");
 registry_item!(kbd, "kbd.rs");
 registry_item!(spinner, "spinner.rs");
+registry_item!(skeleton, "skeleton.rs");
 
 #[cfg(test)]
 mod tests {
@@ -68,7 +69,7 @@ mod tests {
     use super::{
         alert_dialog, app_shell, badge, button, card, checkbox, combobox, context_menu, dialog,
         dropdown_menu, input, kbd, label, popover, radio_group, scroll_area, select, separator,
-        settings_page, slider, spinner, switch, tabs, textarea, toast, tooltip,
+        settings_page, skeleton, slider, spinner, switch, tabs, textarea, toast, tooltip,
     };
 
     fn headless_app(root: impl View) -> Option<HeadlessApp> {
@@ -2868,5 +2869,18 @@ mod tests {
         app.advance_time(Duration::from_millis(250)).expect("wait");
         assert_eq!(still.data, app.screenshot().expect("later").data);
         app.query_one(&status("Saving")).expect("still announced");
+    }
+
+    #[test]
+    fn registry_skeleton_is_hidden_from_accessibility() {
+        let Some(app) = headless_app(view! {
+            <div class="flex"><skeleton::Skeleton class="h-4 w-40" /></div>
+        }) else {
+            return;
+        };
+        let node = node_with_class(&app, "animate-pulse");
+        let size = app.tree().node(node).expect("skeleton").bounds().size;
+        assert_eq!(size, rui::Size::new(160.0, 16.0));
+        assert!(!app.access_map().contains_key(&node));
     }
 }
