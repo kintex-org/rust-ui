@@ -3,7 +3,8 @@
 //! - Role: `textbox` (multi-line, [`AccessRole::MultilineTextInput`](rui_core::access::AccessRole::MultilineTextInput))
 //! - Keyboard: like [`TextInput`](crate::text_input), plus Up/Down line
 //!   navigation, Enter inserting a newline, and Ctrl+Enter (Cmd+Enter on macOS)
-//!   firing `on_submit`
+//!   firing `on_submit`; `submit_on_enter` makes Enter submit and Shift+Enter
+//!   insert the newline
 //! - IME: preedit with underline, commit, cancel; no shortcuts while composing
 //! - Auto height: the field grows with its content unless a class fixes the
 //!   height, in which case it scrolls to keep the caret visible
@@ -17,13 +18,14 @@
 //! [`TextAreaProps::builder()`](crate::text_area::TextAreaProps::builder)
 //! and calls [`TextArea`](crate::text_area::TextArea) with the built props.
 
+use rui_core::events::EventCtx;
 use rui_core::reactive::{IntoCallback, IntoProp};
 use rui_core::view::{NodeRef, SourceLocation, View, component_def};
 use rui_style::Class;
 
 use crate::text_field::{FieldKind, FieldMount, TextField};
 
-pub use crate::text_field::TextPlatform;
+pub use crate::text_field::{PasteContent, TextFieldHandle, TextPlatform};
 
 /// Props for the [`TextArea`] component.
 ///
@@ -190,7 +192,8 @@ impl TextAreaPropsBuilder {
     /// Sets the callback fired when Ctrl+Enter (Cmd+Enter on macOS) submits the
     /// field.
     ///
-    /// Plain Enter inserts a newline without firing `on_submit`.
+    /// Plain Enter inserts a newline without firing `on_submit`, unless
+    /// [`submit_on_enter`](Self::submit_on_enter) is set.
     ///
     /// # Example
     ///
@@ -201,6 +204,86 @@ impl TextAreaPropsBuilder {
     /// ```
     pub fn on_submit<M>(mut self, callback: impl IntoCallback<(), M>) -> Self {
         self.field = self.field.on_submit(callback);
+        self
+    }
+
+    /// Makes Enter submit the field instead of inserting a newline.
+    ///
+    /// Shift+Enter (and Option/Alt+Enter) then inserts the newline, and
+    /// Ctrl+Enter (Cmd+Enter on macOS) still submits. The Enter that confirms an
+    /// IME composition never submits. Off by default.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_primitives::text_area::TextAreaProps;
+    ///
+    /// let props = TextAreaProps::builder()
+    ///     .submit_on_enter(true)
+    ///     .on_submit(|| {})
+    ///     .build();
+    /// ```
+    pub fn submit_on_enter(mut self, submit_on_enter: bool) -> Self {
+        self.field = self.field.submit_on_enter(submit_on_enter);
+        self
+    }
+
+    /// Sets a handler that sees every key press before the field.
+    ///
+    /// Return true when the handler used the key; the field and the default
+    /// action of the key are then skipped. The handler does not run while an
+    /// IME composes text or while the field is disabled.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::events::{InputEvent, Key, NamedKey};
+    /// use rui_primitives::text_area::TextAreaProps;
+    ///
+    /// let props = TextAreaProps::builder()
+    ///     .on_key(|cx| {
+    ///         matches!(cx.input(), InputEvent::Key(key)
+    ///             if key.key == Key::Named(NamedKey::Escape))
+    ///     })
+    ///     .build();
+    /// ```
+    pub fn on_key(mut self, handler: impl Fn(&mut EventCtx<'_>) -> bool + 'static) -> Self {
+        self.field = self.field.on_key(handler);
+        self
+    }
+
+    /// Sets a handler that sees pasted text, images, and files first.
+    ///
+    /// Return true when the handler used the content; the field then inserts
+    /// nothing. Without a handler, or when it returns false, the field inserts
+    /// the text. The handler does not run in a read-only or disabled field.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_primitives::text_area::{PasteContent, TextAreaProps};
+    ///
+    /// let props = TextAreaProps::builder()
+    ///     .on_paste(|content: &PasteContent| content.image.is_some())
+    ///     .build();
+    /// ```
+    pub fn on_paste(mut self, handler: impl Fn(&PasteContent) -> bool + 'static) -> Self {
+        self.field = self.field.on_paste(handler);
+        self
+    }
+
+    /// Binds a [`TextFieldHandle`] that reads and edits the mounted field.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_primitives::text_area::{TextAreaProps, TextFieldHandle};
+    ///
+    /// let handle = TextFieldHandle::new();
+    /// let props = TextAreaProps::builder().handle(handle.clone()).build();
+    /// ```
+    pub fn handle(mut self, handle: TextFieldHandle) -> Self {
+        self.field = self.field.handle(handle);
         self
     }
 

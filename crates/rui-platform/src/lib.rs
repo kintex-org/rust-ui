@@ -19,6 +19,8 @@ pub mod menus;
 /// Native window management.
 pub mod window;
 
+#[cfg(any(target_os = "linux", all(test, unix)))]
+mod clipboard_formats;
 mod native;
 mod settings;
 #[cfg(target_os = "linux")]

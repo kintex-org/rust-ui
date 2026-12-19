@@ -27,6 +27,9 @@ is not checkable without a real window.
 - [ ] **Commit**: Confirming the composition (Enter or candidate
   selection) replaces the preedit with the committed text; `on_change`
   fires exactly once with the final value.
+- [ ] **Commit with `submit_on_enter`**: In a `TextArea` with
+  `submit_on_enter(true)`, the Enter that confirms the composition only
+  commits the text; the next Enter calls `on_submit` once.
 - [ ] **Abort**: Escape during the composition discards the preedit, the
   previous text remains unchanged, no `on_change`.
 - [ ] **No undo entry during preedit**: Ctrl/Cmd+Z during active

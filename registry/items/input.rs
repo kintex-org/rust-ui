@@ -18,13 +18,18 @@ const INPUT_CLASS: Class = tw!("flex h-9 w-full py-1 min-w-0 rounded-md border b
 /// A reactive `value` (a signal, memo, prop, or closure) controls the text;
 /// a plain string acts as the initial value of an uncontrolled field.
 /// `on_change` fires with the edited text, `label` names the field for
-/// assistive technology, and `class` is reactive.
+/// assistive technology, and `class` is reactive. `password` obscures the text,
+/// `readonly` keeps the field focusable without edits, and `max_length` limits
+/// the text in characters.
 #[component]
 pub fn Input(
     #[prop(default)] value: Prop<String>,
     #[prop(default)] placeholder: Prop<String>,
     #[prop(default)] disabled: Prop<bool>,
     #[prop(default)] invalid: Prop<bool>,
+    #[prop(default)] readonly: Prop<bool>,
+    #[prop(default)] password: bool,
+    max_length: Option<usize>,
     #[prop(default)] label: Prop<String>,
     class: Prop<Class>,
     on_change: rui::Callback<String>,
@@ -37,9 +42,14 @@ pub fn Input(
         .placeholder(placeholder)
         .disabled(disabled)
         .invalid(invalid)
+        .readonly(readonly)
+        .password(password)
         .label(label)
         .class(merged)
         .on_change(move |text: String| on_change.call(text));
+    if let Some(max_length) = max_length {
+        builder = builder.max_length(max_length);
+    }
     if let Prop::Value(initial) = &value {
         builder = builder.default_value(initial.clone());
     } else {

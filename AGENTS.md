@@ -80,7 +80,7 @@ rui-macros       -> rui-style, rui-template (+ syn, quote, proc-macro2)
 rui-layout       -> rui-core, rui-style (+ taffy)
 rui-text         -> rui-core, rui-style (+ parley, fontique, skrifa, tiny-skia)
 rui-render       -> rui-core, rui-style (+ wgpu, tiny-skia, resvg, kurbo, raw-window-handle)
-rui-platform     -> rui-core, rui-style (+ winit, accesskit, accesskit_winit, arboard, muda, tray-icon, raw-window-handle, objc2, objc2-app-kit, objc2-foundation, block2, windows, zbus, smithay-client-toolkit)
+rui-platform     -> rui-core, rui-style (+ winit, accesskit, accesskit_winit, arboard, muda, tray-icon, raw-window-handle, objc2, objc2-app-kit, objc2-foundation, block2, windows, zbus, smithay-client-toolkit, png)
 rui-primitives   -> rui-core, rui-style
 rui-inspect      -> rui-core (+ serde, serde_json, getrandom)
 rui-test         -> rui-core, rui-layout, rui-text, rui-render (+ serde)
