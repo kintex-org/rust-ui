@@ -2631,11 +2631,55 @@ pub enum WindowCommand {
     SetTitle(String),
 }
 
-/// Text clipboard access shared by event handlers without a platform reference.
+/// Largest clipboard image in bytes of RGBA8 pixels (128 MiB).
 ///
-/// Covers both the regular clipboard and the primary selection used by X11 and
-/// Wayland middle-click paste. The default implementation used by `UiTree` is
-/// `MemoryClipboard` so tests run without an operating-system clipboard.
+/// The limit leaves room for a full 8K screenshot. Backends drop larger images
+/// instead of handing them to the app.
+///
+/// # Example
+///
+/// ```rust
+/// use rui_core::traits::MAX_CLIPBOARD_IMAGE_BYTES;
+///
+/// assert!(7680 * 4320 * 4 <= MAX_CLIPBOARD_IMAGE_BYTES);
+/// ```
+pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Returns whether an image may pass through the clipboard.
+///
+/// The image needs at least one pixel, a buffer of exactly
+/// `width * height * 4` bytes, and at most [`MAX_CLIPBOARD_IMAGE_BYTES`].
+///
+/// # Example
+///
+/// ```rust
+/// use rui_core::scene::Image;
+/// use rui_core::traits::is_clipboard_image;
+///
+/// assert!(is_clipboard_image(&Image::new(1, 1, vec![0; 4])));
+/// assert!(!is_clipboard_image(&Image::new(2, 2, vec![0; 4])));
+/// assert!(!is_clipboard_image(&Image::new(0, 0, Vec::new())));
+/// ```
+pub fn is_clipboard_image(image: &Image) -> bool {
+    let expected = u64::from(image.width)
+        .checked_mul(u64::from(image.height))
+        .and_then(|pixels| pixels.checked_mul(4));
+    expected.is_some_and(|expected| {
+        expected > 0
+            && expected <= MAX_CLIPBOARD_IMAGE_BYTES as u64
+            && expected == image.data.len() as u64
+    })
+}
+
+/// Clipboard access shared by event handlers without a platform reference.
+///
+/// Covers the regular clipboard with text, images, and copied files, and the
+/// text of the primary selection used by X11 and Wayland middle-click paste.
+/// The default implementation used by `UiTree` is `MemoryClipboard` so tests
+/// run without an operating-system clipboard.
+///
+/// The image and file methods do nothing by default, so a text-only
+/// implementation stays valid.
 ///
 /// # Example
 ///
@@ -2691,6 +2735,55 @@ pub trait Clipboard {
     /// }
     /// ```
     fn write_primary(&self, text: &str);
+
+    /// Reads an image from the clipboard as straight-alpha RGBA8 pixels.
+    ///
+    /// Returns `None` when the clipboard holds no image, when the image is
+    /// malformed or larger than [`MAX_CLIPBOARD_IMAGE_BYTES`], and when the
+    /// implementation does not support images, which is the default.
+    ///
+    /// ```rust
+    /// use rui_core::traits::Clipboard;
+    ///
+    /// fn pasted_size(clipboard: &dyn Clipboard) -> Option<(u32, u32)> {
+    ///     clipboard.read_image().map(|image| (image.width, image.height))
+    /// }
+    /// ```
+    fn read_image(&self) -> Option<Image> {
+        None
+    }
+
+    /// Replaces the clipboard content with an image.
+    ///
+    /// Images rejected by [`is_clipboard_image`] leave the clipboard unchanged.
+    /// The default does nothing.
+    ///
+    /// ```rust
+    /// use rui_core::scene::Image;
+    /// use rui_core::traits::Clipboard;
+    ///
+    /// fn copy_pixel(clipboard: &dyn Clipboard) {
+    ///     clipboard.write_image(&Image::new(1, 1, vec![255, 0, 0, 255]));
+    /// }
+    /// ```
+    fn write_image(&self, _image: &Image) {}
+
+    /// Reads the absolute paths of files copied in a file manager.
+    ///
+    /// Returns an empty list when the clipboard holds no files and when the
+    /// implementation does not support files, which is the default. The paths
+    /// come from another application and may not exist.
+    ///
+    /// ```rust
+    /// use rui_core::traits::Clipboard;
+    ///
+    /// fn pasted_files(clipboard: &dyn Clipboard) -> usize {
+    ///     clipboard.read_files().len()
+    /// }
+    /// ```
+    fn read_files(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
 }
 
 /// In-memory `Clipboard` used as the default for `UiTree`.
@@ -2709,6 +2802,8 @@ pub trait Clipboard {
 #[derive(Default)]
 pub struct MemoryClipboard {
     clipboard: RefCell<Option<String>>,
+    image: RefCell<Option<Image>>,
+    files: RefCell<Vec<PathBuf>>,
     primary: RefCell<Option<String>>,
 }
 
@@ -2724,6 +2819,26 @@ impl MemoryClipboard {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Replaces the clipboard with the content another application could have
+    /// copied, which may offer several formats at once. The primary selection
+    /// is kept.
+    ///
+    /// ```rust
+    /// use rui_core::traits::{Clipboard, MemoryClipboard};
+    /// use std::path::PathBuf;
+    ///
+    /// let clipboard = MemoryClipboard::new();
+    /// let files = vec![PathBuf::from("/tmp/notes.txt")];
+    /// clipboard.set_content(Some(String::from("notes.txt")), None, files.clone());
+    /// assert_eq!(clipboard.read().as_deref(), Some("notes.txt"));
+    /// assert_eq!(clipboard.read_files(), files);
+    /// ```
+    pub fn set_content(&self, text: Option<String>, image: Option<Image>, files: Vec<PathBuf>) {
+        *self.clipboard.borrow_mut() = text;
+        *self.image.borrow_mut() = image.filter(is_clipboard_image);
+        *self.files.borrow_mut() = files;
+    }
 }
 
 impl Clipboard for MemoryClipboard {
@@ -2732,7 +2847,7 @@ impl Clipboard for MemoryClipboard {
     }
 
     fn write(&self, text: &str) {
-        *self.clipboard.borrow_mut() = Some(text.to_string());
+        self.set_content(Some(text.to_string()), None, Vec::new());
     }
 
     fn read_primary(&self) -> Option<String> {
@@ -2741,6 +2856,20 @@ impl Clipboard for MemoryClipboard {
 
     fn write_primary(&self, text: &str) {
         *self.primary.borrow_mut() = Some(text.to_string());
+    }
+
+    fn read_image(&self) -> Option<Image> {
+        self.image.borrow().clone()
+    }
+
+    fn write_image(&self, image: &Image) {
+        if is_clipboard_image(image) {
+            self.set_content(None, Some(image.clone()), Vec::new());
+        }
+    }
+
+    fn read_files(&self) -> Vec<PathBuf> {
+        self.files.borrow().clone()
     }
 }
 
