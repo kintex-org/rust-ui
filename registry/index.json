@@ -192,6 +192,62 @@
       "version": "0.1.0",
       "categories": ["layout", "navigation"],
       "item": "items/app-shell.json"
+    },
+    {
+      "name": "kbd",
+      "type": "component",
+      "description": "Keyboard key label with a group for key combinations",
+      "version": "0.1.0",
+      "categories": ["display"],
+      "item": "items/kbd.json"
+    },
+    {
+      "name": "spinner",
+      "type": "component",
+      "description": "Rotating loading indicator with an accessible status label",
+      "version": "0.1.0",
+      "categories": ["feedback"],
+      "item": "items/spinner.json"
+    },
+    {
+      "name": "skeleton",
+      "type": "component",
+      "description": "Pulsing placeholder for loading content",
+      "version": "0.1.0",
+      "categories": ["feedback"],
+      "item": "items/skeleton.json"
+    },
+    {
+      "name": "progress",
+      "type": "component",
+      "description": "Progress bar with a reactive value and an indeterminate state",
+      "version": "0.1.0",
+      "categories": ["feedback"],
+      "item": "items/progress.json"
+    },
+    {
+      "name": "alert",
+      "type": "component",
+      "description": "Alert message with default and destructive variants, icon, title, and description",
+      "version": "0.1.0",
+      "categories": ["feedback"],
+      "item": "items/alert.json"
+    },
+    {
+      "name": "avatar",
+      "type": "component",
+      "description": "User picture with fallback, three sizes, status badge, and overlapping group",
+      "version": "0.1.0",
+      "categories": ["display"],
+      "item": "items/avatar.json"
+    },
+    {
+      "name": "empty",
+      "type": "component",
+      "description": "Placeholder for views without content with media, title, description, and actions",
+      "version": "0.1.0",
+      "categories": ["feedback", "layout"],
+      "item": "items/empty.json"
     }
   ]
 }

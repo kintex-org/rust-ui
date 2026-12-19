@@ -120,6 +120,18 @@ against it and produces a hostable registry directory with inline contents.
     free window height instead of `max-h-[50vh]`, because viewport units do
     not exist, and shows a scrollbar thumb.
   - `motion-reduce:` disables transitions and animations everywhere.
+  - Kbd uses `text-foreground/60` on `muted` in the light theme, because
+    `muted-foreground` falls below 4.5:1 there. It does not adapt to a
+    surrounding tooltip.
+  - Progress has an indeterminate state of its own, a segment that travels
+    along the track.
+  - Alert takes its icon as a prop instead of an `svg` child.
+  - Avatar does not clip its content, so the badge stays whole, and uses the
+    text color of Kbd for the fallback. A load-state API does not exist:
+    `AvatarImage` checks the file header and otherwise keeps the fallback.
+    `AvatarGroupCount` has its own `size`.
+  - Empty draws a solid line for `class="border"` instead of a dashed one and
+    has no `text-balance`.
   - AlertDialog lacks the small size and the media area, Tabs the line
     variant and the vertical orientation, Combobox chips, groups and the
     remove button.
@@ -148,6 +160,20 @@ against it and produces a hostable registry directory with inline contents.
   `motion-reduce:`), Slider (single value and two-thumb range), Tabs (compact
   `w-fit` list, trigger, content with `data-[state=active]:`) and ScrollArea
   (viewport with rounded scrollbar thumb).
+- Display and feedback components:
+  - Kbd (`Kbd` for one key, `KbdGroup` for a combination). It only shows its
+    children and registers no shortcut.
+  - Spinner (rotating ring, role `status`, `label` defaults to "Loading").
+    With reduced motion the ring stands still.
+  - Skeleton (pulsing placeholder, hidden from accessibility).
+  - Progress (reactive `value`, `max` and `indeterminate`, role `progressbar`
+    with the numeric value, limited to `0..=max`).
+  - Alert (variants `default` and `destructive`, `AlertTitle`,
+    `AlertDescription`, `icon` with SVG markup, role `alert`).
+  - Avatar (sizes `default`, `sm` and `lg`, `AvatarImage`, `AvatarFallback`,
+    `AvatarBadge`, `AvatarGroup`, `AvatarGroupCount`).
+  - Empty (`EmptyHeader`, `EmptyMedia` with the variants `default` and `icon`,
+    `EmptyTitle`, `EmptyDescription`, `EmptyContent`).
 - Overlay components: Dialog (Root, Trigger, Overlay, Content, Header, Title,
   Description, Body, Footer, Close; Body scrolls between a fixed header and
   footer; close cross in the corner, can be disabled via

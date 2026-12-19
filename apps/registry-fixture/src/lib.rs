@@ -47,6 +47,13 @@ registry_item!(popover, "popover.rs");
 registry_item!(context_menu, "context-menu.rs");
 registry_item!(combobox, "combobox.rs");
 registry_item!(scroll_area, "scroll-area.rs");
+registry_item!(kbd, "kbd.rs");
+registry_item!(spinner, "spinner.rs");
+registry_item!(skeleton, "skeleton.rs");
+registry_item!(progress, "progress.rs");
+registry_item!(alert, "alert.rs");
+registry_item!(avatar, "avatar.rs");
+registry_item!(empty, "empty.rs");
 
 #[cfg(test)]
 mod tests {
@@ -64,9 +71,10 @@ mod tests {
     use rui::{AccessRole, Callback};
 
     use super::{
-        alert_dialog, app_shell, badge, button, card, checkbox, combobox, context_menu, dialog,
-        dropdown_menu, input, label, popover, radio_group, scroll_area, select, separator,
-        settings_page, slider, switch, tabs, textarea, toast, tooltip,
+        alert, alert_dialog, app_shell, avatar, badge, button, card, checkbox, combobox,
+        context_menu, dialog, dropdown_menu, empty, input, kbd, label, popover, progress,
+        radio_group, scroll_area, select, separator, settings_page, skeleton, slider, spinner,
+        switch, tabs, textarea, toast, tooltip,
     };
 
     fn headless_app(root: impl View) -> Option<HeadlessApp> {
@@ -2798,6 +2806,389 @@ mod tests {
                         &mut failures,
                     );
                 }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "contrast below 4.5:1:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    #[test]
+    fn registry_kbd_shows_its_keys_and_merges_classes() {
+        let Some(mut app) = headless_app(view! {
+            <kbd::KbdGroup>
+                <kbd::Kbd>"Ctrl"</kbd::Kbd>
+                <kbd::Kbd class="h-8">"B"</kbd::Kbd>
+            </kbd::KbdGroup>
+        }) else {
+            return;
+        };
+        let ctrl = app.query_one(&Query::by_text("Ctrl")).expect("Ctrl").bounds;
+        let key = app.query_one(&Query::by_text("B")).expect("B").bounds;
+        assert!(ctrl.origin.x + ctrl.size.width < key.origin.x);
+        let heights: Vec<f32> = app
+            .tree()
+            .nodes()
+            .filter(|node| {
+                node.classes()
+                    .iter()
+                    .any(|class| class.source().contains("min-w-5"))
+            })
+            .map(|node| node.bounds().size.height)
+            .collect();
+        assert_eq!(heights, [20.0, 32.0]);
+    }
+
+    #[test]
+    fn registry_spinner_is_a_named_status_and_stays_visible_without_motion() {
+        let Some(mut app) = headless_app(view! {
+            <div class="flex gap-2">
+                <spinner::Spinner />
+                <spinner::Spinner label="Saving" class="size-6" />
+            </div>
+        }) else {
+            return;
+        };
+        let status = |name| Query::by_role(AccessRole::Status).name(name);
+        app.query_one(&status("Loading")).expect("default label");
+        let saving = app.query_one(&status("Saving")).expect("own label");
+        assert_eq!(saving.bounds.size, rui::Size::new(24.0, 24.0));
+        let first = app.screenshot().expect("first frame");
+        app.advance_time(Duration::from_millis(250)).expect("turn");
+        assert_ne!(first.data, app.screenshot().expect("turned").data);
+
+        app.tree_mut().set_reduced_motion(true);
+        app.advance_time(Duration::from_millis(16)).expect("settle");
+        let still = app.screenshot().expect("still");
+        assert!(
+            still
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel != &still.data[..4]),
+            "the ring must stay visible"
+        );
+        app.advance_time(Duration::from_millis(250)).expect("wait");
+        assert_eq!(still.data, app.screenshot().expect("later").data);
+        app.query_one(&status("Saving")).expect("still announced");
+    }
+
+    #[test]
+    fn registry_skeleton_is_hidden_from_accessibility() {
+        let Some(app) = headless_app(view! {
+            <div class="flex"><skeleton::Skeleton class="h-4 w-40" /></div>
+        }) else {
+            return;
+        };
+        let node = node_with_class(&app, "animate-pulse");
+        let size = app.tree().node(node).expect("skeleton").bounds().size;
+        assert_eq!(size, rui::Size::new(160.0, 16.0));
+        assert!(!app.access_map().contains_key(&node));
+    }
+
+    #[test]
+    fn registry_progress_publishes_and_sanitizes_its_value() {
+        let value = signal(40.0_f64);
+        let max = signal(200.0_f64);
+        let indeterminate = signal(false);
+        let Some(mut app) = headless_app(view! {
+            <div class="w-80">
+                <progress::Progress
+                    label="Upload"
+                    value={value}
+                    max={max}
+                    indeterminate={indeterminate}
+                />
+            </div>
+        }) else {
+            return;
+        };
+        let bar = Query::by_role(AccessRole::ProgressIndicator).name("Upload");
+        // (value, max, indeterminate) -> (published value, published maximum)
+        let cases = [
+            ((40.0, 200.0, false), (Some(40.0), 200.0)),
+            ((500.0, 200.0, false), (Some(200.0), 200.0)),
+            ((-5.0, 200.0, false), (Some(0.0), 200.0)),
+            ((f64::NAN, 200.0, false), (None, 200.0)),
+            ((f64::INFINITY, 200.0, false), (None, 200.0)),
+            ((50.0, 0.0, false), (Some(50.0), 100.0)),
+            ((50.0, f64::NAN, false), (Some(50.0), 100.0)),
+            ((50.0, -1.0, false), (Some(50.0), 100.0)),
+            ((50.0, 100.0, true), (None, 100.0)),
+            ((25.0, 100.0, false), (Some(25.0), 100.0)),
+        ];
+        for (input, (now, top)) in cases {
+            value.set(input.0);
+            max.set(input.1);
+            indeterminate.set(input.2);
+            app.advance_time(Duration::from_secs(1)).expect("settle");
+            let id = app.query_one(&bar).expect("bar").node_id();
+            let access = &app.access_map()[&id];
+            assert_eq!(access.numeric_value, now, "{input:?}");
+            assert_eq!(access.min_numeric_value, Some(0.0), "{input:?}");
+            assert_eq!(access.max_numeric_value, Some(top), "{input:?}");
+
+            let state = match now {
+                None => "indeterminate",
+                Some(now) if now >= top => "complete",
+                Some(_) => "loading",
+            };
+            assert_eq!(attr(&app, id, "data-state").as_deref(), Some(state));
+            let indicator = app.tree().node(id).expect("bar").children()[0];
+            let shift = app
+                .tree()
+                .node(indicator)
+                .expect("indicator")
+                .computed_style()
+                .transform
+                .translate_x;
+            let expected = now.map_or(75.0, |now| (now / top * 100.0 - 100.0) as f32);
+            assert_eq!(shift, rui::Length::Percent(expected), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn registry_progress_indeterminate_moves_and_rests_without_motion() {
+        let Some(mut app) = headless_app(view! {
+            <div class="w-80"><progress::Progress label="Connecting" indeterminate=true /></div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::from_millis(500)).expect("start");
+        let first = app.screenshot().expect("first");
+        app.advance_time(Duration::from_millis(250)).expect("move");
+        assert_ne!(first.data, app.screenshot().expect("moved").data);
+        app.tree_mut().set_reduced_motion(true);
+        app.advance_time(Duration::from_millis(16)).expect("settle");
+        let still = app.screenshot().expect("still");
+        app.advance_time(Duration::from_millis(250)).expect("wait");
+        assert_eq!(still.data, app.screenshot().expect("later").data);
+    }
+
+    #[test]
+    fn registry_alert_has_its_role_and_aligns_the_icon_column() {
+        const ICON: &str = "<svg viewBox=\"0 0 8 8\"><path d=\"M0 0h8v8H0z\"/></svg>";
+        let icon = signal(String::new());
+        let Some(mut app) = headless_app(view! {
+            <alert::Alert icon={icon}>
+                <alert::AlertTitle>"Title"</alert::AlertTitle>
+                <alert::AlertDescription>"Description"</alert::AlertDescription>
+            </alert::Alert>
+        }) else {
+            return;
+        };
+        app.query_one(&Query::by_role(AccessRole::Alert))
+            .expect("alert role");
+        let left = |app: &mut HeadlessApp, text: &str| {
+            let bounds = app.query_one(&Query::by_text(text)).expect("text").bounds;
+            bounds.origin.x
+        };
+        // Border (1) and padding (16), then the icon (16) and its gap (12).
+        assert_eq!(left(&mut app, "Title"), 17.0);
+        assert_eq!(left(&mut app, "Description"), 17.0);
+        icon.set(String::from(ICON));
+        app.advance_time(Duration::from_millis(16)).expect("update");
+        assert_eq!(left(&mut app, "Title"), 45.0);
+        assert_eq!(left(&mut app, "Description"), 45.0);
+        icon.set(String::new());
+        app.advance_time(Duration::from_millis(16)).expect("update");
+        assert_eq!(left(&mut app, "Title"), 17.0);
+    }
+
+    #[test]
+    fn registry_avatar_shows_the_fallback_without_a_usable_source() {
+        const PORTRAIT: &str = "<svg viewBox=\"0 0 8 8\"><path d=\"M0 0h8v8H0z\"/></svg>";
+        let dir = std::env::temp_dir().join(format!("rui-avatar-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let file = |name: &str, content: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, content).expect("write image");
+            path.to_string_lossy().into_owned()
+        };
+        let png =
+            rui::render::context::image_to_png(&rui::scene::Image::new(2, 2, vec![255; 2 * 2 * 4]))
+                .expect("png");
+        let cases = [
+            (String::new(), false),
+            (String::from(PORTRAIT), true),
+            (
+                dir.join("missing.png").to_string_lossy().into_owned(),
+                false,
+            ),
+            (file("portrait.svg", PORTRAIT.as_bytes()), true),
+            (file("photo.jpg", &[0xff, 0xd8, 0xff, 0xe0]), false),
+            (file("photo.png", &png), true),
+            (String::from("https://example.com/photo.png"), false),
+        ];
+        let src = signal(String::new());
+        let Some(mut app) = headless_app(view! {
+            <avatar::Avatar>
+                <avatar::AvatarImage src={src} alt="Ada Lovelace" />
+                <avatar::AvatarFallback>"AL"</avatar::AvatarFallback>
+            </avatar::Avatar>
+        }) else {
+            return;
+        };
+        for (source, usable) in cases {
+            src.set(source.clone());
+            app.advance_time(Duration::from_millis(16)).expect("update");
+            let images = app
+                .query(&Query::by_role(AccessRole::Image).name("Ada Lovelace"))
+                .expect("images");
+            let fallbacks = app.query(&Query::by_text("AL")).expect("fallbacks");
+            assert_eq!(images.len(), usize::from(usable), "{source}");
+            assert_eq!(fallbacks.len(), usize::from(!usable), "{source}");
+            if let Some(image) = images.first() {
+                assert_eq!(image.bounds.size, rui::Size::new(32.0, 32.0), "{source}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).expect("remove temp dir");
+    }
+
+    #[test]
+    fn registry_avatar_sizes_badge_and_group() {
+        for (size, edge, badge) in [
+            (avatar::Size::Sm, 24.0, 8.0),
+            (avatar::Size::Default, 32.0, 10.0),
+            (avatar::Size::Lg, 40.0, 12.0),
+        ] {
+            let Some(app) = headless_app(view! {
+                <div class="flex">
+                    <avatar::Avatar size={size}>
+                        <avatar::AvatarFallback>"AL"</avatar::AvatarFallback>
+                        <avatar::AvatarBadge />
+                    </avatar::Avatar>
+                </div>
+            }) else {
+                return;
+            };
+            let bounds = |needle| {
+                let node = node_with_class(&app, needle);
+                app.tree().node(node).expect("node").bounds()
+            };
+            let root = bounds("relative flex shrink-0");
+            let mark = bounds("absolute right-0");
+            assert_eq!(root.size, rui::Size::new(edge, edge));
+            assert_eq!(mark.size, rui::Size::new(badge, badge));
+            assert_eq!(mark.origin.x + badge, root.origin.x + edge);
+            assert_eq!(mark.origin.y + badge, root.origin.y + edge);
+        }
+
+        let Some(mut app) = headless_app(view! {
+            <avatar::AvatarGroup>
+                <avatar::Avatar><avatar::AvatarFallback>"AL"</avatar::AvatarFallback></avatar::Avatar>
+                <avatar::Avatar><avatar::AvatarFallback>"GH"</avatar::AvatarFallback></avatar::Avatar>
+                <avatar::AvatarGroupCount>"+3"</avatar::AvatarGroupCount>
+            </avatar::AvatarGroup>
+        }) else {
+            return;
+        };
+        app.query_one(&Query::by_text("+3")).expect("count");
+        let circles: Vec<(f32, f32)> = app
+            .tree()
+            .nodes()
+            .filter(|node| {
+                node.classes()
+                    .iter()
+                    .any(|class| class.source().contains("ring-background"))
+            })
+            .map(|node| (node.bounds().origin.x, node.computed_style().ring_width))
+            .collect();
+        assert_eq!(circles, [(0.0, 2.0), (24.0, 2.0), (48.0, 2.0)]);
+    }
+
+    #[test]
+    fn registry_empty_keeps_its_parts_in_order_and_its_actions_usable() {
+        let presses = Rc::new(Cell::new(0_u32));
+        let count = presses.clone();
+        let on_press = Callback::new(move |()| count.set(count.get() + 1));
+        let Some(mut app) = headless_app(view! {
+            <empty::Empty class="border">
+                <empty::EmptyHeader>
+                    <empty::EmptyMedia variant={empty::Variant::Icon}>"M"</empty::EmptyMedia>
+                    <empty::EmptyTitle>"No projects"</empty::EmptyTitle>
+                    <empty::EmptyDescription>"Create one to start."</empty::EmptyDescription>
+                </empty::EmptyHeader>
+                <empty::EmptyContent>
+                    <button::Button on_press={on_press}>"Create"</button::Button>
+                </empty::EmptyContent>
+            </empty::Empty>
+        }) else {
+            return;
+        };
+        let mut bottom = 0.0;
+        for text in ["M", "No projects", "Create one to start.", "Create"] {
+            let bounds = app.query_one(&Query::by_text(text)).expect(text).bounds;
+            assert!(bounds.origin.y >= bottom, "{text}");
+            bottom = bounds.origin.y + bounds.size.height;
+        }
+        app.click(Query::by_role(AccessRole::Button).name("Create"))
+            .expect("click");
+        assert_eq!(presses.get(), 1);
+        // `border` draws a solid line in the border token.
+        let root = node_with_class(&app, "min-w-0 flex-1 flex-col");
+        let style = app.tree().node(root).expect("root").computed_style();
+        assert_eq!(style.border_color.to_u8(), token_rgba("border", false));
+    }
+
+    #[test]
+    fn registry_display_and_feedback_text_meets_contrast_in_light_and_dark() {
+        let mut failures = Vec::new();
+        for dark in [false, true] {
+            let mode = if dark { "dark" } else { "light" };
+            let Some(mut app) = headless_app(view! {
+                <div class="flex flex-col bg-background text-foreground">
+                    <kbd::Kbd>"Kbd"</kbd::Kbd>
+                    <alert::Alert>
+                        <alert::AlertTitle>"Alert title"</alert::AlertTitle>
+                        <alert::AlertDescription>"Alert description"</alert::AlertDescription>
+                    </alert::Alert>
+                    <alert::Alert variant={alert::Variant::Destructive}>
+                        <alert::AlertTitle>"Destructive title"</alert::AlertTitle>
+                        <alert::AlertDescription>"Destructive description"</alert::AlertDescription>
+                    </alert::Alert>
+                    <avatar::Avatar>
+                        <avatar::AvatarFallback>"Fallback"</avatar::AvatarFallback>
+                        <avatar::AvatarBadge>"Badge"</avatar::AvatarBadge>
+                    </avatar::Avatar>
+                    <avatar::AvatarGroupCount>"Count"</avatar::AvatarGroupCount>
+                    <empty::Empty>
+                        <empty::EmptyMedia variant={empty::Variant::Icon}>"Media"</empty::EmptyMedia>
+                        <empty::EmptyTitle>"Empty title"</empty::EmptyTitle>
+                        <empty::EmptyDescription>"Empty description"</empty::EmptyDescription>
+                        <empty::EmptyContent>"Empty content"</empty::EmptyContent>
+                    </empty::Empty>
+                </div>
+            }) else {
+                return;
+            };
+            app.set_dark_mode(dark).expect("mode");
+            for (text, surface) in [
+                ("Kbd", "muted"),
+                ("Alert title", "card"),
+                ("Alert description", "card"),
+                ("Destructive title", "card"),
+                ("Destructive description", "card"),
+                ("Fallback", "muted"),
+                ("Badge", "primary"),
+                ("Count", "muted"),
+                ("Media", "muted"),
+                ("Empty title", "background"),
+                ("Empty description", "background"),
+                ("Empty content", "background"),
+            ] {
+                let node = app.query_one(&Query::by_text(text)).expect(text).node_id();
+                let style = app.tree().node(node).expect("node").computed_style();
+                check(
+                    &format!("{mode} {text}"),
+                    style.foreground,
+                    token_color(surface, dark),
+                    token_color("background", dark),
+                    &mut failures,
+                );
             }
         }
         assert!(

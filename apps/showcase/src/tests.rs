@@ -64,8 +64,13 @@ fn all_pages_render() {
         );
         for dark in [false, true] {
             app.set_dark_mode(dark).unwrap();
-            app.wait_for_animations(std::time::Duration::from_secs(2))
-                .unwrap();
+            let settle = std::time::Duration::from_secs(2);
+            // These pages show animations that never end.
+            if matches!(page.id, "spinner" | "skeleton" | "progress") {
+                app.advance_time(settle).unwrap();
+            } else {
+                app.wait_for_animations(settle).unwrap();
+            }
             assert_eq!(app.screenshot().unwrap().height, 640);
         }
     }
@@ -293,4 +298,47 @@ fn upload_toast_turns_into_success() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// Snapshot name, window size, and story.
+type Story = (&'static str, Size, fn() -> AnyView);
+
+#[test]
+fn display_and_feedback_snapshots() {
+    let stories: &[Story] = &[
+        ("kbd", Size::new(240., 120.), || {
+            AnyView::new(items::kbd::default())
+        }),
+        ("spinner", Size::new(320., 160.), || {
+            AnyView::new(items::spinner::default())
+        }),
+        ("skeleton", Size::new(400., 120.), || {
+            AnyView::new(items::skeleton::default())
+        }),
+        ("progress", Size::new(400., 100.), || {
+            AnyView::new(items::progress::default())
+        }),
+        ("progress-indeterminate", Size::new(400., 100.), || {
+            AnyView::new(items::progress::indeterminate())
+        }),
+        ("alert", Size::new(560., 320.), || {
+            AnyView::new(items::alert::default())
+        }),
+        ("avatar", Size::new(320., 180.), || {
+            AnyView::new(items::avatar::default())
+        }),
+        ("empty", Size::new(600., 380.), || {
+            AnyView::new(items::empty::default())
+        }),
+    ];
+    for (name, size, build) in stories {
+        let Some(mut app) = app(
+            *size,
+            view! { <div class="flex h-full w-full items-center justify-center bg-background p-6 text-foreground">{build()}</div> },
+        ) else {
+            return;
+        };
+        // Endless animations run on the virtual clock, so their phase is fixed.
+        assert_themes(&mut app, name);
+    }
 }

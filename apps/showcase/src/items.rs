@@ -35,6 +35,13 @@ registry_item!(popover, "popover.rs");
 registry_item!(context_menu, "context-menu.rs");
 registry_item!(combobox, "combobox.rs");
 registry_item!(scroll_area, "scroll-area.rs");
+registry_item!(kbd, "kbd.rs");
+registry_item!(spinner, "spinner.rs");
+registry_item!(skeleton, "skeleton.rs");
+registry_item!(progress, "progress.rs");
+registry_item!(alert, "alert.rs");
+registry_item!(avatar, "avatar.rs");
+registry_item!(empty, "empty.rs");
 
 use rui::prelude::*;
 
@@ -598,5 +605,72 @@ pub(super) fn motion() -> impl View {
             </div>
             {switches()}
         </div>
+    }
+}
+
+pub(super) fn progress_demo() -> impl View {
+    let value = signal(40.0_f64);
+    view! {
+        <div class="flex w-96 flex-col gap-8">
+            <div class="flex flex-col gap-3">
+                <div class="flex items-center justify-between text-sm">
+                    <label::Label>"Uploading files"</label::Label>
+                    <span class="text-muted-foreground">{move || format!("{} %", value.get())}</span>
+                </div>
+                <progress::Progress label="Uploading files" value={value} />
+                <div class="flex gap-2">
+                    <button::Button
+                        size={button::Size::Sm}
+                        variant={button::Variant::Outline}
+                        on_press={move || value.update(|v| *v = (*v - 20.0).max(0.0))}
+                    >
+                        "Back"
+                    </button::Button>
+                    <button::Button
+                        size={button::Size::Sm}
+                        on_press={move || value.update(|v| *v = (*v + 20.0).min(100.0))}
+                    >
+                        "Advance"
+                    </button::Button>
+                </div>
+            </div>
+            <div class="flex flex-col gap-3">
+                <label::Label>"Connecting"</label::Label>
+                <progress::Progress label="Connecting" indeterminate=true />
+            </div>
+        </div>
+    }
+}
+
+const FOLDER_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z\"/></svg>";
+
+pub(super) fn empty_demo() -> impl View {
+    let status = signal(String::from("No project selected."));
+    view! {
+        <empty::Empty class="w-full border">
+            <empty::EmptyHeader>
+                <empty::EmptyMedia variant={empty::Variant::Icon}>
+                    <svg src={FOLDER_SVG} class="pointer-events-none size-6 shrink-0" />
+                </empty::EmptyMedia>
+                <empty::EmptyTitle>"No projects yet"</empty::EmptyTitle>
+                <empty::EmptyDescription>
+                    "You have not created any projects yet. Create your first project to get started."
+                </empty::EmptyDescription>
+            </empty::EmptyHeader>
+            <empty::EmptyContent>
+                <div class="flex gap-2">
+                    <button::Button on_press={move || status.set(String::from("Project created."))}>
+                        "Create project"
+                    </button::Button>
+                    <button::Button
+                        variant={button::Variant::Outline}
+                        on_press={move || status.set(String::from("Project imported."))}
+                    >
+                        "Import project"
+                    </button::Button>
+                </div>
+                <span class="text-xs text-muted-foreground">{move || status.get()}</span>
+            </empty::EmptyContent>
+        </empty::Empty>
     }
 }

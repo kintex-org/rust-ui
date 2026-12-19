@@ -1,0 +1,14 @@
+{
+  "name": "spinner",
+  "type": "component",
+  "description": "Rotating loading indicator with an accessible status label",
+  "version": "0.1.0",
+  "crates": [],
+  "registry_dependencies": [],
+  "files": [{ "path": "spinner.rs", "target": "src/ui/spinner.rs" }],
+  "tokens": {
+    "light": {},
+    "dark": {}
+  },
+  "categories": ["feedback"]
+}

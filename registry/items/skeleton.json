@@ -1,0 +1,18 @@
+{
+  "name": "skeleton",
+  "type": "component",
+  "description": "Pulsing placeholder for loading content",
+  "version": "0.1.0",
+  "crates": [],
+  "registry_dependencies": [],
+  "files": [{ "path": "skeleton.rs", "target": "src/ui/skeleton.rs" }],
+  "tokens": {
+    "light": {
+      "accent": "oklch(0.967 0.001 286.375)"
+    },
+    "dark": {
+      "accent": "oklch(0.274 0.006 286.033)"
+    }
+  },
+  "categories": ["feedback"]
+}
