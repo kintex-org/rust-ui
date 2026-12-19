@@ -140,7 +140,7 @@ pub mod prelude {
     };
     pub use crate::style::{Class, Condition, Theme};
     pub use crate::tree::{ColorScheme, NodeId, UiTree};
-    pub use crate::view::{AnyView, Switch, View, div, img, svg, text};
+    pub use crate::view::{AnyView, Switch, View, div, img, rich_text, svg, text};
     pub use crate::{AccessRole, component, story, tw, variants, view};
 }
 

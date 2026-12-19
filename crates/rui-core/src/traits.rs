@@ -526,6 +526,52 @@ impl TextSpan {
     }
 }
 
+/// Horizontal inline padding around one rich-text span.
+///
+/// The padding is reserved at the span boundaries and participates in line
+/// breaking. A span without padding uses [`InlineSpanPadding::ZERO`].
+///
+/// # Example
+///
+/// ```rust
+/// use rui_core::traits::InlineSpanPadding;
+///
+/// let padding = InlineSpanPadding::new(4.0, 6.0);
+/// assert_eq!(padding.left, 4.0);
+/// assert_eq!(padding.right, 6.0);
+/// assert_eq!(InlineSpanPadding::ZERO, InlineSpanPadding::new(0.0, 0.0));
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct InlineSpanPadding {
+    /// Space before the first glyph of the span in logical pixels.
+    pub left: f32,
+    /// Space after the last glyph of the span in logical pixels.
+    pub right: f32,
+}
+
+impl InlineSpanPadding {
+    /// No padding.
+    ///
+    /// ```rust
+    /// use rui_core::traits::InlineSpanPadding;
+    ///
+    /// assert_eq!(InlineSpanPadding::ZERO.left, 0.0);
+    /// ```
+    pub const ZERO: Self = Self::new(0.0, 0.0);
+
+    /// Creates horizontal inline padding.
+    ///
+    /// ```rust
+    /// use rui_core::traits::InlineSpanPadding;
+    ///
+    /// let padding = InlineSpanPadding::new(2.5, 2.5);
+    /// assert_eq!(padding.left, padding.right);
+    /// ```
+    pub const fn new(left: f32, right: f32) -> Self {
+        Self { left, right }
+    }
+}
+
 /// Text system failure.
 ///
 /// ```rust
@@ -764,6 +810,41 @@ pub trait TextSystem {
         scale: f32,
     ) -> Result<Rc<dyn TextLayout>, TextError>;
 
+    /// Shapes and lays out rich-text spans with horizontal inline padding.
+    ///
+    /// `padding` has one entry per span and reserves horizontal space around
+    /// that span during line breaking. Implementations that do not support
+    /// inline padding keep the default implementation, which ignores `padding`
+    /// and delegates to [`TextSystem::layout`].
+    ///
+    /// ```rust
+    /// use rui_core::traits::{InlineSpanPadding, ParagraphStyle, TextSpan, TextStyle, TextSystem};
+    /// use rui_style::Rgba;
+    ///
+    /// fn layout(text: &mut dyn TextSystem) {
+    ///     let spans = [TextSpan::new("hi", TextStyle::new(16.0, Rgba::BLACK))];
+    ///     let padding = [InlineSpanPadding::new(4.0, 4.0)];
+    ///     let _layout = text.layout_with_inline_padding(
+    ///         &spans,
+    ///         &padding,
+    ///         &ParagraphStyle::default(),
+    ///         Some(300.0),
+    ///         1.0,
+    ///     );
+    /// }
+    /// ```
+    fn layout_with_inline_padding(
+        &mut self,
+        spans: &[TextSpan],
+        padding: &[InlineSpanPadding],
+        paragraph: &ParagraphStyle,
+        max_width: Option<f32>,
+        scale: f32,
+    ) -> Result<Rc<dyn TextLayout>, TextError> {
+        let _ = padding;
+        self.layout(spans, paragraph, max_width, scale)
+    }
+
     /// Rasterizes a single glyph.
     ///
     /// ```rust
@@ -913,6 +994,39 @@ pub trait TextLayout {
     /// }
     /// ```
     fn lines(&self) -> &[LineMetrics];
+
+    /// Returns the laid-out text after whitespace processing.
+    ///
+    /// The default returns an empty string so minimal stub layouts compile.
+    ///
+    /// ```rust
+    /// use rui_core::traits::TextLayout;
+    ///
+    /// fn text(layout: &dyn TextLayout) -> &str {
+    ///     layout.text()
+    /// }
+    /// ```
+    fn text(&self) -> &str {
+        ""
+    }
+
+    /// Returns the laid-out byte range of each input span.
+    ///
+    /// Ranges index [`text`](Self::text). Spans dropped by whitespace
+    /// collapsing or truncation yield empty ranges; the ellipsis extends the
+    /// range of the span whose style it uses. The default returns an empty
+    /// slice so minimal stub layouts compile.
+    ///
+    /// ```rust
+    /// use rui_core::traits::TextLayout;
+    ///
+    /// fn ranges(layout: &dyn TextLayout) -> &[std::ops::Range<usize>] {
+    ///     layout.span_ranges()
+    /// }
+    /// ```
+    fn span_ranges(&self) -> &[std::ops::Range<usize>] {
+        &[]
+    }
 
     /// Returns underline and strikethrough strokes for the visible lines.
     ///

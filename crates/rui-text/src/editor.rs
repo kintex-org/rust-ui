@@ -839,7 +839,8 @@ impl TextEditor for ParleyEditor {
             return Some(Rc::clone(cached));
         }
         let layout = inner.editor.try_layout()?.clone();
-        let shaped: Rc<dyn TextLayout> = Rc::new(shaped_from_layout(layout, &mut fonts));
+        let text = inner.editor.raw_text().to_string();
+        let shaped: Rc<dyn TextLayout> = Rc::new(shaped_from_layout(layout, text, &mut fonts));
         inner.cached = Some((generation, Rc::clone(&shaped)));
         Some(shaped)
     }

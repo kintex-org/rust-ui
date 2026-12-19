@@ -25,6 +25,9 @@ pub mod lists_scrolling {}
 #[doc = include_str!("../../../docs/content/2.guide/navigation.md")]
 pub mod navigation {}
 
+#[doc = include_str!("../../../docs/content/2.guide/rich-text.md")]
+pub mod rich_text {}
+
 #[doc = include_str!("../../../docs/content/2.guide/overlays.md")]
 pub mod overlays {}
 
