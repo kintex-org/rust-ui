@@ -25,7 +25,7 @@ rui (facade, re-exports everything, wires up backends)
 ├── rui-platform ── rui-core, rui-style, winit, accesskit, accesskit_winit,
 │                   arboard, muda, tray-icon, raw-window-handle, objc2,
 │                   objc2-app-kit, objc2-foundation, block2, windows, zbus,
-│                   smithay-client-toolkit
+│                   smithay-client-toolkit, png
 ├── rui-primitives ─ rui-core, rui-style
 ├── rui-inspect ─── rui-core, serde, serde_json, getrandom
 ├── rui-test ────── rui-core, rui-layout, rui-text, rui-render, serde
@@ -863,8 +863,13 @@ Platform-neutral input types:
   screen reader request and receives a complete tree beforehand.
 - Clipboard: `clipboard()` yields the shared handler handle;
   `clipboard_write/read` and `primary_selection_write/read` access directly.
-  The object-safe trait `Clipboard` offers `read`, `write`, `read_primary` and
-  `write_primary`; the default in the tree is `MemoryClipboard`; the native facade
+  The object-safe trait `Clipboard` offers `read`, `write`, `read_primary`,
+  `write_primary`, `read_image() -> Option<Image>`, `write_image(&Image)` and
+  `read_files() -> Vec<PathBuf>`; the last three have defaults that do nothing.
+  Images are the straight RGBA8 `scene::Image`, limited to
+  `MAX_CLIPBOARD_IMAGE_BYTES` (128 MiB decoded); larger, empty or malformed
+  content reads as `None`. Wayland exchanges `image/png` and `text/uri-list`,
+  bounds both transfers and accepts only absolute local paths. The default in the tree is `MemoryClipboard`; the native facade
   uses the same system handle as the platform backend. macOS, Windows and
   X11 use arboard. The actual winit display handle chooses the Wayland path.
   The smithay-client-toolkit worker uses the same `wl_display` connection with
@@ -1514,8 +1519,10 @@ The gate is complete; the points are secured by tests:
   update), `rui-primitives/tests/text_field.rs` (prop reaches the
   access node), adapter test in `rui-platform/src/access.rs`.
 - **TextArea submission:** Ctrl+Enter (Linux/Windows) or Cmd+Enter (macOS)
-  triggers `on_submit`; Enter continues to insert a line break. The
-  shortcut resolution lies in `resolve_action` (`rui-primitives/src/text_field.rs`,
+  triggers `on_submit`; Enter inserts a line break. With
+  `submit_on_enter(true)` Enter submits too, and Shift+Enter or Alt+Enter
+  inserts the line break. A key that belongs to a composition never submits,
+  and neither does the key repeat of a held Enter. The shortcut resolution lies in `resolve_action` (`rui-primitives/src/text_field.rs`,
   unit tests there); the integration test is in `rui/tests/text_input.rs`.
 - **Reactive executor in `HeadlessApp`:** `pump`, `advance_time` and
   `wait_for_animations` call `run_ready_tasks` so that `spawn_local`/
@@ -2241,7 +2248,7 @@ running process.
 | `rui-text` | `ParleyTextSystem`: embedded fonts (Inter, JetBrains Mono, Twemoji Mozilla), system font switch, shaping with fallback/bidi/ellipsis/line clamp/decorations, hit test, caret/selection, glyph rasterization (outlines, grayscale AA, subpixel, bitmap and COLR emoji), LRU layout cache (4096), `ParleyEditor` (`create_editor`/`editor_factory`) with grapheme cluster deletion, word/line/document navigation, bidi, diff undo with grouping and byte limit, IME preedit and password mode, module files `fonts`, `layout`, `raster`, `editor` | – |
 | `rui-render` | `WgpuRenderer` (`render-core`): `GpuContext` with shared instance/adapter/device, window surface with format choice and Outdated/Lost recovery, headless capture (`RGBA8`, PNG), instancing pipelines for quad/shadow/glyph/image/composite, growing glyph atlas with multiple pages, eviction after 120 frames and bounded negative cache, scissor/SDF clipping with offscreen resolution over eight round clips, nested layers (`SceneItem::Layer`), cropped offscreen layers with release, pixel snapping of pure translations, shadow cutout at the element shape, multi-stage GPU blur for `blur-*`/`backdrop-blur-*` (backdrop copy with mask insertion, intermediate target without `COPY_SRC`), quantized supersampling stages (1/1.5/2/3/4) for scaled layers, tiny-skia paths, resvg SVG with `currentColor` tint, file images (PNG/SVG) with bounded cache, external wgpu textures via `SurfaceRegistry` with thread-local paint registration | – |
 | `rui-platform` | `WinitPlatform` with winit 0.30 event loop, multiple windows, event translation (pointer, scroll with phases, keyboard logical/physical, modifiers, file drop, focus, resize, scaling, system theme, IME), redraw/timer/waker, cursor and window commands including `CreateFailed`; IME activation and candidate window, on-demand AccessKit adapter with targeted actions, numeric values and text selection properties, arboard on macOS/Windows/X11 as well as Wayland clipboard and primary selection on the app connection, asynchronous native dialogs without `rfd`, muda menus including Windows accelerators, tray, settings polling on macOS/Windows and portal worker on Linux | Linux/BSD menu bar without winit handle; Wayland runtime-tested under Sway 1.10 headless, GNOME/Mutter and KDE/KWin open |
-| `rui-primitives` | 24 primitive module files with roles/keyboard/particularities, additionally `roving`, `popper`, `dismissable`, `focus_scope`, `scroll_area` and `virtual_list`; `text_input`/`text_area`/`text_field` as components with cursor/selection via mouse and keyboard, double/triple click, word- and line-wise dragging, platform conventions (`TextPlatform`), undo/redo, clipboard and primary selection, IME (preedit/commit/cancel), `value`/`default_value`, placeholder, disabled/readonly/password/`max_length`, `on_change`/`on_submit`, auto scroll, blinking caret and auto height (TextArea) as well as accessibility (role, value, text selection), `::rui::__rt` alias test | behavior of the remaining primitives (later tasks) |
+| `rui-primitives` | 24 primitive module files with roles/keyboard/particularities, additionally `roving`, `popper`, `dismissable`, `focus_scope`, `scroll_area` and `virtual_list`; `text_input`/`text_area`/`text_field` as components with cursor/selection via mouse and keyboard, double/triple click, word- and line-wise dragging, platform conventions (`TextPlatform`), undo/redo, clipboard and primary selection, IME (preedit/commit/cancel), `value`/`default_value`, placeholder, disabled/readonly/password/`max_length`, `on_change`/`on_submit`/`on_key`/`on_paste`, `submit_on_enter` (TextArea), `TextFieldHandle`, auto scroll, blinking caret and auto height (TextArea) as well as accessibility (role, value, text selection), `::rui::__rt` alias test | behavior of the remaining primitives (later tasks) |
 | `rui-inspect` | `InspectConfig`/`InspectLimits`, `InspectServer` with own HTTP thread, `poll` handover to the UI thread, waker, `InspectBackend` trait, serializable tool types, JSON-RPC 2.0/MCP protocol (`2025-06-18`, streamable HTTP, stateless), tool schemas and dispatch (`tree`, `query`, `click`, `type`, `key`, `scroll`, `drag`, `screenshot`, `state`, `set_class`, `wait_for`, `logs`), token generation and constant-time comparison, host/origin checking, limits, timeouts, `LogBuffer` ring buffer, debug build gate with release stub, error codes RUI9001–RUI9012 | accessibility lints as own pass (LogKind prepared) |
 | `rui-test` | `HeadlessApp` (fixed size/scaling, virtual clock, supplied fonts, real Taffy/Parley/Wgpu path, drives the reactive executor in `pump`/`advance_time`/`wait_for_animations` via `run_ready_tasks`), serializable `Command`/`CommandResult` types with shared execution (basis for the inspect server), `query`/`click`/`hover`/`type_text`/`key`/`scroll`/`drag`/`screenshot`/`wait_for`/`advance_time`, `Tolerance`, `SnapshotDiff`, `compare_images`, `diff_image`, golden files with update mode via `RUI_UPDATE_SNAPSHOTS` and diff artifacts `*.actual.png`/`*.diff.png`/`*.diff.txt`, story reader (`stories`) and `render_story` via an encapsulated linker section module with sentinels, `access_map` accessor and public `parse_key_name` for the inspect bridge in `rui`; queries also see the overlay root | – |
 | `rui-icons` | Lucide icons as one `Icon` constant per icon (`name`, `svg`, `svg_with_stroke_width`), generated by `scripts/generate-icons.py` from a pinned release; `ALL` and `by_name` only with feature `lookup` (facade: `icons-lookup`) | – |
@@ -2295,7 +2302,8 @@ running process.
   open or pending window remains, `run` ends with `PlatformError::Window`. An app without
   ever requested window keeps waiting as before.
 - `Platform` keeps the direct `clipboard_*` methods; the handler side uses the
-  object-safe `Clipboard` trait (`read`/`write`/`read_primary`/`write_primary`
+  object-safe `Clipboard` trait (`read`/`write`/`read_primary`/`write_primary`/
+  `read_image`/`write_image`/`read_files`
   without error return; platform errors become `None`). The default in the `UiTree` is
   `MemoryClipboard`.
 - `OpenDialogCallback`/`SaveDialogCallback` are own box callbacks; the dialogs
@@ -2441,6 +2449,21 @@ running process.
   after a pause of 500 ms (`UNDO_GROUP_PAUSE`, time via `EventCtx::now()` from
   `handle_event_at`, never `Instant::now()` in the logic) and before every insertion from
   clipboard or primary selection (`TextEditor::close_undo_group`).
+- `on_key` runs before the commands of the field; `true` calls
+  `prevent_default`, so neither the field nor the default of the tree (Tab,
+  overlay Escape, text input) sees the key. `on_paste` gets a `PasteContent`
+  with text, image and files; without a handler, or when it returns `false`,
+  the text is pasted.
+- `TextFieldHandle` is a cloneable handle bound while the field is mounted.
+  Offsets are UTF-8 bytes of the value, also for password fields; offsets
+  inside a character move down to its start. `insert_at_caret` and
+  `replace_range` take the path of typed text (own undo group, `max_length`,
+  `on_change`, controlled value) and return `false` when nothing changed, the
+  field is unbound, disabled, read-only or composing. Reads are tracked by the
+  reactive runtime through `revision()`. `caret_rect()` combines the current
+  editor layout with the transform of the last painted frame; when the field
+  moves or grows, `revision()` changes again in the following frame. Scrolling
+  an ancestor alone does not change it.
 - Known boundaries of the M2 state: caret affinity is a heuristic (downstream,
   fallback upstream) because the trait does not pass through parley's affinity; the
   visual line end with bidi can be a non-len byte offset; word dragging

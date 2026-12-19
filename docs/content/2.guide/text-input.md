@@ -25,9 +25,12 @@ Both builders and `view!` tags support the same props:
 - `disabled`, `readonly`: deactivated or focusable, but not editable.
 - `max_length`: character limit on grapheme cluster boundaries.
 - `on_change`: callback with the new text after every change.
-- `on_submit`: callback; on `TextInput` Enter triggers it. On `TextArea`
-  Enter always inserts a line break; the field produces no `Submit` event
-  via the keyboard, so the callback is not called there.
+- `on_submit`: callback; on `TextInput` Enter triggers it, on `TextArea`
+  Ctrl+Enter (Cmd+Enter on macOS).
+- `on_key`: sees every key before the field; `true` means handled and skips
+  the field and its default.
+- `on_paste`: sees pasted text, images, and files; `true` means handled.
+- `handle`: a `TextFieldHandle` to read and edit the field from outside.
 - `platform`: `TextPlatform` (`MacOs`, `Linux`, `Windows`, ...) for
   keyboard shortcuts; default is the target platform.
 - `class`, `label`, `test_id`, `node_ref`.
@@ -35,6 +38,10 @@ Both builders and `view!` tags support the same props:
 Only `TextInput` additionally: `invalid` sets `aria-invalid` and
 `data-invalid`; `password(true)` obscures the display (buffer and
 `text`/`set_text` remain plain text, preedit is obscured as well).
+
+Only `TextArea` additionally: `submit_on_enter(true)` makes Enter submit and
+Shift+Enter insert the line break. The Enter that confirms an IME composition
+never submits.
 
 `TextArea` grows with the content, provided no class fixes the height;
 with fixed height it scrolls to keep the caret visible. Up/Down move
@@ -76,6 +83,48 @@ fn main() {
     assert!(tree.node(root).is_some());
 }
 ```
+
+## Chat composers: keys, caret, and paste
+
+A `TextFieldHandle` reads the text, the selection, and the caret position in
+window coordinates, and edits the field the way typing does: with undo,
+`max_length`, and `on_change`. Offsets are UTF-8 bytes. Reads inside an effect
+or a reactive closure run again when the text or the caret changes, so a menu
+can follow the caret.
+
+```rust
+use rui::prelude::*;
+use rui::primitives::text_area::{PasteContent, TextArea, TextAreaProps, TextFieldHandle};
+
+fn main() {
+    let field = TextFieldHandle::new();
+    let draft = signal(String::new());
+    let attached = signal(0_usize);
+    let area = TextArea(
+        TextAreaProps::builder()
+            .label("Message")
+            .value(draft)
+            .on_change(move |text: String| draft.set(text))
+            .submit_on_enter(true)
+            .on_submit(move || draft.set(String::new()))
+            .handle(field.clone())
+            .on_paste(move |content: &PasteContent| {
+                let count = content.files.len() + usize::from(content.image.is_some());
+                attached.update(|total| *total += count);
+                count > 0
+            })
+            .build(),
+    );
+    let mut tree = UiTree::new();
+    tree.mount_view(area);
+    assert_eq!(field.selection().focus, 0);
+}
+```
+
+When files are copied, `PasteContent::image` stays empty, because some systems
+add a file icon as an image. The
+[Textarea](/components/textarea) page has a composer with a slash menu that
+uses `on_key`, `caret_rect`, and `replace_range`.
 
 ## Typing and checking in the headless app
 
