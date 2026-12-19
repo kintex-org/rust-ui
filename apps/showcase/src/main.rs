@@ -67,13 +67,13 @@ catalog! {
         "combobox", "Combobox", "Searchable autocomplete input filtering a floating option list.", true, false, items::combobox::default;
     ]
     "Overlays" => [
-        "dialog", "Dialog", "Modal window with focus trap, backdrop, and Escape dismissal.", true, false, items::dialogs;
+        "dialog", "Dialog", "Modal window with focus trap, backdrop, Escape dismissal, and a scrolling body.", true, false, items::dialogs;
         "alert-dialog", "Alert Dialog", "Confirmation modal that focuses Cancel and requires an explicit choice.", true, false, items::alert_dialog::default;
         "popover", "Popover", "Non-modal floating panel anchored to a trigger.", true, false, items::popover::default;
         "dropdown-menu", "Dropdown Menu", "Action menu with checkbox items, radio groups, and submenus.", true, false, items::dropdown_menu::default;
         "context-menu", "Context Menu", "Right-click action menu positioned at the pointer.", true, false, items::context_menu::default;
         "tooltip", "Tooltip", "Short popup hint opened on hover or keyboard focus.", true, false, items::tooltip::default;
-        "toast", "Toast", "Queued status and error notifications with dismiss controls.", true, false, items::toasts;
+        "toast", "Toast", "Queued notifications with kinds, action buttons, and updates in place.", true, false, items::toasts;
     ]
     "Layout" => [
         "scroll-area", "Scroll Area", "Scrollable viewport paired with a subtle draggable scrollbar thumb.", true, false, items::scroll_area::default;

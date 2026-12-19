@@ -1,7 +1,7 @@
 {
   "name": "toast",
   "type": "component",
-  "description": "Queued toast notifications with provider, viewport, info and error icons, and a close button",
+  "description": "Queued toast notifications with info, success, warning, error, and loading kinds, action buttons, and replacing by id",
   "version": "0.1.0",
   "crates": [],
   "registry_dependencies": [],

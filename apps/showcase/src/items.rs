@@ -486,6 +486,7 @@ pub(super) fn dialogs() -> impl View {
             <span class="text-xs text-muted-foreground">
                 {move || format!("Profile: {}", saved.get())}
             </span>
+            {dialog::scrollable()}
         </div>
     }
 }
@@ -515,32 +516,61 @@ pub(super) fn selects() -> impl View {
 
 pub(super) fn toasts() -> impl View {
     let queue = toast::Queue::new();
-    let info_queue = queue.clone();
-    let error_queue = queue.clone();
+    let show = |toast: fn() -> toast::ToastData| {
+        let queue = queue.clone();
+        move || queue.push(toast())
+    };
+    let info = show(|| {
+        toast::ToastData::info("Version 2.1 is available")
+            .description("Restart the app to install it.")
+    });
+    let success = show(|| {
+        toast::ToastData::success("Changes saved")
+            .description("Your workspace configuration is up to date.")
+    });
+    let warning = show(|| {
+        toast::ToastData::warning("Storage almost full").description("1.2 GB of 50 GB left.")
+    });
+    let error = show(|| {
+        toast::ToastData::error("Upload failed").description("Check your connection and try again.")
+    });
+    let action = show(|| {
+        toast::ToastData::success("Thread archived")
+            .cancel("Open archive", |_| {})
+            .action("Undo", |_| {})
+    });
+    let upload = signal(None::<u64>);
+    let start = queue.clone();
+    let finish = queue.clone();
     view! {
         <toast::ToastProvider queue={queue.clone()}>
-            <div class="flex flex-wrap items-center gap-3">
+            <div class="flex flex-wrap items-center justify-center gap-3">
+                <button::Button variant={button::Variant::Outline} on_press={info}>"Info"</button::Button>
+                <button::Button variant={button::Variant::Outline} on_press={success}>"Success"</button::Button>
+                <button::Button variant={button::Variant::Outline} on_press={warning}>"Warning"</button::Button>
+                <button::Button variant={button::Variant::Outline} on_press={error}>"Error"</button::Button>
+                <button::Button variant={button::Variant::Outline} on_press={action}>"With actions"</button::Button>
                 <button::Button
                     variant={button::Variant::Outline}
                     on_press={move || {
-                        info_queue.push(
-                            toast::ToastData::info("Changes saved")
-                                .description("Your workspace configuration is up to date."),
-                        );
+                        let toast = toast::ToastData::loading("Uploading 3 files");
+                        upload.set(Some(toast.id));
+                        start.push(toast);
                     }}
                 >
-                    "Show toast"
+                    "Start upload"
                 </button::Button>
                 <button::Button
-                    variant={button::Variant::Destructive}
+                    variant={button::Variant::Outline}
+                    disabled={move || upload.get().is_none()}
                     on_press={move || {
-                        error_queue.push(
-                            toast::ToastData::error("Upload failed")
-                                .description("Check your connection and try again."),
-                        );
+                        if let Some(id) = upload.get_untracked() {
+                            finish.update(id, toast::ToastData::success("3 files uploaded"));
+                            upload.set(None);
+                        }
                     }}
                 >
-                    "Show error"
+                    "Finish upload"
                 </button::Button>
             </div>
             <toast::ToastViewport />

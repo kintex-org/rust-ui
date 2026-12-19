@@ -1,12 +1,12 @@
 ---
 title: "Dialog"
-description: "Modal dialog with overlay, content, title, description, and close button"
+description: "Modal dialog with overlay, content, title, description, scrolling body, and close button"
 name: "dialog"
 module: "src/ui/dialog.rs"
 group: "Overlays"
 order: 1
 categories: ["overlay"]
-stories: ["default"]
+stories: ["default","scrollable"]
 ---
 
 ::component-preview{name="dialog" story="default"}
@@ -21,17 +21,28 @@ stories: ["default"]
 // dialog; the `overlay` token holds its `black/50`. Overlay and box animate in
 // and out through `data-[state=…]:` and stay still under `motion-reduce:`. `Content` takes its
 // body through a `content` factory because the primitive rebuilds the layer
-// on every open. `class` is reactive on every part.
+// on every open. The box never grows past the window: `DialogBody` scrolls
+// between a fixed header and footer, and without it the whole box scrolls.
+// `class` is reactive on every part.
 
 use rui::prelude::*;
 use rui::primitives::dialog::{
     Close, CloseProps, Content, ContentProps, Description, DescriptionProps, Overlay, OverlayProps,
     Root, RootProps, Title, TitleProps, Trigger, TriggerProps,
 };
+use rui::primitives::scroll_area::{
+    self, Scrollbar, ScrollbarOrientation, ScrollbarProps, Thumb, ThumbProps, Viewport,
+    ViewportProps,
+};
 
 const OVERLAY_CLASS: Class = tw!("fixed inset-0 z-50 bg-overlay data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 motion-reduce:animate-none");
 const CONTENT_CLASS: Class = tw!("pointer-events-none fixed inset-0 z-50 flex items-center justify-center p-4 duration-200 data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-95 motion-reduce:animate-none");
 const BOX_CLASS: Class = tw!("pointer-events-auto relative flex max-h-full w-full flex-col gap-4 overflow-y-auto rounded-lg border border-border bg-background p-6 text-foreground shadow-lg outline-none sm:max-w-lg");
+const BODY_CLASS: Class = tw!("relative -mx-4 flex min-h-16");
+const BODY_VIEWPORT_CLASS: Class = tw!("flex min-w-0 flex-1 flex-col rounded-sm px-4 outline-none transition-shadow focus-visible:ring-[3px] focus-visible:ring-ring/50 motion-reduce:transition-none");
+const BODY_SCROLLBAR_CLASS: Class = tw!("absolute inset-y-0 right-0 flex w-2.5 select-none border-l border-transparent p-px transition-colors data-[state=hidden]:hidden motion-reduce:transition-none");
+// Position and size of the thumb come from the primitive.
+const BODY_THUMB_CLASS: Class = tw!("rounded-full bg-border");
 const HEADER_CLASS: Class = tw!("flex flex-col gap-2 text-center sm:text-left");
 const FOOTER_CLASS: Class = tw!("flex flex-col-reverse gap-2 sm:flex-row sm:justify-end");
 const TITLE_CLASS: Class = tw!("text-lg font-semibold leading-none");
@@ -215,6 +226,49 @@ pub fn DialogHeader(class: Prop<Class>, children: rui::Children) -> impl View {
     view! { <div class={merged}>{children}</div> }
 }
 
+/// The part of the dialog that scrolls when the content is taller than the
+/// window, while header and footer stay in place.
+///
+/// Place it between [`DialogHeader`] and [`DialogFooter`]. It takes the height
+/// of its content and shrinks down to 4rem; in an even lower window the whole
+/// box scrolls. While it overflows it is a tab stop, so the arrow keys, Page
+/// Up/Down, Home, and End scroll content without focusable elements; `label`
+/// names that stop for assistive technology. A field focused with the keyboard
+/// scrolls into view. `class` is reactive and merges over the body style.
+#[component]
+pub fn DialogBody(
+    #[prop(default = String::from("Dialog content"))] label: String,
+    class: Prop<Class>,
+    children: rui::Children,
+) -> impl View {
+    let merged = {
+        let user = class;
+        move || BODY_CLASS.merge(user.get())
+    };
+    let viewport = Viewport(
+        ViewportProps::builder()
+            .tab_stop(label)
+            .class(BODY_VIEWPORT_CLASS)
+            .children(children)
+            .build(),
+    );
+    let scrollbar = Scrollbar(
+        ScrollbarProps::builder()
+            .orientation(ScrollbarOrientation::Vertical)
+            .class(BODY_SCROLLBAR_CLASS)
+            .child(Thumb(ThumbProps::builder().class(BODY_THUMB_CLASS).build()))
+            .build(),
+    );
+    let area = scroll_area::Root(
+        scroll_area::RootProps::builder()
+            .class(tw!("flex min-w-0 flex-1"))
+            .child(viewport)
+            .child(scrollbar)
+            .build(),
+    );
+    view! { <div class={merged}>{area}</div> }
+}
+
 /// Footer container aligning dialog actions on the trailing edge.
 #[component]
 pub fn DialogFooter(class: Prop<Class>, children: rui::Children) -> impl View {
@@ -322,6 +376,44 @@ pub fn default() -> impl View {
         </Dialog>
     }
 }
+
+/// A dialog story whose body scrolls between a fixed header and footer.
+#[story]
+pub fn scrollable() -> impl View {
+    let open = signal(false);
+    view! {
+        <Dialog open={open} on_open_change={move |next: bool| open.set(next)}>
+            <DialogTrigger label="Read terms">"Read terms"</DialogTrigger>
+            <DialogOverlay />
+            <DialogContent content={move || view! {
+                <>
+                    <DialogHeader>
+                        <DialogTitle>"Terms of service"</DialogTitle>
+                        <DialogDescription>
+                            "Read the terms before you accept them."
+                        </DialogDescription>
+                    </DialogHeader>
+                    <DialogBody label="Terms of service">
+                        <For each={(1..=12).collect::<Vec<u32>>()} key={|section: &u32| *section}>
+                            <p class="mb-4 text-sm leading-normal">
+                                {format!("{item}. You keep the rights to your files. We store them to run the service, make backups, and delete them 30 days after you close your account.")}
+                            </p>
+                        </For>
+                    </DialogBody>
+                    <DialogFooter>
+                        <DialogClose label="Decline">"Decline"</DialogClose>
+                        <DialogClose
+                            label="Accept"
+                            class="border-transparent bg-primary text-primary-foreground shadow-none hover:bg-primary/90 hover:text-primary-foreground dark:border-transparent dark:bg-primary dark:hover:bg-primary/90"
+                        >
+                            "Accept"
+                        </DialogClose>
+                    </DialogFooter>
+                </>
+            }} />
+        </Dialog>
+    }
+}
 ```
 ::
 
@@ -336,3 +428,4 @@ Copies the component source to `src/ui/dialog.rs` and wires `pub mod` in `src/ui
 ## Stories
 
 - `default` — `cargo rui screenshot dialog --story default`
+- `scrollable` — `cargo rui screenshot dialog --story scrollable`

@@ -100,16 +100,28 @@ keyboard focus:
 - **Parts:** `Provider` (queue and defaults: `max_visible` =
   `DEFAULT_MAX_VISIBLE` = 3, `duration` = `DEFAULT_DURATION` = 5 s) and
   `Viewport` (the notification layer). `Queue` holds `ToastData` entries
-  (`info`/`error`, optional `description`, `duration`, own `id`); the
-  viewport shows the oldest `max_visible` entries and moves waiting ones
+  (`info`, `success`, `warning`, `error`, `loading`; optional
+  `description`, `duration`, own `id`, `action`, `cancel`); the viewport shows the oldest `max_visible` entries and moves waiting ones
   up as soon as one leaves.
-- **Roles:** `ToastKind::Info` yields role `status`, `ToastKind::Error`
-  role `alert`. The live priority remains unset in the core accessibility
+- **Roles:** `ToastKind::Error` yields role `alert`, every other kind role
+  `status`; a warning is advisory and does not interrupt. The role and
+  `data-kind` follow the kind when a toast is replaced. The live priority remains unset in the core accessibility
   tree; the platform adapter applies the role defaults (status polite,
   alert assertive).
 - **Timing:** Each entry fades out after its duration on the tree clock.
-  Hover over the toast or focus on its close button pauses the timer and
-  remembers the remaining time; leaving or blur resumes.
+  Hover over the toast or focus on one of its buttons pauses the timer and
+  remembers the remaining time; it resumes once neither applies. A loading
+  toast has no timer.
+- **Actions:** `ToastData::action` and `ToastData::cancel` take a label,
+  which is also the accessible name, and a callback with a
+  `ToastActionEvent`. The toast closes afterwards unless the callback calls
+  `prevent_dismiss` or replaced the toast. Tab order: cancel, action, close.
+- **Replacing:** `Queue::push` with a queued `id`, or `Queue::update`,
+  changes the mounted element in place. Position, focus, and hover pause
+  stay; the timer starts again with the new duration. If the update removes
+  the focused button, focus moves to the close button.
+- **Equality:** `ToastData` compares its content. Callbacks are equal only
+  when they are the same allocation, so a clone equals its original.
 - **Closing:** The close button per toast removes the entry from the
   queue. Since the viewport renders the button itself, it gets its hit
   area via the viewport's `close_class` hook.
@@ -150,8 +162,6 @@ traps, modal locks, notification, presence) and with a real pipeline in
 
 ## Limits and Open Points
 
-- Toast title and description have no own class hooks; styling runs via
-  `item_class` on the toast element and `close_class` on the close button.
 - The popover's focus-outside dismiss closes as soon as focus lands on an
   element outside; a click on a non-focusable element outside closes via
   the outside-pointer dismiss.

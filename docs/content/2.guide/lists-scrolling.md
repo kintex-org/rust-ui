@@ -32,7 +32,8 @@ Programmatically you control scroll containers via `TreeHandle` (from
 - `Root`: outer container with its own context (`data-scroll-area-root`),
 - `Viewport`: scrollable area with `overflow: auto` and the contents
   (`data-scroll-area-viewport`); publishes node and `ScrollMetrics` in the
-  context when mounting,
+  context when mounting; `tab_stop` gives it an accessible name and makes
+  it focusable while it overflows, for content without focusable elements,
 - `Scrollbar`: styleable track of one axis
   (`ScrollbarOrientation::Vertical`/`Horizontal`), state via
   `data-state="visible"|"hidden"` and `data-orientation`; a click on the
