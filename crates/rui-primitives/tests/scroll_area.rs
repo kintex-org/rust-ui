@@ -1116,3 +1116,50 @@ fn thumb_gets_its_size_when_the_track_was_hidden_at_first() {
         Size::new(10.0, 25.0)
     );
 }
+
+#[test]
+fn named_viewport_is_a_tab_stop_only_while_it_overflows() {
+    let content_height = signal(400.0_f32);
+    let view = Root(
+        RootProps::builder()
+            .class(style_class(|s| {
+                s.prop(StyleProp::Width(Length::Px(200.0)))
+                    .prop(StyleProp::Height(Length::Px(100.0)))
+            }))
+            .child(Viewport(
+                ViewportProps::builder()
+                    .tab_stop("License text")
+                    .class(style_class(|s| {
+                        s.prop(StyleProp::Width(Length::Px(200.0)))
+                            .prop(StyleProp::Height(Length::Px(100.0)))
+                    }))
+                    .child(move || {
+                        let height = content_height.get();
+                        div().style(|s| {
+                            s.prop(StyleProp::Width(Length::Px(100.0)))
+                                .prop(StyleProp::Height(Length::Px(height)))
+                        })
+                    })
+                    .build(),
+            ))
+            .build(),
+    );
+    let Some(mut app) = make_app(view) else {
+        return;
+    };
+    app.advance_time(std::time::Duration::from_millis(16))
+        .unwrap();
+    app.key("Tab").unwrap();
+    let viewport = viewport_node(&app);
+    assert_eq!(app.tree().focus().focused(), Some(viewport));
+    app.key("PageDown").unwrap();
+    assert_eq!(scroll_offset(&app).y, 90.0);
+
+    content_height.set(50.0);
+    for _ in 0..3 {
+        app.advance_time(std::time::Duration::from_millis(16))
+            .unwrap();
+    }
+    let node = app.tree().node(viewport).expect("viewport");
+    assert!(node.attributes().iter().all(|(name, _)| name != "tabindex"));
+}
