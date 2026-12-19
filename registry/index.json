@@ -240,6 +240,14 @@
       "version": "0.1.0",
       "categories": ["display"],
       "item": "items/avatar.json"
+    },
+    {
+      "name": "empty",
+      "type": "component",
+      "description": "Placeholder for views without content with media, title, description, and actions",
+      "version": "0.1.0",
+      "categories": ["feedback", "layout"],
+      "item": "items/empty.json"
     }
   ]
 }

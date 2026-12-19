@@ -130,6 +130,8 @@ against it and produces a hostable registry directory with inline contents.
     text color of Kbd for the fallback. A load-state API does not exist:
     `AvatarImage` checks the file header and otherwise keeps the fallback.
     `AvatarGroupCount` has its own `size`.
+  - Empty draws a solid line for `class="border"` instead of a dashed one and
+    has no `text-balance`.
   - AlertDialog lacks the small size and the media area, Tabs the line
     variant and the vertical orientation, Combobox chips, groups and the
     remove button.
@@ -170,6 +172,8 @@ against it and produces a hostable registry directory with inline contents.
     `AlertDescription`, `icon` with SVG markup, role `alert`).
   - Avatar (sizes `default`, `sm` and `lg`, `AvatarImage`, `AvatarFallback`,
     `AvatarBadge`, `AvatarGroup`, `AvatarGroupCount`).
+  - Empty (`EmptyHeader`, `EmptyMedia` with the variants `default` and `icon`,
+    `EmptyTitle`, `EmptyDescription`, `EmptyContent`).
 - Overlay components: Dialog (Root, Trigger, Overlay, Content, Header, Title,
   Description, Body, Footer, Close; Body scrolls between a fixed header and
   footer; close cross in the corner, can be disabled via

@@ -53,6 +53,7 @@ registry_item!(skeleton, "skeleton.rs");
 registry_item!(progress, "progress.rs");
 registry_item!(alert, "alert.rs");
 registry_item!(avatar, "avatar.rs");
+registry_item!(empty, "empty.rs");
 
 #[cfg(test)]
 mod tests {
@@ -71,9 +72,9 @@ mod tests {
 
     use super::{
         alert, alert_dialog, app_shell, avatar, badge, button, card, checkbox, combobox,
-        context_menu, dialog, dropdown_menu, input, kbd, label, popover, progress, radio_group,
-        scroll_area, select, separator, settings_page, skeleton, slider, spinner, switch, tabs,
-        textarea, toast, tooltip,
+        context_menu, dialog, dropdown_menu, empty, input, kbd, label, popover, progress,
+        radio_group, scroll_area, select, separator, settings_page, skeleton, slider, spinner,
+        switch, tabs, textarea, toast, tooltip,
     };
 
     fn headless_app(root: impl View) -> Option<HeadlessApp> {
@@ -3100,6 +3101,40 @@ mod tests {
     }
 
     #[test]
+    fn registry_empty_keeps_its_parts_in_order_and_its_actions_usable() {
+        let presses = Rc::new(Cell::new(0_u32));
+        let count = presses.clone();
+        let on_press = Callback::new(move |()| count.set(count.get() + 1));
+        let Some(mut app) = headless_app(view! {
+            <empty::Empty class="border">
+                <empty::EmptyHeader>
+                    <empty::EmptyMedia variant={empty::Variant::Icon}>"M"</empty::EmptyMedia>
+                    <empty::EmptyTitle>"No projects"</empty::EmptyTitle>
+                    <empty::EmptyDescription>"Create one to start."</empty::EmptyDescription>
+                </empty::EmptyHeader>
+                <empty::EmptyContent>
+                    <button::Button on_press={on_press}>"Create"</button::Button>
+                </empty::EmptyContent>
+            </empty::Empty>
+        }) else {
+            return;
+        };
+        let mut bottom = 0.0;
+        for text in ["M", "No projects", "Create one to start.", "Create"] {
+            let bounds = app.query_one(&Query::by_text(text)).expect(text).bounds;
+            assert!(bounds.origin.y >= bottom, "{text}");
+            bottom = bounds.origin.y + bounds.size.height;
+        }
+        app.click(Query::by_role(AccessRole::Button).name("Create"))
+            .expect("click");
+        assert_eq!(presses.get(), 1);
+        // `border` draws a solid line in the border token.
+        let root = node_with_class(&app, "min-w-0 flex-1 flex-col");
+        let style = app.tree().node(root).expect("root").computed_style();
+        assert_eq!(style.border_color.to_u8(), token_rgba("border", false));
+    }
+
+    #[test]
     fn registry_display_and_feedback_text_meets_contrast_in_light_and_dark() {
         let mut failures = Vec::new();
         for dark in [false, true] {
@@ -3120,6 +3155,12 @@ mod tests {
                         <avatar::AvatarBadge>"Badge"</avatar::AvatarBadge>
                     </avatar::Avatar>
                     <avatar::AvatarGroupCount>"Count"</avatar::AvatarGroupCount>
+                    <empty::Empty>
+                        <empty::EmptyMedia variant={empty::Variant::Icon}>"Media"</empty::EmptyMedia>
+                        <empty::EmptyTitle>"Empty title"</empty::EmptyTitle>
+                        <empty::EmptyDescription>"Empty description"</empty::EmptyDescription>
+                        <empty::EmptyContent>"Empty content"</empty::EmptyContent>
+                    </empty::Empty>
                 </div>
             }) else {
                 return;
@@ -3134,6 +3175,10 @@ mod tests {
                 ("Fallback", "muted"),
                 ("Badge", "primary"),
                 ("Count", "muted"),
+                ("Media", "muted"),
+                ("Empty title", "background"),
+                ("Empty description", "background"),
+                ("Empty content", "background"),
             ] {
                 let node = app.query_one(&Query::by_text(text)).expect(text).node_id();
                 let style = app.tree().node(node).expect("node").computed_style();

@@ -327,6 +327,9 @@ fn display_and_feedback_snapshots() {
         ("avatar", Size::new(320., 180.), || {
             AnyView::new(items::avatar::default())
         }),
+        ("empty", Size::new(600., 380.), || {
+            AnyView::new(items::empty::default())
+        }),
     ];
     for (name, size, build) in stories {
         let Some(mut app) = app(
