@@ -116,7 +116,7 @@
     {
       "name": "dialog",
       "type": "component",
-      "description": "Modal dialog with overlay, content, title, description, and close button",
+      "description": "Modal dialog with overlay, content, title, description, scrolling body, and close button",
       "version": "0.1.0",
       "categories": ["overlay"],
       "item": "items/dialog.json"
@@ -180,7 +180,7 @@
     {
       "name": "toast",
       "type": "component",
-      "description": "Queued toast notifications with provider, viewport, info and error icons, and a close button",
+      "description": "Queued toast notifications with info, success, warning, error, and loading kinds, action buttons, and replacing by id",
       "version": "0.1.0",
       "categories": ["overlay", "feedback"],
       "item": "items/toast.json"

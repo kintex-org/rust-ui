@@ -24,6 +24,34 @@ pub(crate) enum Insert {
     AlreadyPresent,
 }
 
+/// Outcome of adding features to a dependency in Cargo.toml.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FeatureChange {
+    /// The dependency was editable and the returned text contains the features.
+    Updated {
+        /// Updated manifest text.
+        text: String,
+        /// Requested features that were newly added.
+        added: Vec<String>,
+        /// Requested features that were already present.
+        kept: Vec<String>,
+    },
+    /// Every requested feature was already present; the text is unchanged.
+    Unchanged {
+        /// Requested features that were already present.
+        kept: Vec<String>,
+    },
+    /// The dependency form cannot be edited safely; the text is unchanged.
+    Manual {
+        /// Requested features still missing from the dependency.
+        missing: Vec<String>,
+        /// Requested features that were already present.
+        kept: Vec<String>,
+        /// Exact Cargo.toml line for the missing features.
+        line: String,
+    },
+}
+
 /// Renders `value` as a TOML basic string, escaping everything that could
 /// break out of the string (quotes, backslashes, control characters).
 pub(crate) fn quote(value: &str) -> String {
@@ -180,6 +208,576 @@ pub(crate) fn insert_value(
         )));
     }
     Ok((updated, Insert::Added))
+}
+
+/// Adds missing feature names to an existing dependency in Cargo.toml while
+/// preserving everything else in the file.
+///
+/// Handles a version string (`rui = "x"`), an inline table
+/// (`rui = { git = "…", features = [...] }`) and a dependency sub-table
+/// (`[dependencies.rui]`). Requested features already present are kept and
+/// never duplicated. When the dependency form cannot be edited safely (for
+/// example `workspace = true`, dotted keys, multi-line values, a missing
+/// dependency or an ambiguous edit), the text is returned unchanged in
+/// [`FeatureChange::Manual`] together with the exact line the user needs.
+/// Invalid TOML fails with RUI0022 before any edit is attempted.
+pub(crate) fn add_dependency_features(
+    text: &str,
+    dependency: &str,
+    features: &[String],
+) -> Result<FeatureChange, Error> {
+    if !valid_key(dependency) {
+        return Err(invalid_toml(format!(
+            "dependency name `{dependency}` cannot be written to TOML; use only letters, digits, `-` and `_`"
+        )));
+    }
+    let original = parse(text)?;
+    let mut requested: Vec<String> = Vec::new();
+    for feature in features {
+        if !requested.contains(feature) {
+            requested.push(feature.clone());
+        }
+    }
+    if requested.is_empty() {
+        return Ok(FeatureChange::Unchanged { kept: Vec::new() });
+    }
+    let dependencies = table_at(&original, "dependencies");
+    let Some(dep_value) = dependencies.and_then(|table| table.get(dependency)) else {
+        let line = manual_line(dependency, None, &requested, false);
+        return Ok(FeatureChange::Manual {
+            missing: requested,
+            kept: Vec::new(),
+            line,
+        });
+    };
+    let existing = dependency_features(dependency, dep_value)?;
+    let kept: Vec<String> = requested
+        .iter()
+        .filter(|feature| existing.contains(feature))
+        .cloned()
+        .collect();
+    let missing: Vec<String> = requested
+        .iter()
+        .filter(|feature| !existing.contains(feature))
+        .cloned()
+        .collect();
+    if missing.is_empty() {
+        return Ok(FeatureChange::Unchanged { kept });
+    }
+    let mut merged = existing;
+    merged.extend(missing.iter().cloned());
+
+    let crlf = text.contains("\r\n");
+    let normalized = if crlf {
+        text.replace("\r\n", "\n")
+    } else {
+        text.to_string()
+    };
+    let subtable = find_table(&normalized, &format!("dependencies.{dependency}")).is_some();
+    let edited = match dep_value {
+        toml::Value::String(_) => {
+            edit_string_dependency(&normalized, dependency, &merged, &original, crlf)
+        }
+        toml::Value::Table(table) if table.contains_key("workspace") => None,
+        toml::Value::Table(_) if subtable => {
+            edit_subtable_features(&normalized, dependency, &missing, &merged, &original, crlf)
+        }
+        toml::Value::Table(_) => {
+            edit_inline_features(&normalized, dependency, &missing, &merged, &original, crlf)
+        }
+        _ => {
+            return Err(invalid_toml(format!(
+                "dependency `{dependency}` in Cargo.toml must be a version string or a table"
+            )));
+        }
+    };
+    if let Some(text) = edited {
+        return Ok(FeatureChange::Updated {
+            text,
+            added: missing,
+            kept,
+        });
+    }
+    let line = manual_line(dependency, Some(dep_value), &merged, subtable);
+    Ok(FeatureChange::Manual {
+        missing,
+        kept,
+        line,
+    })
+}
+
+fn dependency_features(dependency: &str, value: &toml::Value) -> Result<Vec<String>, Error> {
+    let features = match value {
+        toml::Value::String(_) => return Ok(Vec::new()),
+        toml::Value::Table(table) => table.get("features"),
+        _ => {
+            return Err(invalid_toml(format!(
+                "dependency `{dependency}` in Cargo.toml must be a version string or a table"
+            )));
+        }
+    };
+    let Some(features) = features else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = features.as_array() else {
+        return Err(invalid_toml(format!(
+            "dependency `{dependency}` field `features` must be an array of strings"
+        )));
+    };
+    let mut result = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(feature) = item.as_str() else {
+            return Err(invalid_toml(format!(
+                "dependency `{dependency}` field `features` must be an array of strings"
+            )));
+        };
+        result.push(feature.to_string());
+    }
+    Ok(result)
+}
+
+fn feature_value(features: &[String]) -> toml::Value {
+    toml::Value::Array(
+        features
+            .iter()
+            .map(|feature| toml::Value::String(feature.clone()))
+            .collect(),
+    )
+}
+
+fn feature_array(features: &[String]) -> String {
+    let items: Vec<String> = features.iter().map(|feature| quote(feature)).collect();
+    format!("[{}]", items.join(", "))
+}
+
+fn expected_with_features(
+    original: &toml::Value,
+    dependency: &str,
+    features: &[String],
+) -> toml::Value {
+    let mut expected = original.clone();
+    if let Some(dependencies) = expected
+        .get_mut("dependencies")
+        .and_then(toml::Value::as_table_mut)
+        && let Some(dep) = dependencies.get_mut(dependency)
+    {
+        match dep {
+            toml::Value::String(version) => {
+                let mut table = toml::Table::new();
+                table.insert("version".to_string(), toml::Value::String(version.clone()));
+                table.insert("features".to_string(), feature_value(features));
+                *dep = toml::Value::Table(table);
+            }
+            toml::Value::Table(table) => {
+                table.insert("features".to_string(), feature_value(features));
+            }
+            _ => {}
+        }
+    }
+    expected
+}
+
+fn verify_edit(
+    original: &toml::Value,
+    dependency: &str,
+    features: &[String],
+    updated: &str,
+    crlf: bool,
+) -> Option<String> {
+    let mut updated = updated.to_string();
+    if crlf {
+        updated = updated.replace('\n', "\r\n");
+    }
+    let expected = expected_with_features(original, dependency, features);
+    match parse(&updated) {
+        Ok(parsed) if parsed == expected => Some(updated),
+        _ => None,
+    }
+}
+
+fn split_comment(line: &str) -> (&str, &str) {
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    for (index, &byte) in bytes.iter().enumerate() {
+        match quote {
+            Some(b'"') => {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    quote = None;
+                }
+            }
+            Some(q) => {
+                if byte == q {
+                    quote = None;
+                }
+            }
+            None => match byte {
+                b'"' | b'\'' => quote = Some(byte),
+                b'#' => return (&line[..index], &line[index..]),
+                _ => {}
+            },
+        }
+    }
+    (line, "")
+}
+
+fn matching_delim(text: &str, open: usize, open_ch: u8, close_ch: u8) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(open) != Some(&open_ch) {
+        return None;
+    }
+    let mut depth = 0_i32;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    for (index, &byte) in bytes.iter().enumerate().skip(open) {
+        match quote {
+            Some(b'"') => {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    quote = None;
+                }
+            }
+            Some(q) => {
+                if byte == q {
+                    quote = None;
+                }
+            }
+            None => match byte {
+                b'"' | b'\'' => quote = Some(byte),
+                _ if byte == open_ch => depth += 1,
+                _ if byte == close_ch => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(index);
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    None
+}
+
+fn key_assignment(lines: &[&str], start: usize, end: usize, key: &str) -> Option<(usize, bool)> {
+    for (index, line) in lines.iter().enumerate().take(end).skip(start + 1) {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix(key) else {
+            continue;
+        };
+        let rest_trimmed = rest.trim_start();
+        if rest_trimmed.starts_with('=') {
+            return Some((index, false));
+        }
+        if rest_trimmed.starts_with('.') {
+            return Some((index, true));
+        }
+    }
+    None
+}
+
+fn extend_feature_array(inner: &str, missing: &[String]) -> Option<String> {
+    let additions: Vec<String> = missing.iter().map(|feature| quote(feature)).collect();
+    let additions = additions.join(", ");
+    if inner.trim().is_empty() {
+        return Some(additions);
+    }
+    let end = inner.trim_end().len();
+    let content = &inner[..end];
+    let trailing = &inner[end..];
+    let separator = if content.trim_end().ends_with(',') {
+        " "
+    } else {
+        ", "
+    };
+    Some(format!("{content}{separator}{additions}{trailing}"))
+}
+
+fn find_top_level_key(inner: &str, key: &str) -> Option<usize> {
+    let bytes = inner.as_bytes();
+    let key_bytes = key.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut braces = 0_i32;
+    let mut brackets = 0_i32;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match quote {
+            Some(b'"') => {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    quote = None;
+                }
+            }
+            Some(q) => {
+                if byte == q {
+                    quote = None;
+                }
+            }
+            None => match byte {
+                b'"' | b'\'' => quote = Some(byte),
+                b'{' => braces += 1,
+                b'}' => braces -= 1,
+                b'[' => brackets += 1,
+                b']' => brackets -= 1,
+                _ => {}
+            },
+        }
+        if quote.is_none() && braces == 0 && brackets == 0 && bytes[index..].starts_with(key_bytes)
+        {
+            let before_ok = index == 0 || matches!(bytes[index - 1], b' ' | b'\t' | b',');
+            let after = index + key_bytes.len();
+            let after_ok = after < bytes.len()
+                && (bytes[after] == b'=' || bytes[after] == b' ' || bytes[after] == b'\t');
+            if before_ok
+                && after_ok
+                && inner.is_char_boundary(after)
+                && inner[after..].trim_start().starts_with('=')
+            {
+                return Some(index);
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+fn edit_string_dependency(
+    text: &str,
+    dependency: &str,
+    features: &[String],
+    original: &toml::Value,
+    crlf: bool,
+) -> Option<String> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let (start, end) = find_table(text, "dependencies")?;
+    let (index, dotted) = key_assignment(&lines, start, end, dependency)?;
+    if dotted {
+        return None;
+    }
+    let line = lines[index];
+    let (code, comment) = split_comment(line);
+    let equals = code.find('=')?;
+    let after = &code[equals + 1..];
+    let leading = after.len() - after.trim_start().len();
+    let value_start = equals + 1 + leading;
+    let value_and_trailing = &code[value_start..];
+    let value = value_and_trailing.trim_end();
+    let trailing = &value_and_trailing[value.len()..];
+    if !value.starts_with('"') && !value.starts_with('\'') {
+        return None;
+    }
+    let replacement = format!(
+        "{}{{ version = {value}, features = {} }}{trailing}{comment}",
+        &line[..value_start],
+        feature_array(features)
+    );
+    let mut updated: Vec<String> = lines.iter().map(|line| (*line).to_string()).collect();
+    updated[index] = replacement;
+    verify_edit(original, dependency, features, &updated.join("\n"), crlf)
+}
+
+fn edit_inline_features(
+    text: &str,
+    dependency: &str,
+    missing: &[String],
+    merged: &[String],
+    original: &toml::Value,
+    crlf: bool,
+) -> Option<String> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let (start, end) = find_table(text, "dependencies")?;
+    let (index, dotted) = key_assignment(&lines, start, end, dependency)?;
+    if dotted {
+        return None;
+    }
+    let line = lines[index];
+    let (code, comment) = split_comment(line);
+    let equals = code.find('=')?;
+    let after = &code[equals + 1..];
+    let value_start = equals + 1 + (after.len() - after.trim_start().len());
+    let value = code[value_start..].trim_end();
+    if !value.starts_with('{') || !value.ends_with('}') {
+        return None;
+    }
+    let open = value_start;
+    let close = matching_delim(code, open, b'{', b'}')?;
+    if !code[close + 1..].trim().is_empty() {
+        return None;
+    }
+    let inner = &code[open + 1..close];
+    let new_inner = if let Some(key_rel) = find_top_level_key(inner, "features") {
+        let after_key = &inner[key_rel + "features".len()..];
+        let equals_rel = after_key.find('=')?;
+        if !after_key[..equals_rel].trim().is_empty() {
+            return None;
+        }
+        let equals_rel = key_rel + "features".len() + equals_rel;
+        let after_equals = &inner[equals_rel + 1..];
+        let bracket_offset = after_equals.find('[')?;
+        if !after_equals[..bracket_offset].trim().is_empty() {
+            return None;
+        }
+        let bracket_rel = equals_rel + 1 + bracket_offset;
+        let bracket_close = matching_delim(inner, bracket_rel, b'[', b']')?;
+        let array_inner = &inner[bracket_rel + 1..bracket_close];
+        let new_array = extend_feature_array(array_inner, missing)?;
+        format!(
+            "{}{}{}",
+            &inner[..bracket_rel + 1],
+            new_array,
+            &inner[bracket_close..]
+        )
+    } else {
+        let trimmed = inner.trim();
+        if trimmed.is_empty() {
+            format!(" features = {} ", feature_array(missing))
+        } else {
+            let content_end = inner.trim_end().len();
+            let content = &inner[..content_end];
+            let trailing = &inner[content_end..];
+            let separator = if content.ends_with(',') { " " } else { ", " };
+            format!(
+                "{content}{separator}features = {}{trailing}",
+                feature_array(missing)
+            )
+        }
+    };
+    let new_code = format!("{}{}{}", &code[..open + 1], new_inner, &code[close..]);
+    let mut updated: Vec<String> = lines.iter().map(|line| (*line).to_string()).collect();
+    updated[index] = format!("{new_code}{comment}");
+    verify_edit(original, dependency, merged, &updated.join("\n"), crlf)
+}
+
+fn edit_subtable_features(
+    text: &str,
+    dependency: &str,
+    missing: &[String],
+    merged: &[String],
+    original: &toml::Value,
+    crlf: bool,
+) -> Option<String> {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let (start, end) = find_table(text, &format!("dependencies.{dependency}"))?;
+    let mut updated: Vec<String> = lines.iter().map(|line| (*line).to_string()).collect();
+    if let Some((index, dotted)) = key_assignment(&lines, start, end, "features") {
+        if dotted {
+            return None;
+        }
+        let line = lines[index];
+        let (code, comment) = split_comment(line);
+        let equals = code.find('=')?;
+        let after = &code[equals + 1..];
+        let bracket_offset = after.find('[')?;
+        if !after[..bracket_offset].trim().is_empty() {
+            return None;
+        }
+        let bracket = equals + 1 + bracket_offset;
+        let bracket_close = matching_delim(code, bracket, b'[', b']')?;
+        if !code[bracket_close + 1..].trim().is_empty() {
+            return None;
+        }
+        let array_inner = &code[bracket + 1..bracket_close];
+        let new_array = extend_feature_array(array_inner, missing)?;
+        let new_code = format!(
+            "{}{}{}",
+            &code[..bracket + 1],
+            new_array,
+            &code[bracket_close..]
+        );
+        updated[index] = format!("{new_code}{comment}");
+    } else {
+        let mut at = end;
+        while at > start + 1 && updated[at - 1].trim().is_empty() {
+            at -= 1;
+        }
+        updated.insert(at, format!("features = {}", feature_array(missing)));
+    }
+    verify_edit(original, dependency, merged, &updated.join("\n"), crlf)
+}
+
+fn inline_value(value: &toml::Value) -> Option<String> {
+    match value {
+        toml::Value::String(text) => Some(quote(text)),
+        toml::Value::Integer(number) => Some(number.to_string()),
+        toml::Value::Float(number) => {
+            let text = number.to_string();
+            if text.contains('.') || text.contains('e') || text.contains('E') {
+                Some(text)
+            } else {
+                Some(format!("{text}.0"))
+            }
+        }
+        toml::Value::Boolean(flag) => Some(flag.to_string()),
+        toml::Value::Datetime(datetime) => Some(datetime.to_string()),
+        toml::Value::Array(items) => {
+            let rendered: Option<Vec<String>> = items.iter().map(inline_value).collect();
+            rendered.map(|items| format!("[{}]", items.join(", ")))
+        }
+        toml::Value::Table(table) => {
+            let mut fields = Vec::new();
+            for (key, value) in table {
+                let rendered = inline_value(value)?;
+                let key_text = if valid_key(key) {
+                    key.clone()
+                } else {
+                    quote(key)
+                };
+                fields.push(format!("{key_text} = {rendered}"));
+            }
+            Some(format!("{{ {} }}", fields.join(", ")))
+        }
+    }
+}
+
+fn manual_line(
+    dependency: &str,
+    value: Option<&toml::Value>,
+    features: &[String],
+    subtable: bool,
+) -> String {
+    if subtable {
+        return format!("features = {}", feature_array(features));
+    }
+    match value {
+        Some(toml::Value::String(version)) => format!(
+            "{dependency} = {{ version = {}, features = {} }}",
+            quote(version),
+            feature_array(features)
+        ),
+        Some(toml::Value::Table(table)) => {
+            let mut fields = Vec::new();
+            for (key, value) in table {
+                if key == "features" {
+                    continue;
+                }
+                if let Some(rendered) = inline_value(value) {
+                    let key_text = if valid_key(key) {
+                        key.clone()
+                    } else {
+                        quote(key)
+                    };
+                    fields.push(format!("{key_text} = {rendered}"));
+                }
+            }
+            fields.push(format!("features = {}", feature_array(features)));
+            format!("{dependency} = {{ {} }}", fields.join(", "))
+        }
+        _ => format!("features = {}", feature_array(features)),
+    }
 }
 
 /// Finds the line range of `[table]`: the header line index and the index of
@@ -350,6 +948,66 @@ mod tests {
                 .and_then(toml::Value::as_str),
             Some("#123456")
         );
+    }
+
+    #[test]
+    fn adds_dependency_features_in_every_editable_form() {
+        let features = vec!["icons".to_string()];
+
+        let text = "[dependencies]\nrui = \"0.1\" # note\n";
+        let changed = add_dependency_features(text, "rui", &features).expect("edit");
+        match changed {
+            FeatureChange::Updated { text, added, kept } => {
+                assert_eq!(
+                    text,
+                    "[dependencies]\nrui = { version = \"0.1\", features = [\"icons\"] } # note\n"
+                );
+                assert_eq!(added, ["icons"]);
+                assert!(kept.is_empty());
+            }
+            other => panic!("expected an edit, got {other:?}"),
+        }
+
+        let text =
+            "[dependencies]\nrui = {git = \"https://example.com\",features = [\"inspect\"]}\n";
+        let changed = add_dependency_features(text, "rui", &features).expect("edit");
+        match changed {
+            FeatureChange::Updated { text, .. } => assert_eq!(
+                text,
+                "[dependencies]\nrui = {git = \"https://example.com\",features = [\"inspect\", \"icons\"]}\n"
+            ),
+            other => panic!("expected an edit, got {other:?}"),
+        }
+
+        let text = "[dependencies.rui]\ngit = \"https://example.com\"\n";
+        let changed = add_dependency_features(text, "rui", &features).expect("edit");
+        match changed {
+            FeatureChange::Updated { text, .. } => assert_eq!(
+                text,
+                "[dependencies.rui]\ngit = \"https://example.com\"\nfeatures = [\"icons\"]\n"
+            ),
+            other => panic!("expected an edit, got {other:?}"),
+        }
+
+        let text = "[dependencies]\r\nrui = { git = \"x\", features = [\"inspect\"] }\r\n";
+        let changed = add_dependency_features(text, "rui", &features).expect("edit");
+        match changed {
+            FeatureChange::Updated { text, .. } => {
+                assert!(!text.replace("\r\n", "").contains('\n'));
+                assert!(text.contains("features = [\"inspect\", \"icons\"]"));
+            }
+            other => panic!("expected an edit, got {other:?}"),
+        }
+
+        let text = "[dependencies]\nrui = { workspace = true }\n";
+        let changed = add_dependency_features(text, "rui", &features).expect("manual");
+        match changed {
+            FeatureChange::Manual { missing, line, .. } => {
+                assert_eq!(missing, ["icons"]);
+                assert_eq!(line, "rui = { workspace = true, features = [\"icons\"] }");
+            }
+            other => panic!("expected manual guidance, got {other:?}"),
+        }
     }
 
     #[test]

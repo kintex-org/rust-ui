@@ -3,12 +3,16 @@
 //! - Parts: [`Provider`](crate::toast::Provider) (queue and defaults),
 //!   [`Viewport`](crate::toast::Viewport) (notification layer), and the
 //!   internal toast item
-//! - Roles: `status` for information toasts, `alert` for error toasts
+//! - Roles: `alert` for error toasts, `status` for every other kind
 //! - Queue: [`Queue`](crate::toast::Queue) holds
 //!   [`ToastData`](crate::toast::ToastData) entries; the viewport shows the
-//!   oldest `max_visible` entries and moves the rest in as they leave
+//!   oldest `max_visible` entries and moves the rest in as they leave. Pushing
+//!   an identifier that is already queued replaces that toast in place
 //! - Timing: an entry hides after its duration on the tree clock; hovering the
-//!   toast or focusing its close button pauses the timer and leaving resumes it
+//!   toast or focusing one of its buttons pauses the timer and leaving resumes
+//!   it. A loading toast stays until it is replaced or dismissed
+//! - Actions: a toast carries up to two buttons, an action and a cancel button,
+//!   reached with Tab and activated with Enter, Space, or a click
 //! - Layer: the viewport is an
 //!   [`OverlayPriority::Notification`](rui_core::overlay::OverlayPriority::Notification)
 //!   layer, so it stays visible and clickable above modal dialogs and outside
@@ -44,18 +48,21 @@
 //! ```
 
 use std::cell::{Cell, RefCell};
+use std::fmt;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rui_core::access::AccessRole;
-use rui_core::events::{Event, EventCtx, TimerId};
+use rui_core::events::{Event, TimerId};
 use rui_core::overlay::{OverlayPriority, Portal};
 use rui_core::reactive::{
-    IntoProp, Prop, Signal, on_cleanup, provide_context, signal, use_context,
+    IntoProp, Memo, Prop, Signal, effect, memo, on_cleanup, provide_context, signal, use_context,
 };
 use rui_core::tree::{BuildCx, NodeId, NodeKind, TreeHandle};
-use rui_core::view::{AnyView, Children, For, SourceLocation, View, component, div, text};
+use rui_core::view::{
+    AnyView, Children, For, NodeRef, Show, SourceLocation, View, component, div, text,
+};
 use rui_style::{Class, Condition, PointerEvents, Prop as StyleProp, StyleDecl};
 
 use crate::shared::{PartRoot, part_button};
@@ -91,10 +98,21 @@ pub enum ToastKind {
     Info,
     /// Error message with role `alert`.
     Error,
+    /// Confirmation of a finished action with role `status`.
+    Success,
+    /// Advisory message with role `status`.
+    Warning,
+    /// Running operation with role `status`; it never hides on its own.
+    Loading,
 }
 
 impl ToastKind {
     /// Returns the accessibility role of the toast.
+    ///
+    /// Only errors use `alert`, which interrupts the screen reader. A warning
+    /// is advisory: the action went through and nothing has to happen right
+    /// now, so it waits its turn as a `status`. Use [`ToastKind::Error`] for a
+    /// message the user has to hear immediately.
     ///
     /// # Example
     ///
@@ -103,11 +121,21 @@ impl ToastKind {
     /// use rui_primitives::toast::ToastKind;
     ///
     /// assert_eq!(ToastKind::Error.role(), AccessRole::Alert);
+    /// assert_eq!(ToastKind::Warning.role(), AccessRole::Status);
     /// ```
     pub const fn role(self) -> AccessRole {
         match self {
-            Self::Info => AccessRole::Status,
             Self::Error => AccessRole::Alert,
+            Self::Info | Self::Success | Self::Warning | Self::Loading => AccessRole::Status,
+        }
+    }
+
+    /// Returns the role name for the reactive `role` attribute, which follows
+    /// the kind when a toast is replaced.
+    const fn role_name(self) -> &'static str {
+        match self.role() {
+            AccessRole::Alert => "alert",
+            _ => "status",
         }
     }
 
@@ -124,11 +152,135 @@ impl ToastKind {
         match self {
             Self::Info => "info",
             Self::Error => "error",
+            Self::Success => "success",
+            Self::Warning => "warning",
+            Self::Loading => "loading",
         }
     }
 }
 
+/// Passed to the callback of a [`ToastAction`].
+///
+/// The toast closes after the callback unless it calls
+/// [`prevent_dismiss`](Self::prevent_dismiss).
+///
+/// # Example
+///
+/// ```rust
+/// use rui_primitives::toast::ToastData;
+///
+/// let toast = ToastData::error("Upload failed")
+///     .action("Show details", |event| event.prevent_dismiss());
+/// assert_eq!(toast.action.unwrap().label(), "Show details");
+/// ```
+#[derive(Debug)]
+pub struct ToastActionEvent {
+    toast_id: u64,
+    prevented: Cell<bool>,
+}
+
+impl ToastActionEvent {
+    /// Returns the identifier of the toast the button belongs to.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_primitives::toast::{Queue, ToastData};
+    ///
+    /// let queue = Queue::new();
+    /// let retry = queue.clone();
+    /// queue.push(ToastData::error("Upload failed").action("Retry", move |event| {
+    ///     retry.push(ToastData::loading("Uploading").id(event.toast_id()));
+    /// }));
+    /// ```
+    pub fn toast_id(&self) -> u64 {
+        self.toast_id
+    }
+
+    /// Keeps the toast open after the callback.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_primitives::toast::ToastData;
+    ///
+    /// let _toast = ToastData::info("Saved").action("Copy link", |event| event.prevent_dismiss());
+    /// ```
+    pub fn prevent_dismiss(&self) {
+        self.prevented.set(true);
+    }
+}
+
+/// A button of a toast: its label and the callback it runs.
+///
+/// Two actions are equal when they share the label and the same callback
+/// allocation, so a cloned toast equals its original while two separately
+/// created closures never do.
+///
+/// # Example
+///
+/// ```rust
+/// use rui_primitives::toast::ToastAction;
+///
+/// let undo = ToastAction::new("Undo", |_| {});
+/// assert_eq!(undo, undo.clone());
+/// assert_ne!(undo, ToastAction::new("Undo", |_| {}));
+/// ```
+#[derive(Clone)]
+pub struct ToastAction {
+    label: String,
+    callback: Rc<dyn Fn(&ToastActionEvent)>,
+}
+
+impl ToastAction {
+    /// Creates an action from its label and callback.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_primitives::toast::ToastAction;
+    ///
+    /// assert_eq!(ToastAction::new("Undo", |_| {}).label(), "Undo");
+    /// ```
+    pub fn new(label: impl Into<String>, callback: impl Fn(&ToastActionEvent) + 'static) -> Self {
+        Self {
+            label: label.into(),
+            callback: Rc::new(callback),
+        }
+    }
+
+    /// Returns the visible label, which is also the accessible name.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_primitives::toast::ToastAction;
+    ///
+    /// assert_eq!(ToastAction::new("Undo", |_| {}).label(), "Undo");
+    /// ```
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+}
+
+impl PartialEq for ToastAction {
+    fn eq(&self, other: &Self) -> bool {
+        self.label == other.label && Rc::ptr_eq(&self.callback, &other.callback)
+    }
+}
+
+impl fmt::Debug for ToastAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ToastAction")
+            .field("label", &self.label)
+            .finish_non_exhaustive()
+    }
+}
+
 /// One queued toast.
+///
+/// Equality compares the content: identifier, texts, kind, duration, and
+/// actions (see [`ToastAction`] for how callbacks compare).
 ///
 /// # Example
 ///
@@ -139,7 +291,7 @@ impl ToastKind {
 /// assert_eq!(toast.title, "Saved");
 /// assert!(toast.description.is_some());
 /// ```
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct ToastData {
     /// Stable identifier used as the list key and for dismissal.
     pub id: u64,
@@ -149,8 +301,28 @@ pub struct ToastData {
     pub description: Option<String>,
     /// Kind decides the role and the `data-kind` attribute.
     pub kind: ToastKind,
-    /// Overrides the provider duration for this toast.
+    /// Overrides the provider duration for this toast. A loading toast
+    /// ignores it.
     pub duration: Option<Duration>,
+    /// Primary button.
+    pub action: Option<ToastAction>,
+    /// Secondary button, shown before the primary one.
+    pub cancel: Option<ToastAction>,
+    /// Changes with every push or update, so showing the same content again
+    /// still restarts the timer. Not part of the equality.
+    revision: u64,
+}
+
+impl PartialEq for ToastData {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.title == other.title
+            && self.description == other.description
+            && self.kind == other.kind
+            && self.duration == other.duration
+            && self.action == other.action
+            && self.cancel == other.cancel
+    }
 }
 
 impl ToastData {
@@ -182,6 +354,56 @@ impl ToastData {
         Self::new(title, ToastKind::Error)
     }
 
+    /// Creates a success toast with a generated identifier.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_primitives::toast::{ToastData, ToastKind};
+    ///
+    /// let toast = ToastData::success("Saved");
+    /// assert_eq!(toast.kind, ToastKind::Success);
+    /// ```
+    pub fn success(title: impl Into<String>) -> Self {
+        Self::new(title, ToastKind::Success)
+    }
+
+    /// Creates a warning toast with a generated identifier.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_primitives::toast::{ToastData, ToastKind};
+    ///
+    /// let toast = ToastData::warning("Storage almost full");
+    /// assert_eq!(toast.kind, ToastKind::Warning);
+    /// ```
+    pub fn warning(title: impl Into<String>) -> Self {
+        Self::new(title, ToastKind::Warning)
+    }
+
+    /// Creates a loading toast with a generated identifier.
+    ///
+    /// It stays until the application replaces it by its identifier or the
+    /// user dismisses it.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_primitives::toast::{Queue, ToastData, ToastKind};
+    ///
+    /// let queue = Queue::new();
+    /// let upload = ToastData::loading("Uploading");
+    /// let id = upload.id;
+    /// queue.push(upload);
+    /// queue.push(ToastData::success("Uploaded").id(id));
+    /// assert_eq!(queue.len(), 1);
+    /// assert_eq!(queue.signal().get()[0].kind, ToastKind::Success);
+    /// ```
+    pub fn loading(title: impl Into<String>) -> Self {
+        Self::new(title, ToastKind::Loading)
+    }
+
     fn new(title: impl Into<String>, kind: ToastKind) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         Self {
@@ -190,6 +412,24 @@ impl ToastData {
             description: None,
             kind,
             duration: None,
+            action: None,
+            cancel: None,
+            revision: 0,
+        }
+    }
+
+    /// Marks the toast as newly shown.
+    fn renewed(mut self) -> Self {
+        static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+        self.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
+        self
+    }
+
+    /// Returns when the toast hides, or `None` while it is loading.
+    fn timing(&self, default: Duration) -> Timing {
+        Timing {
+            revision: self.revision,
+            duration: (self.kind != ToastKind::Loading).then(|| self.duration.unwrap_or(default)),
         }
     }
 
@@ -225,7 +465,52 @@ impl ToastData {
         self
     }
 
+    /// Adds the primary button.
+    ///
+    /// The label is also the accessible name. Activating the button runs the
+    /// callback and closes the toast, unless the callback calls
+    /// [`ToastActionEvent::prevent_dismiss`] or replaced the toast itself.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_primitives::toast::ToastData;
+    ///
+    /// let toast = ToastData::success("Thread archived").action("Undo", |_| {});
+    /// assert_eq!(toast.action.unwrap().label(), "Undo");
+    /// ```
+    pub fn action(
+        mut self,
+        label: impl Into<String>,
+        callback: impl Fn(&ToastActionEvent) + 'static,
+    ) -> Self {
+        self.action = Some(ToastAction::new(label, callback));
+        self
+    }
+
+    /// Adds the secondary button, which behaves like
+    /// [`action`](Self::action) and is shown before it.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_primitives::toast::ToastData;
+    ///
+    /// let toast = ToastData::loading("Uploading").cancel("Cancel", |_| {});
+    /// assert_eq!(toast.cancel.unwrap().label(), "Cancel");
+    /// ```
+    pub fn cancel(
+        mut self,
+        label: impl Into<String>,
+        callback: impl Fn(&ToastActionEvent) + 'static,
+    ) -> Self {
+        self.cancel = Some(ToastAction::new(label, callback));
+        self
+    }
+
     /// Replaces the generated identifier.
+    ///
+    /// Pushing a toast with the identifier of a queued one replaces it.
     ///
     /// # Example
     ///
@@ -296,7 +581,12 @@ impl Queue {
         self.signal
     }
 
-    /// Appends a toast.
+    /// Appends a toast, or replaces the queued toast with the same identifier.
+    ///
+    /// A replaced toast keeps its position and, while it is visible, its
+    /// element and keyboard focus. Its timer starts again with the new
+    /// duration; a toast that is hovered or focused waits with the new
+    /// duration until the pointer or focus leaves.
     ///
     /// # Example
     ///
@@ -308,7 +598,72 @@ impl Queue {
     /// assert_eq!(queue.len(), 1);
     /// ```
     pub fn push(&self, toast: ToastData) {
-        self.signal.update(move |items| items.push(toast));
+        let toast = toast.renewed();
+        self.signal.update(
+            move |items| match items.iter_mut().find(|item| item.id == toast.id) {
+                Some(item) => *item = toast,
+                None => items.push(toast),
+            },
+        );
+    }
+
+    /// Replaces the toast with the given identifier and reports whether it was
+    /// queued.
+    ///
+    /// Works like [`push`](Self::push) with a queued identifier, but leaves
+    /// the queue alone when the user already dismissed the toast. The toast
+    /// keeps `id`; the identifier of `toast` is ignored.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_primitives::toast::{Queue, ToastData};
+    ///
+    /// let queue = Queue::new();
+    /// let upload = ToastData::loading("Uploading");
+    /// let id = upload.id;
+    /// queue.push(upload);
+    /// assert!(queue.update(id, ToastData::success("Uploaded")));
+    /// queue.dismiss(id);
+    /// assert!(!queue.update(id, ToastData::error("Upload failed")));
+    /// assert!(queue.is_empty());
+    /// ```
+    pub fn update(&self, id: u64, toast: ToastData) -> bool {
+        if self.find(id, |_| ()).is_none() {
+            return false;
+        }
+        self.push(toast.id(id));
+        true
+    }
+
+    /// Reads the queued toast with the given identifier without tracking.
+    fn find<T>(&self, id: u64, read: impl FnOnce(&ToastData) -> T) -> Option<T> {
+        self.signal
+            .with_untracked(|items| items.iter().find(|item| item.id == id).map(read))
+    }
+
+    /// Removes the toast unless it was replaced since `revision`.
+    fn dismiss_revision(&self, id: u64, revision: u64) {
+        if self.find(id, |item| item.revision) == Some(revision) {
+            self.dismiss(id);
+        }
+    }
+
+    /// Runs a button of a toast and closes the toast afterwards.
+    fn activate(&self, id: u64, slot: Slot) {
+        let Some((Some(action), revision)) =
+            self.find(id, |item| (slot.action(item).cloned(), item.revision))
+        else {
+            return;
+        };
+        let event = ToastActionEvent {
+            toast_id: id,
+            prevented: Cell::new(false),
+        };
+        (action.callback)(&event);
+        if !event.prevented.get() {
+            self.dismiss_revision(id, revision);
+        }
     }
 
     /// Removes the toast with the given identifier and reports whether it was
@@ -573,6 +928,9 @@ pub struct ViewportProps {
     pub(crate) title_class: Prop<Class>,
     pub(crate) description_class: Prop<Class>,
     pub(crate) close_class: Prop<Class>,
+    pub(crate) content_class: Option<Prop<Class>>,
+    pub(crate) action_class: Prop<Class>,
+    pub(crate) cancel_class: Prop<Class>,
     pub(crate) icon: Option<ToastIcon>,
     pub(crate) test_id: Option<String>,
     pub(crate) item_prefix: String,
@@ -595,6 +953,9 @@ pub struct ViewportPropsBuilder {
     title_class: Option<Prop<Class>>,
     description_class: Option<Prop<Class>>,
     close_class: Option<Prop<Class>>,
+    content_class: Option<Prop<Class>>,
+    action_class: Option<Prop<Class>>,
+    cancel_class: Option<Prop<Class>>,
     icon: Option<ToastIcon>,
     test_id: Option<String>,
     item_prefix: Option<String>,
@@ -697,6 +1058,54 @@ impl ViewportPropsBuilder {
         self
     }
 
+    /// Wraps title and description in one element with this class binding.
+    ///
+    /// Without it both are direct children of the toast. The wrapper lets a
+    /// toast lay out icon, texts, and buttons in one row.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_primitives::toast::ViewportProps;
+    /// use rui_style::Class;
+    ///
+    /// let _props = ViewportProps::builder().content_class(Class::EMPTY).build();
+    /// ```
+    pub fn content_class<M>(mut self, class: impl IntoProp<Class, M>) -> Self {
+        self.content_class = Some(class.into_prop());
+        self
+    }
+
+    /// Sets the class binding of every primary toast button.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_primitives::toast::ViewportProps;
+    /// use rui_style::Class;
+    ///
+    /// let _props = ViewportProps::builder().action_class(Class::EMPTY).build();
+    /// ```
+    pub fn action_class<M>(mut self, class: impl IntoProp<Class, M>) -> Self {
+        self.action_class = Some(class.into_prop());
+        self
+    }
+
+    /// Sets the class binding of every secondary toast button.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_primitives::toast::ViewportProps;
+    /// use rui_style::Class;
+    ///
+    /// let _props = ViewportProps::builder().cancel_class(Class::EMPTY).build();
+    /// ```
+    pub fn cancel_class<M>(mut self, class: impl IntoProp<Class, M>) -> Self {
+        self.cancel_class = Some(class.into_prop());
+        self
+    }
+
     /// Sets the icon rendered in front of the title of every toast.
     ///
     /// # Example
@@ -707,8 +1116,8 @@ impl ViewportPropsBuilder {
     ///
     /// let _props = ViewportProps::builder()
     ///     .icon(|kind| match kind {
-    ///         ToastKind::Info => text("i"),
-    ///         ToastKind::Error => text("!"),
+    ///         ToastKind::Error | ToastKind::Warning => text("!"),
+    ///         _ => text("i"),
     ///     })
     ///     .build();
     /// ```
@@ -733,8 +1142,8 @@ impl ViewportPropsBuilder {
 
     /// Sets the test identifier prefix of the toasts (default `toast`).
     ///
-    /// A toast with id 7 gets the identifier `toast-7`; its close button uses
-    /// `toast-7-close`.
+    /// A toast with id 7 gets the identifier `toast-7`; its buttons use
+    /// `toast-7-close`, `toast-7-action`, and `toast-7-cancel`.
     ///
     /// # Example
     ///
@@ -778,6 +1187,9 @@ impl ViewportPropsBuilder {
             title_class: self.title_class.unwrap_or(Prop::Value(Class::EMPTY)),
             description_class: self.description_class.unwrap_or(Prop::Value(Class::EMPTY)),
             close_class: self.close_class.unwrap_or(Prop::Value(Class::EMPTY)),
+            content_class: self.content_class,
+            action_class: self.action_class.unwrap_or(Prop::Value(Class::EMPTY)),
+            cancel_class: self.cancel_class.unwrap_or(Prop::Value(Class::EMPTY)),
             icon: self.icon,
             test_id: self.test_id,
             item_prefix: self.item_prefix.unwrap_or_else(|| String::from("toast")),
@@ -821,25 +1233,22 @@ pub fn Viewport(props: ViewportProps) -> impl View {
                 }
             };
             let duration = config.duration;
-            let prefix = props.item_prefix.clone();
-            let item_class = props.item_class.clone();
-            let title_class = props.title_class.clone();
-            let description_class = props.description_class.clone();
-            let close_class = props.close_class.clone();
-            let icon = props.icon.clone();
+            let parts = Rc::new(ItemParts {
+                prefix: props.item_prefix,
+                class: props.item_class,
+                title_class: props.title_class,
+                description_class: props.description_class,
+                close_class: props.close_class,
+                content_class: props.content_class,
+                action_class: props.action_class,
+                cancel_class: props.cancel_class,
+                icon: props.icon,
+            });
             let list = For::new(
                 each,
                 |toast: &ToastData| toast.id,
-                move |toast: &ToastData| ToastItem {
-                    data: toast.clone(),
-                    queue: queue.clone(),
-                    duration,
-                    prefix: prefix.clone(),
-                    class: item_class.clone(),
-                    title_class: title_class.clone(),
-                    description_class: description_class.clone(),
-                    close_class: close_class.clone(),
-                    icon: icon.clone(),
+                move |toast: &ToastData| {
+                    toast_item(toast.clone(), queue.clone(), duration, Rc::clone(&parts))
                 },
             );
             let mut portal = Portal::new()
@@ -858,200 +1267,347 @@ pub fn Viewport(props: ViewportProps) -> impl View {
     )
 }
 
-/// Timer state of one visible toast.
-#[derive(Clone)]
-struct TimerState {
-    timer: Rc<Cell<Option<TimerId>>>,
-    deadline: Rc<Cell<Option<Instant>>>,
-    remaining: Rc<Cell<Duration>>,
-    handle: Rc<RefCell<Option<TreeHandle>>>,
+/// When a toast hides. A new value restarts the timer.
+#[derive(Clone, Copy, PartialEq)]
+struct Timing {
+    revision: u64,
+    duration: Option<Duration>,
 }
 
-impl TimerState {
-    fn new(duration: Duration) -> Self {
-        Self {
-            timer: Rc::new(Cell::new(None)),
-            deadline: Rc::new(Cell::new(None)),
-            remaining: Rc::new(Cell::new(duration)),
-            handle: Rc::new(RefCell::new(None)),
+/// The button slots of a toast that an update can add or remove.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    Action,
+    Cancel,
+}
+
+impl Slot {
+    fn action(self, toast: &ToastData) -> Option<&ToastAction> {
+        match self {
+            Self::Action => toast.action.as_ref(),
+            Self::Cancel => toast.cancel.as_ref(),
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Action => "action",
+            Self::Cancel => "cancel",
         }
     }
 }
 
-/// Schedules the dismissal of one toast on mount.
-struct ArmTimer {
-    state: TimerState,
-    duration: Duration,
-    dismiss: Rc<dyn Fn()>,
+/// The button of a toast that holds keyboard focus.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FocusedPart {
+    Close,
+    Slot(Slot),
 }
 
-impl View for ArmTimer {
-    fn mount(self, cx: &mut BuildCx<'_>) -> NodeId {
-        let handle = cx.handle();
-        let deadline = handle.now() + self.duration;
-        let state = self.state;
-        *state.handle.borrow_mut() = Some(handle.clone());
-        let timer = Rc::clone(&state.timer);
-        let dismiss = self.dismiss;
-        let id = handle.schedule_at(deadline, move || {
-            timer.set(None);
-            dismiss();
+/// Countdown of one visible toast. It runs while the toast is neither hovered
+/// nor focused.
+struct Countdown {
+    id: u64,
+    queue: Queue,
+    handle: RefCell<Option<TreeHandle>>,
+    timer: Cell<Option<TimerId>>,
+    deadline: Cell<Option<Instant>>,
+    remaining: Cell<Option<Duration>>,
+    revision: Cell<u64>,
+    hovered: Cell<bool>,
+    focused: Cell<Option<FocusedPart>>,
+}
+
+impl Countdown {
+    fn new(id: u64, queue: Queue) -> Self {
+        Self {
+            id,
+            queue,
+            handle: RefCell::new(None),
+            timer: Cell::new(None),
+            deadline: Cell::new(None),
+            remaining: Cell::new(None),
+            revision: Cell::new(0),
+            hovered: Cell::new(false),
+            focused: Cell::new(None),
+        }
+    }
+
+    /// Starts over with a new timing.
+    fn restart(self: &Rc<Self>, handle: TreeHandle, timing: Timing) {
+        *self.handle.borrow_mut() = Some(handle);
+        self.stop();
+        self.revision.set(timing.revision);
+        self.remaining.set(timing.duration);
+        self.sync();
+    }
+
+    /// Cancels the timer without keeping the remaining time.
+    fn stop(&self) {
+        self.deadline.set(None);
+        if let (Some(id), Some(handle)) = (self.timer.take(), self.handle.borrow().as_ref()) {
+            handle.cancel_timer(id);
+        }
+    }
+
+    fn set_hovered(self: &Rc<Self>, hovered: bool) {
+        self.hovered.set(hovered);
+        self.sync();
+    }
+
+    fn set_focused(self: &Rc<Self>, part: FocusedPart, focused: bool) {
+        if focused {
+            self.focused.set(Some(part));
+        } else if self.focused.get() == Some(part) {
+            self.focused.set(None);
+        }
+        self.sync();
+    }
+
+    /// Pauses or resumes the timer to match hover and focus.
+    fn sync(self: &Rc<Self>) {
+        let Some(handle) = self.handle.borrow().clone() else {
+            return;
+        };
+        if self.hovered.get() || self.focused.get().is_some() {
+            if let Some(deadline) = self.deadline.get() {
+                self.remaining
+                    .set(Some(deadline.saturating_duration_since(handle.now())));
+            }
+            self.stop();
+            return;
+        }
+        if self.timer.get().is_some() {
+            return;
+        }
+        let Some(remaining) = self.remaining.get() else {
+            return;
+        };
+        let deadline = handle.now() + remaining;
+        let countdown = Rc::clone(self);
+        let timer = handle.schedule_at(deadline, move || {
+            countdown.timer.set(None);
+            countdown.deadline.set(None);
+            countdown
+                .queue
+                .dismiss_revision(countdown.id, countdown.revision.get());
         });
-        state.timer.set(Some(id));
-        state.deadline.set(Some(deadline));
+        self.timer.set(Some(timer));
+        self.deadline.set(Some(deadline));
+    }
+}
+
+/// Starts the countdown on mount.
+///
+/// Mounting happens inside a frame, where the tree clock is current. Starting
+/// from an effect would use the time of the last frame, which can be long ago
+/// in an idle window.
+struct StartCountdown {
+    countdown: Rc<Countdown>,
+    timing: Timing,
+}
+
+impl View for StartCountdown {
+    fn mount(self, cx: &mut BuildCx<'_>) -> NodeId {
+        self.countdown.restart(cx.handle(), self.timing);
         cx.create_node(NodeKind::Fragment)
     }
 }
 
-/// Cancels the pending dismissal when the toast leaves the tree.
-fn disarm_timer(state: TimerState) -> impl View {
-    component(
-        "Toast.DisarmTimer",
-        SourceLocation::new(file!(), line!(), column!()),
-        move || {
-            let handle = state.handle.borrow().clone();
-            on_cleanup(move || {
-                if let (Some(handle), Some(id)) = (handle.as_ref(), state.timer.take()) {
-                    handle.cancel_timer(id);
-                }
-            });
-        },
-    )
-}
-
-/// Pauses the dismissal timer and keeps the remaining time.
-fn pause_timer(state: &TimerState, cx: &mut EventCtx<'_>) {
-    if let Some(id) = state.timer.take() {
-        cx.cancel_timer(id);
-    }
-    if let Some(deadline) = state.deadline.take() {
-        state
-            .remaining
-            .set(deadline.saturating_duration_since(cx.now()));
-    }
-}
-
-/// Resumes the dismissal timer with the remaining time.
-fn resume_timer(state: &TimerState, dismiss: &Rc<dyn Fn()>, cx: &mut EventCtx<'_>) {
-    if state.timer.get().is_some() {
-        return;
-    }
-    let remaining = state.remaining.get();
-    if remaining.is_zero() {
-        dismiss();
-        return;
-    }
-    let deadline = cx.now() + remaining;
-    let timer = Rc::clone(&state.timer);
-    let dismiss = Rc::clone(dismiss);
-    let id = cx.schedule_at(deadline, move || {
-        timer.set(None);
-        dismiss();
-    });
-    state.timer.set(Some(id));
-    state.deadline.set(Some(deadline));
-}
-
-/// One visible toast.
-struct ToastItem {
-    data: ToastData,
-    queue: Queue,
-    duration: Duration,
+/// Style hooks and icon shared by all toasts of a viewport.
+struct ItemParts {
     prefix: String,
     class: Prop<Class>,
     title_class: Prop<Class>,
     description_class: Prop<Class>,
     close_class: Prop<Class>,
+    content_class: Option<Prop<Class>>,
+    action_class: Prop<Class>,
+    cancel_class: Prop<Class>,
     icon: Option<ToastIcon>,
 }
 
-impl View for ToastItem {
-    fn mount(self, cx: &mut BuildCx<'_>) -> NodeId {
-        let ToastItem {
-            data,
-            queue,
-            duration,
-            prefix,
-            class,
-            title_class,
-            description_class,
-            close_class,
-            icon,
-        } = self;
-        let state = TimerState::new(data.duration.unwrap_or(duration));
-        let dismiss: Rc<dyn Fn()> = {
-            let queue = queue.clone();
+/// Derives a value from the queued toast, so replacing the toast updates its
+/// mounted element. Keeps the last value once the toast left the queue.
+fn watch<T: Clone + PartialEq + 'static>(
+    queue: &Queue,
+    toast: &ToastData,
+    read: impl Fn(&ToastData) -> T + 'static,
+) -> Memo<T> {
+    let signal = queue.signal;
+    let id = toast.id;
+    let last = RefCell::new(read(toast));
+    memo(move || {
+        signal.with(|items| {
+            if let Some(item) = items.iter().find(|item| item.id == id) {
+                *last.borrow_mut() = read(item);
+            }
+        });
+        last.borrow().clone()
+    })
+}
+
+/// One visible toast.
+fn toast_item(
+    data: ToastData,
+    queue: Queue,
+    default_duration: Duration,
+    parts: Rc<ItemParts>,
+) -> impl View {
+    component(
+        "Toast.Item",
+        SourceLocation::new(file!(), line!(), column!()),
+        move || {
             let id = data.id;
-            Rc::new(move || {
-                queue.dismiss(id);
-            })
-        };
-        let timer = ArmTimer {
-            state: state.clone(),
-            duration: data.duration.unwrap_or(duration),
-            dismiss: Rc::clone(&dismiss),
-        };
-        let role = data.kind.role();
-        let kind = data.kind.as_str();
-        let mut body = Children::new();
-        if let Some(icon) = icon {
-            body.push(icon(data.kind));
-        }
-        body.push(
+            let name = format!("{}-{id}", parts.prefix);
+            let kind = watch(&queue, &data, |toast| toast.kind);
+            let kind_name = move || kind.get().as_str();
+            let countdown = Rc::new(Countdown::new(id, queue.clone()));
+            on_cleanup({
+                let countdown = Rc::clone(&countdown);
+                move || countdown.stop()
+            });
+
+            let title = watch(&queue, &data, |toast| toast.title.clone());
+            let description = watch(&queue, &data, |toast| {
+                toast.description.clone().unwrap_or_default()
+            });
+            let has_description = watch(&queue, &data, |toast| toast.description.is_some());
+            let texts = Children::new()
+                .child(
+                    div()
+                        .test_id(format!("{name}-title"))
+                        .class(parts.title_class.clone())
+                        .attr("data-kind", kind_name)
+                        .child(text(title)),
+                )
+                .child(Show::new(
+                    has_description,
+                    {
+                        let test_id = format!("{name}-description");
+                        let class = parts.description_class.clone();
+                        move || {
+                            div()
+                                .test_id(test_id.clone())
+                                .class(class.clone())
+                                .attr("data-kind", kind_name)
+                                .child(text(description))
+                        }
+                    },
+                    || (),
+                ));
+
+            let mut body = Children::new();
+            if let Some(icon) = parts.icon.clone() {
+                body.push(move || icon(kind.get()));
+            }
+            match parts.content_class.clone() {
+                Some(class) => body.push(div().class(class).child(texts)),
+                None => body.push(texts),
+            }
+
+            let close_ref = NodeRef::new();
+            for (slot, class) in [
+                (Slot::Cancel, &parts.cancel_class),
+                (Slot::Action, &parts.action_class),
+            ] {
+                let present = watch(&queue, &data, move |toast| slot.action(toast).is_some());
+                let label = watch(&queue, &data, move |toast| {
+                    slot.action(toast)
+                        .map(|action| action.label.clone())
+                        .unwrap_or_default()
+                });
+                // An update can take away the focused button; the close button
+                // then keeps the focus inside the toast.
+                effect({
+                    let countdown = Rc::clone(&countdown);
+                    let close_ref = close_ref.clone();
+                    move || {
+                        if !present.get()
+                            && countdown.focused.get() == Some(FocusedPart::Slot(slot))
+                        {
+                            close_ref.focus();
+                        }
+                    }
+                });
+                let test_id = format!("{name}-{}", slot.as_str());
+                let class = class.clone();
+                let queue = queue.clone();
+                let countdown = Rc::clone(&countdown);
+                body.push(Show::new(
+                    present,
+                    move || {
+                        let queue = queue.clone();
+                        item_button(
+                            PartRoot::new(false)
+                                .label(Some(Prop::from(label)))
+                                .test_id(Some(test_id.clone()))
+                                .class(class.clone())
+                                .attr("data-kind", kind_name),
+                            FocusedPart::Slot(slot),
+                            &countdown,
+                            Children::new().child(text(label)),
+                            Rc::new(move || queue.activate(id, slot)),
+                        )
+                    },
+                    || (),
+                ));
+            }
+            body.push(item_button(
+                PartRoot::new(false)
+                    .label(Some(Prop::Value(String::from("Dismiss"))))
+                    .test_id(Some(format!("{name}-close")))
+                    .class(parts.close_class.clone())
+                    .attr("data-state", "open")
+                    .attr("data-kind", kind_name)
+                    .node_ref(close_ref),
+                FocusedPart::Close,
+                &countdown,
+                Children::new().child(text("×")),
+                {
+                    let queue = queue.clone();
+                    Rc::new(move || {
+                        queue.dismiss(id);
+                    })
+                },
+            ));
+
+            let timing = watch(&queue, &data, move |toast| toast.timing(default_duration));
+            let enter = Rc::clone(&countdown);
+            let leave = Rc::clone(&countdown);
             div()
-                .test_id(format!("{prefix}-{}-title", data.id))
-                .class(title_class)
-                .attr("data-kind", kind)
-                .child(text(data.title.clone())),
-        );
-        if let Some(description) = data.description.clone() {
-            body.push(
-                div()
-                    .test_id(format!("{prefix}-{}-description", data.id))
-                    .class(description_class)
-                    .attr("data-kind", kind)
-                    .child(text(description)),
-            );
-        }
-        let close_state = state.clone();
-        let close_dismiss = Rc::clone(&dismiss);
-        let close = part_button(
-            PartRoot::new(false)
-                .role(Some(AccessRole::Button))
-                .label(Some(Prop::Value(String::from("Dismiss"))))
-                .test_id(Some(format!("{prefix}-{}-close", data.id)))
-                .class(close_class)
+                .attr("role", move || kind.get().role_name())
+                .test_id(name)
+                .class(parts.class.clone())
+                .class(POINTER_AUTO)
                 .attr("data-state", "open")
-                .attr("data-kind", kind)
-                .on(Event::Focus, move |cx| pause_timer(&close_state, cx))
-                .on(Event::Blur, {
-                    let state = state.clone();
-                    let dismiss = Rc::clone(&close_dismiss);
-                    move |cx| resume_timer(&state, &dismiss, cx)
-                }),
-            Children::new().child(text("×")),
-            close_dismiss,
-        );
-        let hover_state = state.clone();
-        let hover_dismiss = Rc::clone(&dismiss);
-        let element = div()
-            .role(role)
-            .test_id(format!("{prefix}-{}", data.id))
-            .class(class)
-            .class(POINTER_AUTO)
-            .attr("data-state", "open")
-            .attr("data-kind", kind)
-            .on(Event::PointerEnter, {
-                let state = hover_state.clone();
-                move |cx| pause_timer(&state, cx)
-            })
-            .on(Event::PointerLeave, move |cx| {
-                resume_timer(&hover_state, &hover_dismiss, cx)
-            })
-            .child(body)
-            .child(close)
-            .child(timer)
-            .child(disarm_timer(state));
-        element.mount(cx)
-    }
+                .attr("data-kind", kind_name)
+                .on(Event::PointerEnter, move |_cx| enter.set_hovered(true))
+                .on(Event::PointerLeave, move |_cx| leave.set_hovered(false))
+                .child(body)
+                .child(move || StartCountdown {
+                    countdown: Rc::clone(&countdown),
+                    timing: timing.get(),
+                })
+        },
+    )
+}
+
+/// Finishes a toast button that pauses the countdown while it is focused.
+fn item_button(
+    root: PartRoot,
+    part: FocusedPart,
+    countdown: &Rc<Countdown>,
+    children: Children,
+    activate: Rc<dyn Fn()>,
+) -> AnyView {
+    let focus = Rc::clone(countdown);
+    let blur = Rc::clone(countdown);
+    part_button(
+        root.role(Some(AccessRole::Button))
+            .on(Event::Focus, move |_cx| focus.set_focused(part, true))
+            .on(Event::Blur, move |_cx| blur.set_focused(part, false)),
+        children,
+        activate,
+    )
 }

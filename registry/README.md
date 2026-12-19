@@ -1,18 +1,18 @@
 # Reference Registry
 
 This folder contains the reference components and blocks that `cargo rui add`
-copies into the project. The CLI embeds the folder at compile time
-(`cli/cargo-rui/src/registry/embedded.rs`); an integration test compares the
-embedded and on-disk index so the two do not drift apart. The GitHub releases
+copies into the project. The CLI generates its embedded copy from this folder
+at build time (`cli/cargo-rui/build.rs`); a test compares the embedded table
+with the on-disk index, item documents and files so they do not drift apart.
+The GitHub releases
 additionally contain a hostable registry directory built with
 `cargo rui registry build` as `rust-ui-registry-<version>.tar.gz`.
 
 ## Contents (v0.1)
 
-- **Components (22):** Button, Badge, Card, Label, Separator, Tabs, Input,
-  Textarea, Checkbox, RadioGroup, Switch, Slider, Select, Combobox, Dialog,
-  AlertDialog, Popover, DropdownMenu, ContextMenu, Tooltip, Toast and
-  ScrollArea. All components follow the shadcn/ui base design (zinc tokens in
+- **Components:** shadcn/ui-styled components such as Button, Badge, Card,
+  Input, Select, Dialog, Toast and ScrollArea (`registry/index.json` lists
+  every item). All components follow the shadcn/ui base design (zinc tokens in
   light and dark, fine borders, subtle shadows, focus rings and
   `cursor-pointer`) and build on the headless primitives; the overlay
   components bring their layers via the primitives' own overlay layer. Each
@@ -33,8 +33,9 @@ additionally contain a hostable registry directory built with
 
 Each component exists as a registry item modeled on shadcn
 (`registry-item.json`): `name`, `type`, `description`, `version`, `crates`,
-`registry_dependencies`, `files` (with `path`, `target`, optional inline
-`content`), `tokens` (light/dark) and `categories`. The binding schema lives
+`features`, `registry_dependencies`, `files` (with `path`, `target`,
+optional inline `content`), `tokens` (light/dark) and `categories`. The
+binding schema lives
 in `registry-item.schema.json`; `cargo rui registry build <dir>` validates
 against it and produces a hostable registry directory with inline contents.
 
@@ -68,6 +69,15 @@ against it and produces a hostable registry directory with inline contents.
   `rui-render`, `rui-platform`, `rui-primitives`, `rui-inspect`, `rui-test`);
   everything else fails with RUI0013 — a `rui-*` prefix alone is not
   sufficient because the crates are unpublished.
+- `features` lists facade features the item needs. The allow-list is fixed in
+  `cli/cargo-rui/src/project.rs` (`icons`, `code`, `markdown`); unknown
+  features fail with RUI0013. `cargo rui add` enables missing features on the
+  existing `rui` dependency in `Cargo.toml` for `rui = "x"`, inline tables
+  and `[dependencies.rui]`, preserving everything else and never duplicating
+  entries. When the dependency form cannot be edited safely (for example
+  `workspace = true`), `Cargo.toml` is left untouched and the exact line to
+  add is printed. `cargo rui registry build` validates the field and keeps it
+  in the built item documents.
 - Token names in `tokens` use only letters, digits, `-` and `_` (RUI0011) so
   they can be written unquoted in `theme.toml`. `cargo rui add` adds missing
   tokens both in `[color]` (light) and in `[color.dark]` (dark);
@@ -86,7 +96,7 @@ against it and produces a hostable registry directory with inline contents.
 - **Contrast of the token pairs** (by WCAG relative luminance; measured in
   the fixture tests `registry_overlay_text_meets_contrast_in_light_and_dark`
   and `registry_contrast_for_button_variants_tabs_and_placeholder`, which fail
-  below 4.5:1; all 24 foreground/background pairs from light and dark meet
+  below 4.5:1; all foreground/background pairs from light and dark meet
   WCAG AA ≥ 4.5:1). `overlay` is a darkening without text
   (`oklch(0 0 0 / 0.5)` in both themes) and therefore is not subject to a
   text contrast check.
@@ -102,7 +112,13 @@ against it and produces a hostable registry directory with inline contents.
   - `ring-offset-*` colors and dashed borders are missing.
   - Select opens below the trigger (`position="popper"`), not over the
     selected entry, and closes without a fade-out.
-  - The toast keeps a close button and disappears without animation.
+  - The toast keeps a close button at the top right, stacks without
+    overlapping, and disappears without animation. Its action buttons follow
+    the stylesheet of Sonner, with the focus ring of the other components.
+  - `DialogBody` has no counterpart among the shadcn/ui parts. It follows the
+    "Scrollable Content" example (`-mx-4 overflow-y-auto px-4`), but takes the
+    free window height instead of `max-h-[50vh]`, because viewport units do
+    not exist, and shows a scrollbar thumb.
   - `motion-reduce:` disables transitions and animations everywhere.
   - AlertDialog lacks the small size and the media area, Tabs the line
     variant and the vertical orientation, Combobox chips, groups and the
@@ -133,7 +149,8 @@ against it and produces a hostable registry directory with inline contents.
   `w-fit` list, trigger, content with `data-[state=active]:`) and ScrollArea
   (viewport with rounded scrollbar thumb).
 - Overlay components: Dialog (Root, Trigger, Overlay, Content, Header, Title,
-  Description, Footer, Close; close cross in the corner, can be disabled via
+  Description, Body, Footer, Close; Body scrolls between a fixed header and
+  footer; close cross in the corner, can be disabled via
   `show_close_button`; fading in and out via `animate-in`/`animate-out`;
   Content takes its content via a `content` factory because the primitive
   rebuilds the layers on every opening), AlertDialog (confirmation modal with
@@ -147,8 +164,9 @@ against it and produces a hostable registry directory with inline contents.
   Combobox (text field with chevron button, filtering list with selection
   checkmark and empty message), Tooltip (Provider, Root, Trigger, content
   factory with arrow; opens without delay unless `delay` is set) and Toast
-  (Provider with queue, viewport with `item_class`, `title_class`,
-  `description_class` and `close_class`; info and error icon). Trigger and
+  (Provider with queue, viewport with `item_class`, `close_class`,
+  `action_class` and `cancel_class`; icons for info, success, warning, error
+  and a spinner for loading, up to two action buttons, replacing by id). Trigger and
   Close render a ready-made shadcn button without `as_child` and directly
   adopt the first child element with `as_child`, so that e.g. an own button
   keeps a single focus stop.
@@ -165,6 +183,28 @@ against it and produces a hostable registry directory with inline contents.
   content area with "New project" dialog (input and buttons), which triggers
   a toast on "Create"; the state (workspace, section, dialog, project name)
   is held in signals. The icon SVGs are own, minimal geometry.
+
+## Adding an item
+
+Adding a registry item touches only these files (the embedded table in
+`cli/cargo-rui/src/registry/embedded.rs` is generated by `build.rs`, and the
+CLI tests derive their "all items" lists from `index.json`):
+
+1. `registry/items/<name>.json` and the source file(s) next to it under
+   `registry/items/` (or inline `content` for a URL-style item).
+2. `registry/index.json`: add the item entry (`name`, `type`, `description`,
+   `version`, `categories`, `item`).
+3. `apps/registry-fixture/src/lib.rs`: add one `registry_item!(...)` line so
+   the fixture compiles the source verbatim; add fixture tests when the item
+   needs behavior coverage.
+4. `apps/showcase/src/items.rs`: add one `registry_item!(...)` line, and
+   `apps/showcase/src/main.rs`: add the catalog page for the item.
+5. `docs/content/3.components/<name>.md` (or `docs/content/4.blocks/<name>.md`)
+   for the documentation site.
+
+`registry/registry-item.schema.json` changes only when the item format changes,
+not for each item; changing the facade feature allow-list also touches the
+schema enum and `cli/cargo-rui/src/project.rs`.
 
 ## Dependencies Between Items
 
@@ -205,11 +245,11 @@ local = "./third-party/registry"                  # path relative to the project
 
 M4 (cli-core): format, schema, embedding and all registry commands (`add`,
 `diff`, `update`, `search`, `registry build`) implemented and secured with
-tests in `cli/cargo-rui/tests/cli.rs`. The reference registry comprises 22
-shadcn/ui-styled components and both blocks; `init` creates `src/ui/mod.rs`
+tests in `cli/cargo-rui/tests/cli.rs`. The reference registry provides
+shadcn/ui-styled components and blocks; `init` creates `src/ui/mod.rs`
 and `add` wires the copied modules. The fixture `apps/registry-fixture`
-compiles all 24 items verbatim and checks mounting, basic interactions
+compiles every registry item verbatim and checks mounting, basic interactions
 (Dialog, AlertDialog, Popover, menu, ContextMenu, Select, Combobox, Checkbox,
 RadioGroup, Slider, Textarea, ScrollArea, Toast, Tooltip, app shell) as well
 as the text contrasts in light and dark; a CLI integration test runs `init` +
-`add` of all 24 registry items in a fresh temp project and builds offline.
+`add` of every registry item in a fresh temp project and builds offline.

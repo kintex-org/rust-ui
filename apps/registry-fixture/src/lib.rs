@@ -10,197 +10,43 @@
 // Copied components offer more variants and parts than one crate uses.
 #![allow(dead_code)]
 
-/// The button component, included verbatim from the registry.
-mod button {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/button.rs"
-    ));
+macro_rules! registry_item {
+    ($module:ident, $file:literal) => {
+        /// Included verbatim from the registry.
+        mod $module {
+            include!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../registry/items/",
+                $file
+            ));
+        }
+    };
 }
 
-/// The card components, included verbatim from the registry.
-mod card {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/card.rs"
-    ));
-}
-
-/// The input component, included verbatim from the registry.
-mod input {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/input.rs"
-    ));
-}
-
-/// The switch component, included verbatim from the registry.
-mod switch {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/switch.rs"
-    ));
-}
-
-/// The tabs components, included verbatim from the registry.
-mod tabs {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/tabs.rs"
-    ));
-}
-
-/// The settings page block, included verbatim from the registry.
-mod settings_page {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/settings-page.rs"
-    ));
-}
-
-/// The dialog component, included verbatim from the registry.
-mod dialog {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/dialog.rs"
-    ));
-}
-
-/// The dropdown menu component, included verbatim from the registry.
-mod dropdown_menu {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/dropdown-menu.rs"
-    ));
-}
-
-/// The select component, included verbatim from the registry.
-mod select {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/select.rs"
-    ));
-}
-
-/// The tooltip component, included verbatim from the registry.
-mod tooltip {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/tooltip.rs"
-    ));
-}
-
-/// The toast component, included verbatim from the registry.
-mod toast {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/toast.rs"
-    ));
-}
-
-/// The app shell block, included verbatim from the registry.
-mod app_shell {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/app-shell.rs"
-    ));
-}
-
-/// The badge component, included verbatim from the registry.
-mod badge {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/badge.rs"
-    ));
-}
-
-/// The separator component, included verbatim from the registry.
-mod separator {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/separator.rs"
-    ));
-}
-
-/// The label component, included verbatim from the registry.
-mod label {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/label.rs"
-    ));
-}
-
-/// The checkbox component, included verbatim from the registry.
-mod checkbox {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/checkbox.rs"
-    ));
-}
-
-/// The radio group component, included verbatim from the registry.
-mod radio_group {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/radio-group.rs"
-    ));
-}
-
-/// The slider component, included verbatim from the registry.
-mod slider {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/slider.rs"
-    ));
-}
-
-/// The textarea component, included verbatim from the registry.
-mod textarea {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/textarea.rs"
-    ));
-}
-
-/// The alert dialog component, included verbatim from the registry.
-mod alert_dialog {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/alert-dialog.rs"
-    ));
-}
-
-/// The popover component, included verbatim from the registry.
-mod popover {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/popover.rs"
-    ));
-}
-
-/// The context menu component, included verbatim from the registry.
-mod context_menu {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/context-menu.rs"
-    ));
-}
-
-/// The combobox component, included verbatim from the registry.
-mod combobox {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/combobox.rs"
-    ));
-}
-
-/// The scroll area component, included verbatim from the registry.
-mod scroll_area {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/scroll-area.rs"
-    ));
-}
+registry_item!(button, "button.rs");
+registry_item!(card, "card.rs");
+registry_item!(input, "input.rs");
+registry_item!(switch, "switch.rs");
+registry_item!(tabs, "tabs.rs");
+registry_item!(settings_page, "settings-page.rs");
+registry_item!(dialog, "dialog.rs");
+registry_item!(dropdown_menu, "dropdown-menu.rs");
+registry_item!(select, "select.rs");
+registry_item!(tooltip, "tooltip.rs");
+registry_item!(toast, "toast.rs");
+registry_item!(app_shell, "app-shell.rs");
+registry_item!(badge, "badge.rs");
+registry_item!(separator, "separator.rs");
+registry_item!(label, "label.rs");
+registry_item!(checkbox, "checkbox.rs");
+registry_item!(radio_group, "radio-group.rs");
+registry_item!(slider, "slider.rs");
+registry_item!(textarea, "textarea.rs");
+registry_item!(alert_dialog, "alert-dialog.rs");
+registry_item!(popover, "popover.rs");
+registry_item!(context_menu, "context-menu.rs");
+registry_item!(combobox, "combobox.rs");
+registry_item!(scroll_area, "scroll-area.rs");
 
 #[cfg(test)]
 mod tests {
@@ -2647,6 +2493,317 @@ mod tests {
         assert!(
             is_highlighted(&mut app, option, "Bremen"),
             "only a pointer move may move the highlight"
+        );
+    }
+
+    fn sized_app(height: f32, root: impl View) -> Option<HeadlessApp> {
+        match HeadlessApp::new(rui::Size::new(640.0, height), 1.0, root) {
+            Ok(app) => Some(app),
+            Err(error) => {
+                if std::env::var_os("CI").is_some() || std::env::var_os("RUI_REQUIRE_GPU").is_some()
+                {
+                    panic!("registry fixture headless test requires a wgpu adapter: {error}");
+                }
+                eprintln!("skipping headless test: {error}");
+                None
+            }
+        }
+    }
+
+    fn bounds(app: &mut HeadlessApp, role: AccessRole, name: &str) -> Rect {
+        app.query_one(&Query::by_role(role).name(name))
+            .unwrap_or_else(|error| panic!("{name}: {error}"))
+            .bounds
+    }
+
+    /// Visible rectangle of the scrolling part.
+    fn body_rect(app: &HeadlessApp) -> Rect {
+        bounds_with_attr(app, "data-scroll-area-viewport")
+    }
+
+    fn body_offset(app: &HeadlessApp) -> f32 {
+        let body = app
+            .tree()
+            .nodes()
+            .find(|node| attr(app, node.id(), "data-scroll-area-viewport").is_some())
+            .expect("body")
+            .id();
+        app.tree().scroll_offset(body).y
+    }
+
+    #[test]
+    fn registry_dialog_body_scrolls_between_header_and_footer_at_every_height() {
+        for height in [260.0, 360.0, 480.0, 720.0] {
+            let Some(mut app) = sized_app(height, dialog::scrollable()) else {
+                return;
+            };
+            app.click(Query::by_name("Read terms")).expect("open");
+            app.advance_time(Duration::from_secs(1)).expect("settle");
+
+            let panel = app
+                .tree()
+                .node(node_with_class(&app, "sm:max-w-lg"))
+                .expect("box")
+                .bounds();
+            assert!(panel.origin.y >= 16.0, "{height}: {panel:?}");
+            assert!(
+                panel.origin.y + panel.size.height <= height - 16.0,
+                "{height}: {panel:?}"
+            );
+            let title = bounds(&mut app, AccessRole::Heading, "Terms of service");
+            let accept = bounds(&mut app, AccessRole::Button, "Accept");
+            let body = body_rect(&app);
+            assert!(body.size.height >= 64.0, "{height}: {body:?}");
+            assert!(title.origin.y >= panel.origin.y, "{height}");
+            assert!(title.origin.y + title.size.height <= body.origin.y);
+            assert!(body.origin.y + body.size.height <= accept.origin.y);
+            assert!(
+                accept.origin.y + accept.size.height <= panel.origin.y + panel.size.height,
+                "{height}: the footer is visible"
+            );
+            let thumb = bounds_with_attr(&app, "data-scroll-area-thumb");
+            assert!(thumb.size.height > 0.0, "{height}: the thumb is visible");
+
+            // The body is a named tab stop and takes the scrolling keys.
+            for _ in 0..6 {
+                if focused(&mut app)
+                    .and_then(|element| element.name)
+                    .as_deref()
+                    == Some("Terms of service")
+                {
+                    break;
+                }
+                app.key("Tab").expect("tab");
+            }
+            assert_eq!(
+                focused(&mut app)
+                    .and_then(|element| element.name)
+                    .as_deref(),
+                Some("Terms of service")
+            );
+            app.key("ArrowDown").expect("arrow");
+            assert_eq!(body_offset(&app), 40.0, "{height}");
+            app.key("PageDown").expect("page");
+            assert!(body_offset(&app) > 40.0, "{height}");
+            app.key("End").expect("end");
+            let end = body_offset(&app);
+            app.key("PageDown").expect("page at the end");
+            assert_eq!(body_offset(&app), end, "{height}");
+            app.key("Home").expect("home");
+            assert_eq!(body_offset(&app), 0.0, "{height}");
+
+            assert_eq!(
+                bounds(&mut app, AccessRole::Heading, "Terms of service"),
+                title,
+                "{height}: the header stays"
+            );
+            assert_eq!(bounds(&mut app, AccessRole::Button, "Accept"), accept);
+        }
+    }
+
+    #[test]
+    fn registry_dialog_body_scrolls_the_focused_field_into_view() {
+        let open = signal(true);
+        let view = view! {
+            <dialog::Dialog open={open} on_open_change={move |next: bool| open.set(next)}>
+                <dialog::DialogOverlay />
+                <dialog::DialogContent content={|| view! {
+                    <>
+                        <dialog::DialogHeader>
+                            <dialog::DialogTitle>"Address"</dialog::DialogTitle>
+                        </dialog::DialogHeader>
+                        <dialog::DialogBody>
+                            <div class="flex flex-col gap-4">
+                                <For each={(1..=12).collect::<Vec<u32>>()} key={|field: &u32| *field}>
+                                    <input::Input label={format!("Field {item}")} />
+                                </For>
+                            </div>
+                        </dialog::DialogBody>
+                        <dialog::DialogFooter>
+                            <dialog::DialogClose label="Save">"Save"</dialog::DialogClose>
+                        </dialog::DialogFooter>
+                    </>
+                }} />
+            </dialog::Dialog>
+        };
+        let Some(mut app) = sized_app(320.0, view) else {
+            return;
+        };
+        app.advance_time(Duration::from_secs(1)).expect("settle");
+        assert_eq!(
+            focused(&mut app)
+                .and_then(|element| element.name)
+                .as_deref(),
+            Some("Field 1"),
+            "a form still starts in its first field"
+        );
+        for field in 2..=12 {
+            app.key("Tab").expect("tab");
+            app.advance_time(Duration::ZERO).expect("frame");
+            let name = format!("Field {field}");
+            let element = focused(&mut app).expect("focused field");
+            assert_eq!(element.name.as_deref(), Some(name.as_str()));
+            let body = body_rect(&app);
+            let field = element.bounds;
+            assert!(
+                field.origin.y >= body.origin.y - 0.5
+                    && field.origin.y + field.size.height <= body.origin.y + body.size.height + 0.5,
+                "{name}: {field:?} in {body:?}"
+            );
+        }
+        assert!(body_offset(&app) > 0.0);
+    }
+
+    #[test]
+    fn registry_dialog_body_with_short_content_does_not_scroll() {
+        let open = signal(true);
+        let view = view! {
+            <dialog::Dialog open={open} on_open_change={move |next: bool| open.set(next)}>
+                <dialog::DialogOverlay />
+                <dialog::DialogContent content={|| view! {
+                    <>
+                        <dialog::DialogTitle>"Short"</dialog::DialogTitle>
+                        <dialog::DialogBody><div class="h-24" /></dialog::DialogBody>
+                        <dialog::DialogFooter>
+                            <dialog::DialogClose label="Save">"Save"</dialog::DialogClose>
+                        </dialog::DialogFooter>
+                    </>
+                }} />
+            </dialog::Dialog>
+        };
+        let Some(mut app) = sized_app(480.0, view) else {
+            return;
+        };
+        app.advance_time(Duration::from_secs(1)).expect("settle");
+        assert_eq!(body_rect(&app).size.height, 96.0);
+        let body = app
+            .query_one(&Query::by_role(AccessRole::Group).name("Dialog content"))
+            .expect("body")
+            .node_id();
+        assert_eq!(attr(&app, body, "tabindex"), None);
+    }
+
+    #[test]
+    fn registry_toast_actions_work_with_the_keyboard() {
+        let queue = toast::Queue::new();
+        let undone = Rc::new(Cell::new(0_u32));
+        let count = undone.clone();
+        queue.push(
+            toast::ToastData::success("Thread archived")
+                .cancel("Keep open", |event| event.prevent_dismiss())
+                .action("Undo", move |_| count.set(count.get() + 1)),
+        );
+        let Some(mut app) = headless_app(view! {
+            <toast::ToastProvider queue={queue.clone()}>
+                <toast::ToastViewport />
+            </toast::ToastProvider>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::from_millis(500))
+            .expect("slide in");
+        app.key("Tab").expect("cancel");
+        app.key("Enter").expect("keep open");
+        assert_eq!(queue.len(), 1);
+        app.key("Tab").expect("action");
+        assert_eq!(
+            focused(&mut app)
+                .and_then(|element| element.name)
+                .as_deref(),
+            Some("Undo")
+        );
+        app.key("Enter").expect("undo");
+        assert_eq!((undone.get(), queue.len()), (1, 0));
+    }
+
+    #[test]
+    fn registry_toast_spins_while_loading_and_changes_its_icon() {
+        let queue = toast::Queue::new();
+        queue.push(toast::ToastData::loading("Uploading").id(1));
+        let mut tree = UiTree::new();
+        tree.mount_view(view! {
+            <toast::ToastProvider queue={queue.clone()}>
+                <toast::ToastViewport />
+            </toast::ToastProvider>
+        });
+        let spinner = class_sources(&tree)
+            .into_iter()
+            .find(|source| source.contains("animate-spin"))
+            .expect("spinner");
+        assert!(spinner.contains("motion-reduce:animate-none"));
+
+        let Some(mut app) = headless_app(view! {
+            <toast::ToastProvider queue={queue.clone()}>
+                <toast::ToastViewport />
+            </toast::ToastProvider>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::from_secs(60)).expect("wait");
+        assert!(queue.update(1, toast::ToastData::success("Uploaded")));
+        app.advance_time(Duration::ZERO).expect("update");
+        app.query_one(&Query::by_text("Uploaded")).expect("title");
+        assert!(
+            !app_class_sources(&app)
+                .iter()
+                .any(|source| source.contains("animate-spin"))
+        );
+        app.advance_time(Duration::from_secs(5)).expect("timeout");
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn registry_toast_kinds_and_buttons_meet_contrast_in_light_and_dark() {
+        let mut failures = Vec::new();
+        for dark in [false, true] {
+            let mode = if dark { "dark" } else { "light" };
+            for toast in [
+                toast::ToastData::info("Title"),
+                toast::ToastData::success("Title"),
+                toast::ToastData::warning("Title"),
+                toast::ToastData::error("Title"),
+                toast::ToastData::loading("Title"),
+            ] {
+                let kind = toast.kind.as_str();
+                let queue = toast::Queue::new();
+                queue.push(
+                    toast
+                        .id(1)
+                        .description("Description")
+                        .cancel("Cancel", |_| {})
+                        .action("Action", |_| {}),
+                );
+                let Some(mut app) = headless_app(view! {
+                    <toast::ToastProvider queue={queue}><toast::ToastViewport /></toast::ToastProvider>
+                }) else {
+                    return;
+                };
+                app.set_dark_mode(dark).expect("mode");
+                app.advance_time(Duration::from_secs(1)).expect("settle");
+                let surface = over(
+                    token_color("popover", dark),
+                    token_color("background", dark),
+                );
+                for part in ["", "-title", "-description", "-cancel", "-action", "-close"] {
+                    let node = app
+                        .query_one(&Query::by_test_id(format!("toast-1{part}")))
+                        .expect("toast part")
+                        .node_id();
+                    let style = app.tree().node(node).expect("node").computed_style();
+                    check(
+                        &format!("{mode} {kind} toast{part}"),
+                        style.foreground,
+                        style.background_color,
+                        surface,
+                        &mut failures,
+                    );
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "contrast below 4.5:1:\n{}",
+            failures.join("\n")
         );
     }
 }

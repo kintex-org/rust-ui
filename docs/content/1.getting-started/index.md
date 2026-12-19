@@ -36,4 +36,4 @@ order: 1
 - [Installation](/getting-started/installation) — install `cargo-rui` and add `rui` to your project.
 - [Theming](/getting-started/theming) — customize semantic light and dark tokens in `theme.toml`.
 - [CLI Reference](/getting-started/cli) — overview of all `cargo rui` commands.
-- [Browse Components](/components) — explore the 22 registry components and 2 composed blocks.
+- [Browse Components](/components) — explore the registry components and composed blocks.

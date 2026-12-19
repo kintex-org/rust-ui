@@ -4,6 +4,8 @@
 //! and the Wgpu renderer. They are skipped when no GPU adapter is available
 //! unless `CI` or `RUI_REQUIRE_GPU` is set.
 
+mod support;
+
 use rui_core::events::{Event, MouseButton, PointerKind, PointerPhase};
 use rui_core::geom::{Point, Rect, Size};
 use rui_core::reactive::signal;
@@ -1080,4 +1082,84 @@ fn removing_thumb_during_drag_clears_capture_without_panic() {
         "idle",
         "re-mounted thumb starts idle"
     );
+}
+
+#[test]
+fn thumb_gets_its_size_when_the_track_was_hidden_at_first() {
+    // The track is `display: none` until the first layout reports an overflow.
+    let view = Root(
+        RootProps::builder()
+            .class(support::class("relative flex w-[200px] h-[100px]"))
+            .child(Viewport(
+                ViewportProps::builder()
+                    .class(support::class("flex-1"))
+                    .child(div().class(support::class("h-[400px]")))
+                    .build(),
+            ))
+            .child(Scrollbar(
+                ScrollbarProps::builder()
+                    .class(support::class(
+                        "absolute inset-y-0 right-0 w-[10px] data-[state=hidden]:hidden",
+                    ))
+                    .child(Thumb(ThumbProps::builder().build()))
+                    .build(),
+            ))
+            .build(),
+    );
+    let Some(mut app) = make_app(view) else {
+        return;
+    };
+    pump(&mut app);
+    assert_eq!(bounds_of(&app, scrollbar_node(&app)).size.height, 100.0);
+    assert_eq!(
+        bounds_of(&app, thumb_node(&app)).size,
+        Size::new(10.0, 25.0)
+    );
+}
+
+#[test]
+fn named_viewport_is_a_tab_stop_only_while_it_overflows() {
+    let content_height = signal(400.0_f32);
+    let view = Root(
+        RootProps::builder()
+            .class(style_class(|s| {
+                s.prop(StyleProp::Width(Length::Px(200.0)))
+                    .prop(StyleProp::Height(Length::Px(100.0)))
+            }))
+            .child(Viewport(
+                ViewportProps::builder()
+                    .tab_stop("License text")
+                    .class(style_class(|s| {
+                        s.prop(StyleProp::Width(Length::Px(200.0)))
+                            .prop(StyleProp::Height(Length::Px(100.0)))
+                    }))
+                    .child(move || {
+                        let height = content_height.get();
+                        div().style(|s| {
+                            s.prop(StyleProp::Width(Length::Px(100.0)))
+                                .prop(StyleProp::Height(Length::Px(height)))
+                        })
+                    })
+                    .build(),
+            ))
+            .build(),
+    );
+    let Some(mut app) = make_app(view) else {
+        return;
+    };
+    app.advance_time(std::time::Duration::from_millis(16))
+        .unwrap();
+    app.key("Tab").unwrap();
+    let viewport = viewport_node(&app);
+    assert_eq!(app.tree().focus().focused(), Some(viewport));
+    app.key("PageDown").unwrap();
+    assert_eq!(scroll_offset(&app).y, 90.0);
+
+    content_height.set(50.0);
+    for _ in 0..3 {
+        app.advance_time(std::time::Duration::from_millis(16))
+            .unwrap();
+    }
+    let node = app.tree().node(viewport).expect("viewport");
+    assert!(node.attributes().iter().all(|(name, _)| name != "tabindex"));
 }

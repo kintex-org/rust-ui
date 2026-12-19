@@ -108,6 +108,7 @@ pub fn registry_build(
             description: raw.description.clone(),
             version: raw.version.clone(),
             crates: raw.crates.clone(),
+            features: raw.features.clone(),
             registry_dependencies: raw.registry_dependencies.clone(),
             files,
             tokens_light: raw.tokens_light.clone(),

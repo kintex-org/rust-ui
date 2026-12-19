@@ -28,7 +28,8 @@ pub(crate) mod codes {
     pub(crate) const INVALID_TOKEN: &str = "RUI0011";
     /// `registry_dependencies` contain a cycle.
     pub(crate) const DEPENDENCY_CYCLE: &str = "RUI0012";
-    /// A registry requested a Cargo dependency outside the rui family.
+    /// A registry requested a Cargo dependency outside the rui family or a
+    /// facade feature outside the allowed list.
     pub(crate) const DEPENDENCY_REFUSED: &str = "RUI0013";
     /// `@namespace/name` without a matching `[registries]` entry in `rui.toml`.
     pub(crate) const UNKNOWN_NAMESPACE: &str = "RUI0014";
