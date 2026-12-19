@@ -60,6 +60,7 @@ catalog! {
         "skeleton", "Skeleton", "Pulsing placeholder in the shape of loading content.", true, false, items::skeleton::default;
         "progress", "Progress", "Progress bar with a reactive value and an indeterminate state.", true, false, items::progress_demo;
         "alert", "Alert", "Message with icon, title, and description in two variants.", true, false, items::alert::default;
+        "avatar", "Avatar", "User picture with fallback, sizes, status badge, and group.", true, false, items::avatar::default;
     ]
     "Form Controls" => [
         "input", "Input", "Single-line text field with placeholder, validation error, and disabled states.", true, false, items::inputs;

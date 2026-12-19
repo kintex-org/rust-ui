@@ -27,6 +27,7 @@ const GROUP_MAP = {
   skeleton: ['Components', 9],
   progress: ['Components', 10],
   alert: ['Components', 11],
+  avatar: ['Components', 12],
   input: ['Form Controls', 1],
   textarea: ['Form Controls', 2],
   checkbox: ['Form Controls', 3],

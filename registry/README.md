@@ -126,6 +126,10 @@ against it and produces a hostable registry directory with inline contents.
   - Progress has an indeterminate state of its own, a segment that travels
     along the track.
   - Alert takes its icon as a prop instead of an `svg` child.
+  - Avatar does not clip its content, so the badge stays whole, and uses the
+    text color of Kbd for the fallback. A load-state API does not exist:
+    `AvatarImage` checks the file header and otherwise keeps the fallback.
+    `AvatarGroupCount` has its own `size`.
   - AlertDialog lacks the small size and the media area, Tabs the line
     variant and the vertical orientation, Combobox chips, groups and the
     remove button.
@@ -164,6 +168,8 @@ against it and produces a hostable registry directory with inline contents.
     with the numeric value, limited to `0..=max`).
   - Alert (variants `default` and `destructive`, `AlertTitle`,
     `AlertDescription`, `icon` with SVG markup, role `alert`).
+  - Avatar (sizes `default`, `sm` and `lg`, `AvatarImage`, `AvatarFallback`,
+    `AvatarBadge`, `AvatarGroup`, `AvatarGroupCount`).
 - Overlay components: Dialog (Root, Trigger, Overlay, Content, Header, Title,
   Description, Body, Footer, Close; Body scrolls between a fixed header and
   footer; close cross in the corner, can be disabled via

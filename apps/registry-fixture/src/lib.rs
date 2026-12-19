@@ -52,6 +52,7 @@ registry_item!(spinner, "spinner.rs");
 registry_item!(skeleton, "skeleton.rs");
 registry_item!(progress, "progress.rs");
 registry_item!(alert, "alert.rs");
+registry_item!(avatar, "avatar.rs");
 
 #[cfg(test)]
 mod tests {
@@ -69,10 +70,10 @@ mod tests {
     use rui::{AccessRole, Callback};
 
     use super::{
-        alert, alert_dialog, app_shell, badge, button, card, checkbox, combobox, context_menu,
-        dialog, dropdown_menu, input, kbd, label, popover, progress, radio_group, scroll_area,
-        select, separator, settings_page, skeleton, slider, spinner, switch, tabs, textarea, toast,
-        tooltip,
+        alert, alert_dialog, app_shell, avatar, badge, button, card, checkbox, combobox,
+        context_menu, dialog, dropdown_menu, input, kbd, label, popover, progress, radio_group,
+        scroll_area, select, separator, settings_page, skeleton, slider, spinner, switch, tabs,
+        textarea, toast, tooltip,
     };
 
     fn headless_app(root: impl View) -> Option<HeadlessApp> {
@@ -2997,6 +2998,108 @@ mod tests {
     }
 
     #[test]
+    fn registry_avatar_shows_the_fallback_without_a_usable_source() {
+        const PORTRAIT: &str = "<svg viewBox=\"0 0 8 8\"><path d=\"M0 0h8v8H0z\"/></svg>";
+        let dir = std::env::temp_dir().join(format!("rui-avatar-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let file = |name: &str, content: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, content).expect("write image");
+            path.to_string_lossy().into_owned()
+        };
+        let png =
+            rui::render::context::image_to_png(&rui::scene::Image::new(2, 2, vec![255; 2 * 2 * 4]))
+                .expect("png");
+        let cases = [
+            (String::new(), false),
+            (String::from(PORTRAIT), true),
+            (
+                dir.join("missing.png").to_string_lossy().into_owned(),
+                false,
+            ),
+            (file("portrait.svg", PORTRAIT.as_bytes()), true),
+            (file("photo.jpg", &[0xff, 0xd8, 0xff, 0xe0]), false),
+            (file("photo.png", &png), true),
+            (String::from("https://example.com/photo.png"), false),
+        ];
+        let src = signal(String::new());
+        let Some(mut app) = headless_app(view! {
+            <avatar::Avatar>
+                <avatar::AvatarImage src={src} alt="Ada Lovelace" />
+                <avatar::AvatarFallback>"AL"</avatar::AvatarFallback>
+            </avatar::Avatar>
+        }) else {
+            return;
+        };
+        for (source, usable) in cases {
+            src.set(source.clone());
+            app.advance_time(Duration::from_millis(16)).expect("update");
+            let images = app
+                .query(&Query::by_role(AccessRole::Image).name("Ada Lovelace"))
+                .expect("images");
+            let fallbacks = app.query(&Query::by_text("AL")).expect("fallbacks");
+            assert_eq!(images.len(), usize::from(usable), "{source}");
+            assert_eq!(fallbacks.len(), usize::from(!usable), "{source}");
+            if let Some(image) = images.first() {
+                assert_eq!(image.bounds.size, rui::Size::new(32.0, 32.0), "{source}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).expect("remove temp dir");
+    }
+
+    #[test]
+    fn registry_avatar_sizes_badge_and_group() {
+        for (size, edge, badge) in [
+            (avatar::Size::Sm, 24.0, 8.0),
+            (avatar::Size::Default, 32.0, 10.0),
+            (avatar::Size::Lg, 40.0, 12.0),
+        ] {
+            let Some(app) = headless_app(view! {
+                <div class="flex">
+                    <avatar::Avatar size={size}>
+                        <avatar::AvatarFallback>"AL"</avatar::AvatarFallback>
+                        <avatar::AvatarBadge />
+                    </avatar::Avatar>
+                </div>
+            }) else {
+                return;
+            };
+            let bounds = |needle| {
+                let node = node_with_class(&app, needle);
+                app.tree().node(node).expect("node").bounds()
+            };
+            let root = bounds("relative flex shrink-0");
+            let mark = bounds("absolute right-0");
+            assert_eq!(root.size, rui::Size::new(edge, edge));
+            assert_eq!(mark.size, rui::Size::new(badge, badge));
+            assert_eq!(mark.origin.x + badge, root.origin.x + edge);
+            assert_eq!(mark.origin.y + badge, root.origin.y + edge);
+        }
+
+        let Some(mut app) = headless_app(view! {
+            <avatar::AvatarGroup>
+                <avatar::Avatar><avatar::AvatarFallback>"AL"</avatar::AvatarFallback></avatar::Avatar>
+                <avatar::Avatar><avatar::AvatarFallback>"GH"</avatar::AvatarFallback></avatar::Avatar>
+                <avatar::AvatarGroupCount>"+3"</avatar::AvatarGroupCount>
+            </avatar::AvatarGroup>
+        }) else {
+            return;
+        };
+        app.query_one(&Query::by_text("+3")).expect("count");
+        let circles: Vec<(f32, f32)> = app
+            .tree()
+            .nodes()
+            .filter(|node| {
+                node.classes()
+                    .iter()
+                    .any(|class| class.source().contains("ring-background"))
+            })
+            .map(|node| (node.bounds().origin.x, node.computed_style().ring_width))
+            .collect();
+        assert_eq!(circles, [(0.0, 2.0), (24.0, 2.0), (48.0, 2.0)]);
+    }
+
+    #[test]
     fn registry_display_and_feedback_text_meets_contrast_in_light_and_dark() {
         let mut failures = Vec::new();
         for dark in [false, true] {
@@ -3012,6 +3115,11 @@ mod tests {
                         <alert::AlertTitle>"Destructive title"</alert::AlertTitle>
                         <alert::AlertDescription>"Destructive description"</alert::AlertDescription>
                     </alert::Alert>
+                    <avatar::Avatar>
+                        <avatar::AvatarFallback>"Fallback"</avatar::AvatarFallback>
+                        <avatar::AvatarBadge>"Badge"</avatar::AvatarBadge>
+                    </avatar::Avatar>
+                    <avatar::AvatarGroupCount>"Count"</avatar::AvatarGroupCount>
                 </div>
             }) else {
                 return;
@@ -3023,6 +3131,9 @@ mod tests {
                 ("Alert description", "card"),
                 ("Destructive title", "card"),
                 ("Destructive description", "card"),
+                ("Fallback", "muted"),
+                ("Badge", "primary"),
+                ("Count", "muted"),
             ] {
                 let node = app.query_one(&Query::by_text(text)).expect(text).node_id();
                 let style = app.tree().node(node).expect("node").computed_style();

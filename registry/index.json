@@ -232,6 +232,14 @@
       "version": "0.1.0",
       "categories": ["feedback"],
       "item": "items/alert.json"
+    },
+    {
+      "name": "avatar",
+      "type": "component",
+      "description": "User picture with fallback, three sizes, status badge, and overlapping group",
+      "version": "0.1.0",
+      "categories": ["display"],
+      "item": "items/avatar.json"
     }
   ]
 }

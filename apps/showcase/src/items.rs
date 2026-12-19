@@ -40,6 +40,7 @@ registry_item!(spinner, "spinner.rs");
 registry_item!(skeleton, "skeleton.rs");
 registry_item!(progress, "progress.rs");
 registry_item!(alert, "alert.rs");
+registry_item!(avatar, "avatar.rs");
 
 use rui::prelude::*;
 
