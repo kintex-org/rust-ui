@@ -29,6 +29,7 @@ const GROUP_MAP = {
   alert: ['Components', 11],
   avatar: ['Components', 12],
   empty: ['Components', 13],
+  icon: ['Components', 14],
   input: ['Form Controls', 1],
   textarea: ['Form Controls', 2],
   checkbox: ['Form Controls', 3],

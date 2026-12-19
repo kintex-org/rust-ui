@@ -62,6 +62,7 @@ catalog! {
         "alert", "Alert", "Message with icon, title, and description in two variants.", true, false, items::alert::default;
         "avatar", "Avatar", "User picture with fallback, sizes, status badge, and group.", true, false, items::avatar::default;
         "empty", "Empty", "Placeholder for a view without content, with actions.", true, false, items::empty_demo;
+        "icon", "Icon", "Lucide icon in the current text color with size, stroke width, and label.", true, false, items::icon::default;
     ]
     "Form Controls" => [
         "input", "Input", "Single-line text field with placeholder, validation error, and disabled states.", true, false, items::inputs;

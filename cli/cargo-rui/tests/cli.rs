@@ -2429,6 +2429,52 @@ fn added_components_compile_in_an_offline_library_project() {
 }
 
 #[test]
+fn add_icon_enables_the_facade_feature_and_compiles_offline() {
+    let dir = TempDir::new("e2e-icon");
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("workspace root");
+    let rui_path = workspace
+        .join("crates/rui")
+        .display()
+        .to_string()
+        .replace('\\', "/");
+    dir.write(
+        "Cargo.toml",
+        &format!(
+            "[package]\nname = \"e2e-icon-app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nrui = {{ path = \"{rui_path}\" }}\n"
+        ),
+    );
+    let (code, text, _) = run(dir.path(), &["init"]);
+    assert_eq!(code, 0, "init failed: {text}");
+    let (code, text, _) = run(dir.path(), &["add", "icon"]);
+    assert_eq!(code, 0, "add failed: {text}");
+    let manifest = dir.read("Cargo.toml");
+    assert!(
+        manifest.contains("features = [\"icons\"]") && !manifest.contains("rui-icons"),
+        "the facade feature must be the only change: {manifest}"
+    );
+    dir.write("src/lib.rs", "pub mod ui;\n");
+    let output =
+        std::process::Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+            .current_dir(dir.path())
+            .args(["check", "--offline", "--lib"])
+            .env(
+                "CARGO_TARGET_DIR",
+                workspace.join("target/e2e-registry-target"),
+            )
+            .output()
+            .expect("run cargo check");
+    assert!(
+        output.status.success(),
+        "cargo check --offline failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn add_settings_page_block_copies_dependencies_and_compiles_offline() {
     let dir = TempDir::new("e2e-settings-page");
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))

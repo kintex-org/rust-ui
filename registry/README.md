@@ -174,6 +174,9 @@ against it and produces a hostable registry directory with inline contents.
     `AvatarBadge`, `AvatarGroup`, `AvatarGroupCount`).
   - Empty (`EmptyHeader`, `EmptyMedia` with the variants `default` and `icon`,
     `EmptyTitle`, `EmptyDescription`, `EmptyContent`).
+  - Icon (a constant of `rui::icons` with reactive `size`, `stroke_width` and
+    `label`). It needs the facade feature `icons`. Without a label it is
+    hidden from accessibility, with one it has the role `image`.
 - Overlay components: Dialog (Root, Trigger, Overlay, Content, Header, Title,
   Description, Body, Footer, Close; Body scrolls between a fixed header and
   footer; close cross in the corner, can be disabled via

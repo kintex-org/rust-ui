@@ -248,6 +248,14 @@
       "version": "0.1.0",
       "categories": ["feedback", "layout"],
       "item": "items/empty.json"
+    },
+    {
+      "name": "icon",
+      "type": "component",
+      "description": "Lucide icon in the current text color with size, stroke width, and optional label",
+      "version": "0.1.0",
+      "categories": ["display"],
+      "item": "items/icon.json"
     }
   ]
 }

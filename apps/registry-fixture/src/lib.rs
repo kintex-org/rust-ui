@@ -54,6 +54,7 @@ registry_item!(progress, "progress.rs");
 registry_item!(alert, "alert.rs");
 registry_item!(avatar, "avatar.rs");
 registry_item!(empty, "empty.rs");
+registry_item!(icon, "icon.rs");
 
 #[cfg(test)]
 mod tests {
@@ -72,7 +73,7 @@ mod tests {
 
     use super::{
         alert, alert_dialog, app_shell, avatar, badge, button, card, checkbox, combobox,
-        context_menu, dialog, dropdown_menu, empty, input, kbd, label, popover, progress,
+        context_menu, dialog, dropdown_menu, empty, icon, input, kbd, label, popover, progress,
         radio_group, scroll_area, select, separator, settings_page, skeleton, slider, spinner,
         switch, tabs, textarea, toast, tooltip,
     };
@@ -3196,5 +3197,78 @@ mod tests {
             "contrast below 4.5:1:\n{}",
             failures.join("\n")
         );
+    }
+
+    #[test]
+    fn registry_icon_is_decoration_without_a_label_and_an_image_with_one() {
+        use rui::icons::{CHECK, SEARCH, X};
+        let label = signal(String::new());
+        let Some(mut app) = headless_app(view! {
+            <div class="flex gap-2">
+                <icon::Icon icon={CHECK} />
+                <icon::Icon icon={SEARCH} size={16.0} label="Search" />
+                <icon::Icon icon={SEARCH} size={16.0} class="size-10" label="Large" />
+                <icon::Icon icon={X} label={label} />
+            </div>
+        }) else {
+            return;
+        };
+        let images = |app: &mut HeadlessApp| {
+            app.query(&Query::by_role(AccessRole::Image))
+                .expect("images")
+                .into_iter()
+                .map(|image| (image.name.unwrap_or_default(), image.bounds.size.width))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            images(&mut app),
+            [("Search".into(), 16.0), ("Large".into(), 40.0)]
+        );
+
+        label.set(String::from("Close"));
+        app.advance_time(Duration::ZERO).expect("label appears");
+        assert_eq!(images(&mut app)[2], ("Close".into(), 24.0));
+        label.set(String::new());
+        app.advance_time(Duration::ZERO).expect("label disappears");
+        assert_eq!(images(&mut app).len(), 2);
+    }
+
+    #[test]
+    fn registry_icon_follows_the_text_color_and_reactive_props() {
+        use rui::icons::{MINUS, PLUS};
+        let current = signal(MINUS);
+        let stroke = signal(2.0_f32);
+        let Some(mut app) = headless_app(view! {
+            <div class="flex text-[#ff0000]">
+                <icon::Icon icon={current} stroke_width={stroke} size={48.0} />
+                <icon::Icon icon={MINUS} size={48.0} class="text-[#0000ff]" />
+            </div>
+        }) else {
+            return;
+        };
+        // Pixels per channel: red is the inherited color, blue the own one.
+        let count = |app: &mut HeadlessApp| {
+            let image = app.screenshot().expect("screenshot");
+            let mut counts = (0_usize, 0_usize);
+            for pixel in image.data.as_chunks::<4>().0 {
+                match pixel {
+                    [255, 0, 0, _] => counts.0 += 1,
+                    [0, 0, 255, _] => counts.1 += 1,
+                    _ => {}
+                }
+            }
+            counts
+        };
+        let (red, blue) = count(&mut app);
+        assert!(red > 0 && red == blue, "red {red}, blue {blue}");
+
+        stroke.set(4.0);
+        app.advance_time(Duration::ZERO).expect("thicker");
+        let (thick, _) = count(&mut app);
+        assert!(thick > red, "{thick} > {red}");
+
+        current.set(PLUS);
+        app.advance_time(Duration::ZERO).expect("other icon");
+        assert!(count(&mut app).0 > thick);
     }
 }
