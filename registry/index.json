@@ -44,7 +44,7 @@
     {
       "name": "input",
       "type": "component",
-      "description": "Text input with placeholder, bound value, disabled and invalid states",
+      "description": "Text input with placeholder, bound value, password, length limit, read-only, disabled, and invalid states",
       "version": "0.1.0",
       "categories": ["form"],
       "item": "items/input.json"
@@ -52,7 +52,7 @@
     {
       "name": "textarea",
       "type": "component",
-      "description": "Multi-line text area with shadcn styling, placeholder, disabled, and invalid states",
+      "description": "Multi-line text area with placeholder, length limit, Enter to submit, read-only, disabled, and invalid states",
       "version": "0.1.0",
       "categories": ["form"],
       "item": "items/textarea.json"

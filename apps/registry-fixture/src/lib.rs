@@ -476,6 +476,158 @@ mod tests {
     }
 
     #[test]
+    fn registry_fields_expose_password_readonly_and_max_length() {
+        let sent = Rc::new(Cell::new(0));
+        let count = Rc::clone(&sent);
+        let secret = signal(String::new());
+        let Some(mut app) = headless_app(view! {
+            <div class="flex w-64 flex-col gap-4 p-4">
+                <input::Input
+                    label="Secret"
+                    password=true
+                    max_length={4}
+                    value={secret}
+                    on:change={move |text: String| secret.set(text)}
+                />
+                <input::Input label="Fixed input" value="kept" readonly={true} />
+                <textarea::Textarea label="Fixed area" value="kept" readonly={true} />
+                <textarea::Textarea
+                    label="Short"
+                    max_length={3}
+                    submit_on_enter=true
+                    on:submit={move || count.set(count.get() + 1)}
+                />
+            </div>
+        }) else {
+            return;
+        };
+        let input = |name: &str| Query::by_role(AccessRole::TextInput).name(name);
+        let area = |name: &str| Query::by_role(AccessRole::MultilineTextInput).name(name);
+
+        app.click(input("Secret")).expect("click");
+        app.type_text("geheim").expect("type");
+        assert_eq!(secret.get_untracked(), "gehe");
+        let shown = app.query_one(&input("Secret")).expect("password");
+        assert!(!shown.value.unwrap_or_default().contains("gehe"));
+
+        for query in [input("Fixed input"), area("Fixed area")] {
+            app.click(query.clone()).expect("click");
+            app.type_text("x").expect("type");
+            let field = app.query_one(&query).expect("field");
+            assert!(field.focused, "a read-only field keeps the focus");
+            assert_eq!(field.value.as_deref(), Some("kept"));
+        }
+
+        app.click(area("Short")).expect("click");
+        app.type_text("a").expect("type");
+        app.key_with("Enter", Modifiers::new(true, false, false, false))
+            .expect("shift enter");
+        app.type_text("bcd").expect("type");
+        app.key("Enter").expect("enter");
+        let short = app.query_one(&area("Short")).expect("area");
+        assert_eq!(short.value.as_deref(), Some("a\nb"));
+        assert_eq!(sent.get(), 1);
+    }
+
+    /// Runs the frames a window would draw for pending requests.
+    fn settle(app: &mut HeadlessApp) {
+        for _ in 0..6 {
+            app.advance_time(Duration::from_millis(1)).expect("frame");
+        }
+    }
+
+    #[test]
+    fn slash_menu_opens_at_the_caret_and_replaces_the_command() {
+        let Some(mut app) = headless_app(view! {
+            <div class="flex p-20">{textarea::slash_menu()}</div>
+        }) else {
+            return;
+        };
+        let field = Query::by_role(AccessRole::MultilineTextInput).name("Message");
+        let menu = Query::by_role(AccessRole::ListBox).name("Commands");
+        let options = |app: &mut HeadlessApp| {
+            app.query(&Query::by_role(AccessRole::Option))
+                .expect("options")
+                .len()
+        };
+        let highlighted = |app: &mut HeadlessApp| {
+            let rows = app
+                .query(&Query::by_role(AccessRole::Option))
+                .expect("options");
+            rows.iter().position(|row| {
+                attr(app, row.node_id(), "data-highlighted").as_deref() == Some("true")
+            })
+        };
+        let value = |app: &mut HeadlessApp| {
+            let field = app.query_one(&field).expect("field");
+            assert!(field.focused, "the focus stays in the field");
+            field.value.unwrap_or_default()
+        };
+
+        app.click(field.clone()).expect("focus");
+        app.type_text("a/b ").expect("type");
+        settle(&mut app);
+        assert_eq!(options(&mut app), 0, "a slash inside a word opens nothing");
+
+        app.type_text("/").expect("type");
+        settle(&mut app);
+        assert_eq!(options(&mut app), 4);
+        let caret = app.ime_area().expect("caret");
+        let bounds = app.query_one(&menu).expect("menu").bounds;
+        assert!(
+            (bounds.left() - caret.left()).abs() < 1.5
+                && (bounds.top() - caret.bottom() - 4.0).abs() < 1.5,
+            "the menu {bounds:?} sits below the caret {caret:?}"
+        );
+
+        // The menu follows the caret while the query narrows the commands.
+        app.type_text("s").expect("type");
+        settle(&mut app);
+        assert_eq!(options(&mut app), 2);
+        let moved = app.query_one(&menu).expect("menu").bounds;
+        assert!(moved.left() > bounds.left());
+
+        assert_eq!(highlighted(&mut app), Some(0));
+        app.key("ArrowDown").expect("down");
+        assert_eq!(highlighted(&mut app), Some(1));
+        app.key("ArrowDown").expect("down");
+        assert_eq!(highlighted(&mut app), Some(0), "the list wraps");
+        app.key("ArrowUp").expect("up");
+        assert_eq!(highlighted(&mut app), Some(1));
+        app.key("Enter").expect("choose");
+        settle(&mut app);
+        assert_eq!(options(&mut app), 0);
+        assert_eq!(value(&mut app), "a/b Make this shorter: ");
+
+        // Escape closes the menu for this word only and keeps the text.
+        app.type_text("/t").expect("type");
+        settle(&mut app);
+        assert_eq!(options(&mut app), 1);
+        app.key("Escape").expect("close");
+        app.type_text("r").expect("type");
+        settle(&mut app);
+        assert_eq!(options(&mut app), 0);
+        app.type_text(" /").expect("type");
+        settle(&mut app);
+        assert_eq!(options(&mut app), 4);
+
+        // A click chooses too, without taking the focus away.
+        app.click(Query::by_role(AccessRole::Option).name("/summarize"))
+            .expect("click");
+        settle(&mut app);
+        assert_eq!(options(&mut app), 0);
+        assert_eq!(
+            value(&mut app),
+            "a/b Make this shorter: /tr Summarize the conversation so far."
+        );
+
+        // With the menu closed, Enter sends again.
+        app.key("Enter").expect("send");
+        settle(&mut app);
+        assert_eq!(value(&mut app), "");
+    }
+
+    #[test]
     fn registry_switch_click_space_and_disabled() {
         let checked = signal(false);
         let write = checked;
