@@ -49,6 +49,9 @@ pub mod inspect {}
 #[doc = include_str!("../../../docs/content/2.guide/packaging.md")]
 pub mod packaging {}
 
+#[doc = include_str!("../../../docs/content/2.guide/icons.md")]
+pub mod icons {}
+
 #[doc = include_str!("../../../.agents/skills/build-component/SKILL.md")]
 pub mod skill_build_component {}
 
