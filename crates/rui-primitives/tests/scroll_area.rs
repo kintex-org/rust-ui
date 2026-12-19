@@ -4,6 +4,8 @@
 //! and the Wgpu renderer. They are skipped when no GPU adapter is available
 //! unless `CI` or `RUI_REQUIRE_GPU` is set.
 
+mod support;
+
 use rui_core::events::{Event, MouseButton, PointerKind, PointerPhase};
 use rui_core::geom::{Point, Rect, Size};
 use rui_core::reactive::signal;
@@ -1079,5 +1081,38 @@ fn removing_thumb_during_drag_clears_capture_without_panic() {
         data_state(&app, new_thumb),
         "idle",
         "re-mounted thumb starts idle"
+    );
+}
+
+#[test]
+fn thumb_gets_its_size_when_the_track_was_hidden_at_first() {
+    // The track is `display: none` until the first layout reports an overflow.
+    let view = Root(
+        RootProps::builder()
+            .class(support::class("relative flex w-[200px] h-[100px]"))
+            .child(Viewport(
+                ViewportProps::builder()
+                    .class(support::class("flex-1"))
+                    .child(div().class(support::class("h-[400px]")))
+                    .build(),
+            ))
+            .child(Scrollbar(
+                ScrollbarProps::builder()
+                    .class(support::class(
+                        "absolute inset-y-0 right-0 w-[10px] data-[state=hidden]:hidden",
+                    ))
+                    .child(Thumb(ThumbProps::builder().build()))
+                    .build(),
+            ))
+            .build(),
+    );
+    let Some(mut app) = make_app(view) else {
+        return;
+    };
+    pump(&mut app);
+    assert_eq!(bounds_of(&app, scrollbar_node(&app)).size.height, 100.0);
+    assert_eq!(
+        bounds_of(&app, thumb_node(&app)).size,
+        Size::new(10.0, 25.0)
     );
 }

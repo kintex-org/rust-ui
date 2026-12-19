@@ -961,9 +961,12 @@ impl View for ThumbView {
             let Some(m) = read_metrics(&context_for_class) else {
                 return Class::EMPTY;
             };
-            if track_size_for_class.get().is_none() {
+            // The boxes below are not reactive; the size is, and it changes when
+            // a track that was hidden until now gets laid out.
+            let Some(track_size) = track_size_for_class.get() else {
                 return Class::EMPTY;
-            }
+            };
+            track_size.get();
             let Some(track_node) = track_node_for_class.get() else {
                 return Class::EMPTY;
             };
