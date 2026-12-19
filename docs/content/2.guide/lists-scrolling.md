@@ -90,9 +90,10 @@ and below. It is suited for long lists; rows carry
 
 Both modes keep the key of the first visible row including its inner
 offset fixed (anchor) when items or measured heights change, so that the
-content does not jump. At offset zero the list stays at its top. Focus on a row or a nested element protects the
-row: it keeps `NodeId` and row state even when it is outside the
-window. Scrolling without item change does not call the row builder.
+content does not jump. At offset zero the list stays at its top. Focus
+on a row or a nested element protects the row: it keeps `NodeId` and row
+state even when it is outside the window. Scrolling without item change
+does not call the row builder.
 
 The container class sets size and appearance (the container scrolls
 vertically automatically); `row_height`, `row_height_mode`, `overscan`,

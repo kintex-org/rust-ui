@@ -57,8 +57,8 @@
 //! surviving row in the old order is used (the following row wins ties with
 //! the preceding row). Because the anchor is recomputed from row spans, height
 //! changes that cancel out in total height are still detected. At offset zero
-//! the top stays pinned unless the list is in follow mode; otherwise the corrected offset is clamped to the new
-//! scroll range.
+//! the top stays pinned unless the list is in follow mode; otherwise the
+//! corrected offset is clamped to the new scroll range.
 //!
 //! A correction that needs the new content size (for example after rows were
 //! prepended near the end) is applied after the layout of the same frame, so
