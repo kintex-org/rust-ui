@@ -115,6 +115,10 @@ against it and produces a hostable registry directory with inline contents.
   - The toast keeps a close button at the top right, stacks without
     overlapping, and disappears without animation. Its action buttons follow
     the stylesheet of Sonner, with the focus ring of the other components.
+  - `DialogBody` has no counterpart among the shadcn/ui parts. It follows the
+    "Scrollable Content" example (`-mx-4 overflow-y-auto px-4`), but takes the
+    free window height instead of `max-h-[50vh]`, because viewport units do
+    not exist, and shows a scrollbar thumb.
   - `motion-reduce:` disables transitions and animations everywhere.
   - AlertDialog lacks the small size and the media area, Tabs the line
     variant and the vertical orientation, Combobox chips, groups and the
@@ -145,7 +149,8 @@ against it and produces a hostable registry directory with inline contents.
   `w-fit` list, trigger, content with `data-[state=active]:`) and ScrollArea
   (viewport with rounded scrollbar thumb).
 - Overlay components: Dialog (Root, Trigger, Overlay, Content, Header, Title,
-  Description, Footer, Close; close cross in the corner, can be disabled via
+  Description, Body, Footer, Close; Body scrolls between a fixed header and
+  footer; close cross in the corner, can be disabled via
   `show_close_button`; fading in and out via `animate-in`/`animate-out`;
   Content takes its content via a `content` factory because the primitive
   rebuilds the layers on every opening), AlertDialog (confirmation modal with

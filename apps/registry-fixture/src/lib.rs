@@ -2496,6 +2496,193 @@ mod tests {
         );
     }
 
+    fn sized_app(height: f32, root: impl View) -> Option<HeadlessApp> {
+        match HeadlessApp::new(rui::Size::new(640.0, height), 1.0, root) {
+            Ok(app) => Some(app),
+            Err(error) => {
+                if std::env::var_os("CI").is_some() || std::env::var_os("RUI_REQUIRE_GPU").is_some()
+                {
+                    panic!("registry fixture headless test requires a wgpu adapter: {error}");
+                }
+                eprintln!("skipping headless test: {error}");
+                None
+            }
+        }
+    }
+
+    fn bounds(app: &mut HeadlessApp, role: AccessRole, name: &str) -> Rect {
+        app.query_one(&Query::by_role(role).name(name))
+            .unwrap_or_else(|error| panic!("{name}: {error}"))
+            .bounds
+    }
+
+    /// Visible rectangle of the scrolling part.
+    fn body_rect(app: &HeadlessApp) -> Rect {
+        bounds_with_attr(app, "data-scroll-area-viewport")
+    }
+
+    fn body_offset(app: &HeadlessApp) -> f32 {
+        let body = app
+            .tree()
+            .nodes()
+            .find(|node| attr(app, node.id(), "data-scroll-area-viewport").is_some())
+            .expect("body")
+            .id();
+        app.tree().scroll_offset(body).y
+    }
+
+    #[test]
+    fn registry_dialog_body_scrolls_between_header_and_footer_at_every_height() {
+        for height in [260.0, 360.0, 480.0, 720.0] {
+            let Some(mut app) = sized_app(height, dialog::scrollable()) else {
+                return;
+            };
+            app.click(Query::by_name("Read terms")).expect("open");
+            app.advance_time(Duration::from_secs(1)).expect("settle");
+
+            let panel = app
+                .tree()
+                .node(node_with_class(&app, "sm:max-w-lg"))
+                .expect("box")
+                .bounds();
+            assert!(panel.origin.y >= 16.0, "{height}: {panel:?}");
+            assert!(
+                panel.origin.y + panel.size.height <= height - 16.0,
+                "{height}: {panel:?}"
+            );
+            let title = bounds(&mut app, AccessRole::Heading, "Terms of service");
+            let accept = bounds(&mut app, AccessRole::Button, "Accept");
+            let body = body_rect(&app);
+            assert!(body.size.height >= 64.0, "{height}: {body:?}");
+            assert!(title.origin.y >= panel.origin.y, "{height}");
+            assert!(title.origin.y + title.size.height <= body.origin.y);
+            assert!(body.origin.y + body.size.height <= accept.origin.y);
+            assert!(
+                accept.origin.y + accept.size.height <= panel.origin.y + panel.size.height,
+                "{height}: the footer is visible"
+            );
+            let thumb = bounds_with_attr(&app, "data-scroll-area-thumb");
+            assert!(thumb.size.height > 0.0, "{height}: the thumb is visible");
+
+            // The body is a named tab stop and takes the scrolling keys.
+            for _ in 0..6 {
+                if focused(&mut app)
+                    .and_then(|element| element.name)
+                    .as_deref()
+                    == Some("Terms of service")
+                {
+                    break;
+                }
+                app.key("Tab").expect("tab");
+            }
+            assert_eq!(
+                focused(&mut app)
+                    .and_then(|element| element.name)
+                    .as_deref(),
+                Some("Terms of service")
+            );
+            app.key("ArrowDown").expect("arrow");
+            assert_eq!(body_offset(&app), 40.0, "{height}");
+            app.key("PageDown").expect("page");
+            assert!(body_offset(&app) > 40.0, "{height}");
+            app.key("End").expect("end");
+            let end = body_offset(&app);
+            app.key("PageDown").expect("page at the end");
+            assert_eq!(body_offset(&app), end, "{height}");
+            app.key("Home").expect("home");
+            assert_eq!(body_offset(&app), 0.0, "{height}");
+
+            assert_eq!(
+                bounds(&mut app, AccessRole::Heading, "Terms of service"),
+                title,
+                "{height}: the header stays"
+            );
+            assert_eq!(bounds(&mut app, AccessRole::Button, "Accept"), accept);
+        }
+    }
+
+    #[test]
+    fn registry_dialog_body_scrolls_the_focused_field_into_view() {
+        let open = signal(true);
+        let view = view! {
+            <dialog::Dialog open={open} on_open_change={move |next: bool| open.set(next)}>
+                <dialog::DialogOverlay />
+                <dialog::DialogContent content={|| view! {
+                    <>
+                        <dialog::DialogHeader>
+                            <dialog::DialogTitle>"Address"</dialog::DialogTitle>
+                        </dialog::DialogHeader>
+                        <dialog::DialogBody>
+                            <div class="flex flex-col gap-4">
+                                <For each={(1..=12).collect::<Vec<u32>>()} key={|field: &u32| *field}>
+                                    <input::Input label={format!("Field {item}")} />
+                                </For>
+                            </div>
+                        </dialog::DialogBody>
+                        <dialog::DialogFooter>
+                            <dialog::DialogClose label="Save">"Save"</dialog::DialogClose>
+                        </dialog::DialogFooter>
+                    </>
+                }} />
+            </dialog::Dialog>
+        };
+        let Some(mut app) = sized_app(320.0, view) else {
+            return;
+        };
+        app.advance_time(Duration::from_secs(1)).expect("settle");
+        assert_eq!(
+            focused(&mut app)
+                .and_then(|element| element.name)
+                .as_deref(),
+            Some("Field 1"),
+            "a form still starts in its first field"
+        );
+        for field in 2..=12 {
+            app.key("Tab").expect("tab");
+            app.advance_time(Duration::ZERO).expect("frame");
+            let name = format!("Field {field}");
+            let element = focused(&mut app).expect("focused field");
+            assert_eq!(element.name.as_deref(), Some(name.as_str()));
+            let body = body_rect(&app);
+            let field = element.bounds;
+            assert!(
+                field.origin.y >= body.origin.y - 0.5
+                    && field.origin.y + field.size.height <= body.origin.y + body.size.height + 0.5,
+                "{name}: {field:?} in {body:?}"
+            );
+        }
+        assert!(body_offset(&app) > 0.0);
+    }
+
+    #[test]
+    fn registry_dialog_body_with_short_content_does_not_scroll() {
+        let open = signal(true);
+        let view = view! {
+            <dialog::Dialog open={open} on_open_change={move |next: bool| open.set(next)}>
+                <dialog::DialogOverlay />
+                <dialog::DialogContent content={|| view! {
+                    <>
+                        <dialog::DialogTitle>"Short"</dialog::DialogTitle>
+                        <dialog::DialogBody><div class="h-24" /></dialog::DialogBody>
+                        <dialog::DialogFooter>
+                            <dialog::DialogClose label="Save">"Save"</dialog::DialogClose>
+                        </dialog::DialogFooter>
+                    </>
+                }} />
+            </dialog::Dialog>
+        };
+        let Some(mut app) = sized_app(480.0, view) else {
+            return;
+        };
+        app.advance_time(Duration::from_secs(1)).expect("settle");
+        assert_eq!(body_rect(&app).size.height, 96.0);
+        let body = app
+            .query_one(&Query::by_role(AccessRole::Group).name("Dialog content"))
+            .expect("body")
+            .node_id();
+        assert_eq!(attr(&app, body, "tabindex"), None);
+    }
+
     #[test]
     fn registry_toast_actions_work_with_the_keyboard() {
         let queue = toast::Queue::new();

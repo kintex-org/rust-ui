@@ -263,6 +263,18 @@ fn toast_kinds_and_actions_snapshots() {
 }
 
 #[test]
+fn scrollable_dialog_snapshots() {
+    let Some(mut app) = app(
+        Size::new(640., 420.),
+        view! { <div class="h-full w-full bg-background p-6 text-foreground">{items::dialog::scrollable()}</div> },
+    ) else {
+        return;
+    };
+    app.click(Query::by_name("Read terms")).unwrap();
+    assert_themes(&mut app, "dialog-scrollable");
+}
+
+#[test]
 fn upload_toast_turns_into_success() {
     let Some(mut app) = app(Size::new(920., 640.), items::toasts()) else {
         return;

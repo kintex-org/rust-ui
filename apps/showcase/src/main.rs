@@ -67,7 +67,7 @@ catalog! {
         "combobox", "Combobox", "Searchable autocomplete input filtering a floating option list.", true, false, items::combobox::default;
     ]
     "Overlays" => [
-        "dialog", "Dialog", "Modal window with focus trap, backdrop, and Escape dismissal.", true, false, items::dialogs;
+        "dialog", "Dialog", "Modal window with focus trap, backdrop, Escape dismissal, and a scrolling body.", true, false, items::dialogs;
         "alert-dialog", "Alert Dialog", "Confirmation modal that focuses Cancel and requires an explicit choice.", true, false, items::alert_dialog::default;
         "popover", "Popover", "Non-modal floating panel anchored to a trigger.", true, false, items::popover::default;
         "dropdown-menu", "Dropdown Menu", "Action menu with checkbox items, radio groups, and submenus.", true, false, items::dropdown_menu::default;

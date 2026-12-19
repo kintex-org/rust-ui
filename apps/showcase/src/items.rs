@@ -486,6 +486,7 @@ pub(super) fn dialogs() -> impl View {
             <span class="text-xs text-muted-foreground">
                 {move || format!("Profile: {}", saved.get())}
             </span>
+            {dialog::scrollable()}
         </div>
     }
 }
