@@ -1047,16 +1047,47 @@ fn spans_from_prefix(
     spans: &[LayoutSpan],
     cut: usize,
 ) -> Vec<LayoutSpan> {
+    let ellipsis_index = if cut > 0 {
+        built_text[..cut]
+            .char_indices()
+            .next_back()
+            .and_then(|(index, _)| style_map.get(index).copied())
+    } else {
+        built_text
+            .char_indices()
+            .next()
+            .and_then(|(index, _)| style_map.get(index).copied())
+    };
+    let ellipsis_span_index = ellipsis_index
+        .filter(|index| spans.get(*index).is_some())
+        .or_else(|| spans.iter().position(|span| !span.text.is_empty()));
+    let ellipsis_source = ellipsis_span_index.and_then(|index| spans.get(index));
+
     let mut result = Vec::new();
     let mut current_span: Option<usize> = None;
     let mut current_text = String::new();
-    let push_current = |result: &mut Vec<LayoutSpan>, current_text: &mut String, index: usize| {
+    let mut cut_source_present = false;
+    let push_current = |result: &mut Vec<LayoutSpan>,
+                        current_text: &mut String,
+                        index: usize,
+                        cut_source_present: &mut bool| {
         if let Some(source) = spans.get(index) {
+            let is_ellipsis_source = ellipsis_span_index == Some(index);
+            if is_ellipsis_source {
+                *cut_source_present = true;
+            }
             result.push(LayoutSpan {
                 text: std::mem::take(current_text),
                 style: source.style.clone(),
                 padding_left: source.padding_left,
-                padding_right: source.padding_right,
+                // The ellipsis becomes the new end of the truncated run, so
+                // its right padding belongs after the ellipsis, not between
+                // the truncated text and the ellipsis.
+                padding_right: if is_ellipsis_source {
+                    0.0
+                } else {
+                    source.padding_right
+                },
                 origin: source.origin,
             });
         }
@@ -1070,36 +1101,38 @@ fn spans_from_prefix(
         if current_span != Some(span_index)
             && let Some(previous) = current_span.replace(span_index)
         {
-            push_current(&mut result, &mut current_text, previous);
+            push_current(
+                &mut result,
+                &mut current_text,
+                previous,
+                &mut cut_source_present,
+            );
         }
         current_text.push(ch);
     }
     if let Some(previous) = current_span {
-        push_current(&mut result, &mut current_text, previous);
+        push_current(
+            &mut result,
+            &mut current_text,
+            previous,
+            &mut cut_source_present,
+        );
     }
-    let ellipsis_index = if cut > 0 {
-        built_text[..cut]
-            .char_indices()
-            .next_back()
-            .and_then(|(index, _)| style_map.get(index).copied())
-    } else {
-        built_text
-            .char_indices()
-            .next()
-            .and_then(|(index, _)| style_map.get(index).copied())
-    };
-    let ellipsis_source = ellipsis_index
-        .and_then(|index| spans.get(index))
-        .or_else(|| spans.iter().find(|span| !span.text.is_empty()));
     let ellipsis_style = ellipsis_source
         .map(|span| span.style.clone())
         .unwrap_or_else(default_text_style);
     let ellipsis_origin = ellipsis_source.map_or(0, |span| span.origin);
+    let ellipsis_padding_left = if cut_source_present {
+        0.0
+    } else {
+        ellipsis_source.map_or(0.0, |span| span.padding_left)
+    };
+    let ellipsis_padding_right = ellipsis_source.map_or(0.0, |span| span.padding_right);
     result.push(LayoutSpan {
         text: String::from("…"),
         style: ellipsis_style,
-        padding_left: 0.0,
-        padding_right: 0.0,
+        padding_left: ellipsis_padding_left,
+        padding_right: ellipsis_padding_right,
         origin: ellipsis_origin,
     });
     result

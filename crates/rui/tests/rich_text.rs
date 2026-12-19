@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rui::core::FrameOutput;
 use rui::core::access::AccessRole;
@@ -23,14 +23,24 @@ fn class(source: &str) -> rui::style::Class {
         .unwrap_or_else(|diagnostics| panic!("parse class `{source}`: {diagnostics:?}"))
 }
 
+fn render_at<T: TextSystem>(
+    tree: &mut UiTree,
+    layout: &mut TaffyLayoutEngine,
+    text: &mut T,
+    width: f32,
+    now: Instant,
+) -> FrameOutput {
+    let mut services = FrameServices::new(layout, text);
+    tree.frame(&mut services, Size::new(width, 400.0), 1.0, now)
+}
+
 fn render<T: TextSystem>(
     tree: &mut UiTree,
     layout: &mut TaffyLayoutEngine,
     text: &mut T,
     width: f32,
 ) -> FrameOutput {
-    let mut services = FrameServices::new(layout, text);
-    tree.frame(&mut services, Size::new(width, 400.0), 1.0, Instant::now())
+    render_at(tree, layout, text, width, Instant::now())
 }
 
 fn glyph_runs(output: &FrameOutput) -> Vec<rui::core::scene::GlyphRun> {
@@ -134,6 +144,10 @@ impl CountingText {
             layouts: Rc::new(Cell::new(0)),
             rich_layouts: Rc::new(Cell::new(0)),
         }
+    }
+
+    fn total_layouts(&self) -> usize {
+        self.layouts.get() + self.rich_layouts.get()
     }
 }
 
@@ -726,4 +740,241 @@ fn inline_link_hover_cursor_and_enter_work() {
     assert_eq!(tree.focus().focused(), Some(link_id));
     tree.handle_event(key_event(Key::Named(NamedKey::Enter)));
     assert_eq!(clicks.get(), 1, "Enter on a focused link dispatches Click");
+}
+
+#[test]
+fn truncation_inside_padded_run_keeps_ellipsis_adjacent_and_fragment_in_bounds() {
+    let mut text_system = ParleyTextSystem::without_system_fonts();
+    let mut layout = TaffyLayoutEngine::new();
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(
+        rich_text()
+            .class(class("truncate"))
+            .child(text("lead "))
+            .child(
+                div()
+                    .class(class("bg-[#ffeeaa] px-1 font-mono text-[#aa0000]"))
+                    .child(text("ABCDEFGHIJKLMNOPQRSTUVWXYZ")),
+            ),
+    );
+    let output = render(&mut tree, &mut layout, &mut text_system, 160.0);
+    let rich_bounds = tree.node(root).unwrap().bounds();
+    let content_width = rich_bounds.size.width;
+
+    let mut red_glyphs: Vec<(f32, f32)> = glyph_runs(&output)
+        .into_iter()
+        .filter(|run| run.color.to_u8() == [170, 0, 0, 255])
+        .flat_map(|run| run.glyphs)
+        .map(|glyph| (glyph.x, glyph.advance))
+        .collect();
+    red_glyphs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert!(
+        red_glyphs.len() >= 2,
+        "expected truncated code text and ellipsis glyphs, got {red_glyphs:?}"
+    );
+    let last = red_glyphs[red_glyphs.len() - 1];
+    let previous = red_glyphs[red_glyphs.len() - 2];
+    let gap = last.0 - (previous.0 + previous.1);
+    assert!(
+        gap.abs() <= 0.75,
+        "ellipsis must follow the truncated code text directly, gap {gap}px (glyphs {red_glyphs:?})"
+    );
+
+    let background = quads(&output)
+        .into_iter()
+        .find(|quad| matches!(quad.fill, Brush::Solid(color) if color.to_u8() == [255, 238, 170, 255]))
+        .expect("code background quad");
+    let first_code_x = red_glyphs[0].0;
+    let ellipsis_end = last.0 + last.1;
+    assert!(
+        (background.rect.left() - (first_code_x - 4.0)).abs() <= 0.75,
+        "background left {} must include left padding once (code text starts at {first_code_x})",
+        background.rect.left()
+    );
+    assert!(
+        (background.rect.right() - (ellipsis_end + 4.0)).abs() <= 0.75,
+        "background right {} must cover text, ellipsis and right padding once (ellipsis ends at {ellipsis_end})",
+        background.rect.right()
+    );
+    assert!(
+        background.rect.right() <= content_width + 0.5,
+        "background right {} must not extend past content width {content_width}",
+        background.rect.right()
+    );
+}
+
+fn near_color(got: [u8; 4], expected: [u8; 4], tolerance: i16) -> bool {
+    got.into_iter()
+        .zip(expected)
+        .all(|(got, expected)| (i16::from(got) - i16::from(expected)).abs() <= tolerance)
+}
+
+#[test]
+fn inline_link_foreground_and_underline_animate_without_reshaping() {
+    let mut text_system = CountingText::new();
+    let mut layout = TaffyLayoutEngine::new();
+    let mut tree = UiTree::new();
+    let link_ref = rui::NodeRef::new();
+    tree.mount_view(
+        div().class(class("w-[260px]")).child(
+            rich_text().child(
+                div()
+                    .role(AccessRole::Link)
+                    .attr("tabindex", "0")
+                    .class(class(
+                        "border underline outline-2 ring text-[#111111] transition-colors duration-200 ease-linear hover:bg-[#ffeeaa] hover:text-[#aa3333]",
+                    ))
+                    .node_ref(link_ref.clone())
+                    .child(text("link")),
+            ),
+        ),
+    );
+    let start = Instant::now();
+    let initial = render_at(&mut tree, &mut layout, &mut text_system, 260.0, start);
+    assert_eq!(
+        first_glyph_color(&initial).unwrap().to_u8(),
+        [17, 17, 17, 255]
+    );
+    let layouts_before = text_system.total_layouts();
+    let link_id = link_ref.id().unwrap();
+    let point = tree.node(link_id).unwrap().bounds().center();
+    tree.handle_event_at(pointer(rui::events::PointerPhase::Move, point), start);
+    let hover_start = render_at(&mut tree, &mut layout, &mut text_system, 260.0, start);
+    assert_eq!(
+        first_glyph_color(&hover_start).unwrap().to_u8(),
+        [17, 17, 17, 255],
+        "transition starts at the previous color"
+    );
+    assert_eq!(
+        text_system.total_layouts(),
+        layouts_before,
+        "hovering must not reshape rich text"
+    );
+
+    let midpoint = start + Duration::from_millis(100);
+    let output = render_at(&mut tree, &mut layout, &mut text_system, 260.0, midpoint);
+    assert_eq!(
+        text_system.total_layouts(),
+        layouts_before,
+        "mid-transition paint must not reshape rich text"
+    );
+    let glyph_colors: Vec<[u8; 4]> = glyph_runs(&output)
+        .into_iter()
+        .map(|run| run.color.to_u8())
+        .collect();
+    assert!(!glyph_colors.is_empty());
+    for color in &glyph_colors {
+        assert!(
+            color[0] > 17 && color[0] < 170,
+            "glyph red must be strictly between start and end, got {color:?}"
+        );
+        assert!(
+            color[1] > 17 && color[1] < 51,
+            "glyph green must be strictly between start and end, got {color:?}"
+        );
+        assert!(
+            color[2] > 17 && color[2] < 51,
+            "glyph blue must be strictly between start and end, got {color:?}"
+        );
+        assert!(
+            near_color(*color, [94, 34, 34, 255], 3),
+            "glyph color must be halfway through the transition, got {color:?}"
+        );
+    }
+    let expected_midpoint = glyph_colors[0];
+    let underline = quads(&output)
+        .into_iter()
+        .find_map(|quad| match quad.fill {
+            Brush::Solid(color)
+                if color.a > 0.99
+                    && quad.border.is_none()
+                    && near_color(color.to_u8(), expected_midpoint, 1) =>
+            {
+                Some(color.to_u8())
+            }
+            _ => None,
+        })
+        .expect("underline quad in the animated glyph color");
+    assert_eq!(underline, expected_midpoint);
+    let current_borders: Vec<[u8; 4]> = quads(&output)
+        .into_iter()
+        .filter_map(|quad| quad.border.map(|border| border.color.to_u8()))
+        .collect();
+    assert!(
+        current_borders
+            .iter()
+            .any(|color| near_color(*color, expected_midpoint, 1)),
+        "border/ring/outline currentColor must follow the animated foreground, got {current_borders:?}"
+    );
+
+    let end = render_at(
+        &mut tree,
+        &mut layout,
+        &mut text_system,
+        260.0,
+        start + Duration::from_millis(200),
+    );
+    assert_eq!(
+        text_system.total_layouts(),
+        layouts_before,
+        "finishing the transition must not reshape rich text"
+    );
+    assert_eq!(first_glyph_color(&end).unwrap().to_u8(), [170, 51, 51, 255]);
+}
+
+#[test]
+fn rich_text_inherits_ancestor_animated_foreground_like_plain_text() {
+    let mut text_system = CountingText::new();
+    let mut layout = TaffyLayoutEngine::new();
+    let mut tree = UiTree::new();
+    let active = rui::reactive::signal(false);
+    tree.mount_view(
+        div()
+            .class(class("transition-colors duration-100 ease-linear"))
+            .class_if(active, class("text-[#ffffff]"))
+            .child(rich_text().child(text("R").class(class("font-mono text-[20px]"))))
+            .child(text("P")),
+    );
+    let start = Instant::now();
+    render_at(&mut tree, &mut layout, &mut text_system, 200.0, start);
+    let layouts_before = text_system.total_layouts();
+    active.set(true);
+    render_at(
+        &mut tree,
+        &mut layout,
+        &mut text_system,
+        200.0,
+        start + Duration::from_millis(16),
+    );
+    let output = render_at(
+        &mut tree,
+        &mut layout,
+        &mut text_system,
+        200.0,
+        start + Duration::from_millis(66),
+    );
+    assert_eq!(
+        text_system.total_layouts(),
+        layouts_before,
+        "ancestor color animation must not reshape rich text"
+    );
+    let runs = glyph_runs(&output);
+    let rich_run = runs
+        .iter()
+        .find(|run| (run.font_size - 20.0).abs() < 0.01)
+        .expect("rich text run");
+    let plain_run = runs
+        .iter()
+        .find(|run| (run.font_size - 16.0).abs() < 0.01)
+        .expect("plain sibling run");
+    assert_eq!(
+        rich_run.color.to_u8(),
+        plain_run.color.to_u8(),
+        "rich text and sibling plain text must follow the same animated color"
+    );
+    assert!(
+        near_color(rich_run.color.to_u8(), [128, 128, 128, 255], 2),
+        "halfway color must be mid gray, got {:?}",
+        rich_run.color.to_u8()
+    );
 }

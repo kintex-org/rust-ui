@@ -1403,7 +1403,10 @@ fn step_animations(
         }
         if foreground_before != foreground_after {
             // Descendants without their own color inherit the animated
-            // foreground; their cached paint must be refreshed too.
+            // foreground; their cached paint must be refreshed too. Mark the
+            // ancestors as well so a enclosing rich-text container repaints
+            // even if the animation change was reported separately.
+            tree.mark_node_dirty(id, DirtyFlags::PAINT);
             mark_subtree_paint_dirty(tree, id);
         }
 
@@ -3985,28 +3988,16 @@ fn collect_rich_inline_elements(tree: &UiTree, parent: NodeId, out: &mut Vec<Nod
     }
 }
 
-fn rich_span_color(tree: &UiTree, span_nodes: &[NodeId], index: usize, fallback: Rgba) -> Rgba {
-    span_nodes
-        .get(index)
-        .and_then(|node| tree.node(*node))
-        .map(|node| node.computed_style.foreground)
-        .unwrap_or(fallback)
-}
-
 fn rich_decoration_color(
-    layout: &dyn TextLayout,
-    span_ranges: &[std::ops::Range<usize>],
+    span_fragments: &[Vec<Rect>],
     span_colors: &[Rgba],
     fallback: Rgba,
     rect: Rect,
 ) -> Rgba {
     let center_x = rect.left() + rect.size.width * 0.5;
     let center_y = rect.top() + rect.size.height * 0.5;
-    for (index, range) in span_ranges.iter().enumerate() {
-        if range.start >= range.end {
-            continue;
-        }
-        for fragment in layout.selection_rects(range.clone()) {
+    for (index, fragments) in span_fragments.iter().enumerate() {
+        for fragment in fragments {
             let vertical_slack = fragment.size.height * 0.5 + 1.0;
             if center_x >= fragment.left() - 0.5
                 && center_x <= fragment.right() + 0.5
@@ -4020,6 +4011,53 @@ fn rich_decoration_color(
     fallback
 }
 
+/// Resolved foreground and animated style of one rich-text inline node.
+struct RichNodePaint {
+    color: Rgba,
+    style: Option<ComputedStyle>,
+}
+
+fn resolve_rich_node_paint(
+    tree: &UiTree,
+    state: &RootState,
+    id: NodeId,
+    foreground: PaintForeground,
+    resolved: &mut FastMap<NodeId, RichNodePaint>,
+) {
+    let Some(node) = tree.node(id) else {
+        return;
+    };
+    if rich_node_hidden(node) {
+        return;
+    }
+    if node.is_fragment() {
+        for child in node.children.iter().copied() {
+            resolve_rich_node_paint(tree, state, child, foreground, resolved);
+        }
+        return;
+    }
+    let base_style = &node.computed_style;
+    let anims = state.animations.get(&id);
+    let resolved_foreground =
+        resolve_paint_foreground(base_style, anims, node.bounds.size, foreground);
+    resolved.insert(
+        id,
+        RichNodePaint {
+            color: resolved_foreground.effective,
+            style: resolved_foreground.style,
+        },
+    );
+    let child_foreground = PaintForeground {
+        inherited: resolved_foreground
+            .animated
+            .then_some(resolved_foreground.effective),
+        parent: base_style.foreground,
+    };
+    for child in node.children.iter().copied() {
+        resolve_rich_node_paint(tree, state, child, child_foreground, resolved);
+    }
+}
+
 fn inline_fragment_rect(node: &Node, rich: &Node, scroll_offset: Point, fragment: Rect) -> Rect {
     let base = Point::new(
         node.bounds.origin.x - rich.bounds.origin.x - scroll_offset.x,
@@ -4028,12 +4066,14 @@ fn inline_fragment_rect(node: &Node, rich: &Node, scroll_offset: Point, fragment
     fragment.translate(base)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_rich_text_content(
     tree: &UiTree,
     state: &RootState,
     rich_id: NodeId,
     node: &Node,
     style: &ComputedStyle,
+    foreground: PaintForeground,
     content_origin: Point,
     content_items: &mut Vec<SceneItem>,
 ) {
@@ -4050,8 +4090,24 @@ fn paint_rich_text_content(
     );
     let span_nodes = &cached.span_nodes;
     let span_ranges = layout.span_ranges();
+    let mut resolved_paint: FastMap<NodeId, RichNodePaint> = FastMap::default();
+    for child in node.children.iter().copied() {
+        resolve_rich_node_paint(tree, state, child, foreground, &mut resolved_paint);
+    }
     let span_colors: Vec<Rgba> = (0..span_nodes.len())
-        .map(|index| rich_span_color(tree, span_nodes, index, style.foreground))
+        .map(|index| {
+            span_nodes
+                .get(index)
+                .and_then(|node_id| resolved_paint.get(node_id))
+                .map(|resolved| resolved.color)
+                .or_else(|| {
+                    span_nodes
+                        .get(index)
+                        .and_then(|node_id| tree.node(*node_id))
+                        .map(|node| node.computed_style.foreground)
+                })
+                .unwrap_or(style.foreground)
+        })
         .collect();
     let mut inline_ids = Vec::new();
     collect_rich_inline_elements(tree, rich_id, &mut inline_ids);
@@ -4065,14 +4121,10 @@ fn paint_rich_text_content(
         if inline.inline_fragments.is_empty() {
             continue;
         }
-        let mut animated;
-        let inline_style = if let Some(anims) = state.animations.get(inline_id) {
-            animated = ComputedStyle::clone(&inline.computed_style);
-            anims.apply_to_style(&mut animated, inline.bounds.size);
-            &animated
-        } else {
-            &inline.computed_style
-        };
+        let inline_style = resolved_paint
+            .get(inline_id)
+            .and_then(|resolved| resolved.style.as_ref())
+            .unwrap_or(&inline.computed_style);
         let border_widths = Insets::new(
             inline_style.border_top_width,
             inline_style.border_right_width,
@@ -4142,10 +4194,25 @@ fn paint_rich_text_content(
     }
 
     // Decorations use the color of the span they underline or strike through.
-    for decoration in layout.decorations() {
+    // The span fragments are computed once per paint, not once per decoration.
+    let decorations = layout.decorations();
+    let span_fragments: Vec<Vec<Rect>> = if decorations.is_empty() {
+        Vec::new()
+    } else {
+        span_ranges
+            .iter()
+            .map(|range| {
+                if range.start < range.end {
+                    layout.selection_rects(range.clone())
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect()
+    };
+    for decoration in decorations {
         let color = rich_decoration_color(
-            layout.as_ref(),
-            span_ranges,
+            &span_fragments,
             &span_colors,
             style.foreground,
             decoration.rect,
@@ -4167,14 +4234,10 @@ fn paint_rich_text_content(
         if inline.inline_fragments.is_empty() {
             continue;
         }
-        let mut animated;
-        let inline_style = if let Some(anims) = state.animations.get(inline_id) {
-            animated = ComputedStyle::clone(&inline.computed_style);
-            anims.apply_to_style(&mut animated, inline.bounds.size);
-            &animated
-        } else {
-            &inline.computed_style
-        };
+        let inline_style = resolved_paint
+            .get(inline_id)
+            .and_then(|resolved| resolved.style.as_ref())
+            .unwrap_or(&inline.computed_style);
         if inline_style.ring_width <= 0.0 && inline_style.outline_width <= 0.0 {
             continue;
         }
@@ -4228,27 +4291,22 @@ struct PaintForeground {
     parent: Rgba,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_node(
-    tree: &UiTree,
-    state: &RootState,
-    cache: &mut FastMap<NodeId, CachedPaint>,
-    paint_bounds: &mut PaintBounds,
-    id: NodeId,
+/// Effective foreground and computed paint style after applying sampled
+/// animations and inherited/currentColor foreground rules.
+struct ResolvedPaintForeground {
+    effective: Rgba,
+    animated: bool,
+    style: Option<ComputedStyle>,
+}
+
+fn resolve_paint_foreground(
+    base_style: &ComputedStyle,
+    anims: Option<&NodeAnimations>,
+    size: Size,
     foreground: PaintForeground,
-    clip: Option<Rect>,
-    offset: Point,
-    out: &mut Vec<SceneItem>,
-) {
-    let Some(node) = tree.node(id) else {
-        return;
-    };
+) -> ResolvedPaintForeground {
     let inherited_foreground = foreground.inherited;
     let parent_foreground = foreground.parent;
-    let base_style = &node.computed_style;
-    let size = node.bounds.size;
-    let anims = state.animations.get(&id);
-
     // Resolve the effective foreground. Children without their own color
     // follow an ancestor's animated foreground instead of their computed
     // value, so inherited text color animates with the parent and never runs
@@ -4265,45 +4323,69 @@ fn paint_node(
     let own_ring_sample = anims.is_some_and(|a| a.sampled(AnimProperty::RingColor).is_some());
     let inherits_foreground =
         !base_style.has_own_foreground && base_style.foreground == parent_foreground;
-    let (effective_foreground, foreground_animated) =
-        match (inherits_foreground, inherited_foreground, own_foreground) {
-            (true, Some(inherited), _) => (inherited, true),
-            (_, _, Some(own)) => (own, true),
-            _ => (base_style.foreground, false),
-        };
-    let border_follows = foreground_animated
-        && !own_border_sample
-        && base_style.border_color == base_style.foreground;
-    let outline_follows = foreground_animated
-        && !own_outline_sample
-        && base_style.outline_color == base_style.foreground;
+    let (effective, animated) = match (inherits_foreground, inherited_foreground, own_foreground) {
+        (true, Some(inherited), _) => (inherited, true),
+        (_, _, Some(own)) => (own, true),
+        _ => (base_style.foreground, false),
+    };
+    let border_follows =
+        animated && !own_border_sample && base_style.border_color == base_style.foreground;
+    let outline_follows =
+        animated && !own_outline_sample && base_style.outline_color == base_style.foreground;
     let ring_follows =
-        foreground_animated && !own_ring_sample && base_style.ring_color == base_style.foreground;
-    let foreground_override_needed = effective_foreground != base_style.foreground
-        || (border_follows && effective_foreground != base_style.border_color)
-        || (outline_follows && effective_foreground != base_style.outline_color)
-        || (ring_follows && effective_foreground != base_style.ring_color);
-
-    let mut animated_style;
-    let style: &ComputedStyle = if anims.is_some() || foreground_override_needed {
-        animated_style = ComputedStyle::clone(base_style);
+        animated && !own_ring_sample && base_style.ring_color == base_style.foreground;
+    let foreground_override_needed = effective != base_style.foreground
+        || (border_follows && effective != base_style.border_color)
+        || (outline_follows && effective != base_style.outline_color)
+        || (ring_follows && effective != base_style.ring_color);
+    let style = if anims.is_some() || foreground_override_needed {
+        let mut style = ComputedStyle::clone(base_style);
         if let Some(a) = anims {
-            a.apply_to_style(&mut animated_style, size);
+            a.apply_to_style(&mut style, size);
         }
-        animated_style.foreground = effective_foreground;
+        style.foreground = effective;
         if border_follows {
-            animated_style.border_color = effective_foreground;
+            style.border_color = effective;
         }
         if outline_follows {
-            animated_style.outline_color = effective_foreground;
+            style.outline_color = effective;
         }
         if ring_follows {
-            animated_style.ring_color = effective_foreground;
+            style.ring_color = effective;
         }
-        &animated_style
+        Some(style)
     } else {
-        base_style
+        None
     };
+    ResolvedPaintForeground {
+        effective,
+        animated,
+        style,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_node(
+    tree: &UiTree,
+    state: &RootState,
+    cache: &mut FastMap<NodeId, CachedPaint>,
+    paint_bounds: &mut PaintBounds,
+    id: NodeId,
+    foreground: PaintForeground,
+    clip: Option<Rect>,
+    offset: Point,
+    out: &mut Vec<SceneItem>,
+) {
+    let Some(node) = tree.node(id) else {
+        return;
+    };
+    let base_style = &node.computed_style;
+    let size = node.bounds.size;
+    let anims = state.animations.get(&id);
+    let resolved_foreground = resolve_paint_foreground(base_style, anims, size, foreground);
+    let effective_foreground = resolved_foreground.effective;
+    let foreground_animated = resolved_foreground.animated;
+    let style: &ComputedStyle = resolved_foreground.style.as_ref().unwrap_or(base_style);
     if style.display == Display::None {
         cache.remove(&id);
         return;
@@ -4463,12 +4545,17 @@ fn paint_node(
                 }
             }
             NodeKind::RichText => {
+                let child_foreground = PaintForeground {
+                    inherited: foreground_animated.then_some(effective_foreground),
+                    parent: base_style.foreground,
+                };
                 paint_rich_text_content(
                     tree,
                     state,
                     id,
                     node,
                     style,
+                    child_foreground,
                     content_origin,
                     &mut content_items,
                 );
