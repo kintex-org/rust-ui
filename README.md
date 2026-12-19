@@ -112,6 +112,7 @@ Run one from a checkout with `cargo run -p showcase`, `agent-desktop` or
 | `rui-primitives` | Headless primitives |
 | `rui-inspect` | Inspect/MCP server for debug builds |
 | `rui-test` | Test harness and snapshot comparison |
+| `rui-icons` | Lucide icons as constants, optional through the feature `icons` |
 | `cargo-rui` | The `cargo rui` CLI |
 
 ## Documentation

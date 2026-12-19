@@ -15,6 +15,9 @@ workspace = true
 default = []
 inspect = ["dep:rui-inspect"]
 hot-reload = ["dep:rui-template"]
+icons = ["dep:rui-icons"]
+# Icon lookup at run time; using it links every icon into the binary.
+icons-lookup = ["icons", "rui-icons/lookup"]
 
 [dependencies]
 rui-core.workspace = true
@@ -28,9 +31,10 @@ rui-primitives.workspace = true
 rui-inspect = { workspace = true, optional = true }
 rui-template = { workspace = true, optional = true, features = ["source-scan"] }
 rui-test.workspace = true
+rui-icons = { workspace = true, optional = true }
 
 [dev-dependencies]
-# Enables `hot-reload` and `inspect` for the integration tests so that
+# Enables `hot-reload`, `inspect` and `icons` for the integration tests so that
 # `cargo test --workspace` runs them; regular builds stay without the
 # features.
-rui = { path = ".", features = ["hot-reload", "inspect"] }
+rui = { path = ".", features = ["hot-reload", "inspect", "icons"] }

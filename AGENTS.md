@@ -84,13 +84,18 @@ rui-platform     -> rui-core, rui-style (+ winit, accesskit, accesskit_winit, ar
 rui-primitives   -> rui-core, rui-style
 rui-inspect      -> rui-core (+ serde, serde_json, getrandom)
 rui-test         -> rui-core, rui-layout, rui-text, rui-render (+ serde)
+rui-icons        no other rui crate (generated Lucide constants)
 cargo-rui        -> rui-style (+ serde, toml, getrandom)
-rui              facade; wires all implementations (+ rui-template optional with feature hot-reload)
+rui              facade; wires all implementations (+ rui-template optional with feature hot-reload, rui-icons optional with feature icons)
 ```
 
 - `rui-test` is the documented exception to "one rui crate per direction": the
   headless app deliberately drives the real implementations (Taffy, Parley, Wgpu),
   so snapshot and interaction tests exercise the same path as the window.
+
+- `rui-icons` is optional in `rui` and otherwise only a dev-dependency of
+  `rui-render`, whose test rasterizes every icon. `src/generated.rs` comes from
+  `python3 -I scripts/generate-icons.py`; do not edit it by hand.
 
 - Each external crate knows exactly one rui crate. Exceptions: `raw-window-handle`,
   `serde`, `serde_json`, `getrandom` (in `rui-inspect` and `cargo-rui`), `toml`, `tiny-skia` (in
@@ -165,6 +170,8 @@ rui              facade; wires all implementations (+ rui-template optional with
 - Examples must run as doc tests unless the element is an explicit placeholder;
   for placeholders use `no_run` (compiles but does not run) or `ignore` (requires
   missing context, for example `::rui` in `rui-macros`) with a reason in the text.
+- Exception: the generated icon constants in `rui-icons` have a one-line doc
+  each; the examples are at the crate and at `Icon`.
 - `missing_docs` is a warning and becomes an error with `-D warnings`; `cargo doc`
   must be warning-free.
 

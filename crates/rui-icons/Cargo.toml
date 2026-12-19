@@ -1,0 +1,17 @@
+[package]
+name = "rui-icons"
+description = "Lucide icons as constants for rust-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# `ALL` and `by_name`. Using one of them links every icon into the binary.
+lookup = []

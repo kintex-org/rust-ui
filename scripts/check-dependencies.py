@@ -25,8 +25,9 @@ FORBIDDEN_CRATES = {"rfd"}
 # Checked to keep them optional so they do not pull external crates into
 # every build.
 ALLOWED_OPTIONAL_INTERNAL_EDGES: dict[str, set[str]] = {
-    # Facade -> template comparison, only with feature `hot-reload`.
-    "rui": {"rui-template"},
+    # Facade -> template comparison, only with feature `hot-reload`;
+    # facade -> icon constants, only with feature `icons`.
+    "rui": {"rui-template", "rui-icons"},
 }
 
 # Directly used external crates and the rui crates they belong to according to
@@ -168,7 +169,7 @@ def main() -> int:
             if dependency["name"] in optional_edges and not dependency.get("optional"):
                 errors.append(
                     f"{member} depends non-optionally on {dependency['name']}, "
-                    "the edge is only allowed as optional (feature hot-reload)"
+                    "the edge is only allowed as optional (behind a feature)"
                 )
 
     for error in errors:

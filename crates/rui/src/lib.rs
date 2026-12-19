@@ -68,6 +68,8 @@
 //!   [`mod@test`]: the implementation crates
 //! - `inspect` and [`hot_reload`]: optional integrations behind the `inspect`
 //!   and `hot-reload` Cargo features
+//! - `icons`: the Lucide icons as constants, behind the `icons` Cargo feature;
+//!   `icons-lookup` adds the lookup by name
 //! - [`__rt`]: runtime support surface used by macro expansions
 
 pub use rui_core as core;
@@ -90,6 +92,8 @@ pub use rui_style::{
     UserSelect, WhiteSpace, auto, parse_class, percent, px, rem,
 };
 
+#[cfg(feature = "icons")]
+pub use rui_icons as icons;
 pub use rui_layout as layout;
 pub use rui_platform as platform;
 pub use rui_primitives as primitives;

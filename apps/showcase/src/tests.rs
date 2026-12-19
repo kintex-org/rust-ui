@@ -330,6 +330,9 @@ fn display_and_feedback_snapshots() {
         ("empty", Size::new(600., 380.), || {
             AnyView::new(items::empty::default())
         }),
+        ("icon", Size::new(360., 240.), || {
+            AnyView::new(items::icon::default())
+        }),
     ];
     for (name, size, build) in stories {
         let Some(mut app) = app(

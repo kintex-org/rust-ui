@@ -42,6 +42,7 @@ registry_item!(progress, "progress.rs");
 registry_item!(alert, "alert.rs");
 registry_item!(avatar, "avatar.rs");
 registry_item!(empty, "empty.rs");
+registry_item!(icon, "icon.rs");
 
 use rui::prelude::*;
 

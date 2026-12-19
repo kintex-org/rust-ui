@@ -29,6 +29,7 @@ order: 1
 | `rui-primitives` | Headless UI primitives (one file per primitive) |
 | `rui-inspect` | Local MCP/JSON-RPC inspect server (debug builds only) |
 | `rui-test` | `HeadlessApp` test harness and RGBA8 snapshot comparison |
+| `rui-icons` | Lucide icons as constants, optional through the feature `icons` |
 | `cargo-rui` | CLI: `init`, `add`, `diff`, `update`, `search`, `screenshot`, `dev`, `bundle`, `theme`, `explain` |
 
 ## Next Steps
