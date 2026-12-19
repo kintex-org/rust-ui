@@ -31,7 +31,7 @@ use rui_core::traits::{
 use rui_core::tree::{BuildCx, ColorScheme, DirtyFlags, NodeId, NodeKind, UiTree};
 use rui_core::view::{
     AnyView, Children, ElementPatch, For, NodeRef, Show, SourceLocation, Switch, View, component,
-    div, text,
+    div, rich_text, text,
 };
 use rui_style::{Class, ComputedStyle, Display, Position, Rgba, Theme, parse_class};
 
@@ -254,6 +254,10 @@ struct FakeText {
     decorations: Vec<TextDecorationLine>,
     layout_widths: Vec<Option<f32>>,
     align_to_width: bool,
+    /// Byte offsets where the stub layout starts a new line.
+    line_breaks: Vec<usize>,
+    /// Byte ranges of spans returned from the last layout.
+    span_ranges: Vec<Range<usize>>,
 }
 
 struct FakeTextLayout {
@@ -261,6 +265,9 @@ struct FakeTextLayout {
     font_size: f32,
     glyph_x: f32,
     decorations: Vec<TextDecorationLine>,
+    text: String,
+    span_ranges: Vec<Range<usize>>,
+    lines: Vec<LineMetrics>,
 }
 
 impl TextLayout for FakeTextLayout {
@@ -291,12 +298,35 @@ impl TextLayout for FakeTextLayout {
         None
     }
 
-    fn selection_rects(&self, _range: Range<usize>) -> Vec<Rect> {
-        Vec::new()
+    fn selection_rects(&self, range: Range<usize>) -> Vec<Rect> {
+        let mut rects = Vec::new();
+        let mut top = 0.0_f32;
+        for line in &self.lines {
+            let start = range.start.max(line.range.start);
+            let end = range.end.min(line.range.end);
+            if start < end {
+                rects.push(Rect::new(
+                    (start.saturating_sub(line.range.start)) as f32 * 8.0,
+                    top,
+                    (end - start) as f32 * 8.0,
+                    line.height,
+                ));
+            }
+            top += line.height;
+        }
+        rects
     }
 
     fn lines(&self) -> &[LineMetrics] {
-        &[]
+        &self.lines
+    }
+
+    fn text(&self) -> &str {
+        &self.text
+    }
+
+    fn span_ranges(&self) -> &[Range<usize>] {
+        &self.span_ranges
     }
 
     fn decorations(&self) -> Vec<TextDecorationLine> {
@@ -330,11 +360,45 @@ impl TextSystem for FakeText {
         } else {
             0.0
         };
+        let mut span_ranges = Vec::with_capacity(spans.len());
+        let mut offset = 0usize;
+        for span in spans {
+            let end = offset + span.text.len();
+            span_ranges.push(offset..end);
+            offset = end;
+        }
+        self.span_ranges = span_ranges.clone();
+        let mut line_ranges = Vec::new();
+        let mut start = 0usize;
+        let mut breaks = self.line_breaks.clone();
+        breaks.sort_unstable();
+        for line_break in breaks {
+            let line_break = line_break.min(content.len());
+            if line_break > start {
+                line_ranges.push(start..line_break);
+                start = line_break;
+            }
+        }
+        if start < content.len() || line_ranges.is_empty() {
+            line_ranges.push(start..content.len());
+        }
+        let lines: Vec<LineMetrics> = line_ranges
+            .iter()
+            .map(|range| LineMetrics {
+                range: range.clone(),
+                baseline: font_size,
+                height: font_size,
+            })
+            .collect();
+        let height = font_size * lines.len() as f32;
         Ok(Rc::new(FakeTextLayout {
-            size: Size::new(width, font_size),
+            size: Size::new(width, height),
             font_size,
             glyph_x,
             decorations: self.decorations.clone(),
+            text: content,
+            span_ranges,
+            lines,
         }))
     }
 
@@ -5245,4 +5309,203 @@ fn cloned_scenes_stay_independent() {
     assert_eq!(snapshot.layers().len(), 1);
     assert_eq!(snapshot.layers()[0].opacity, 1.0);
     assert_eq!(scene.layers().len(), 2);
+}
+
+#[test]
+fn rich_text_uses_line_fragments_for_bounds_and_hit_testing() {
+    let mut tree = UiTree::new();
+    let link_ref = NodeRef::new();
+    let link = div()
+        .role(AccessRole::Link)
+        .node_ref(link_ref.clone())
+        .child(text("wrapped link words"));
+    let root = tree.mount_view(rich_text().child(text("Read ")).child(link));
+    let mut layout = StubLayout::new();
+    let mut text = FakeText {
+        line_breaks: vec![14],
+        ..FakeText::default()
+    };
+    let output = frame(&mut tree, &mut layout, &mut text);
+    assert!(!text.texts.is_empty());
+    assert!(text.texts.iter().all(|t| t == "Read wrapped link words"));
+    let rich_id = root;
+    let link_id = link_ref.id().expect("link bound");
+    let link_bounds = tree.node(link_id).unwrap().bounds();
+    assert_eq!(tree.node(link_id).unwrap().parent(), Some(rich_id));
+    assert_eq!(link_bounds.origin, Point::new(0.0, 0.0));
+    // Span "wrapped link words" starts at byte 5: line 1 fragment 5..14 has
+    // width 72 at x 40, line 2 fragment 14..23 has width 72 at x 0.
+    assert_eq!(link_bounds.size, Size::new(112.0, 32.0));
+
+    let chain = |hit: Option<NodeId>| {
+        let mut current = hit;
+        let mut found = false;
+        while let Some(id) = current {
+            if id == link_id {
+                found = true;
+                break;
+            }
+            current = tree.node(id).and_then(|node| node.parent());
+        }
+        found
+    };
+    assert!(chain(tree.hit_test(Point::new(50.0, 8.0))), "first line");
+    assert!(chain(tree.hit_test(Point::new(10.0, 24.0))), "second line");
+    assert!(
+        !chain(tree.hit_test(Point::new(10.0, 8.0))),
+        "the union rect gap on the first line must not hit the link"
+    );
+    assert!(
+        !chain(tree.hit_test(Point::new(100.0, 24.0))),
+        "the union rect gap on the second line must not hit the link"
+    );
+
+    // Accessibility exposes one link node with combined text and no duplicate
+    // text child.
+    let mut nodes = HashMap::new();
+    for node in &output.a11y.nodes {
+        nodes.insert(node.id, node.clone());
+    }
+    let link_access = nodes.get(&link_id).expect("link access node");
+    assert_eq!(link_access.role, AccessRole::Link);
+    assert_eq!(link_access.label.as_deref(), Some("wrapped link words"));
+    assert_eq!(link_access.bounds, link_bounds);
+    let link_text = tree.node(link_id).unwrap().children()[0];
+    assert!(!nodes.contains_key(&link_text));
+}
+
+#[test]
+fn rich_text_inline_nodes_keep_tab_order_and_padding_fragments() {
+    let first_ref = NodeRef::new();
+    let second_ref = NodeRef::new();
+    let skipped_ref = NodeRef::new();
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(
+        rich_text()
+            .child(
+                div()
+                    .role(AccessRole::Link)
+                    .node_ref(first_ref.clone())
+                    .child(text("first")),
+            )
+            .child(
+                div()
+                    .role(AccessRole::Link)
+                    .attr("tabindex", "-1")
+                    .node_ref(skipped_ref.clone())
+                    .child(text(" skipped ")),
+            )
+            .child(
+                div()
+                    .role(AccessRole::Link)
+                    .attr("tabindex", "2")
+                    .node_ref(second_ref.clone())
+                    .child(text("second")),
+            ),
+    );
+    let mut layout = StubLayout::new();
+    let mut fake_text = FakeText::default();
+    frame(&mut tree, &mut layout, &mut fake_text);
+    assert_eq!(tree.node(root).unwrap().children().len(), 3);
+    let rich_id = root;
+    let first = first_ref.id().unwrap();
+    let second = second_ref.id().unwrap();
+    let skipped = skipped_ref.id().unwrap();
+    assert_eq!(tree.node(first).unwrap().parent(), Some(rich_id));
+
+    tree.handle_event(key_event(
+        Key::Named(NamedKey::Tab),
+        KeyState::Pressed,
+        Modifiers::NONE,
+    ));
+    assert_eq!(
+        tree.focus().focused(),
+        Some(second),
+        "positive tabindex sorts before 0"
+    );
+    tree.handle_event(key_event(
+        Key::Named(NamedKey::Tab),
+        KeyState::Pressed,
+        Modifiers::NONE,
+    ));
+    assert_eq!(tree.focus().focused(), Some(first));
+    tree.handle_event(key_event(
+        Key::Named(NamedKey::Tab),
+        KeyState::Pressed,
+        Modifiers::NONE,
+    ));
+    assert_eq!(tree.focus().focused(), Some(second));
+    assert_ne!(tree.focus().focused(), Some(skipped));
+
+    // Inline padding extends the element fragment so the padding area is
+    // hittable without making the text child cover it.
+    let padded_ref = NodeRef::new();
+    let mut tree = UiTree::new();
+    tree.mount_view(
+        rich_text().child(text("Hi ")).child(
+            div()
+                .role(AccessRole::Link)
+                .class(cls("px-2"))
+                .node_ref(padded_ref.clone())
+                .child(text("pad")),
+        ),
+    );
+    let mut fake_text = FakeText::default();
+    frame(&mut tree, &mut layout, &mut fake_text);
+    let padded = padded_ref.id().unwrap();
+    let bounds = tree.node(padded).unwrap().bounds();
+    assert_eq!(bounds.size.width, 3.0 * 8.0 + 16.0);
+    assert_eq!(tree.hit_test(Point::new(18.0, 8.0)), Some(padded));
+    assert_eq!(
+        tree.hit_test(Point::new(38.0, 8.0)),
+        Some(tree.node(padded).unwrap().children()[0])
+    );
+}
+
+#[test]
+fn rich_text_color_change_keeps_layout_and_only_repaints() {
+    let color = signal(cls("text-[#ff0000]"));
+    let mut tree = UiTree::new();
+    tree.mount_view(rich_text().child(text("hello").class(color)));
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    let first = frame(&mut tree, &mut layout, &mut text);
+    let layout_calls = text.layout_calls;
+    let compute_calls = layout.compute_calls;
+    let glyphs = glyphs_of(&first.scene.layers()[0].items);
+    assert_eq!(glyphs[0].color.to_u8(), [255, 0, 0, 255]);
+
+    color.set(cls("text-[#0000ff]"));
+    let second = frame(&mut tree, &mut layout, &mut text);
+    assert_eq!(
+        text.layout_calls, layout_calls,
+        "color change must not reshape"
+    );
+    assert_eq!(
+        layout.compute_calls, compute_calls,
+        "color change must not run layout"
+    );
+    let glyphs = glyphs_of(&second.scene.layers()[0].items);
+    assert_eq!(glyphs[0].color.to_u8(), [0, 0, 255, 255]);
+}
+
+#[test]
+fn rich_text_with_reactive_fragments_reflows_on_change() {
+    let items = signal(vec![String::from("alpha")]);
+    let mut tree = UiTree::new();
+    tree.mount_view(rich_text().child(text("start ")).child(For::new(
+        items,
+        |item| item.clone(),
+        |item| text(item.clone()).class(cls("font-bold")),
+    )));
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    frame(&mut tree, &mut layout, &mut text);
+    assert_eq!(text.texts.last().map(String::as_str), Some("start alpha"));
+    items.set(vec![String::from("alpha beta")]);
+    frame(&mut tree, &mut layout, &mut text);
+    assert_eq!(
+        text.texts.last().map(String::as_str),
+        Some("start alpha beta")
+    );
 }

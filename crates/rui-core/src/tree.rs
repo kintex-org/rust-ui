@@ -82,6 +82,24 @@ pub enum NodeKind {
         /// Text value, possibly reactive.
         content: Prop<String>,
     },
+    /// Rich text paragraph whose inline children are measured and painted as
+    /// one block.
+    ///
+    /// The children are ordinary nodes (text runs and inline elements) that
+    /// keep their computed style, events, focus and accessibility, but they
+    /// do not get layout boxes of their own.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::tree::NodeKind;
+    /// use rui_core::view::rich_text;
+    ///
+    /// let kind = NodeKind::RichText;
+    /// assert!(matches!(kind, NodeKind::RichText));
+    /// let _view = rich_text();
+    /// ```
+    RichText,
     /// Image element.
     Image {
         /// Image source URL or data URI.
@@ -314,6 +332,9 @@ pub struct Node {
     pub(crate) effects: Vec<Effect>,
     pub(crate) reactive_effect: Option<Effect>,
     pub(crate) bounds: Rect,
+    /// Line fragment rectangles of an inline child of a rich text node,
+    /// relative to the node's bounds origin.
+    pub(crate) inline_fragments: Vec<Rect>,
     pub(crate) layout_content_size: Size,
     pub(crate) layout_padding: Insets,
     pub(crate) layout_border: Insets,
@@ -600,6 +621,7 @@ impl Node {
         matches!(
             self.kind,
             NodeKind::Element { .. }
+                | NodeKind::RichText
                 | NodeKind::Image { .. }
                 | NodeKind::Svg { .. }
                 | NodeKind::Canvas(_)
@@ -688,6 +710,7 @@ impl Node {
             .or_else(|| self.attribute("role").and_then(|v| role_from_name(&v)))
             .unwrap_or(match &self.kind {
                 NodeKind::Text { .. } => AccessRole::StaticText,
+                NodeKind::RichText => AccessRole::Paragraph,
                 NodeKind::Image { .. } => AccessRole::Image,
                 _ => AccessRole::Generic,
             })
@@ -4011,8 +4034,34 @@ impl UiTree {
         if let Some(node) = self.node_mut(id) {
             node.dirty = node.dirty.union(flags);
         }
+        if flags.intersects(DirtyFlags::LAYOUT | DirtyFlags::CHILDREN) {
+            self.mark_rich_text_ancestor_layout_dirty(id);
+        }
         if flags.intersects(DirtyFlags::PAINT | DirtyFlags::LAYOUT | DirtyFlags::CHILDREN) {
             self.mark_paint_ancestors(id);
+        }
+    }
+
+    /// Marks the nearest rich text ancestor of an inline descendant layout
+    /// dirty so its measured paragraph is shaped again.
+    pub(crate) fn mark_rich_text_ancestor_layout_dirty(&mut self, id: NodeId) {
+        let mut current = self.node(id).and_then(|node| node.parent);
+        let mut guard = 0_usize;
+        while let Some(ancestor) = current {
+            guard += 1;
+            if guard > self.nodes.len() + 1 {
+                break;
+            }
+            let Some(node) = self.node(ancestor) else {
+                break;
+            };
+            if matches!(node.kind, NodeKind::RichText) {
+                if let Some(node) = self.node_mut(ancestor) {
+                    node.dirty = node.dirty.union(DirtyFlags::LAYOUT);
+                }
+                break;
+            }
+            current = node.parent;
         }
     }
 
@@ -4449,6 +4498,24 @@ impl UiTree {
                     let result = self.dispatch_event(Event::KeyDown, input, target, true);
                     handled |= result.handled;
                     default_prevented = result.default_prevented;
+                }
+                if !default_prevented
+                    && !key.is_composing
+                    && !key.repeat
+                    && matches!(key.key, Key::Named(NamedKey::Enter))
+                    && let Some(target) = self.focus.focused().filter(|id| {
+                        self.node(*id)
+                            .is_some_and(|node| node.resolved_role() == AccessRole::Link)
+                    })
+                {
+                    let center = self
+                        .node(target)
+                        .map(|node| node.bounds.center())
+                        .unwrap_or(Point::ZERO);
+                    let click_input = synthetic_pointer_input(PointerPhase::Up, center);
+                    self.last_pointer = Some(center);
+                    let result = self.dispatch_event(Event::Click, &click_input, target, true);
+                    handled |= result.handled;
                 }
                 if !default_prevented
                     && !key.is_composing
@@ -6101,6 +6168,7 @@ impl UiTree {
             effects: Vec::new(),
             reactive_effect: None,
             bounds: Rect::ZERO,
+            inline_fragments: Vec::new(),
             layout_content_size: Size::ZERO,
             layout_padding: Insets::ZERO,
             layout_border: Insets::ZERO,
@@ -6563,6 +6631,13 @@ impl UiTree {
         }
         if style.pointer_events == PointerEvents::None {
             return None;
+        }
+        if !node.inline_fragments.is_empty() {
+            return node
+                .inline_fragments
+                .iter()
+                .any(|fragment| fragment.contains(local))
+                .then_some(id);
         }
         if size.width > 0.0 && size.height > 0.0 && rounded_rect_contains(size, radii, local) {
             Some(id)
@@ -7301,7 +7376,10 @@ fn evaluate_bindings(
             snapshot.alt = Some(alt.get());
         }
         NodeKind::Surface(id) => snapshot.surface = Some(id.get()),
-        NodeKind::Element { .. } | NodeKind::Fragment | NodeKind::Canvas(_) => {}
+        NodeKind::Element { .. }
+        | NodeKind::RichText
+        | NodeKind::Fragment
+        | NodeKind::Canvas(_) => {}
     }
     snapshot
 }

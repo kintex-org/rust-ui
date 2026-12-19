@@ -584,9 +584,15 @@ fn element_tokens(element: &ElementNode, diagnostics: &mut Diagnostics) -> Token
                         let variant = Ident::new(variant, element.span);
                         quote!(.role(::rui::__rt::AccessRole::#variant))
                     });
-                    quote!(
-                        ::rui::__rt::view::div() #role #methods .source_location(#loc)
-                    )
+                    if name == "rich_text" {
+                        quote!(
+                            ::rui::__rt::view::rich_text() #role #methods .source_location(#loc)
+                        )
+                    } else {
+                        quote!(
+                            ::rui::__rt::view::div() #role #methods .source_location(#loc)
+                        )
+                    }
                 }
             }
         }

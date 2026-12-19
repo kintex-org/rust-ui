@@ -47,7 +47,7 @@ use crate::reactive::Prop;
 use crate::tree::{
     AttributeBinding, ClassBinding, DirtyFlags, Node, NodeId, NodeKind, UiTree, role_from_name,
 };
-use crate::view::{AnyView, SourceLocation, div, text};
+use crate::view::{AnyView, SourceLocation, div, rich_text, text};
 
 /// A baseline source position together with the file name it came from.
 ///
@@ -1639,7 +1639,11 @@ fn replace_class_segment(source: &str, old: &str, new: &str) -> Option<String> {
 
 /// Builds a mountable view from a static subtree description.
 fn hot_static_view(spec: &HotStaticElement) -> Result<AnyView, String> {
-    let mut element = div();
+    let mut element = if spec.tag == "rich_text" {
+        rich_text()
+    } else {
+        div()
+    };
     if let Some(class) = &spec.class {
         element = element.class(parse_hot_class(class)?);
     }

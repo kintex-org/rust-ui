@@ -82,12 +82,13 @@ pub use scroll::{
 };
 pub use traits::{
     Affinity, AppHandler, AvailableSpace, Clipboard, Cursor, CursorMovement, DeleteGranularity,
-    FileFilter, FontId, GlyphBitmap, GlyphFormat, GlyphRasterRequest, LayoutEngine, LayoutId,
-    LayoutOutput, LineMetrics, MeasureInput, MemoryClipboard, MenuEntry, MenuSpec, NodeLayout,
-    OpenDialogCallback, OpenDialogOptions, ParagraphStyle, Platform, PlatformError, Preedit,
-    RenderError, Renderer, ResizeEdge, SaveDialogCallback, SaveDialogOptions, SelectionMode,
-    TextEditor, TextError, TextHit, TextLayout, TextSelection, TextSpan, TextStyle, TextSystem,
-    TraySpec, WindowCommand, WindowHandle, WindowId, WindowOptions, WindowTarget,
+    FileFilter, FontId, GlyphBitmap, GlyphFormat, GlyphRasterRequest, InlineSpanPadding,
+    LayoutEngine, LayoutId, LayoutOutput, LineMetrics, MeasureInput, MemoryClipboard, MenuEntry,
+    MenuSpec, NodeLayout, OpenDialogCallback, OpenDialogOptions, ParagraphStyle, Platform,
+    PlatformError, Preedit, RenderError, Renderer, ResizeEdge, SaveDialogCallback,
+    SaveDialogOptions, SelectionMode, TextEditor, TextError, TextHit, TextLayout, TextSelection,
+    TextSpan, TextStyle, TextSystem, TraySpec, WindowCommand, WindowHandle, WindowId,
+    WindowOptions, WindowTarget,
 };
 pub use tree::{
     AttributeBinding, BuildCx, ClassBinding, ColorScheme, DirtyFlags, Node, NodeId, NodeKind,
@@ -95,7 +96,8 @@ pub use tree::{
 };
 pub use view::{
     AnyView, Children, ComponentView, Element, ElementPatch, ExitVisibility, For, Fragment,
-    NodeRef, Presence, Show, SourceLocation, Switch, View, component, div, img, svg, text,
+    NodeRef, Presence, Show, SourceLocation, Switch, View, component, div, img, rich_text, svg,
+    text,
 };
 
 /// Runtime support surface used by code generated from `view!`, `variants!`,
@@ -150,6 +152,6 @@ pub mod __rt {
     pub use crate::view::{
         AnyView, Children, ComponentView, Element, ElementPatch, ExitVisibility, For, Fragment,
         NodeRef, Presence, Show, SourceLocation, Switch, View, component, component_call,
-        component_def, div, img, svg, text,
+        component_def, div, img, rich_text, svg, text,
     };
 }

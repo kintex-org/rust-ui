@@ -19,8 +19,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use rui_core::traits::{
-    EditorFactory, FontId, GlyphBitmap, GlyphRasterRequest, ParagraphStyle, TextEditor, TextError,
-    TextLayout, TextSpan, TextSystem,
+    EditorFactory, FontId, GlyphBitmap, GlyphRasterRequest, InlineSpanPadding, ParagraphStyle,
+    TextEditor, TextError, TextLayout, TextSpan, TextSystem,
 };
 
 use crate::editor::ParleyEditor;
@@ -245,6 +245,26 @@ impl TextSystem for ParleyTextSystem {
             &mut self.fonts.borrow_mut(),
             &mut self.layouts,
             spans,
+            paragraph,
+            max_width,
+            scale,
+        )?;
+        Ok(layout)
+    }
+
+    fn layout_with_inline_padding(
+        &mut self,
+        spans: &[TextSpan],
+        padding: &[InlineSpanPadding],
+        paragraph: &ParagraphStyle,
+        max_width: Option<f32>,
+        scale: f32,
+    ) -> Result<Rc<dyn TextLayout>, TextError> {
+        let layout = layout::layout_with_inline_padding(
+            &mut self.fonts.borrow_mut(),
+            &mut self.layouts,
+            spans,
+            padding,
             paragraph,
             max_width,
             scale,
