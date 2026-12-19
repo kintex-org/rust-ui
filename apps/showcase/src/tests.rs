@@ -294,3 +294,23 @@ fn upload_toast_turns_into_success() {
             .is_empty()
     );
 }
+
+/// Snapshot name, window size, and story.
+type Story = (&'static str, Size, fn() -> AnyView);
+
+#[test]
+fn display_and_feedback_snapshots() {
+    let stories: &[Story] = &[("kbd", Size::new(240., 120.), || {
+        AnyView::new(items::kbd::default())
+    })];
+    for (name, size, build) in stories {
+        let Some(mut app) = app(
+            *size,
+            view! { <div class="flex h-full w-full items-center justify-center bg-background p-6 text-foreground">{build()}</div> },
+        ) else {
+            return;
+        };
+        // Endless animations run on the virtual clock, so their phase is fixed.
+        assert_themes(&mut app, name);
+    }
+}

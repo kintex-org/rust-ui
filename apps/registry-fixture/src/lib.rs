@@ -47,6 +47,7 @@ registry_item!(popover, "popover.rs");
 registry_item!(context_menu, "context-menu.rs");
 registry_item!(combobox, "combobox.rs");
 registry_item!(scroll_area, "scroll-area.rs");
+registry_item!(kbd, "kbd.rs");
 
 #[cfg(test)]
 mod tests {
@@ -65,7 +66,7 @@ mod tests {
 
     use super::{
         alert_dialog, app_shell, badge, button, card, checkbox, combobox, context_menu, dialog,
-        dropdown_menu, input, label, popover, radio_group, scroll_area, select, separator,
+        dropdown_menu, input, kbd, label, popover, radio_group, scroll_area, select, separator,
         settings_page, slider, switch, tabs, textarea, toast, tooltip,
     };
 
@@ -2805,5 +2806,31 @@ mod tests {
             "contrast below 4.5:1:\n{}",
             failures.join("\n")
         );
+    }
+
+    #[test]
+    fn registry_kbd_shows_its_keys_and_merges_classes() {
+        let Some(mut app) = headless_app(view! {
+            <kbd::KbdGroup>
+                <kbd::Kbd>"Ctrl"</kbd::Kbd>
+                <kbd::Kbd class="h-8">"B"</kbd::Kbd>
+            </kbd::KbdGroup>
+        }) else {
+            return;
+        };
+        let ctrl = app.query_one(&Query::by_text("Ctrl")).expect("Ctrl").bounds;
+        let key = app.query_one(&Query::by_text("B")).expect("B").bounds;
+        assert!(ctrl.origin.x + ctrl.size.width < key.origin.x);
+        let heights: Vec<f32> = app
+            .tree()
+            .nodes()
+            .filter(|node| {
+                node.classes()
+                    .iter()
+                    .any(|class| class.source().contains("min-w-5"))
+            })
+            .map(|node| node.bounds().size.height)
+            .collect();
+        assert_eq!(heights, [20.0, 32.0]);
     }
 }

@@ -22,6 +22,7 @@ const GROUP_MAP = {
   label: ['Components', 4],
   separator: ['Components', 5],
   tabs: ['Components', 6],
+  kbd: ['Components', 7],
   input: ['Form Controls', 1],
   textarea: ['Form Controls', 2],
   checkbox: ['Form Controls', 3],

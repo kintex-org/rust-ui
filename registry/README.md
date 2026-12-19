@@ -120,6 +120,9 @@ against it and produces a hostable registry directory with inline contents.
     free window height instead of `max-h-[50vh]`, because viewport units do
     not exist, and shows a scrollbar thumb.
   - `motion-reduce:` disables transitions and animations everywhere.
+  - Kbd uses `text-foreground/60` on `muted` in the light theme, because
+    `muted-foreground` falls below 4.5:1 there. It does not adapt to a
+    surrounding tooltip.
   - AlertDialog lacks the small size and the media area, Tabs the line
     variant and the vertical orientation, Combobox chips, groups and the
     remove button.
@@ -148,6 +151,9 @@ against it and produces a hostable registry directory with inline contents.
   `motion-reduce:`), Slider (single value and two-thumb range), Tabs (compact
   `w-fit` list, trigger, content with `data-[state=active]:`) and ScrollArea
   (viewport with rounded scrollbar thumb).
+- Display and feedback components:
+  - Kbd (`Kbd` for one key, `KbdGroup` for a combination). It only shows its
+    children and registers no shortcut.
 - Overlay components: Dialog (Root, Trigger, Overlay, Content, Header, Title,
   Description, Body, Footer, Close; Body scrolls between a fixed header and
   footer; close cross in the corner, can be disabled via

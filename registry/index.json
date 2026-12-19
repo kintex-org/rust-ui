@@ -192,6 +192,14 @@
       "version": "0.1.0",
       "categories": ["layout", "navigation"],
       "item": "items/app-shell.json"
+    },
+    {
+      "name": "kbd",
+      "type": "component",
+      "description": "Keyboard key label with a group for key combinations",
+      "version": "0.1.0",
+      "categories": ["display"],
+      "item": "items/kbd.json"
     }
   ]
 }

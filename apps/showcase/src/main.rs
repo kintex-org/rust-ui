@@ -55,6 +55,7 @@ catalog! {
         "label", "Label", "Renders a consistent form label paired with controls.", true, false, items::labels;
         "separator", "Separator", "Visually or semantically separates content.", true, false, items::separator::default;
         "tabs", "Tabs", "Layered sections of content navigated with arrow keys or clicks.", true, false, items::tabs_demo;
+        "kbd", "Kbd", "Displays keyboard keys and key combinations.", true, false, items::kbd::default;
     ]
     "Form Controls" => [
         "input", "Input", "Single-line text field with placeholder, validation error, and disabled states.", true, false, items::inputs;
