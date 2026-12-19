@@ -13,6 +13,12 @@
 //! from the request through settlement. Fixed and measured modes use 100,000
 //! rows. No wall-clock limit is asserted; only count-based bounds and idle
 //! states are checked.
+//!
+//! The streaming case follows the end of a measured list while its last row
+//! grows chunk by chunk and while rows are appended, with 1,000 and 100,000
+//! rows. The update line is the reactive work of changing the items; the frame
+//! line adds layout, text, and scene. Its rows are plain `Copy` items, so
+//! cloning the items, which grows with the row count, is at its cheapest.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -22,7 +28,7 @@ use rui_core::geom::{Point, Size};
 use rui_core::reactive::{Signal, signal};
 use rui_core::tree::NodeId;
 use rui_core::view::{Show, View, div, text};
-use rui_primitives::virtual_list::{RowHeightMode, VirtualList};
+use rui_primitives::virtual_list::{RowHeightMode, RowState, VirtualList};
 use rui_style::{InlineStyle, Length, Prop as StyleProp};
 use rui_test::HeadlessApp;
 
@@ -246,5 +252,77 @@ fn benchmark_real_virtual_list_100k_rows() {
             "row builder calls must be bounded by the windows visited, got {}",
             last.builder_calls
         );
+    }
+}
+
+const STREAM_STEPS: u32 = 200;
+
+/// Mean time per step for the items update alone and including its frame.
+fn stream(
+    app: &mut HeadlessApp,
+    items: Signal<Vec<(usize, f32)>>,
+    step: impl Fn(&mut Vec<(usize, f32)>),
+) -> (Duration, Duration) {
+    let mut update = Duration::ZERO;
+    let mut total = Duration::ZERO;
+    for _ in 0..STREAM_STEPS {
+        let started = Instant::now();
+        items.update(&step);
+        update += started.elapsed();
+        app.advance_time(Duration::from_millis(16)).expect("frame");
+        total += started.elapsed();
+        let container = container_node(app);
+        let max = app
+            .tree()
+            .handle()
+            .scroll_metrics(container)
+            .get_untracked()
+            .max_offset();
+        assert_eq!(app.tree().scroll_offset(container).y, max.y);
+    }
+    (update / STREAM_STEPS, total / STREAM_STEPS)
+}
+
+#[test]
+#[ignore = "release benchmark; run with cargo test --release -p rui-primitives --test virtual_list_bench -- --ignored --nocapture"]
+fn benchmark_streaming_chat_following_the_end() {
+    for count in [1_000_usize, 100_000] {
+        let items = signal((0..count).map(|id| (id, 40.0_f32)).collect::<Vec<_>>());
+        let view = VirtualList::reactive(
+            items,
+            |item| item.0,
+            |row: RowState<(usize, f32)>| {
+                let item = row.item();
+                div()
+                    .class(move || {
+                        style_class(|s| s.prop(StyleProp::Height(Length::Px(item.get().1))))
+                    })
+                    .child(text("Message"))
+            },
+        )
+        .row_height_mode(RowHeightMode::Measured { estimated: 48.0 })
+        .overscan(BENCHMARK_OVERSCAN)
+        .follow_end(true)
+        .class(style_class(|s| {
+            s.prop(StyleProp::Width(Length::Px(VIEWPORT_SIZE.width)))
+                .prop(StyleProp::Height(Length::Px(VIEWPORT_SIZE.height)))
+        }));
+        let mut app = HeadlessApp::new(VIEWPORT_SIZE, 1.0, view)
+            .expect("release benchmark requires a wgpu adapter");
+        settle(&mut app);
+
+        let grow = stream(&mut app, items, |items| {
+            items.last_mut().expect("rows").1 += 4.0;
+        });
+        let append = stream(&mut app, items, |items| items.push((items.len(), 40.0)));
+        eprintln!("=== VirtualList streaming: {count} rows (measured, following) ===");
+        for (name, (update, total)) in [("grow last row", grow), ("append row", append)] {
+            eprintln!(
+                "  {name:<14} update {:.3} ms, with frame {:.3} ms",
+                ms(update),
+                ms(total)
+            );
+        }
+        assert!(row_nodes(&app).len() <= 40);
     }
 }
