@@ -258,6 +258,59 @@ fn dragging_selects_a_range() {
 }
 
 #[test]
+fn buttonless_move_after_focus_loss_ends_field_selection_drag() {
+    let Some(mut app) = app(wrapped(field())) else {
+        return;
+    };
+    app.click(Query::by_test_id("field")).unwrap();
+    app.type_text("hello world").unwrap();
+    let bounds = element(&mut app).bounds;
+    let from = Point::new(bounds.origin.x + 2.0, bounds.origin.y + 5.0);
+    let to = Point::new(bounds.origin.x + 60.0, bounds.origin.y + 5.0);
+    pointer(&mut app, PointerPhase::Down, from);
+    pointer(&mut app, PointerPhase::Move, to);
+    let selection = element(&mut app).text_selection.expect("drag selection");
+    assert!(selection.1 > selection.0);
+    assert_eq!(
+        app.tree().pointer_capture(),
+        Some(element(&mut app).node_id())
+    );
+
+    app.input(InputEvent::Window(rui::core::events::WindowEvent::Focused(
+        false,
+    )))
+    .unwrap();
+    app.input(InputEvent::Window(rui::core::events::WindowEvent::Focused(
+        true,
+    )))
+    .unwrap();
+    let further = Point::new(bounds.origin.x + 200.0, bounds.origin.y + 5.0);
+    let stale = PointerEvent {
+        pointer_id: rui::core::events::PointerId(0),
+        phase: PointerPhase::Move,
+        position: further,
+        delta: Point::ZERO,
+        button: Some(MouseButton::Left),
+        buttons: rui::core::events::MouseButtons::default(),
+        modifiers: Modifiers::NONE,
+        kind: rui::core::events::PointerKind::Mouse,
+    };
+    app.input(InputEvent::Pointer(stale)).unwrap();
+    assert_eq!(
+        app.tree().pointer_capture(),
+        None,
+        "the buttonless move releases pointer capture"
+    );
+    assert_eq!(
+        element(&mut app).text_selection,
+        Some(selection),
+        "the buttonless move must not extend the field selection"
+    );
+    pointer(&mut app, PointerPhase::Up, further);
+    assert_eq!(element(&mut app).text_selection, Some(selection));
+}
+
+#[test]
 fn undo_redo_groups_typing() {
     let Some(mut app) = app(wrapped(field())) else {
         return;
@@ -1147,7 +1200,10 @@ fn shift_click_keeps_the_existing_anchor() {
             position,
             delta: Point::ZERO,
             button: (phase == PointerPhase::Down).then_some(MouseButton::Left),
-            buttons: rui::core::events::MouseButtons::default(),
+            buttons: rui::core::events::MouseButtons {
+                left: matches!(phase, PointerPhase::Down | PointerPhase::Move),
+                ..rui::core::events::MouseButtons::default()
+            },
             modifiers: shift(),
             kind: rui::core::events::PointerKind::Mouse,
         };
@@ -1927,7 +1983,10 @@ fn pointer(app: &mut HeadlessApp, phase: PointerPhase, position: Point) {
         position,
         delta: Point::ZERO,
         button: (phase == PointerPhase::Down).then_some(MouseButton::Left),
-        buttons: rui::core::events::MouseButtons::default(),
+        buttons: rui::core::events::MouseButtons {
+            left: matches!(phase, PointerPhase::Down | PointerPhase::Move),
+            ..rui::core::events::MouseButtons::default()
+        },
         modifiers: Modifiers::NONE,
         kind: rui::core::events::PointerKind::Mouse,
     };

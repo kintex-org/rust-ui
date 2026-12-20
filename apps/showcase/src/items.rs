@@ -34,6 +34,7 @@ registry_item!(alert_dialog, "alert-dialog.rs");
 registry_item!(popover, "popover.rs");
 registry_item!(context_menu, "context-menu.rs");
 registry_item!(combobox, "combobox.rs");
+registry_item!(command, "command.rs");
 registry_item!(scroll_area, "scroll-area.rs");
 registry_item!(kbd, "kbd.rs");
 registry_item!(spinner, "spinner.rs");
@@ -51,6 +52,7 @@ registry_item!(input_group, "input-group.rs");
 registry_item!(table, "table.rs");
 registry_item!(resizable, "resizable.rs");
 registry_item!(sheet, "sheet.rs");
+registry_item!(sidebar, "sidebar.rs");
 registry_item!(window_controls, "window-controls.rs");
 
 use rui::prelude::*;

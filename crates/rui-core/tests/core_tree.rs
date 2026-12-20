@@ -15,7 +15,7 @@ use rui_core::access::{
 };
 use rui_core::events::{
     AccessEvent, Event, FileDropEvent, ImeEvent, InputEvent, Key, KeyEvent, KeyState, Modifiers,
-    NamedKey, PointerEvent, PointerPhase, WindowEvent,
+    MouseButton, NamedKey, PointerEvent, PointerKind, PointerPhase, WindowEvent,
 };
 use rui_core::focus::FocusScope;
 use rui_core::geom::{Affine, Corners, Insets, Point, Rect, Size};
@@ -482,7 +482,11 @@ fn flush_requests(tree: &mut UiTree) {
 }
 
 fn pointer(phase: PointerPhase, x: f32, y: f32) -> InputEvent {
-    InputEvent::Pointer(PointerEvent::new(phase, Point::new(x, y)))
+    let mut event = PointerEvent::new(phase, Point::new(x, y));
+    event.button =
+        matches!(phase, PointerPhase::Down | PointerPhase::Up).then_some(MouseButton::Left);
+    event.buttons.left = matches!(phase, PointerPhase::Down | PointerPhase::Move);
+    InputEvent::Pointer(event)
 }
 
 fn key_event(key: Key, state: KeyState, modifiers: Modifiers) -> InputEvent {
@@ -4323,6 +4327,144 @@ fn cancel_dispatches_release_to_the_capture_or_press_target() {
         &[String::from("press"), String::from("release")],
         "Cancel dispatches Release to the pressed target and no Click"
     );
+}
+
+#[test]
+fn buttonless_move_after_focus_loss_ends_capture_without_click_or_active_style() {
+    let log = Rc::new(RefCell::new(Vec::<String>::new()));
+    let press_log = log.clone();
+    let capture_ref = NodeRef::new();
+    let mut tree = UiTree::new();
+    tree.mount_view(
+        div().class(cls("w-[200px] h-[100px]")).child(
+            abs_box(0.0, 0.0, 50.0, 50.0, "active:opacity-50")
+                .node_ref(capture_ref.clone())
+                .on(Event::Press, move |cx| {
+                    press_log.borrow_mut().push(String::from("press"));
+                    cx.capture_pointer();
+                })
+                .on(Event::Release, push_event(&log, "release"))
+                .on(Event::Click, push_event(&log, "click")),
+        ),
+    );
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    frame(&mut tree, &mut layout, &mut text);
+    let captured = capture_ref.id().unwrap();
+    tree.handle_event(pointer(PointerPhase::Down, 10.0, 10.0));
+    frame(&mut tree, &mut layout, &mut text);
+    assert!(
+        (tree.node(captured).unwrap().computed_style().opacity - 0.5).abs() < 1.0e-4,
+        "the press applies the active style"
+    );
+
+    tree.handle_event(InputEvent::Window(WindowEvent::Focused(false)));
+    tree.handle_event(InputEvent::Window(WindowEvent::Focused(true)));
+    assert_eq!(
+        tree.pointer_capture(),
+        Some(captured),
+        "focus loss keeps the capture while the button may still be held"
+    );
+
+    let mut stale = PointerEvent::new(PointerPhase::Move, Point::new(150.0, 80.0));
+    stale.button = Some(MouseButton::Left);
+    tree.handle_event(InputEvent::Pointer(stale));
+    frame(&mut tree, &mut layout, &mut text);
+    assert_eq!(tree.pointer_capture(), None);
+    assert_eq!(
+        &*log.borrow(),
+        &[String::from("press"), String::from("release")],
+        "the buttonless move ends the press with Release and no Click"
+    );
+    assert_eq!(
+        tree.node(captured).unwrap().computed_style().opacity,
+        1.0,
+        "the buttonless move clears the active style"
+    );
+    tree.handle_event(pointer(PointerPhase::Up, 150.0, 80.0));
+    assert_eq!(
+        &*log.borrow(),
+        &[String::from("press"), String::from("release")],
+        "the following Up does not synthesize a Click"
+    );
+}
+
+#[test]
+fn drag_outside_window_bounds_survives_focus_loss_while_buttons_are_held() {
+    let log = Rc::new(RefCell::new(Vec::<String>::new()));
+    let capture_ref = NodeRef::new();
+    let mut tree = UiTree::new();
+    tree.mount_view(
+        div().class(cls("w-[200px] h-[100px]")).child(
+            abs_box(0.0, 0.0, 50.0, 50.0, "")
+                .node_ref(capture_ref.clone())
+                .on(Event::Press, |cx| cx.capture_pointer())
+                .on(Event::DragStart, push_event(&log, "start"))
+                .on(Event::Drag, push_event(&log, "drag"))
+                .on(Event::DragEnd, push_event(&log, "end"))
+                .on(Event::Click, push_event(&log, "click")),
+        ),
+    );
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    frame_size(&mut tree, &mut layout, &mut text, Size::new(800.0, 600.0));
+    let captured = capture_ref.id().unwrap();
+    tree.handle_event(pointer(PointerPhase::Down, 10.0, 10.0));
+    tree.handle_event(InputEvent::Window(WindowEvent::Focused(false)));
+    tree.handle_event(InputEvent::Window(WindowEvent::Focused(true)));
+    tree.handle_event(pointer(PointerPhase::Move, 900.0, 700.0));
+    assert_eq!(tree.pointer_capture(), Some(captured));
+    tree.handle_event(pointer(PointerPhase::Up, 900.0, 700.0));
+    assert_eq!(tree.pointer_capture(), None);
+    assert_eq!(
+        &*log.borrow(),
+        &[
+            String::from("start"),
+            String::from("drag"),
+            String::from("end")
+        ],
+        "a held-button drag outside the window keeps its capture and ends on Up"
+    );
+}
+
+#[test]
+fn touch_move_without_mouse_buttons_keeps_capture_and_drag() {
+    let moves = Rc::new(RefCell::new(Vec::<Point>::new()));
+    let seen = moves.clone();
+    let capture_ref = NodeRef::new();
+    let mut tree = UiTree::new();
+    tree.mount_view(
+        div().class(cls("w-[200px] h-[100px]")).child(
+            abs_box(0.0, 0.0, 50.0, 50.0, "")
+                .node_ref(capture_ref.clone())
+                .on(Event::Press, |cx| cx.capture_pointer())
+                .on(Event::Move, move |cx| {
+                    if let Some(position) = cx.pointer_position() {
+                        seen.borrow_mut().push(position);
+                    }
+                }),
+        ),
+    );
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    frame(&mut tree, &mut layout, &mut text);
+    let captured = capture_ref.id().unwrap();
+    let touch = |phase, x, y| {
+        let mut event = PointerEvent::new(phase, Point::new(x, y));
+        event.kind = PointerKind::Touch;
+        InputEvent::Pointer(event)
+    };
+    tree.handle_event(touch(PointerPhase::Down, 10.0, 10.0));
+    assert_eq!(tree.pointer_capture(), Some(captured));
+    tree.handle_event(touch(PointerPhase::Move, 150.0, 80.0));
+    assert_eq!(
+        tree.pointer_capture(),
+        Some(captured),
+        "touch moves carry no mouse buttons and must not cancel the capture"
+    );
+    assert_eq!(moves.borrow().last(), Some(&Point::new(150.0, 80.0)));
+    tree.handle_event(touch(PointerPhase::Up, 150.0, 80.0));
+    assert_eq!(tree.pointer_capture(), None);
 }
 
 #[test]

@@ -1583,6 +1583,7 @@ pub fn List(props: ListProps) -> impl View {
 /// ```
 pub struct GroupProps {
     pub(crate) heading: Option<Prop<String>>,
+    pub(crate) heading_class: Prop<Class>,
     pub(crate) force_mount: Prop<bool>,
     pub(crate) class: Prop<Class>,
     pub(crate) test_id: Option<String>,
@@ -1602,6 +1603,7 @@ pub struct GroupProps {
 #[derive(Default)]
 pub struct GroupPropsBuilder {
     heading: Option<Prop<String>>,
+    heading_class: Option<Prop<Class>>,
     force_mount: Option<Prop<bool>>,
     class: Option<Prop<Class>>,
     test_id: Option<String>,
@@ -1636,6 +1638,24 @@ impl GroupPropsBuilder {
     /// ```
     pub fn heading<M>(mut self, heading: impl IntoProp<String, M>) -> Self {
         self.heading = Some(heading.into_prop());
+        self
+    }
+
+    /// Sets the class binding forwarded to the group heading.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_primitives::command::GroupProps;
+    /// use rui_style::Class;
+    ///
+    /// let _props = GroupProps::builder()
+    ///     .heading("Actions")
+    ///     .heading_class(Class::EMPTY)
+    ///     .build();
+    /// ```
+    pub fn heading_class<M>(mut self, heading_class: impl IntoProp<Class, M>) -> Self {
+        self.heading_class = Some(heading_class.into_prop());
         self
     }
 
@@ -1739,6 +1759,7 @@ impl GroupPropsBuilder {
     pub fn build(self) -> GroupProps {
         GroupProps {
             heading: self.heading,
+            heading_class: self.heading_class.unwrap_or(Prop::Value(Class::EMPTY)),
             force_mount: self.force_mount.unwrap_or(Prop::Value(false)),
             class: self.class.unwrap_or(Prop::Value(Class::EMPTY)),
             test_id: self.test_id,
@@ -1777,6 +1798,7 @@ pub fn Group(props: GroupProps) -> impl View {
         move || {
             let GroupProps {
                 heading,
+                heading_class,
                 force_mount,
                 class,
                 test_id,
@@ -1820,23 +1842,27 @@ pub fn Group(props: GroupProps) -> impl View {
             if as_child {
                 let patched = root.finish(children);
                 match heading {
-                    Some(heading) => AnyView::new(
-                        Children::new()
-                            .child(
-                                div()
-                                    .class(move || {
-                                        if visible() {
-                                            Class::EMPTY
-                                        } else {
-                                            hidden_class()
-                                        }
-                                    })
-                                    .role(AccessRole::Heading)
-                                    .attr("id", heading_id)
-                                    .child(text(heading)),
-                            )
-                            .child(patched),
-                    ),
+                    Some(heading) => {
+                        let heading_style = heading_class.clone();
+                        AnyView::new(
+                            Children::new()
+                                .child(
+                                    div()
+                                        .class(move || {
+                                            let base = heading_style.get();
+                                            if visible() {
+                                                base
+                                            } else {
+                                                base.merge(hidden_class())
+                                            }
+                                        })
+                                        .role(AccessRole::Heading)
+                                        .attr("id", heading_id)
+                                        .child(text(heading)),
+                                )
+                                .child(patched),
+                        )
+                    }
                     None => patched,
                 }
             } else {
@@ -1844,6 +1870,7 @@ pub fn Group(props: GroupProps) -> impl View {
                     Some(heading) => Children::new()
                         .child(
                             div()
+                                .class(heading_class)
                                 .role(AccessRole::Heading)
                                 .attr("id", heading_id)
                                 .child(text(heading)),
