@@ -55,6 +55,7 @@ As of December 2026.
 | `wgpu` | `rui-render` | gfx-rs project; WebGPU in Firefox | Low | Not needed; emergency `cargo vendor` |
 | `winit` | `rui-platform` | rust-windowing, several maintainers | Low | In-house popups if necessary via Wayland backend with smithay-client-toolkit; `cargo vendor` |
 | `taffy` | `rui-layout` | DioxusLabs; Servo, Bevy, Zed/GPUI, Slint, Blitz | Low | Fork under our own organization; `cargo vendor` |
+| `pulldown-cmark` | `rui-markdown` | pulldown-cmark GitHub organization; used by rustdoc, mdBook, iced and Slint | Low | Fork; `cargo vendor` |
 | `parley` | `rui-text` | Linebender, funded among others by NLnet | Medium | Fork; monitor funding; `cargo vendor` |
 | `fontique` | `rui-text` | Linebender | Medium | Fork; `cargo vendor` |
 | `skrifa` | `rui-text` | Linebender | Medium | Fork; `cargo vendor` |
