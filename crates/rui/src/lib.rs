@@ -76,7 +76,24 @@
 //!   and `code-all` enables every language; disabled or unknown names fall
 //!   back to plain text in `code::Language::from_name`. `code_view` adds the
 //!   incremental line model and the worker for large code blocks.
+//! - `markdown`: the Markdown document model and incremental parser behind
+//!   the `markdown` Cargo feature, re-exported as `markdown`.
 //! - [`__rt`]: runtime support surface used by macro expansions
+//!
+//! Streaming Markdown keeps finished blocks and reparses only the trailing
+//! open block:
+//!
+//! ```rust
+//! use rui::markdown::{Block, MarkdownStream};
+//!
+//! let mut stream = MarkdownStream::new();
+//! let delta = stream.append("# Hello\n\nSome **bold** text");
+//! assert_eq!(delta.added.len(), 2);
+//! assert!(matches!(stream.blocks()[0].block, Block::Heading { level: 1, .. }));
+//! stream.append(" and more");
+//! stream.finish();
+//! assert_eq!(stream.blocks().len(), 2);
+//! ```
 
 pub use rui_core as core;
 pub use rui_core::__rt;
@@ -103,6 +120,8 @@ pub use rui_code as code;
 #[cfg(feature = "icons")]
 pub use rui_icons as icons;
 pub use rui_layout as layout;
+#[cfg(feature = "markdown")]
+pub use rui_markdown as markdown;
 pub use rui_platform as platform;
 pub use rui_primitives as primitives;
 pub use rui_render as render;
@@ -194,5 +213,15 @@ mod tests {
         let _style_prop = StyleProp::Opacity(0.5);
         let _style_shadow = StyleShadow::new(0.0, 1.0, 2.0, 0.0, ThemeColor::same(Rgba::BLACK));
         let _ = backend::TaffyLayoutEngine::new();
+    }
+
+    #[cfg(feature = "markdown")]
+    #[test]
+    fn facade_reexports_markdown() {
+        let mut stream = markdown::MarkdownStream::new();
+        let delta = stream.append("# Title\n\nBody");
+        assert_eq!(delta.added.len(), 2);
+        stream.finish();
+        assert_eq!(stream.blocks().len(), 2);
     }
 }

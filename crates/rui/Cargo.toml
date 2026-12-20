@@ -36,6 +36,7 @@ code-c = ["code", "rui-code/c"]
 code-cpp = ["code", "rui-code/cpp"]
 code-markdown = ["code", "rui-code/markdown"]
 code-diff = ["code", "rui-code/diff"]
+markdown = ["dep:rui-markdown"]
 
 [dependencies]
 rui-core.workspace = true
@@ -51,9 +52,13 @@ rui-template = { workspace = true, optional = true, features = ["source-scan"] }
 rui-test.workspace = true
 rui-icons = { workspace = true, optional = true }
 rui-code = { workspace = true, optional = true }
+rui-markdown = { workspace = true, optional = true }
 
 [dev-dependencies]
-# Enables `hot-reload`, `inspect`, `icons` and `code`/`code-all` for the
-# integration and doc tests so that `cargo test --workspace` runs them;
+# Enables `hot-reload`, `inspect`, `icons`, `code`/`code-all` and `markdown`
+# for the integration and doc tests so that `cargo test --workspace` runs them;
 # regular builds stay without the features.
-rui = { path = ".", features = ["hot-reload", "inspect", "icons", "code", "code-all"] }
+rui = {
+    path = ".",
+    features = ["hot-reload", "inspect", "icons", "code", "code-all", "markdown"],
+}

@@ -2669,6 +2669,7 @@ dependencies = [
  "rui-inspect",
  "rui-layout",
  "rui-macros",
+ "rui-markdown",
  "rui-platform",
  "rui-primitives",
  "rui-render",
