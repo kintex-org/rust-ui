@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use rui_style::{
     Class, ComputedStyle, Display, InlineStyle, Length, Overflow, Overscroll, PointerEvents,
-    Transform,
+    Position, Transform,
 };
 
 use crate::access::{AccessAction, AccessRole, AccessTextPosition, AccessTextSelection};
@@ -345,6 +345,9 @@ pub struct Node {
     pub(crate) repainted_last_frame: bool,
     pub(crate) layout_style_dirty: bool,
     pub(crate) scroll_offset: Point,
+    /// Incremental visual shift applied by sticky positioning, relative to the
+    /// parent's visual position. Zero for every non-sticky node.
+    pub(crate) sticky_offset: Point,
     pub(crate) scroll_content_size: Size,
     /// Set by `Presence` while the subtree is playing its exit animation.
     /// Exiting nodes are skipped by hit testing, focus, and accessibility.
@@ -763,6 +766,115 @@ impl Node {
         }
         if self.is_focusable() { Some(0) } else { None }
     }
+}
+
+/// Accumulated visual offsets of a node's ancestors.
+///
+/// Layout bounds are stored without scroll or sticky shifts. Descending the
+/// tree carries the scroll offsets and incremental sticky offsets of the
+/// ancestors, so every place that maps layout bounds to visual positions uses
+/// the same formula.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct VisualAccum {
+    /// Sum of the scroll offsets of all ancestors.
+    pub(crate) scroll: Point,
+    /// Sum of the sticky offsets of all ancestors.
+    pub(crate) sticky: Point,
+}
+
+impl VisualAccum {
+    /// Visual origin of `node` given its ancestors' offsets. Includes the
+    /// node's own sticky shift.
+    pub(crate) fn origin(&self, node: &Node) -> Point {
+        Point::new(
+            node.bounds.origin.x - self.scroll.x + self.sticky.x + node.sticky_offset.x,
+            node.bounds.origin.y - self.scroll.y + self.sticky.y + node.sticky_offset.y,
+        )
+    }
+
+    /// Visual border box of `node` given its ancestors' offsets.
+    pub(crate) fn rect(&self, node: &Node) -> Rect {
+        Rect::from_origin_size(self.origin(node), node.bounds.size)
+    }
+
+    /// Offsets carried by the children of `node`.
+    pub(crate) fn descend(&self, node: &Node) -> Self {
+        Self {
+            scroll: Point::new(
+                self.scroll.x + node.scroll_offset.x,
+                self.scroll.y + node.scroll_offset.y,
+            ),
+            sticky: Point::new(
+                self.sticky.x + node.sticky_offset.x,
+                self.sticky.y + node.sticky_offset.y,
+            ),
+        }
+    }
+}
+
+/// Geometry carried down the single sticky-positioning pass.
+#[derive(Clone, Copy, Default)]
+struct StickyContext {
+    /// Scroll and sticky offsets accumulated from ancestors.
+    accum: VisualAccum,
+    /// Visual padding box of the nearest horizontal scroll container.
+    container_x: Option<Rect>,
+    /// Visual padding box of the nearest vertical scroll container.
+    container_y: Option<Rect>,
+    /// Visual content box of the structural parent, used as containing block.
+    containing_block: Option<Rect>,
+}
+
+/// Clamps a sticky shift so the node's margin box stays inside the containing
+/// block without moving a node whose flow position already lies outside it.
+fn clamp_sticky_shift(shift: f32, origin: f32, min: f32, max: f32) -> f32 {
+    if shift == 0.0 {
+        return 0.0;
+    }
+    let min_shift = min - origin;
+    let max_shift = max - origin;
+    if min_shift <= max_shift {
+        shift.clamp(min_shift, max_shift)
+    } else if shift > 0.0 {
+        min_shift
+    } else {
+        max_shift
+    }
+}
+
+/// Visual origin of a node relative to `parent_origin`, where `parent_origin`
+/// is the parent's layout origin plus its scroll offset (plus the root offset
+/// for top-level nodes). Includes the node's own sticky shift.
+pub(crate) fn visual_offset_from_parent_origin(node: &Node, parent_origin: Point) -> Point {
+    Point::new(
+        node.bounds.origin.x + node.sticky_offset.x - parent_origin.x,
+        node.bounds.origin.y + node.sticky_offset.y - parent_origin.y,
+    )
+}
+
+/// Visual origin of a child relative to its containing node's local space.
+pub(crate) fn child_visual_offset(parent: &Node, child: &Node) -> Point {
+    visual_offset_from_parent_origin(
+        child,
+        Point::new(
+            parent.bounds.origin.x + parent.scroll_offset.x,
+            parent.bounds.origin.y + parent.scroll_offset.y,
+        ),
+    )
+}
+
+/// Visual origin of a root node (no ancestors, but it may itself be sticky).
+pub(crate) fn root_visual_offset(node: &Node) -> Point {
+    visual_offset_from_parent_origin(node, Point::ZERO)
+}
+
+/// Paint and hit-test ordering key of a child. `z-index` remains primary;
+/// sticky nodes paint after non-positioned siblings with the same z-index.
+pub(crate) fn paint_order_key(node: &Node) -> (i32, u8) {
+    (
+        node.computed_style.z_index,
+        u8::from(node.computed_style.position == Position::Sticky),
+    )
 }
 
 /// Dirty categories reported to a tree when a node changes.
@@ -1837,6 +1949,9 @@ pub struct UiTree {
     pub(crate) scroll_lock_count: usize,
     /// Monotonic counter bumped whenever a node's scroll offset changes.
     scroll_revision: u64,
+    /// Number of nodes whose computed position is `sticky`. Zero lets the
+    /// frame pipeline skip the sticky positioning pass entirely.
+    sticky_node_count: usize,
     /// Timestamp of the input event currently being dispatched; handed to
     /// every `EventCtx` built while dispatching it.
     event_now: Instant,
@@ -1907,6 +2022,7 @@ impl UiTree {
             pipeline: PipelineState::default(),
             scroll_lock_count: 0,
             scroll_revision: 0,
+            sticky_node_count: 0,
             event_now: Instant::now(),
             overlay_root: None,
             overlay_entries: Vec::new(),
@@ -5016,6 +5132,10 @@ impl UiTree {
             }
             current = parent;
         }
+        if total_consumed != Point::ZERO {
+            let root = self.root_ancestor(target);
+            self.update_sticky_offsets(root);
+        }
         total_consumed
     }
 
@@ -5037,6 +5157,8 @@ impl UiTree {
             self.scroll_revision = self.scroll_revision.wrapping_add(1);
             self.mark_node_dirty(id, DirtyFlags::PAINT);
             self.request_frame_internal();
+            let root = self.root_ancestor(id);
+            self.update_sticky_offsets(root);
         }
         result.consumed
     }
@@ -5130,6 +5252,211 @@ impl UiTree {
         }
     }
 
+    /// Updates the tree-level counter that tracks how many nodes are sticky.
+    pub(crate) fn track_sticky_transition(&mut self, was_sticky: bool, is_sticky: bool) {
+        if was_sticky && !is_sticky {
+            self.sticky_node_count = self.sticky_node_count.saturating_sub(1);
+        } else if !was_sticky && is_sticky {
+            self.sticky_node_count = self.sticky_node_count.saturating_add(1);
+        }
+    }
+
+    /// Recomputes the sticky offsets of the subtree rooted at `root` in one
+    /// top-down pass. Trees without sticky nodes return immediately.
+    pub(crate) fn update_sticky_offsets(&mut self, root: NodeId) {
+        if self.sticky_node_count == 0 {
+            return;
+        }
+        let mut updates = Vec::new();
+        self.collect_sticky_offsets(root, StickyContext::default(), &mut updates);
+        let mut changed = false;
+        let mut changed_ids = Vec::new();
+        for (id, offset) in updates {
+            if let Some(node) = self.node_mut(id)
+                && node.sticky_offset != offset
+            {
+                node.sticky_offset = offset;
+                changed = true;
+                changed_ids.push(id);
+            }
+        }
+        if !changed {
+            return;
+        }
+        // Parents must rebuild so cached subtrees are placed at their new
+        // offset; the sticky node itself can keep its cached picture because
+        // `paint_node` translates cached output by the passed offset.
+        for id in changed_ids {
+            let mut parent = self.node(id).and_then(|node| node.parent);
+            if parent.is_none() {
+                self.mark_node_dirty(id, DirtyFlags::PAINT);
+            }
+            while let Some(parent_id) = parent {
+                match self.node_mut(parent_id) {
+                    Some(node) => node.paint_subtree_dirty = true,
+                    None => break,
+                }
+                parent = self.node(parent_id).and_then(|node| node.parent);
+            }
+        }
+    }
+
+    fn collect_sticky_offsets(
+        &self,
+        id: NodeId,
+        ctx: StickyContext,
+        updates: &mut Vec<(NodeId, Point)>,
+    ) {
+        let Some(node) = self.node(id) else {
+            return;
+        };
+        let is_fragment = node.is_fragment();
+        let hidden = node.computed_style.display == Display::None;
+        if is_fragment {
+            if node.sticky_offset != Point::ZERO {
+                updates.push((id, Point::ZERO));
+            }
+            let child_ctx = StickyContext {
+                accum: ctx.accum.descend(node),
+                ..ctx
+            };
+            for child in node.children.iter().copied() {
+                self.collect_sticky_offsets(child, child_ctx, updates);
+            }
+            return;
+        }
+        let pre_origin = Point::new(
+            node.bounds.origin.x - ctx.accum.scroll.x + ctx.accum.sticky.x,
+            node.bounds.origin.y - ctx.accum.scroll.y + ctx.accum.sticky.y,
+        );
+        let size = node.bounds.size;
+        let style = &node.computed_style;
+        let sticky_active = style.position == Position::Sticky && !hidden;
+        let offset = if sticky_active {
+            let mut shift = Point::ZERO;
+            if let Some(container) = ctx.container_y {
+                let basis = container.size.height.max(0.0);
+                let top = style
+                    .inset_top
+                    .resolve(16.0, basis)
+                    .filter(|value| value.is_finite());
+                let bottom = style
+                    .inset_bottom
+                    .resolve(16.0, basis)
+                    .filter(|value| value.is_finite());
+                if let Some(top) = top {
+                    let target = container.top() + top;
+                    if pre_origin.y < target {
+                        shift.y = target - pre_origin.y;
+                    }
+                } else if let Some(bottom) = bottom {
+                    let target_bottom = container.bottom() - bottom;
+                    if pre_origin.y + size.height > target_bottom {
+                        shift.y = target_bottom - (pre_origin.y + size.height);
+                    }
+                }
+            }
+            if let Some(container) = ctx.container_x {
+                let basis = container.size.width.max(0.0);
+                let left = style
+                    .inset_left
+                    .resolve(16.0, basis)
+                    .filter(|value| value.is_finite());
+                let right = style
+                    .inset_right
+                    .resolve(16.0, basis)
+                    .filter(|value| value.is_finite());
+                if let Some(left) = left {
+                    let target = container.left() + left;
+                    if pre_origin.x < target {
+                        shift.x = target - pre_origin.x;
+                    }
+                } else if let Some(right) = right {
+                    let target_right = container.right() - right;
+                    if pre_origin.x + size.width > target_right {
+                        shift.x = target_right - (pre_origin.x + size.width);
+                    }
+                }
+            }
+            if let Some(block) = ctx.containing_block {
+                let basis = block.size.width.max(0.0);
+                let margin = |length: Length| {
+                    length
+                        .resolve(16.0, basis)
+                        .filter(|value| value.is_finite())
+                        .unwrap_or(0.0)
+                };
+                let min_x = block.left() + margin(style.margin_left);
+                let max_x = block.right() - size.width - margin(style.margin_right);
+                let min_y = block.top() + margin(style.margin_top);
+                let max_y = block.bottom() - size.height - margin(style.margin_bottom);
+                shift.x = clamp_sticky_shift(shift.x, pre_origin.x, min_x, max_x);
+                shift.y = clamp_sticky_shift(shift.y, pre_origin.y, min_y, max_y);
+            }
+            if shift.x.is_finite() && shift.y.is_finite() {
+                shift
+            } else {
+                Point::ZERO
+            }
+        } else {
+            Point::ZERO
+        };
+        if node.sticky_offset != offset {
+            updates.push((id, offset));
+        }
+
+        let visual_bounds = Rect::from_origin_size(
+            Point::new(pre_origin.x + offset.x, pre_origin.y + offset.y),
+            size,
+        );
+        let inset_rect = |rect: Rect, by: Insets| {
+            Rect::from_origin_size(
+                Point::new(rect.origin.x + by.left, rect.origin.y + by.top),
+                Size::new(
+                    (rect.size.width - by.horizontal()).max(0.0),
+                    (rect.size.height - by.vertical()).max(0.0),
+                ),
+            )
+        };
+        let padding_box = inset_rect(visual_bounds, node.layout_border);
+        let mut content_box = inset_rect(padding_box, node.layout_padding);
+        if style.overflow_x != Overflow::Visible {
+            let extent = (node.scroll_content_size.width
+                - node.layout_padding.left
+                - node.layout_padding.right)
+                .max(0.0);
+            if extent > content_box.size.width {
+                content_box.size.width = extent;
+            }
+        }
+        if style.overflow_y != Overflow::Visible {
+            let extent = (node.scroll_content_size.height
+                - node.layout_padding.top
+                - node.layout_padding.bottom)
+                .max(0.0);
+            if extent > content_box.size.height {
+                content_box.size.height = extent;
+            }
+        }
+        let child_ctx = StickyContext {
+            accum: ctx.accum.descend(node),
+            container_x: if style.overflow_x != Overflow::Visible {
+                Some(padding_box)
+            } else {
+                ctx.container_x
+            },
+            container_y: if style.overflow_y != Overflow::Visible {
+                Some(padding_box)
+            } else {
+                ctx.container_y
+            },
+            containing_block: Some(content_box),
+        };
+        for child in node.children.iter().copied() {
+            self.collect_sticky_offsets(child, child_ctx, updates);
+        }
+    }
+
     /// Revision counter bumped whenever any scroll offset changes.
     pub(crate) fn scroll_revision(&self) -> u64 {
         self.scroll_revision
@@ -5160,6 +5487,8 @@ impl UiTree {
             self.scroll_revision = self.scroll_revision.wrapping_add(1);
             self.mark_node_dirty(id, DirtyFlags::PAINT);
             self.request_frame_internal();
+            let root = self.root_ancestor(id);
+            self.update_sticky_offsets(root);
         }
     }
 
@@ -5318,11 +5647,18 @@ impl UiTree {
                     },
                 );
                 if axis_delta != Point::ZERO {
+                    let before = self.visual_bounds(target).map(|bounds| bounds.origin);
                     let consumed = self.scroll_node_by(id, axis_delta);
                     if consumed != Point::ZERO {
                         changed = true;
-                        rect.origin.x -= consumed.x;
-                        rect.origin.y -= consumed.y;
+                        let after = self.visual_bounds(target).map(|bounds| bounds.origin);
+                        if let (Some(before), Some(after)) = (before, after) {
+                            rect.origin.x += after.x - before.x;
+                            rect.origin.y += after.y - before.y;
+                        } else {
+                            rect.origin.x -= consumed.x;
+                            rect.origin.y -= consumed.y;
+                        }
                     }
                 }
             }
@@ -6283,6 +6619,7 @@ impl UiTree {
             repainted_last_frame: false,
             layout_style_dirty: false,
             scroll_offset: Point::ZERO,
+            sticky_offset: Point::ZERO,
             scroll_content_size: Size::ZERO,
             presence_exiting: false,
             keep_alive_hidden: false,
@@ -6303,6 +6640,9 @@ impl UiTree {
         if let Some(slot) = self.nodes.get_mut(index)
             && let Some(mut taken) = slot.take()
         {
+            if taken.computed_style.position == Position::Sticky {
+                self.sticky_node_count = self.sticky_node_count.saturating_sub(1);
+            }
             dispose_node(&mut taken);
             // Remove reactive signals associated with this node (C17).
             {
@@ -6528,7 +6868,7 @@ impl UiTree {
     /// position which does not include scroll offsets.
     pub fn visual_bounds(&self, id: NodeId) -> Option<Rect> {
         let node = self.node(id)?;
-        let mut bounds = node.bounds;
+        let mut offsets = VisualAccum::default();
         let mut current = node.parent;
         let mut guard = 0_usize;
         while let Some(ancestor_id) = current {
@@ -6539,11 +6879,10 @@ impl UiTree {
             let Some(ancestor) = self.node(ancestor_id) else {
                 break;
             };
-            bounds.origin.x -= ancestor.scroll_offset.x;
-            bounds.origin.y -= ancestor.scroll_offset.y;
+            offsets = offsets.descend(ancestor);
             current = ancestor.parent;
         }
-        Some(bounds)
+        Some(offsets.rect(node))
     }
 
     pub(crate) fn publish_bounds(&mut self, root: NodeId) {
@@ -6554,15 +6893,15 @@ impl UiTree {
         let mut shared = self.shared.borrow_mut();
         shared.bounds_publish_count = shared.bounds_publish_count.wrapping_add(1);
         let mut order = 0;
-        self.publish_node_boxes(root, Point::ZERO, &mut order, &mut shared.boxes);
+        self.publish_node_boxes(root, VisualAccum::default(), &mut order, &mut shared.boxes);
     }
 
-    /// Publishes a subtree in document order. `accum_offset` is the sum of the
-    /// scroll offsets of all ancestors of the current node.
+    /// Publishes a subtree in document order. `offsets` holds the accumulated
+    /// scroll and sticky offsets of the ancestors of the current node.
     fn publish_node_boxes(
         &self,
         id: NodeId,
-        accum_offset: Point,
+        offsets: VisualAccum,
         order: &mut u32,
         out: &mut FastMap<NodeId, PublishedBoxes>,
     ) {
@@ -6578,7 +6917,7 @@ impl UiTree {
                 ),
             )
         };
-        let bounds = Rect::from_origin_size(node.bounds.origin - accum_offset, node.bounds.size);
+        let bounds = offsets.rect(node);
         let padding = inset(bounds, node.layout_border);
         out.insert(
             id,
@@ -6590,10 +6929,10 @@ impl UiTree {
             },
         );
         *order += 1;
-        // Children inherit this node's offset plus this node's own scroll offset.
-        let child_accum = accum_offset + node.scroll_offset;
+        // Children inherit this node's offsets plus its own scroll and sticky shift.
+        let child_offsets = offsets.descend(node);
         for child in node.children.iter().copied() {
-            self.publish_node_boxes(child, child_accum, order, out);
+            self.publish_node_boxes(child, child_offsets, order, out);
         }
     }
 
@@ -6633,11 +6972,8 @@ impl UiTree {
             };
             if node.is_fragment() {
                 let mut children = self.effective_children(root);
-                children.sort_by_key(|child| {
-                    self.node(*child)
-                        .map(|node| node.computed_style.z_index)
-                        .unwrap_or(0)
-                });
+                children
+                    .sort_by_key(|child| self.node(*child).map(paint_order_key).unwrap_or((0, 0)));
                 for child in children.into_iter().rev() {
                     if let Some(hit) = self.hit_test_node(child, point, Point::ZERO, false) {
                         return Some(hit);
@@ -6697,7 +7033,7 @@ impl UiTree {
             return None;
         }
         let size = node.bounds.size;
-        let offset = node.bounds.origin - parent_origin;
+        let offset = visual_offset_from_parent_origin(node, parent_origin);
         let transform = self.effective_transform(id, &style.transform, size, None);
         let needs_transform = !transform_is_identity(&transform);
         let needs_clip = style_has_clip(style);
@@ -6726,11 +7062,7 @@ impl UiTree {
         };
         if children_visible {
             let mut children = self.effective_children(id);
-            children.sort_by_key(|child| {
-                self.node(*child)
-                    .map(|node| node.computed_style.z_index)
-                    .unwrap_or(0)
-            });
+            children.sort_by_key(|child| self.node(*child).map(paint_order_key).unwrap_or((0, 0)));
             // Children are visually shifted by the scroll offset; adjust the
             // parent origin so child hit-testing uses scrolled positions.
             let child_parent_origin = node.bounds.origin + node.scroll_offset;
@@ -6811,7 +7143,7 @@ impl UiTree {
             if node.is_fragment() {
                 continue;
             }
-            let offset = node.bounds.origin - parent_origin;
+            let offset = visual_offset_from_parent_origin(node, parent_origin);
             let translate = Affine::translate(offset.x, offset.y);
             // The same effective transform hit_test_node uses, so pointer
             // mapping follows running transform animations like painting does.
@@ -6829,8 +7161,12 @@ impl UiTree {
             acc = acc.then(map.inverse()?);
             // Children are visually shifted by this node's scroll offset;
             // adjust the parent origin so descendant offset computations
-            // use scrolled positions, exactly as hit_test_node does.
-            parent_origin = node.bounds.origin + node.scroll_offset;
+            // use scrolled positions, exactly as hit_test_node does. A sticky
+            // node's own shift is part of its map and cancels for its children.
+            parent_origin = Point::new(
+                node.bounds.origin.x + node.scroll_offset.x,
+                node.bounds.origin.y + node.scroll_offset.y,
+            );
         }
         Some(acc)
     }
@@ -7697,6 +8033,163 @@ fn rounded_rect_contains(size: Size, radii: Corners, point: Point) -> bool {
 mod tests {
     use super::*;
     use crate::view::div;
+
+    fn set_test_node(tree: &mut UiTree, id: NodeId, bounds: Rect, style: ComputedStyle) {
+        let was_sticky = tree
+            .node(id)
+            .is_some_and(|node| node.computed_style.position == Position::Sticky);
+        let is_sticky = style.position == Position::Sticky;
+        if let Some(node) = tree.node_mut(id) {
+            node.computed_style = Rc::new(style);
+            node.bounds = bounds;
+            node.layout_border = Insets::ZERO;
+            node.layout_padding = Insets::ZERO;
+        }
+        tree.track_sticky_transition(was_sticky, is_sticky);
+    }
+
+    fn sticky_style() -> ComputedStyle {
+        ComputedStyle {
+            position: Position::Sticky,
+            inset_top: Length::Px(0.0),
+            ..ComputedStyle::default()
+        }
+    }
+
+    #[test]
+    fn sticky_offsets_follow_scroll_and_clamp_in_parent() {
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div().child(div().child(div())));
+        let wrapper = tree.node(root).unwrap().children()[0];
+        let header = tree.node(wrapper).unwrap().children()[0];
+
+        let root_style = ComputedStyle {
+            overflow_y: Overflow::Auto,
+            ..ComputedStyle::default()
+        };
+        set_test_node(
+            &mut tree,
+            root,
+            Rect::new(0.0, 0.0, 200.0, 100.0),
+            root_style,
+        );
+        set_test_node(
+            &mut tree,
+            wrapper,
+            Rect::new(0.0, 0.0, 200.0, 220.0),
+            ComputedStyle::default(),
+        );
+        let mut header_style = sticky_style();
+        header_style.margin_top = Length::Px(0.0);
+        set_test_node(
+            &mut tree,
+            header,
+            Rect::new(0.0, 40.0, 200.0, 20.0),
+            header_style,
+        );
+        tree.node_mut(root).unwrap().scroll_content_size = Size::new(200.0, 420.0);
+        tree.node_mut(root).unwrap().scroll_offset = Point::new(0.0, 50.0);
+        tree.update_sticky_offsets(root);
+        assert_eq!(
+            tree.node(header).unwrap().sticky_offset,
+            Point::new(0.0, 10.0)
+        );
+        assert_eq!(tree.visual_bounds(header).unwrap().origin.y, 0.0);
+
+        // Fractional scroll around the containing-block handover: the header
+        // holds until scroll 200 and then moves up with a fractional offset.
+        tree.node_mut(root).unwrap().scroll_offset = Point::new(0.0, 200.5);
+        tree.update_sticky_offsets(root);
+        assert_eq!(tree.visual_bounds(header).unwrap().origin.y, -0.5);
+
+        // Negative scroll offsets do not panic and add no sticky shift.
+        tree.node_mut(root).unwrap().scroll_offset = Point::new(0.0, -25.0);
+        tree.update_sticky_offsets(root);
+        assert_eq!(tree.node(header).unwrap().sticky_offset, Point::ZERO);
+        assert_eq!(tree.visual_bounds(header).unwrap().origin.y, 65.0);
+
+        // display: none clears the stored offset.
+        tree.node_mut(root).unwrap().scroll_offset = Point::new(0.0, 50.0);
+        tree.update_sticky_offsets(root);
+        assert_eq!(tree.node(header).unwrap().sticky_offset.y, 10.0);
+        let mut hidden = sticky_style();
+        hidden.display = Display::None;
+        set_test_node(&mut tree, header, Rect::new(0.0, 40.0, 200.0, 20.0), hidden);
+        tree.update_sticky_offsets(root);
+        assert_eq!(tree.node(header).unwrap().sticky_offset, Point::ZERO);
+    }
+
+    #[test]
+    fn sticky_offset_handles_tall_element_and_oversized_parent() {
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div().child(div().child(div())));
+        let wrapper = tree.node(root).unwrap().children()[0];
+        let header = tree.node(wrapper).unwrap().children()[0];
+        let root_style = ComputedStyle {
+            overflow_y: Overflow::Auto,
+            ..ComputedStyle::default()
+        };
+        set_test_node(
+            &mut tree,
+            root,
+            Rect::new(0.0, 0.0, 200.0, 100.0),
+            root_style,
+        );
+        set_test_node(
+            &mut tree,
+            wrapper,
+            Rect::new(0.0, 0.0, 200.0, 300.0),
+            ComputedStyle::default(),
+        );
+        set_test_node(
+            &mut tree,
+            header,
+            Rect::new(0.0, 0.0, 200.0, 120.0),
+            sticky_style(),
+        );
+        tree.node_mut(root).unwrap().scroll_content_size = Size::new(200.0, 320.0);
+        tree.node_mut(root).unwrap().scroll_offset = Point::new(0.0, 50.0);
+        tree.update_sticky_offsets(root);
+        let bounds = tree.visual_bounds(header).expect("bounds");
+        assert_eq!(bounds.origin.y, 0.0);
+        assert_eq!(bounds.size.height, 120.0);
+
+        // The element is taller than its containing block: clamping remains
+        // deterministic and never produces NaN/infinity.
+        set_test_node(
+            &mut tree,
+            wrapper,
+            Rect::new(0.0, 0.0, 200.0, 50.0),
+            ComputedStyle::default(),
+        );
+        tree.update_sticky_offsets(root);
+        let bounds = tree.visual_bounds(header).expect("bounds");
+        assert!(bounds.origin.x.is_finite() && bounds.origin.y.is_finite());
+        assert!(bounds.size.width.is_finite() && bounds.size.height.is_finite());
+    }
+
+    #[test]
+    fn sticky_paint_order_stays_above_non_positioned_siblings() {
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div().child(div()).child(div()));
+        let static_node = tree.node(root).unwrap().children()[0];
+        let sticky_node = tree.node(root).unwrap().children()[1];
+        let mut sticky = sticky_style();
+        sticky.z_index = 0;
+        set_test_node(&mut tree, sticky_node, Rect::ZERO, sticky);
+        assert!(
+            paint_order_key(tree.node(sticky_node).unwrap())
+                > paint_order_key(tree.node(static_node).unwrap())
+        );
+        let mut negative = sticky_style();
+        negative.z_index = -1;
+        set_test_node(&mut tree, sticky_node, Rect::ZERO, negative);
+        assert!(
+            paint_order_key(tree.node(sticky_node).unwrap())
+                < paint_order_key(tree.node(static_node).unwrap()),
+            "z-index remains the primary paint order key"
+        );
+    }
 
     #[test]
     fn node_slots_are_reused_and_bounded() {

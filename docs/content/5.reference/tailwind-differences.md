@@ -298,6 +298,14 @@ transition fields are not inherited.
   bounce, `overscroll-contain` and `overscroll-none` behave identically
   here: both interrupt the propagation of the rest to the parent
   container.
+- `sticky` uses the nearest scroll-container ancestor per axis (`overflow`
+  other than `visible`) and clamps the shifted box to the parent's content box
+  with its margins. Set insets apply, percentages resolve against the scroll
+  container, `top` wins over `bottom` and `left` over `right`. Sticky
+  elements paint and hit-test above non-positioned siblings with the same
+  `z-index`; explicit `z-*` remains the primary stacking order. There is no
+  viewport sticky shift without a scroll-container ancestor, no elastic
+  overscroll, and `VirtualList` sticky elements stay inside their row.
 - Container queries, float, columns, blend modes, `box-sizing` utilities,
   and further filters are not part of the v0.1 scope.
 

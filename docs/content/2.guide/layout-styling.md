@@ -55,6 +55,20 @@ not supported utilities is in
 [tailwind-differences](/reference/tailwind-differences); the
 machine-readable list is provided by `rui_style::utility_catalog()`.
 
+## Positioning
+
+`relative`, `absolute`, `fixed` and `sticky` set the CSS positioning scheme.
+`absolute` resolves against the nearest positioned ancestor, `fixed` against
+the window. `sticky` stays in normal flow and shifts its visual (and
+hit-test) position by its set `top`/`right`/`bottom`/`left` insets relative to
+the nearest scroll container ancestor (per axis), clamped to its parent's
+content box. `top` wins over `bottom` and `left` over `right`; nested sticky
+elements take ancestor sticky shifts into account. Sticky elements paint
+above non-positioned siblings with the same `z-index`, while an explicit
+`z-*` still orders stacking. See
+[Lists and scrolling](/guide/lists-scrolling#sticky-positioning) for the
+scroll-container and `VirtualList` details.
+
 Only typography fields, `foreground`, `cursor` and `user_select` are
 inherited; `text_overflow` and `line_clamp` are not. The window root
 starts with `line-height: 1.5`, as long as no `text-*` or

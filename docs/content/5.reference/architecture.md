@@ -1028,7 +1028,8 @@ other modules use safe wrappers.
   disable/enable boundary. Keyboard shortcuts during a running composition
   do not trigger the text field handlers.
 - Pointer: hit test via `hit_test(point)` respects paint order (`z-index`,
-  stable child order), transform inverse, overflow clips including radii,
+  sticky nodes above non-positioned siblings at the same z-index, stable
+  child order), transform inverse, overflow clips including radii,
   `display: none` and `pointer-events-none` (children are checked before the self test;
   multiple roots in reverse mount order). Inline descendants of a rich text node
   are hit-tested against their stored line fragments instead of their union
@@ -1042,8 +1043,8 @@ other modules use safe wrappers.
   inverse-transforms the pointer point; transformed elements
   receive pointer events at their painted position. **Boundary:** The
   published bounds (`NodeRef::bounds`, `TreeHandle::bounds`,
-  accessibility bounds) remain layout-based plus scroll offsets and
-  do not contain the transformation — pointer targets derived from them
+  accessibility bounds) remain layout-based plus scroll and sticky offsets
+  and do not contain the transformation — pointer targets derived from them
   (test harness queries, inspect clicks) land on the untransformed position
   for transformed elements.
   Primitives like the slider deliberately position
@@ -1143,7 +1144,12 @@ other modules use safe wrappers.
      `NodeLayout`) and drawn; alignment uses
      this width. Padding and border come from `NodeLayout` (`content_size`,
      `padding`, `border`). On removal, all `set_children` calls are executed before the
-     `remove_node` calls.
+     `remove_node` calls. After layout and scroll clamping, one top-down pass
+     recomputes the incremental `sticky_offset` of every sticky node relative
+     to its nearest scroll container (per axis) and its parent's content box
+     including margins; the pass is skipped when the tree has no sticky nodes,
+     and scroll-only changes recompute it without layout. Nested sticky nodes
+     include ancestor sticky shifts; `display: none` stores zero.
   4. Paint: produces a `Scene` with `LayerId::ROOT`. Elements with transform,
      opacity or clip become `SceneItem::Layer`; transform/opacity lie in the
      outer layer; `overflow-hidden` yields an inner clip layer on the
@@ -1167,7 +1173,10 @@ other modules use safe wrappers.
      (border plus padding, including scroll offset if applicable) with
      `style.foreground` as fill; the quads lie in the same layer, clip and
      the same opacity as the glyphs. Because of the missing kind, all
-     decorations are drawn after the glyphs. Rich text nodes paint their own box
+     decorations are drawn after the glyphs. Child placement includes the
+     child's `sticky_offset` in addition to scroll offsets, and paint culling /
+     cached subtrees use the same shifted position. Sticky children are
+     sorted after non-positioned siblings within the same `z-index`. Rich text nodes paint their own box
      like other elements and, in the content layer, paint inline element
      backgrounds (solid or gradient, with per-fragment corner radii), glyph runs
      split by resolved per-span colors, span-colored decorations, and inline
@@ -1499,6 +1508,18 @@ quiet text field with caret and `backdrop-blur` on the dialog layer):
   `data-state="dragging"` from a press on lock). If the thumb loses
   pointer capture or viewport/thumb are removed during a drag, the
   drag ends cleanly without a hanging state and without panic.
+- **Sticky positioning:** `position: sticky` nodes are shifted visually
+  relative to their nearest scroll-container ancestor per axis using their set
+  `top`/`right`/`bottom`/`left` insets (`top` wins over `bottom`, `left` over
+  `right`, percentages resolve against the container padding box), then
+  clamped to the parent's content box with margins. The shift is stored as an
+  incremental `sticky_offset` and applied by published/access bounds, paint,
+  culling, hit testing, window-to-local mapping, scroll_into_view, overlays
+  and text selection. Outer scroll containers move the inner container and its
+  sticky descendants together; nested sticky descendants include ancestor
+  sticky shifts. Sticky nodes paint and hit-test above non-positioned siblings
+  with the same `z-index`; `z-index` remains primary. Trees without sticky
+  nodes skip the pass; scroll-only changes update offsets without layout.
 - **Modal scroll lock:** with an open modal, `scroll_allowed_for` applies to
   wheel/trackpad, overscroll chaining and the keyboard ways (arrows, PageUp/Down,
   Home/End, Space/Shift+Space), including the default scroll area resolved without focus;
