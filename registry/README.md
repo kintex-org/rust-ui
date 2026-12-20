@@ -158,6 +158,9 @@ against it and produces a hostable registry directory with inline contents.
     pseudo element, and rotates the grip with the handle because child
     selectors do not exist. Sizes, minimum, maximum and collapsed sizes are
     percentages; Enter toggles the adjacent collapsible panel.
+  - Sheet uses `max-h-full` and hidden overflow so `SheetBody` scrolls in top
+    and bottom sheets too; `SheetOverlay` is a separate part before the
+    content, and the close button uses `focus-visible:`.
   - AlertDialog lacks the small size and the media area, Tabs the line
     variant and the vertical orientation, Combobox chips, groups and the
     remove button.
@@ -230,7 +233,9 @@ against it and produces a hostable registry directory with inline contents.
   footer; close cross in the corner, can be disabled via
   `show_close_button`; fading in and out via `animate-in`/`animate-out`;
   Content takes its content via a `content` factory because the primitive
-  rebuilds the layers on every opening), AlertDialog (confirmation modal with
+  rebuilds the layers on every opening), Sheet (the Dialog primitive in four
+  sides with header, scrolling body, footer, title, description, close and
+  slide-in/out from the chosen edge), AlertDialog (confirmation modal with
   safe cancel focus), Popover (non-modal floating panel with 4 px distance),
   DropdownMenu (Trigger, Content, Item, CheckboxItem, RadioGroup/RadioItem
   with dot SVG, Label, Separator, Shortcut, variant `destructive`,
@@ -327,7 +332,7 @@ shadcn/ui-styled components and blocks; `init` creates `src/ui/mod.rs`
 and `add` wires the copied modules. The fixture `apps/registry-fixture`
 compiles every registry item verbatim and checks mounting, basic interactions
 (Dialog, AlertDialog, Popover, menu, ContextMenu, Select, Combobox, Checkbox,
-RadioGroup, Slider, Textarea, ScrollArea, Table, Resizable, Toast,
+RadioGroup, Slider, Textarea, ScrollArea, Table, Resizable, Sheet, Toast,
 Tooltip, app shell) as well
 as the text contrasts in light and dark; a CLI integration test runs `init` +
 `add` of every registry item in a fresh temp project and builds offline.

@@ -312,6 +312,14 @@
       "version": "0.1.0",
       "categories": ["layout"],
       "item": "items/resizable.json"
+    },
+    {
+      "name": "sheet",
+      "type": "component",
+      "description": "Side sheet sliding from any of four edges with overlay, header, scrolling body, footer, and close button",
+      "version": "0.1.0",
+      "categories": ["overlay"],
+      "item": "items/sheet.json"
     }
   ]
 }

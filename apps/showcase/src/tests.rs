@@ -429,3 +429,15 @@ fn resizable_snapshots() {
         assert_themes(&mut app, name);
     }
 }
+
+#[test]
+fn sheet_snapshots() {
+    let Some(mut app) = app(
+        Size::new(640., 420.),
+        view! { <div class="h-full w-full bg-background p-6 text-foreground">{items::sheet::default()}</div> },
+    ) else {
+        return;
+    };
+    app.click(Query::by_name("Open sheet")).unwrap();
+    assert_themes(&mut app, "sheet");
+}

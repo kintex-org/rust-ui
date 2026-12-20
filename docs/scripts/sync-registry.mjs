@@ -51,6 +51,7 @@ const GROUP_MAP = {
   'context-menu': ['Overlays', 5],
   tooltip: ['Overlays', 6],
   toast: ['Overlays', 7],
+  sheet: ['Overlays', 8],
   'scroll-area': ['Layout', 1],
   resizable: ['Layout', 2],
 }

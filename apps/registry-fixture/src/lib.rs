@@ -62,6 +62,7 @@ registry_item!(field, "field.rs");
 registry_item!(input_group, "input-group.rs");
 registry_item!(table, "table.rs");
 registry_item!(resizable, "resizable.rs");
+registry_item!(sheet, "sheet.rs");
 
 #[cfg(test)]
 mod tests {
@@ -82,8 +83,8 @@ mod tests {
         alert, alert_dialog, app_shell, avatar, badge, button, card, checkbox, collapsible,
         combobox, context_menu, dialog, dropdown_menu, empty, field, icon, input, input_group, kbd,
         label, popover, progress, radio_group, resizable, scroll_area, select, separator,
-        settings_page, skeleton, slider, spinner, switch, table, tabs, textarea, toast, toggle,
-        toggle_group, tooltip,
+        settings_page, sheet, skeleton, slider, spinner, switch, table, tabs, textarea, toast,
+        toggle, toggle_group, tooltip,
     };
 
     fn headless_app(root: impl View) -> Option<HeadlessApp> {
@@ -4351,6 +4352,206 @@ mod tests {
             let ratio = widths[0] / (widths[0] + widths[1]);
             assert!((ratio - 0.30).abs() < 0.02, "{width}: {widths:?}");
             assert!(widths.iter().all(|width| width.is_finite() && *width > 0.0));
+        }
+    }
+
+    fn sheet_app(open: Signal<bool>) -> impl View {
+        view! {
+            <div class="p-4">
+                <sheet::Sheet open={open} on_open_change={move |next: bool| open.set(next)}>
+                    <sheet::SheetTrigger label="Open sheet">"Open sheet"</sheet::SheetTrigger>
+                    <sheet::SheetOverlay />
+                    <sheet::SheetContent content={move || view! {
+                        <>
+                            <sheet::SheetHeader>
+                                <sheet::SheetTitle>"Edit profile"</sheet::SheetTitle>
+                                <sheet::SheetDescription>"Update your details."</sheet::SheetDescription>
+                            </sheet::SheetHeader>
+                            <sheet::SheetBody label="Sheet content">
+                                <For each={(1..=14).collect::<Vec<u32>>()} key={|item: &u32| *item}>
+                                    <p class="mb-4 text-sm leading-normal">
+                                        {format!("Line {item}: Some sheet body content that needs to scroll.")}
+                                    </p>
+                                </For>
+                            </sheet::SheetBody>
+                            <sheet::SheetFooter>
+                                <sheet::SheetClose label="Cancel">"Cancel"</sheet::SheetClose>
+                            </sheet::SheetFooter>
+                        </>
+                    }} />
+                </sheet::Sheet>
+            </div>
+        }
+    }
+
+    #[test]
+    fn registry_sheet_opens_from_all_sides_scrolls_and_closes() {
+        let open = signal(false);
+        let Some(mut app) = headless_app(sheet_app(open)) else {
+            return;
+        };
+        app.click(Query::by_role(AccessRole::Button).name("Open sheet"))
+            .expect("open");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        let dialog = app
+            .query_one(&Query::by_role(AccessRole::Dialog))
+            .expect("sheet panel");
+        let id = dialog.node_id();
+        assert_eq!(attr(&app, id, "aria-modal").as_deref(), Some("true"));
+        assert_eq!(attr(&app, id, "data-state").as_deref(), Some("open"));
+        let labelled = attr(&app, id, "aria-labelledby").expect("labelledby");
+        let described = attr(&app, id, "aria-describedby").expect("describedby");
+        assert!(!labelled.is_empty() && !described.is_empty());
+        let sources = app_class_sources(&app);
+        assert!(
+            sources.iter().any(|source| {
+                source.contains("slide-in-from-right")
+                    && source.contains("slide-out-to-right")
+                    && source.contains("data-[state=open]:duration-500")
+                    && source.contains("motion-reduce:animate-none")
+            }),
+            "side animation and motion-reduce: {sources:?}"
+        );
+
+        // Right side: the panel is flush to the right edge and capped by sm:max-w-sm.
+        let panel = dialog.bounds;
+        assert!(
+            (panel.origin.x + panel.size.width - 640.0).abs() < 1.0,
+            "{panel:?}"
+        );
+        assert!(
+            panel.size.width > 100.0 && panel.size.width <= 384.5,
+            "{panel:?}"
+        );
+        assert_eq!(panel.origin.y, 0.0);
+        assert!((panel.size.height - 480.0).abs() < 1.0);
+
+        // The body scrolls between a fixed header and footer.
+        let title = app
+            .query_one(&Query::by_role(AccessRole::Heading).name("Edit profile"))
+            .expect("title")
+            .bounds;
+        let footer = app
+            .query_one(&Query::by_role(AccessRole::Button).name("Cancel"))
+            .expect("footer")
+            .bounds;
+        assert!(title.origin.y >= panel.origin.y);
+        assert!(footer.origin.y + footer.size.height <= panel.origin.y + panel.size.height);
+        let viewport_id = app
+            .tree()
+            .nodes()
+            .find(|node| attr(&app, node.id(), "data-scroll-area-viewport").is_some())
+            .expect("body viewport")
+            .id();
+        let viewport_bounds = app.tree().node(viewport_id).expect("viewport").bounds();
+        assert!(viewport_bounds.size.height >= 64.0, "{viewport_bounds:?}");
+        for _ in 0..8 {
+            if focused(&mut app)
+                .and_then(|element| element.name)
+                .as_deref()
+                == Some("Sheet content")
+            {
+                break;
+            }
+            app.key("Tab").expect("tab");
+        }
+        assert_eq!(
+            focused(&mut app).and_then(|element| element.name),
+            Some(String::from("Sheet content"))
+        );
+        app.key("PageDown").expect("scroll body");
+        settle(&mut app);
+        assert!(app.tree().scroll_offset(viewport_id).y > 0.0);
+
+        // Escape closes and returns focus to the trigger.
+        app.key("Escape").expect("escape");
+        app.advance_time(Duration::from_millis(500))
+            .expect("settle");
+        assert!(
+            app.query(&Query::by_role(AccessRole::Dialog))
+                .expect("query")
+                .is_empty()
+        );
+        assert_eq!(
+            focused(&mut app).and_then(|element| element.name),
+            Some(String::from("Open sheet"))
+        );
+
+        // The corner close button closes too.
+        app.click(Query::by_role(AccessRole::Button).name("Open sheet"))
+            .expect("reopen");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        app.click(Query::by_role(AccessRole::Button).name("Close"))
+            .expect("close");
+        app.advance_time(Duration::from_millis(500))
+            .expect("settle");
+        assert!(
+            app.query(&Query::by_role(AccessRole::Dialog))
+                .expect("query")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn registry_sheet_sides_anchor_to_the_four_edges() {
+        for (side, class_needle) in [
+            (sheet::Side::Top, "slide-in-from-top"),
+            (sheet::Side::Bottom, "slide-in-from-bottom"),
+            (sheet::Side::Left, "slide-in-from-left"),
+            (sheet::Side::Right, "slide-in-from-right"),
+        ] {
+            let Some(mut app) = headless_app(view! {
+                <div class="h-full w-full bg-background">
+                    <sheet::Sheet open={true}>
+                        <sheet::SheetOverlay />
+                        <sheet::SheetContent side={side} content={move || view! {
+                            <>
+                                <sheet::SheetHeader>
+                                    <sheet::SheetTitle>"Panel"</sheet::SheetTitle>
+                                    <sheet::SheetDescription>"Side panel"</sheet::SheetDescription>
+                                </sheet::SheetHeader>
+                            </>
+                        }} />
+                    </sheet::Sheet>
+                </div>
+            }) else {
+                return;
+            };
+            app.advance_time(Duration::ZERO).expect("frame");
+            let panel = app
+                .query_one(&Query::by_role(AccessRole::Dialog))
+                .expect("panel")
+                .bounds;
+            assert!(
+                app_class_sources(&app)
+                    .iter()
+                    .any(|source| source.contains(class_needle)),
+                "{side:?}: {class_needle}"
+            );
+            match side {
+                sheet::Side::Top => {
+                    assert_eq!(panel.origin.y, 0.0);
+                    assert_eq!(panel.size.width, 640.0);
+                }
+                sheet::Side::Bottom => {
+                    assert!(
+                        (panel.origin.y + panel.size.height - 480.0).abs() < 1.0,
+                        "{panel:?}"
+                    );
+                    assert_eq!(panel.size.width, 640.0);
+                }
+                sheet::Side::Left => {
+                    assert_eq!(panel.origin.x, 0.0);
+                    assert_eq!(panel.origin.y, 0.0);
+                }
+                sheet::Side::Right => {
+                    assert!(
+                        (panel.origin.x + panel.size.width - 640.0).abs() < 1.0,
+                        "{panel:?}"
+                    );
+                    assert_eq!(panel.origin.y, 0.0);
+                }
+            }
         }
     }
 }
