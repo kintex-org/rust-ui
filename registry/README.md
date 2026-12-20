@@ -197,12 +197,16 @@ against it and produces a hostable registry directory with inline contents.
     styled. `CommandDialog` takes its body through a `content` factory like
     the dialog item and applies the dialog-specific sizes through a context;
     the spacing between sibling groups (`… ~ [cmdk-group]:pt-0`) has no
-    counterpart. `sr-only` does not exist: the dialog header uses an absolute
-    1 px transparent box that stays in the accessibility tree.
-    `placeholder:text-muted-foreground` and `scroll-py-1` are omitted, and
-    `border-b` gets `border-border`. `CommandLoading` has no shadcn/ui
-    counterpart and follows `CommandEmpty`. `CommandShortcut` only shows its
-    text and registers no shortcut.
+    counterpart. It forwards the command settings (`value` and its callback,
+    `highlighted_value` and its callback, `filter`, `filtering`, `loops`); an
+    uncontrolled search starts again from its initial value after close and
+    reopen, while a controlled value stays with the app. `sr-only` does not
+    exist: the dialog header uses an absolute 1 px transparent box that stays
+    in the accessibility tree and mounts inside the content, so it exists only
+    while the dialog is open. `placeholder:text-muted-foreground` and
+    `scroll-py-1` are omitted, and `border-b` gets `border-border`.
+    `CommandLoading` has no shadcn/ui counterpart and follows `CommandEmpty`.
+    `CommandShortcut` only shows its text and registers no shortcut.
 - Each component file is independently copyable, carries a short header
   comment, English rustdoc and at least one `#[story]` for the later headless
   preview. It uses only the facade `rui` and theme tokens; primitives come as
@@ -285,8 +289,10 @@ against it and produces a hostable registry directory with inline contents.
   with optional icon, keywords, shortcut, disabled and force_mount state,
   separator; custom filter, `filtering(false)` for asynchronous results,
   controlled search and highlight, `loops`; `CommandDialog` composes Dialog
-  with hidden title and description, optional close button, focus into the
-  search field and back to the trigger, Escape and controlled `open`),
+  with a hidden title and description mounted inside the content while open,
+  optional close button, the same search, highlight, filter, filtering and
+  loops settings, focus into the search field and back to the trigger, Escape
+  and controlled `open`),
   Tooltip (Provider, Root, Trigger, content
   factory with arrow; opens without delay unless `delay` is set) and Toast
   (Provider with queue, viewport with `item_class`, `close_class`,
