@@ -3,7 +3,9 @@
 use std::time::Duration;
 
 use rui::WindowCommand;
-use rui::events::{MouseButton, PointerKind, PointerPhase};
+use rui::events::{
+    InputEvent, Key, KeyEvent, KeyState, MouseButton, NamedKey, PointerKind, PointerPhase,
+};
 use rui::prelude::*;
 use rui::scene::SceneItem;
 use rui::test::{HeadlessApp, Query};
@@ -45,6 +47,19 @@ fn font_ids(app: &HeadlessApp) -> Vec<u32> {
     ids.sort_unstable();
     ids.dedup();
     ids
+}
+
+fn send_key_event(
+    app: &mut HeadlessApp,
+    key: Key,
+    state: KeyState,
+    repeat: bool,
+    is_composing: bool,
+) {
+    let mut event = KeyEvent::new(key, state);
+    event.repeat = repeat;
+    event.is_composing = is_composing;
+    app.input(InputEvent::Key(event)).unwrap();
 }
 
 #[test]
@@ -257,6 +272,111 @@ fn frameless_resize_edges_request_resize() {
         )
         .unwrap();
     }
+}
+
+#[test]
+fn story_buttons_support_tab_enter_and_space_once() {
+    let Some(mut app) = app(WindowChrome::MacOs) else {
+        return;
+    };
+    app.key("Tab").unwrap();
+    assert!(
+        app.query_one(&Query::by_test_id("title-button"))
+            .unwrap()
+            .focused,
+        "Tab focuses the title bar button"
+    );
+    app.key("Enter").unwrap();
+    app.query_one(&Query::by_text("Clicked 1")).unwrap();
+    send_key_event(
+        &mut app,
+        Key::Named(NamedKey::Enter),
+        KeyState::Pressed,
+        true,
+        false,
+    );
+    send_key_event(
+        &mut app,
+        Key::Named(NamedKey::Enter),
+        KeyState::Pressed,
+        false,
+        true,
+    );
+    app.query_one(&Query::by_text("Clicked 1")).unwrap();
+    assert!(
+        app.tree_mut().take_window_commands().is_empty(),
+        "repeat and composing Enters do not drag"
+    );
+
+    send_key_event(
+        &mut app,
+        Key::Named(NamedKey::Space),
+        KeyState::Pressed,
+        false,
+        false,
+    );
+    app.query_one(&Query::by_text("Clicked 1")).unwrap();
+    send_key_event(
+        &mut app,
+        Key::Named(NamedKey::Space),
+        KeyState::Released,
+        false,
+        false,
+    );
+    app.query_one(&Query::by_text("Clicked 2")).unwrap();
+
+    app.key("Tab").unwrap();
+    assert!(
+        app.query_one(&Query::by_test_id("open-url"))
+            .unwrap()
+            .focused,
+        "Tab focuses the URL button"
+    );
+    app.key("Enter").unwrap();
+    assert_eq!(
+        app.tree_mut().take_window_commands(),
+        vec![WindowCommand::OpenUrl(String::from("https://example.com"))]
+    );
+    send_key_event(
+        &mut app,
+        Key::Named(NamedKey::Space),
+        KeyState::Pressed,
+        false,
+        false,
+    );
+    assert!(app.tree_mut().take_window_commands().is_empty());
+    send_key_event(
+        &mut app,
+        Key::Named(NamedKey::Space),
+        KeyState::Released,
+        false,
+        false,
+    );
+    assert_eq!(
+        app.tree_mut().take_window_commands(),
+        vec![WindowCommand::OpenUrl(String::from("https://example.com"))]
+    );
+
+    send_key_event(
+        &mut app,
+        Key::Named(NamedKey::Space),
+        KeyState::Pressed,
+        false,
+        false,
+    );
+    app.key("Tab").unwrap();
+    send_key_event(
+        &mut app,
+        Key::Named(NamedKey::Space),
+        KeyState::Released,
+        false,
+        false,
+    );
+    assert!(
+        app.tree_mut().take_window_commands().is_empty(),
+        "blur cancels an armed Space press on the URL button"
+    );
+    app.query_one(&Query::by_text("Clicked 2")).unwrap();
 }
 
 #[test]

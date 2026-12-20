@@ -4,7 +4,7 @@
 //! The story uses the bundled JetBrains Mono font from the repository under
 //! the family [`FONT_FAMILY`] (license: `crates/rui-text/assets/JetBrainsMono-OFL.txt`).
 
-use rui::events::{InputEvent, MouseButton};
+use rui::events::{InputEvent, Key, KeyState, MouseButton, NamedKey};
 use rui::prelude::*;
 use rui::{ResizeEdge, TitleBarOptions, WindowCommand, WindowOptions};
 
@@ -99,6 +99,64 @@ const LINK_BUTTON_CLASS: Class = tw!(
     "w-fit rounded-sm text-sm font-medium text-primary underline outline-none hover:no-underline focus-visible:ring-[3px] focus-visible:ring-ring/50"
 );
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyTrigger {
+    Activate,
+    Armed,
+    Ignore,
+}
+
+fn key_down(cx: &mut EventCtx<'_>, armed: Signal<bool>) -> KeyTrigger {
+    let InputEvent::Key(key) = cx.input() else {
+        return KeyTrigger::Ignore;
+    };
+    if key.state != KeyState::Pressed || key.is_composing || cx.target() != cx.current_target() {
+        return KeyTrigger::Ignore;
+    }
+    match key.key {
+        Key::Named(NamedKey::Enter) => {
+            cx.prevent_default();
+            armed.set(false);
+            if key.repeat {
+                KeyTrigger::Ignore
+            } else {
+                KeyTrigger::Activate
+            }
+        }
+        Key::Named(NamedKey::Space) => {
+            cx.prevent_default();
+            if !key.repeat {
+                armed.set(true);
+            }
+            KeyTrigger::Armed
+        }
+        _ => KeyTrigger::Ignore,
+    }
+}
+
+fn key_up(cx: &mut EventCtx<'_>, armed: Signal<bool>) -> bool {
+    let InputEvent::Key(key) = cx.input() else {
+        return false;
+    };
+    if key.state != KeyState::Released || cx.target() != cx.current_target() {
+        return false;
+    }
+    if matches!(key.key, Key::Named(NamedKey::Space)) {
+        cx.prevent_default();
+        if key.is_composing {
+            armed.set(false);
+        } else if armed.get() {
+            armed.set(false);
+            return true;
+        }
+    }
+    false
+}
+
+fn open_example_url(cx: &mut EventCtx<'_>) {
+    let _ = cx.open_url("https://example.com");
+}
+
 fn is_primary_pointer(cx: &EventCtx<'_>) -> bool {
     match cx.input() {
         InputEvent::Pointer(pointer) => {
@@ -174,12 +232,8 @@ pub fn story_view(chrome: WindowChrome) -> impl View {
         WindowChrome::MacOs => AnyView::new(div()),
     };
     let rows: Vec<String> = (1..=24).map(|index| format!("Row {index}")).collect();
-    let on_title_button = move |_cx: &mut EventCtx<'_>| {
-        clicks.update(|count| *count += 1);
-    };
-    let open_url = move |cx: &mut EventCtx<'_>| {
-        let _ = cx.open_url("https://example.com");
-    };
+    let title_armed = signal(false);
+    let url_armed = signal(false);
     view! {
         <div
             class="relative flex h-full w-full flex-col overflow-hidden bg-background text-foreground"
@@ -196,7 +250,23 @@ pub fn story_view(chrome: WindowChrome) -> impl View {
                     label="Title bar button"
                     test_id="title-button"
                     class={TITLE_BUTTON_CLASS}
-                    on:click={on_title_button}
+                    on:click={move |cx: &mut EventCtx<'_>| {
+                        if cx.is_default_prevented() {
+                            return;
+                        }
+                        clicks.update(|count| *count += 1);
+                    }}
+                    on:key-down={move |cx: &mut EventCtx<'_>| {
+                        if key_down(cx, title_armed) == KeyTrigger::Activate {
+                            clicks.update(|count| *count += 1);
+                        }
+                    }}
+                    on:key-up={move |cx: &mut EventCtx<'_>| {
+                        if key_up(cx, title_armed) {
+                            clicks.update(|count| *count += 1);
+                        }
+                    }}
+                    on:blur={move |_cx: &mut EventCtx<'_>| title_armed.set(false)}
                 >
                     {move || format!("Clicked {}", clicks.get())}
                 </button>
@@ -215,7 +285,23 @@ pub fn story_view(chrome: WindowChrome) -> impl View {
                     label="Open example.com"
                     test_id="open-url"
                     class={LINK_BUTTON_CLASS}
-                    on:click={open_url}
+                    on:click={move |cx: &mut EventCtx<'_>| {
+                        if cx.is_default_prevented() {
+                            return;
+                        }
+                        open_example_url(cx);
+                    }}
+                    on:key-down={move |cx: &mut EventCtx<'_>| {
+                        if key_down(cx, url_armed) == KeyTrigger::Activate {
+                            open_example_url(cx);
+                        }
+                    }}
+                    on:key-up={move |cx: &mut EventCtx<'_>| {
+                        if key_up(cx, url_armed) {
+                            open_example_url(cx);
+                        }
+                    }}
+                    on:blur={move |_cx: &mut EventCtx<'_>| url_armed.set(false)}
                 >
                     "Open https://example.com"
                 </button>
