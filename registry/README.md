@@ -89,14 +89,15 @@ against it and produces a hostable registry directory with inline contents.
   settings-page block `destructive-text` — with the same values as
   `destructive`, so the error text can be adjusted separately. Dialog and
   AlertDialog bring `overlay` (darkening, no text token) and
-  `muted-foreground`, Popover, DropdownMenu, ContextMenu, Select and
-  Combobox `popover`, `popover-foreground` and `muted-foreground`, Toast
+  `muted-foreground`, Popover, DropdownMenu, ContextMenu, Select, Combobox and
+  Command `popover`, `popover-foreground` and `muted-foreground`, Toast
   `popover`, `popover-foreground` and `muted-foreground`, Sheet `overlay` and
   `muted-foreground`, Table `muted-foreground`; Tooltip and Resizable use the
   init tokens and bring no own tokens.
 - **Contrast of the token pairs** (by WCAG relative luminance; measured in
-  the fixture tests `registry_overlay_text_meets_contrast_in_light_and_dark`
-  and `registry_contrast_for_button_variants_tabs_and_placeholder`, which fail
+  the fixture tests `registry_overlay_text_meets_contrast_in_light_and_dark`,
+  `registry_command_text_meets_contrast_in_light_and_dark` and
+  `registry_contrast_for_button_variants_tabs_and_placeholder`, which fail
   below 4.5:1; all foreground/background pairs from light and dark meet
   WCAG AA ≥ 4.5:1). `overlay` is a darkening without text
   (`oklch(0 0 0 / 0.5)` in both themes) and therefore is not subject to a
@@ -190,6 +191,18 @@ against it and produces a hostable registry directory with inline contents.
   - The app shell's sidebar collapses without animation because the engine
     knows no width transitions; the keyboard shortcut works as long as focus
     is in the app shell.
+  - Command's group heading receives its classes through `heading_class`
+    instead of a child selector, and an item's optional `icon` carries its
+    size and muted color itself; icons placed in the item children are not
+    styled. `CommandDialog` takes its body through a `content` factory like
+    the dialog item and applies the dialog-specific sizes through a context;
+    the spacing between sibling groups (`… ~ [cmdk-group]:pt-0`) has no
+    counterpart. `sr-only` does not exist: the dialog header uses an absolute
+    1 px transparent box that stays in the accessibility tree.
+    `placeholder:text-muted-foreground` and `scroll-py-1` are omitted, and
+    `border-b` gets `border-border`. `CommandLoading` has no shadcn/ui
+    counterpart and follows `CommandEmpty`. `CommandShortcut` only shows its
+    text and registers no shortcut.
 - Each component file is independently copyable, carries a short header
   comment, English rustdoc and at least one `#[story]` for the later headless
   preview. It uses only the facade `rui` and theme tokens; primitives come as
@@ -267,7 +280,14 @@ against it and produces a hostable registry directory with inline contents.
   ContextMenu (right-click menu at the mouse pointer), Select (trigger with
   chevron-down SVG and value/placeholder, Content, Item with checkmark),
   Combobox (text field with chevron button, filtering list with selection
-  checkmark and empty message), Tooltip (Provider, Root, Trigger, content
+  checkmark and empty message), Command (search input with search icon,
+  scrollable list, empty and loading messages, groups with headings, items
+  with optional icon, keywords, shortcut, disabled and force_mount state,
+  separator; custom filter, `filtering(false)` for asynchronous results,
+  controlled search and highlight, `loops`; `CommandDialog` composes Dialog
+  with hidden title and description, optional close button, focus into the
+  search field and back to the trigger, Escape and controlled `open`),
+  Tooltip (Provider, Root, Trigger, content
   factory with arrow; opens without delay unless `delay` is set) and Toast
   (Provider with queue, viewport with `item_class`, `close_class`,
   `action_class` and `cancel_class`; icons for info, success, warning, error
@@ -354,8 +374,8 @@ tests in `cli/cargo-rui/tests/cli.rs`. The reference registry provides
 shadcn/ui-styled components and blocks; `init` creates `src/ui/mod.rs`
 and `add` wires the copied modules. The fixture `apps/registry-fixture`
 compiles every registry item verbatim and checks mounting, basic interactions
-(Dialog, AlertDialog, Popover, menu, ContextMenu, Select, Combobox, Checkbox,
-RadioGroup, Slider, Textarea, ScrollArea, Table, Resizable, Sheet, Toast,
-Tooltip, app shell) as well
+(Dialog, AlertDialog, Popover, menu, ContextMenu, Select, Combobox, Command,
+Checkbox, RadioGroup, Slider, Textarea, ScrollArea, Table, Resizable, Sheet,
+Toast, Tooltip, app shell) as well
 as the text contrasts in light and dark; a CLI integration test runs `init` +
 `add` of every registry item in a fresh temp project and builds offline.

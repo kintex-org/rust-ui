@@ -320,6 +320,14 @@
       "version": "0.1.0",
       "categories": ["overlay"],
       "item": "items/sheet.json"
+    },
+    {
+      "name": "command",
+      "type": "component",
+      "description": "Command palette with search field, filtered groups, empty and loading messages, shortcuts, and a dialog variant",
+      "version": "0.1.0",
+      "categories": ["navigation", "overlay"],
+      "item": "items/command.json"
     }
   ]
 }

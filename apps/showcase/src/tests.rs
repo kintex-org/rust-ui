@@ -441,3 +441,32 @@ fn sheet_snapshots() {
     app.click(Query::by_name("Open sheet")).unwrap();
     assert_themes(&mut app, "sheet");
 }
+
+#[test]
+fn command_snapshots() {
+    let stories: &[Story] = &[
+        ("command", Size::new(520., 420.), || {
+            AnyView::new(items::command::default())
+        }),
+        ("command-empty", Size::new(520., 340.), || {
+            AnyView::new(items::command::empty())
+        }),
+    ];
+    for (name, size, build) in stories {
+        let Some(mut app) = app(
+            *size,
+            view! { <div class="flex h-full w-full items-center justify-center bg-background p-6 text-foreground">{build()}</div> },
+        ) else {
+            return;
+        };
+        assert_themes(&mut app, name);
+    }
+    let Some(mut app) = app(
+        Size::new(640., 480.),
+        view! { <div class="h-full w-full bg-background p-6 text-foreground">{items::command::dialog()}</div> },
+    ) else {
+        return;
+    };
+    app.click(Query::by_name("Open command palette")).unwrap();
+    assert_themes(&mut app, "command-dialog");
+}
