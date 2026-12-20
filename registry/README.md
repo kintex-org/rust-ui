@@ -212,7 +212,7 @@ against it and produces a hostable registry directory with inline contents.
   header/body/footer, selected rows, hover, horizontal scrolling, truncating
   cells) and Resizable (panel group, panels, handle with grip, horizontal,
   vertical and nested groups, controlled sizes, min/max, collapsible panels,
-  pointer capture, keyboard resizing and the `splitter` role).
+  pointer capture, keyboard resizing and the `separator` role).
 - Display and feedback components:
   - Kbd (`Kbd` for one key, `KbdGroup` for a combination). It only shows its
     children and registers no shortcut.
