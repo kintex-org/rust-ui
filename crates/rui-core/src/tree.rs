@@ -1207,6 +1207,25 @@ impl TreeHandle {
         }
     }
 
+    /// Returns a reactive signal tracking whether the window is maximized.
+    ///
+    /// The signal is created lazily in the tree owner and updated by the app
+    /// runner from the platform's window state or by
+    /// [`UiTree::set_window_maximized`].
+    ///
+    /// ```rust
+    /// use rui_core::tree::UiTree;
+    ///
+    /// let tree = UiTree::new();
+    /// assert!(!tree.handle().window_maximized().get());
+    /// ```
+    pub fn window_maximized(&self) -> crate::reactive::Signal<bool> {
+        match self.shared.upgrade() {
+            Some(shared) => window_maximized_signal(&shared),
+            None => crate::reactive::signal(false),
+        }
+    }
+
     /// Returns whether the currently focused node is `root` or one of its
     /// descendants.
     ///
@@ -1538,6 +1557,10 @@ pub(crate) struct TreeShared {
     /// Queued color scheme overrides from `TreeHandle::set_color_scheme`,
     /// applied by `apply_requests`.
     pub(crate) color_scheme_requests: Vec<Option<ColorScheme>>,
+    /// Mirror of the window's maximized state for `TreeHandle` readers.
+    pub(crate) window_maximized: bool,
+    /// Reactive signal of the window's maximized state, created lazily.
+    pub(crate) window_maximized_signal: Option<crate::reactive::Signal<bool>>,
     /// Branch roots that should receive focus once their subtree has been
     /// style-resolved, with an optional preferred target (the element that
     /// was focused when the branch was last active). Queued by `Switch` and
@@ -1698,6 +1721,22 @@ fn color_scheme_signal(shared: &Rc<RefCell<TreeShared>>) -> crate::reactive::Sig
     sig
 }
 
+/// Returns the lazy reactive signal of the maximized state, creating it in the
+/// tree owner on first use so it outlives individual consumers.
+fn window_maximized_signal(shared: &Rc<RefCell<TreeShared>>) -> crate::reactive::Signal<bool> {
+    let mut state = shared.borrow_mut();
+    if let Some(sig) = state.window_maximized_signal {
+        return sig;
+    }
+    let initial = state.window_maximized;
+    let sig = match &state.owner {
+        Some(owner) => owner.with(|| crate::reactive::signal(initial)),
+        None => crate::reactive::signal(initial),
+    };
+    state.window_maximized_signal = Some(sig);
+    sig
+}
+
 struct PointerDown {
     chain: Vec<NodeId>,
     start: Point,
@@ -1814,6 +1853,8 @@ pub struct UiTree {
     pub(crate) hovered: Option<NodeId>,
     pub(crate) pressed: Option<NodeId>,
     pointer_down: Option<PointerDown>,
+    /// Region that received a primary press, consumed on the matching up.
+    drag_region_press: Option<NodeId>,
     drag: Option<DragState>,
     click: Option<ClickState>,
     file_drag: Option<FileDragState>,
@@ -1889,6 +1930,7 @@ impl UiTree {
             hovered: None,
             pressed: None,
             pointer_down: None,
+            drag_region_press: None,
             drag: None,
             click: None,
             file_drag: None,
@@ -2478,6 +2520,55 @@ impl UiTree {
             && signal.get_untracked() != scheme
         {
             signal.set(scheme);
+        }
+    }
+
+    /// Returns a reactive signal tracking whether the window is maximized.
+    ///
+    /// The signal is updated by [`UiTree::set_window_maximized`] and read by
+    /// window-control components to choose between maximize and restore icons.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::tree::UiTree;
+    ///
+    /// let mut tree = UiTree::new();
+    /// let maximized = tree.window_maximized();
+    /// assert!(!maximized.get());
+    /// tree.set_window_maximized(true);
+    /// assert!(maximized.get());
+    /// ```
+    pub fn window_maximized(&self) -> crate::reactive::Signal<bool> {
+        window_maximized_signal(&self.shared)
+    }
+
+    /// Updates the window's maximized state and notifies readers of
+    /// [`UiTree::window_maximized`].
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::tree::UiTree;
+    ///
+    /// let mut tree = UiTree::new();
+    /// tree.set_window_maximized(true);
+    /// assert!(tree.window_maximized().get());
+    /// ```
+    pub fn set_window_maximized(&mut self, maximized: bool) {
+        let signal = {
+            let mut shared = self.shared.borrow_mut();
+            if shared.window_maximized == maximized {
+                return;
+            }
+            shared.window_maximized = maximized;
+            shared.window_maximized_signal
+        };
+        self.request_frame_internal();
+        if let Some(signal) = signal
+            && signal.get_untracked() != maximized
+        {
+            signal.set(maximized);
         }
     }
 
@@ -4346,6 +4437,23 @@ impl UiTree {
                 {
                     handled = true;
                 }
+                if primary
+                    && self.pointer_capture.is_none()
+                    && let Some(hit) = hit
+                    && let Some(region) = crate::window_drag::drag_region_for(self, hit)
+                {
+                    let count = self.click_count(region, pointer.position, now);
+                    self.next_click_count(region, pointer.position, now);
+                    if count == 2 {
+                        self.window_commands
+                            .push(WindowCommand::TitleBarDoubleClick);
+                        self.drag_region_press = None;
+                    } else {
+                        self.window_commands.push(WindowCommand::StartDrag);
+                        self.drag_region_press = Some(region);
+                    }
+                    return true;
+                }
                 let click_count = hit.map_or(1, |hit| self.click_count(hit, pointer.position, now));
                 let target = self.pointer_capture.or(hit);
                 let press_chain = target
@@ -4395,6 +4503,9 @@ impl UiTree {
             PointerPhase::Up => {
                 let hit = self.hit_test(pointer.position);
                 let mut handled = self.update_hover(hit, input);
+                if self.drag_region_press.take().is_some() {
+                    return handled;
+                }
                 let drag_active = self.drag.as_ref().is_some_and(|drag| drag.active);
                 let drag_started = self.drag.as_ref().is_some_and(|drag| drag.started);
                 if drag_active
@@ -4470,6 +4581,7 @@ impl UiTree {
                     let _ = self.dispatch_event(Event::Release, input, target, true);
                 }
                 self.pointer_down = None;
+                self.drag_region_press = None;
                 self.drag = None;
                 self.text_selection.cancel_drag();
                 self.pointer_capture = None;

@@ -212,6 +212,28 @@ impl Wake for ProxyWake {
     }
 }
 
+/// Action chosen for a double click on the title bar or drag region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TitleBarDoubleClick {
+    ToggleMaximize,
+    Minimize,
+    None,
+}
+
+/// Maps the macOS `AppleActionOnDoubleClick` preference to an action.
+fn title_bar_double_click_action(setting: Option<&str>) -> TitleBarDoubleClick {
+    match setting
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("minimize") => TitleBarDoubleClick::Minimize,
+        Some("none") => TitleBarDoubleClick::None,
+        Some("maximize") | Some("zoom") | None => TitleBarDoubleClick::ToggleMaximize,
+        Some(_) => TitleBarDoubleClick::ToggleMaximize,
+    }
+}
+
 /// Event-loop decision after a callback and its follow-up work completed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LoopDecision {
@@ -706,8 +728,27 @@ impl Platform for PlatformState {
                 entry.window.set_maximized(!entry.window.is_maximized());
             }
             WindowCommand::SetTitle(title) => entry.window.set_title(&title),
+            WindowCommand::TitleBarDoubleClick => {
+                #[cfg(target_os = "macos")]
+                let setting = crate::native::title_bar_double_click_setting();
+                #[cfg(not(target_os = "macos"))]
+                let setting: Option<String> = None;
+                match title_bar_double_click_action(setting.as_deref()) {
+                    TitleBarDoubleClick::ToggleMaximize => {
+                        entry.window.set_maximized(!entry.window.is_maximized());
+                    }
+                    TitleBarDoubleClick::Minimize => entry.window.set_minimized(true),
+                    TitleBarDoubleClick::None => {}
+                }
+            }
             WindowCommand::Close => {}
         }
+    }
+
+    fn window_maximized(&self, id: WindowId) -> bool {
+        self.windows
+            .get(&id)
+            .is_some_and(|entry| entry.window.is_maximized())
     }
 }
 
@@ -1192,6 +1233,10 @@ impl Platform for WinitPlatform {
         Platform::waker(&self.inner)
     }
 
+    fn window_maximized(&self, id: WindowId) -> bool {
+        Platform::window_maximized(&self.inner, id)
+    }
+
     fn window_command(&mut self, id: WindowId, command: WindowCommand) {
         Platform::window_command(&mut self.inner, id, command);
     }
@@ -1387,6 +1432,33 @@ mod tests {
             save_result.borrow().as_ref(),
             Some(Ok(Some(selected))) if selected == &path
         ));
+    }
+
+    #[test]
+    fn title_bar_double_click_maps_system_preference() {
+        assert_eq!(
+            title_bar_double_click_action(Some("Minimize")),
+            TitleBarDoubleClick::Minimize
+        );
+        assert_eq!(
+            title_bar_double_click_action(Some(" none ")),
+            TitleBarDoubleClick::None
+        );
+        assert_eq!(
+            title_bar_double_click_action(Some("Maximize")),
+            TitleBarDoubleClick::ToggleMaximize
+        );
+        assert_eq!(
+            title_bar_double_click_action(None),
+            TitleBarDoubleClick::ToggleMaximize
+        );
+    }
+
+    #[test]
+    fn pending_window_is_not_maximized() {
+        let mut state = PlatformState::new();
+        let window = Platform::create_window(&mut state, WindowOptions::default()).unwrap();
+        assert!(!Platform::window_maximized(&state, window));
     }
 
     #[test]

@@ -38,6 +38,7 @@ pub mod text_selection;
 pub mod traits;
 pub mod tree;
 pub mod view;
+pub mod window_drag;
 
 pub use access::{
     AccessAction, AccessChecked, AccessInvalid, AccessLive, AccessNode, AccessOrientation,
@@ -101,6 +102,7 @@ pub use view::{
     NodeRef, Presence, Show, SourceLocation, Switch, View, component, div, img, rich_text, svg,
     text,
 };
+pub use window_drag::DRAG_REGION_ATTRIBUTE;
 
 /// Runtime support surface used by code generated from `view!`, `variants!`,
 /// `#[component]`, and `#[story]`.

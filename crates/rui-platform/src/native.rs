@@ -26,6 +26,16 @@ pub(crate) fn app_kit_window(
     }
 }
 
+/// Reads the macOS preference for double-clicking the window title bar.
+#[cfg(target_os = "macos")]
+pub(crate) fn title_bar_double_click_setting() -> Option<String> {
+    use objc2_foundation::{NSString, NSUserDefaults};
+
+    NSUserDefaults::standardUserDefaults()
+        .stringForKey(&NSString::from_str("AppleActionOnDoubleClick"))
+        .map(|value| value.to_string())
+}
+
 /// Applies the macOS title bar traffic-light position.
 #[cfg(target_os = "macos")]
 pub(crate) fn apply_titlebar(

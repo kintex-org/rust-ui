@@ -2630,6 +2630,22 @@ pub trait Platform {
     /// ```
     fn waker(&self) -> Waker;
 
+    /// Returns whether the window is currently maximized.
+    ///
+    /// Backends without a maximized state report `false`.
+    ///
+    /// ```rust
+    /// use rui_core::traits::{Platform, WindowId};
+    ///
+    /// fn maximized(platform: &dyn Platform, window: WindowId) -> bool {
+    ///     platform.window_maximized(window)
+    /// }
+    /// ```
+    fn window_maximized(&self, id: WindowId) -> bool {
+        let _ = id;
+        false
+    }
+
     /// Executes a window management command for the given window.
     ///
     /// ```rust
@@ -2736,6 +2752,11 @@ pub enum WindowCommand {
     Close,
     /// Replaces the window title.
     SetTitle(String),
+    /// Performs the platform's title bar double-click action.
+    ///
+    /// On macOS this follows the system setting for double-clicking the title
+    /// bar (maximize, minimize, or nothing); other platforms toggle maximize.
+    TitleBarDoubleClick,
 }
 
 /// Largest clipboard image in bytes of RGBA8 pixels (128 MiB).

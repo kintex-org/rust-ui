@@ -761,6 +761,8 @@ impl AppHandler for AppRunner {
                     self.size = size;
                 }
                 self.scale = platform.scale_factor(window);
+                self.tree
+                    .set_window_maximized(platform.window_maximized(window));
                 platform.request_redraw(window);
             }
             Err(error) => eprintln!("rust-ui: failed to request window: {error}"),
@@ -807,6 +809,8 @@ impl AppHandler for AppRunner {
         }
         self.tree.handle_event(event);
         self.flush_commands(platform, window);
+        self.tree
+            .set_window_maximized(platform.window_maximized(window));
         if self.tree.needs_frame() {
             platform.request_redraw(window);
         }
@@ -823,6 +827,8 @@ impl AppHandler for AppRunner {
         }
         self.size = target.size;
         self.scale = target.scale;
+        self.tree
+            .set_window_maximized(platform.window_maximized(target.window));
         let now = Instant::now();
         let output = {
             let mut services = FrameServices::new(&mut self.layout, &mut self.text);
