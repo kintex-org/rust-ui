@@ -1787,6 +1787,79 @@ mod tests {
     }
 
     #[test]
+    fn font_family_with_two_faces_and_a_space_selects_bold() {
+        use rui_core::traits::{
+            GlyphRasterRequest, ParagraphStyle, TextSpan, TextStyle, TextSystem,
+        };
+        use rui_style::{ComputedStyle, ResolveCx, Rgba, Theme, parse_class, resolve};
+
+        let upright = include_bytes!("../../rui-text/assets/InterVariable.ttf").to_vec();
+        let italic = include_bytes!("../../rui-text/assets/InterVariable-Italic.ttf").to_vec();
+        let mut text = ParleyTextSystem::without_system_fonts();
+        register_fonts(
+            &mut text,
+            vec![
+                (String::from("Display Face"), upright),
+                (String::from("Display Face"), italic),
+            ],
+        )
+        .expect("both faces register under one family");
+
+        let run_for = |text: &mut ParleyTextSystem, classes: &str| {
+            let class = parse_class(classes, &Theme::default()).expect("class parses");
+            let style = resolve(&[&class], &ResolveCx::default(), &ComputedStyle::default());
+            assert_eq!(style.font_family, "Display Face");
+            let mut span_style = TextStyle::new(24.0, Rgba::BLACK);
+            span_style.font_family = Some(style.font_family.to_owned());
+            span_style.font_weight = style.font_weight;
+            span_style.font_style = style.font_style;
+            let layout = text
+                .layout(
+                    &[TextSpan::new("A", span_style)],
+                    &ParagraphStyle::default(),
+                    None,
+                    1.0,
+                )
+                .expect("layout");
+            let run = &layout.glyph_runs()[0];
+            (run.font, run.glyphs[0].glyph_id)
+        };
+
+        let regular = run_for(&mut text, "font-[Display_Face] font-normal");
+        let bold = run_for(&mut text, "font-[Display_Face] font-bold");
+        let italic_regular = run_for(&mut text, "font-[Display_Face] font-normal italic");
+        let italic_bold = run_for(&mut text, "font-[Display_Face] font-bold italic");
+        assert_ne!(regular.0, bold.0, "bold selects a different face instance");
+        assert_ne!(regular.0, italic_regular.0, "italic face is registered");
+        assert_ne!(italic_regular.0, italic_bold.0);
+        assert_ne!(bold.0, italic_bold.0);
+
+        let coverage = |text: &mut ParleyTextSystem, run: (rui_core::traits::FontId, u32)| {
+            let bitmap = text
+                .rasterize_glyph(&GlyphRasterRequest {
+                    font: run.0,
+                    size_px: 32.0,
+                    glyph_id: run.1,
+                    subpixel_x: 0.0,
+                    synthetic_oblique: None,
+                    variations: &[],
+                })
+                .expect("glyph rasterizes");
+            bitmap
+                .data
+                .iter()
+                .map(|&value| u64::from(value))
+                .sum::<u64>()
+        };
+        let regular_coverage = coverage(&mut text, regular);
+        let bold_coverage = coverage(&mut text, bold);
+        assert!(
+            bold_coverage > regular_coverage,
+            "font-bold must render the heavier face: {bold_coverage} vs {regular_coverage}"
+        );
+    }
+
+    #[test]
     fn builder_keeps_custom_fonts() {
         let app = App::window("Fonts", Size::new(320.0, 200.0)).with_font("Display", vec![1, 2, 3]);
         assert_eq!(app.fonts.len(), 1);
