@@ -862,7 +862,7 @@ Platform-neutral input types:
   `Drop`) with `EventCtx` (`event`, `input`, `target`, `current_target`, `phase`,
   `modifiers`, `pointer_position`, `stop_propagation`, `prevent_default`,
   `clipboard`, `focus`, `capture_pointer`, `release_pointer`, `window_command`,
-  `now`) and `EventHandler`. `EventCtx::now()` yields the dispatch time from
+  `open_url`, `now`) and `EventHandler`. `EventCtx::now()` yields the dispatch time from
   `handle_event_at` so that handlers can make time-dependent decisions (such as
   undo grouping) without their own clock and tests can control virtual time.
 
@@ -873,7 +873,8 @@ Platform-neutral input types:
   `request_redraw(WindowId)` and `window_command(WindowId, WindowCommand)`.
 - `WindowCommand`: `StartDrag`, `Resize(ResizeEdge)` with the eight directions
   `Top`, `TopRight`, `Right`, `BottomRight`, `Bottom`, `BottomLeft`, `Left`,
-  `TopLeft`, `Minimize`, `ToggleMaximize`, `Close`, `SetTitle(String)`.
+  `TopLeft`, `Minimize`, `ToggleMaximize`, `Close`, `SetTitle(String)`,
+  `OpenUrl(String)`, `TitleBarDoubleClick`.
   `Close` takes the same path as the native close button: the platform backend
   reports `WindowEvent::CloseRequested` to `AppHandler::event`, and only
   `Platform::close_window` destroys the window. The app can therefore prevent or defer closing.
@@ -994,6 +995,71 @@ Platform-neutral input types:
   `WindowEvent::SettingsChanged` to `UiTree::set_reduced_motion`. This
   method is the only write point of the tree state; the platform does not
   control animations directly.
+- Window foundations:
+  - `App::with_font(family, data)` registers OpenType font faces on the text
+    system before mounting the root view. Invalid bytes make `run` return
+    `PlatformError::Other` naming the family before a window is created. The
+    renderer initialization thread starts before the text system is awaited, so
+    both still overlap. Family names resolve through `font-[Family]` classes and
+    theme `font` tokens; families may contain spaces (`font-[Display_Face]` or
+    a theme token) and multiple faces may share one family, with `font-bold`
+    selecting the bold face or variable weight instance.
+    `HeadlessApp::new_with_fonts(size, scale, root, fonts)` accepts the same
+    `(family, bytes)` pairs; invalid data returns `TestError::InvalidArgument`
+    before GPU setup. Tests use the two bundled variable Inter faces plus the
+    two static fixtures; no static bold fixture exists in the repository.
+  - `WindowOptions.titlebar: TitleBarOptions { hidden_title, traffic_light_position }`
+    (`WindowOptions::with_titlebar`) is honored only on macOS. `hidden_title`
+    sets the transparent title bar, hidden title, and full-size content view.
+    `traffic_light_position` places the close/minimize/zoom buttons in logical
+    pixels from the window's top-left corner: the native title bar container
+    (the superview of the button superview) grows to
+    `max(native height, button height + 2 * position.y)`, is moved to
+    `window height - container height`, and the buttons keep their original
+    spacing with their top edge at `position.y`. Existing frames are left
+    untouched on redraw. Other platforms ignore these options. Automated tests
+    cover option mapping and the geometry function; the native placement was
+    not observed in a real window, including resize, full-screen, and
+    appearance changes.
+  - An element marked with `data-rui-drag-region`
+    (`rui_core::DRAG_REGION_ATTRIBUTE`) is a window drag region. Hit testing
+    walks physical parents only, so overlay content opened from a region
+    trigger is not part of the region. A primary press queues
+    `WindowCommand::StartDrag`; a second press within 500 ms at the same point
+    queues `WindowCommand::TitleBarDoubleClick`, which on macOS follows
+    `AppleActionOnDoubleClick` (`Minimize`, `None`, otherwise maximize) and
+    elsewhere toggles maximize; non-resizable windows never change size.
+    Interactive descendants (buttons, inputs, links, editors, focusable roles
+    including tree items, separators and splitters, handlers for press,
+    release, click, double/triple click, key, text input and drag events, and
+    selectable text) keep their own clicks and drags; handlers on the region
+    itself do not disable dragging. A new pointer down clears a stale drag
+    region press before anything else, and an Up of another mouse button does
+    not consume it.
+  - `Platform::window_maximized(id) -> bool` (default `false`) reports the
+    native maximized state. The app runner queries it after window creation and
+    after `Resized`, `ScaleFactorChanged`, and `Focused` window events only
+    (pointer moves and redraws do not query it) and mirrors the value into
+    `UiTree::window_maximized()` / `TreeHandle::window_maximized() -> Signal<bool>`
+    through `UiTree::set_window_maximized(bool)`.
+  - `EventCtx::open_url(url)` and `TreeHandle::open_url(url)` validate with
+    `validate_open_url(url) -> Result<(), UrlError>` and return the error
+    immediately without queueing anything on failure. A valid URL queues
+    `WindowCommand::OpenUrl(String)`; the tree handle queues it in the shared
+    request queue, wakes the runner, and works outside event dispatch. The app
+    runner validates again, flushes the command to `Platform::open_url`
+    (launch failures go to stderr with user info, query, and fragment removed),
+    and requests a redraw. Raw `WindowCommand::OpenUrl` commands are validated
+    by the runner and the platform backend so they cannot bypass validation.
+    `Platform::open_url` validates again and opens only `http` and `https`:
+    `NSWorkspace` on macOS, `xdg-open` with the URL as the single argument on
+    Linux, and `ShellExecuteW` with the URL as the single `lpFile` on Windows.
+    Leading or embedded whitespace, control characters, backslashes, quotes,
+    angle brackets, backticks, malformed schemes, missing hosts, and every
+    non-http(s) scheme are rejected with `PlatformError::Url(UrlError)`. The
+    default `Platform` implementation validates and then returns
+    `PlatformError::Unsupported`. No shell is used. Platform opening was not
+    exercised against a real browser in automated tests.
 - Time and waking: `schedule_wakeup(Instant)` and `waker() -> std::task::Waker`
   (Send + Sync, for async tasks). The platform keeps the earliest
   registered deadline and consumes it when triggered. `AppRunner::wakeup`

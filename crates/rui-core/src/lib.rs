@@ -38,6 +38,7 @@ pub mod text_selection;
 pub mod traits;
 pub mod tree;
 pub mod view;
+pub mod window_drag;
 
 pub use access::{
     AccessAction, AccessChecked, AccessInvalid, AccessLive, AccessNode, AccessOrientation,
@@ -90,8 +91,8 @@ pub use traits::{
     MenuSpec, NodeLayout, OpenDialogCallback, OpenDialogOptions, ParagraphStyle, Platform,
     PlatformError, Preedit, RenderError, Renderer, ResizeEdge, SaveDialogCallback,
     SaveDialogOptions, SelectionMode, TextEditor, TextError, TextHit, TextLayout, TextSelection,
-    TextSpan, TextStyle, TextSystem, TraySpec, WindowCommand, WindowHandle, WindowId,
-    WindowOptions, WindowTarget,
+    TextSpan, TextStyle, TextSystem, TitleBarOptions, TraySpec, UrlError, WindowCommand,
+    WindowHandle, WindowId, WindowOptions, WindowTarget, validate_open_url,
 };
 pub use tree::{
     AttributeBinding, BuildCx, ClassBinding, ColorScheme, DirtyFlags, Node, NodeId, NodeKind,
@@ -102,6 +103,7 @@ pub use view::{
     NodeRef, Presence, Show, SourceLocation, Switch, View, component, div, img, rich_text, svg,
     text,
 };
+pub use window_drag::DRAG_REGION_ATTRIBUTE;
 
 /// Runtime support surface used by code generated from `view!`, `variants!`,
 /// `#[component]`, and `#[story]`.

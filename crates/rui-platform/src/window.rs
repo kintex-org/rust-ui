@@ -2,8 +2,10 @@
 
 use std::sync::Arc;
 
+#[cfg(any(target_os = "macos", test))]
+use rui_core::geom::Point;
 use rui_core::geom::{Rect, Size};
-use rui_core::traits::{Cursor, ResizeEdge, WindowOptions};
+use rui_core::traits::{Cursor, ResizeEdge, TitleBarOptions, WindowOptions};
 use winit::dpi::LogicalSize;
 use winit::window::{CursorIcon, ResizeDirection, Window, WindowAttributes};
 
@@ -21,6 +23,7 @@ pub(crate) struct WindowEntry {
     pub(crate) translator: EventTranslator,
     pub(crate) redraw_requested: bool,
     pub(crate) transparent: bool,
+    titlebar: TitleBarOptions,
     ime_allowed: bool,
     ime_area: Option<Rect>,
     ime_focused: bool,
@@ -35,6 +38,7 @@ impl WindowEntry {
         redraw_requested: bool,
         access: AccessState,
         transparent: bool,
+        titlebar: TitleBarOptions,
     ) -> Self {
         let scale = window.scale_factor() as f32;
         let size = logical_size(window.inner_size(), scale);
@@ -47,12 +51,22 @@ impl WindowEntry {
             translator: EventTranslator::new(scale),
             redraw_requested,
             transparent,
+            titlebar,
             ime_allowed: false,
             ime_area: None,
             ime_focused: focused,
             ime_session: 0,
             ime_applied: ImeNativeState::DISABLED,
         }
+    }
+
+    /// Re-applies the configured macOS title bar geometry.
+    pub(crate) fn apply_titlebar(&self) {
+        #[cfg(target_os = "macos")]
+        crate::native::apply_titlebar(&self.window, self.titlebar);
+        // Other platforms ignore the option, so the field stays harmless.
+        #[cfg(not(target_os = "macos"))]
+        let _ = self.titlebar;
     }
 
     pub(crate) fn set_ime_allowed(&mut self, allowed: bool) {
@@ -111,6 +125,72 @@ pub(crate) struct PendingWindow {
     pub(crate) redraw_requested: bool,
 }
 
+/// Platform attributes derived from the window title bar options.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct TitleBarStyle {
+    /// Make the title bar transparent.
+    pub(crate) transparent_titlebar: bool,
+    /// Hide the window title text.
+    pub(crate) hidden_title: bool,
+    /// Extend content behind the title bar.
+    pub(crate) full_size_content: bool,
+    /// Requested traffic-light offset in logical pixels.
+    pub(crate) traffic_light_position: Option<Point>,
+}
+
+/// Maps the platform-neutral title bar options to native attributes.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn titlebar_style(options: &WindowOptions) -> TitleBarStyle {
+    TitleBarStyle {
+        transparent_titlebar: options.titlebar.hidden_title,
+        hidden_title: options.titlebar.hidden_title,
+        full_size_content: options.titlebar.hidden_title,
+        traffic_light_position: options.titlebar.traffic_light_position,
+    }
+}
+
+/// Geometry of the native title bar container and its traffic lights.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TrafficLightGeometry {
+    /// Height of the title bar container view.
+    pub(crate) container_height: f32,
+    /// Bottom origin of the container in window coordinates.
+    pub(crate) container_origin_y: f32,
+    /// Origins of the close, minimize, and zoom buttons in container space.
+    pub(crate) button_origins: [(f32, f32); 3],
+}
+
+/// Computes the title bar container and traffic light geometry.
+///
+/// All values are logical pixels. `position` is the top-left offset of the
+/// buttons from the window top-left corner. The container grows to keep the
+/// buttons clickable for tall offsets; their top edge sits at `position.y`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn traffic_light_geometry(
+    window_height: f32,
+    native_height: f32,
+    button_width: f32,
+    button_height: f32,
+    gap: f32,
+    position: Point,
+) -> TrafficLightGeometry {
+    let container_height = native_height.max(button_height + 2.0 * position.y);
+    let container_origin_y = window_height - container_height;
+    let y = container_height - position.y - button_height;
+    let stride = button_width + gap;
+    TrafficLightGeometry {
+        container_height,
+        container_origin_y,
+        button_origins: [
+            (position.x, y),
+            (position.x + stride, y),
+            (position.x + 2.0 * stride, y),
+        ],
+    }
+}
+
 /// Builds winit window attributes from the core window options.
 pub(crate) fn window_attributes(options: &WindowOptions) -> WindowAttributes {
     let mut attributes = Window::default_attributes()
@@ -130,6 +210,18 @@ pub(crate) fn window_attributes(options: &WindowOptions) -> WindowAttributes {
             f64::from(min_size.width),
             f64::from(min_size.height),
         ));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::WindowAttributesExtMacOS as _;
+
+        let style = titlebar_style(options);
+        if style.transparent_titlebar {
+            attributes = attributes
+                .with_titlebar_transparent(true)
+                .with_title_hidden(style.hidden_title)
+                .with_fullsize_content_view(style.full_size_content);
+        }
     }
     attributes
 }
@@ -172,6 +264,51 @@ pub(crate) fn resize_direction(edge: ResizeEdge) -> ResizeDirection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_title_maps_to_transparent_full_size_titlebar() {
+        let options =
+            WindowOptions::new("Demo", Size::new(400.0, 300.0)).with_titlebar(TitleBarOptions {
+                hidden_title: true,
+                traffic_light_position: Some(Point::new(14.0, 10.0)),
+            });
+        let style = titlebar_style(&options);
+        assert!(style.transparent_titlebar);
+        assert!(style.hidden_title);
+        assert!(style.full_size_content);
+        assert_eq!(style.traffic_light_position, Some(Point::new(14.0, 10.0)));
+
+        let plain = titlebar_style(&WindowOptions::default());
+        assert!(!plain.transparent_titlebar);
+        assert!(!plain.hidden_title);
+        assert!(!plain.full_size_content);
+        assert_eq!(plain.traffic_light_position, None);
+    }
+
+    #[test]
+    fn traffic_light_geometry_handles_top_offsets() {
+        for (offset, expected_height, expected_origin_y, expected_top) in [
+            (0.0, 28.0, 14.0, 0.0),
+            (10.0, 34.0, 10.0, 10.0),
+            (20.0, 54.0, 20.0, 20.0),
+            (30.0, 74.0, 30.0, 30.0),
+        ] {
+            let geometry =
+                traffic_light_geometry(800.0, 28.0, 14.0, 14.0, 8.0, Point::new(12.0, offset));
+            assert_eq!(geometry.container_height, expected_height);
+            assert_eq!(geometry.container_origin_y, 800.0 - expected_height);
+            assert_eq!(
+                geometry.button_origins,
+                [
+                    (12.0, expected_origin_y),
+                    (12.0 + 14.0 + 8.0, expected_origin_y),
+                    (12.0 + 2.0 * (14.0 + 8.0), expected_origin_y),
+                ]
+            );
+            let top_edge = geometry.container_height - (geometry.button_origins[0].1 + 14.0);
+            assert_eq!(top_edge, expected_top);
+        }
+    }
 
     #[test]
     fn all_resize_edges_map_to_distinct_directions() {

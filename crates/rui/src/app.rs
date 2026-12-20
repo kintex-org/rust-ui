@@ -23,8 +23,8 @@ use rui_core::events::{AccessEvent, InputEvent, WindowEvent};
 use rui_core::geom::Size;
 use rui_core::reactive::{register_platform_waker, run_ready_tasks};
 use rui_core::traits::{
-    AppHandler, MenuSpec, Platform, PlatformError, RenderError, Renderer, TraySpec, WindowCommand,
-    WindowId, WindowOptions, WindowTarget,
+    AppHandler, MenuSpec, Platform, PlatformError, RenderError, Renderer, TextSystem, TraySpec,
+    WindowCommand, WindowId, WindowOptions, WindowTarget, validate_open_url,
 };
 use rui_core::tree::{NodeId, TreeHandle, UiTree};
 use rui_core::view::View;
@@ -121,6 +121,7 @@ pub struct App {
     options: WindowOptions,
     gpu_context: Option<GpuContext>,
     system_fonts: bool,
+    fonts: Vec<(String, Vec<u8>)>,
     close_handler: Option<Box<dyn FnMut() -> bool>>,
     menu: Option<MenuSpec>,
     menu_handler: Option<MenuHandler>,
@@ -146,6 +147,7 @@ impl App {
             options,
             gpu_context: None,
             system_fonts: true,
+            fonts: Vec::new(),
             close_handler: None,
             menu: None,
             menu_handler: None,
@@ -208,6 +210,30 @@ impl App {
     /// ```
     pub fn with_system_fonts(mut self, enabled: bool) -> Self {
         self.system_fonts = enabled;
+        self
+    }
+
+    /// Registers a font family from OpenType font bytes.
+    ///
+    /// The family name is the value used by `font-[Family]` classes and by
+    /// theme `font` tokens that map to `Family`. Call this once per face; the
+    /// faces are registered in the order given. Invalid font data does not
+    /// panic: [`run`](Self::run) returns an error naming the family before a
+    /// window opens.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui::Size;
+    /// use rui::app::App;
+    ///
+    /// let bytes = std::fs::read("Display.ttf").unwrap_or_default();
+    /// let app = App::window("Fonts", Size::new(400.0, 300.0))
+    ///     .with_font("Display", bytes);
+    /// let _ = app;
+    /// ```
+    pub fn with_font(mut self, family: impl Into<String>, data: impl Into<Vec<u8>>) -> Self {
+        self.fonts.push((family.into(), data.into()));
         self
     }
 
@@ -406,11 +432,12 @@ impl App {
             .gpu_context
             .is_none()
             .then(|| std::thread::spawn(WgpuRenderer::try_new));
-        let mut platform = WinitPlatform::new();
-        let text = match pending_text {
+        let mut text = match pending_text {
             Some(pending) => pending.finish(),
             None => ParleyTextSystem::without_system_fonts(),
         };
+        register_fonts(&mut text, self.fonts)?;
+        let mut platform = WinitPlatform::new();
         let renderer = self.gpu_context.map(WgpuRenderer::with_context);
         let mut tree = UiTree::new();
         tree.set_image_sizer(rui_render::image_size::image_sizer());
@@ -464,6 +491,18 @@ impl App {
             None => Ok(()),
         }
     }
+}
+
+/// Registers the app's custom fonts and reports the family on failure.
+fn register_fonts(
+    text: &mut ParleyTextSystem,
+    fonts: Vec<(String, Vec<u8>)>,
+) -> Result<(), PlatformError> {
+    for (family, data) in fonts {
+        text.register_font(&family, data)
+            .map_err(|error| PlatformError::Other(format!("font '{family}': {error}")))?;
+    }
+    Ok(())
 }
 
 /// Runs an app with the given window options and root view.
@@ -550,12 +589,39 @@ fn warn_unsupported_or_propagate(error: PlatformError) -> Result<(), PlatformErr
     }
 }
 
+/// Returns `url` without user info, query, or fragment for error messages.
+fn redact_url_for_log(url: &str) -> String {
+    let without_suffix = url.split(['?', '#']).next().unwrap_or(url);
+    let Some((scheme, rest)) = without_suffix.split_once("://") else {
+        return without_suffix.to_owned();
+    };
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    format!("{scheme}://{host}{}", &rest[authority_end..])
+}
+
 fn flush_tree_commands(tree: &mut UiTree, platform: &mut dyn Platform, window: WindowId) {
     // Dialog requests queued by event handlers and tasks are dispatched
     // wherever window commands flush.
     drain_dialog_requests(platform);
     for command in tree.take_window_commands() {
-        platform.window_command(window, command);
+        match command {
+            WindowCommand::OpenUrl(url) => match validate_open_url(&url) {
+                Ok(()) => {
+                    if let Err(error) = platform.open_url(&url) {
+                        eprintln!(
+                            "rust-ui: failed to open {}: {error}",
+                            redact_url_for_log(&url)
+                        );
+                    }
+                }
+                Err(error) => eprintln!("rust-ui: refused URL command: {error}"),
+            },
+            command => platform.window_command(window, command),
+        }
     }
 }
 
@@ -726,6 +792,8 @@ impl AppHandler for AppRunner {
                     self.size = size;
                 }
                 self.scale = platform.scale_factor(window);
+                self.tree
+                    .set_window_maximized(platform.window_maximized(window));
                 platform.request_redraw(window);
             }
             Err(error) => eprintln!("rust-ui: failed to request window: {error}"),
@@ -757,6 +825,14 @@ impl AppHandler for AppRunner {
             }
             return;
         }
+        let refresh_maximized = matches!(
+            &event,
+            InputEvent::Window(
+                WindowEvent::Resized(_)
+                    | WindowEvent::ScaleFactorChanged(_)
+                    | WindowEvent::Focused(_)
+            )
+        );
         match &event {
             InputEvent::Window(WindowEvent::CreateFailed(message)) => {
                 eprintln!("rust-ui: window creation failed: {message}");
@@ -772,6 +848,10 @@ impl AppHandler for AppRunner {
         }
         self.tree.handle_event(event);
         self.flush_commands(platform, window);
+        if refresh_maximized {
+            self.tree
+                .set_window_maximized(platform.window_maximized(window));
+        }
         if self.tree.needs_frame() {
             platform.request_redraw(window);
         }
@@ -950,10 +1030,12 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::task::Waker;
 
     use rui_core::access::AccessUpdate;
-    use rui_core::geom::Rect;
+    use rui_core::events::{Event, InputEvent, PointerEvent, PointerPhase};
+    use rui_core::geom::{Point, Rect};
     use rui_core::overlay::Portal;
     use rui_core::traits::{
         Cursor, OpenDialogCallback, OpenDialogOptions, SaveDialogCallback, SaveDialogOptions,
@@ -961,6 +1043,7 @@ mod tests {
     };
     use rui_core::view::{NodeRef, div};
     use rui_primitives::text_input::{TextInput, TextInputProps};
+    use rui_style::{Theme, parse_class};
 
     use super::*;
 
@@ -976,6 +1059,8 @@ mod tests {
         next_wakeup: Option<Instant>,
         redraws: Vec<WindowId>,
         ime: Vec<ImeCall>,
+        maximized_queries: Cell<u32>,
+        opened_urls: Vec<String>,
     }
 
     impl DeadlinePlatform {
@@ -1067,7 +1152,158 @@ mod tests {
             Waker::noop().clone()
         }
 
+        fn window_maximized(&self, _id: WindowId) -> bool {
+            self.maximized_queries
+                .set(self.maximized_queries.get().saturating_add(1));
+            false
+        }
+
+        fn open_url(&mut self, url: &str) -> Result<(), PlatformError> {
+            self.opened_urls.push(url.to_owned());
+            Ok(())
+        }
+
         fn window_command(&mut self, _id: WindowId, _command: WindowCommand) {}
+    }
+
+    #[test]
+    fn runner_flushes_queued_open_url_and_requests_redraw() {
+        let mut tree = UiTree::new();
+        let handle = tree.handle();
+        handle
+            .open_url("https://example.com/docs?token=secret")
+            .unwrap();
+        let mut platform = DeadlinePlatform::default();
+        drive_wakeup(
+            &mut tree,
+            &mut platform,
+            Some(WindowId(1)),
+            None,
+            Instant::now(),
+        );
+        assert_eq!(
+            platform.opened_urls,
+            vec![String::from("https://example.com/docs?token=secret")]
+        );
+        assert_eq!(platform.redraws, vec![WindowId(1)]);
+    }
+
+    #[test]
+    fn runner_rejects_raw_open_url_command_without_calling_platform() {
+        let target = NodeRef::new();
+        let class = parse_class("w-[50px] h-[50px]", &Theme::default()).unwrap();
+        let mut tree = UiTree::new();
+        tree.mount_view(
+            div()
+                .class(class)
+                .node_ref(target.clone())
+                .on(Event::Click, |cx| {
+                    cx.window_command(WindowCommand::OpenUrl(String::from("file:///etc/passwd")));
+                }),
+        );
+        let mut layout = TaffyLayoutEngine::new();
+        let mut text = ParleyTextSystem::without_system_fonts();
+        let mut services = FrameServices::new(&mut layout, &mut text);
+        tree.frame(&mut services, Size::new(50.0, 50.0), 1.0, Instant::now());
+        let bounds = tree.node(target.id().unwrap()).unwrap().bounds();
+        let point = Point::new(bounds.origin.x + 5.0, bounds.origin.y + 5.0);
+        let now = Instant::now();
+        tree.handle_event_at(
+            InputEvent::Pointer(PointerEvent::new(PointerPhase::Down, point)),
+            now,
+        );
+        tree.handle_event_at(
+            InputEvent::Pointer(PointerEvent::new(PointerPhase::Up, point)),
+            now,
+        );
+        let mut platform = DeadlinePlatform::default();
+        flush_tree_commands(&mut tree, &mut platform, WindowId(1));
+        assert!(
+            platform.opened_urls.is_empty(),
+            "raw OpenUrl commands are validated before platform.open_url"
+        );
+    }
+
+    #[test]
+    fn redacted_url_removes_user_info_query_and_fragment() {
+        assert_eq!(
+            redact_url_for_log("https://user:pass@example.com:8443/docs?token=secret#part"),
+            "https://example.com:8443/docs"
+        );
+        assert_eq!(
+            redact_url_for_log("http://example.com?q=1"),
+            "http://example.com"
+        );
+        assert_eq!(
+            redact_url_for_log("https://example.com#frag"),
+            "https://example.com"
+        );
+    }
+
+    fn test_runner(tree: UiTree) -> AppRunner {
+        AppRunner {
+            tree,
+            layout: TaffyLayoutEngine::new(),
+            text: ParleyTextSystem::without_system_fonts(),
+            renderer: None,
+            pending_renderer: None,
+            init_error: Rc::new(RefCell::new(None)),
+            window: Some(WindowId(1)),
+            size: Size::new(320.0, 200.0),
+            scale: 1.0,
+            options: None,
+            close_handler: None,
+            menu_handler: None,
+            frame_handler: None,
+            frame_stats_handler: None,
+            frame_meter: FrameMeter::default(),
+            wakeups: 0,
+            hot_reload: DevHook::from_env(),
+            started: Instant::now(),
+            next_wakeup: None,
+            smoke_frame_limit: None,
+            frames_drawn: 0,
+            #[cfg(all(debug_assertions, feature = "inspect"))]
+            inspect: None,
+            #[cfg(all(debug_assertions, feature = "inspect"))]
+            inspect_requested: false,
+        }
+    }
+
+    #[test]
+    fn maximized_state_is_queried_only_after_window_events() {
+        let mut platform = DeadlinePlatform::default();
+        let mut runner = test_runner(UiTree::new());
+        let move_event =
+            InputEvent::Pointer(PointerEvent::new(PointerPhase::Move, Point::new(5.0, 5.0)));
+        runner.event(&mut platform, WindowId(1), move_event);
+        assert_eq!(
+            platform.maximized_queries.get(),
+            0,
+            "pointer moves do not query the window state"
+        );
+        assert!(platform.redraws.is_empty());
+
+        runner.event(
+            &mut platform,
+            WindowId(1),
+            InputEvent::Window(WindowEvent::Resized(Size::new(320.0, 200.0))),
+        );
+        assert_eq!(platform.maximized_queries.get(), 1);
+
+        runner.event(
+            &mut platform,
+            WindowId(1),
+            InputEvent::Window(WindowEvent::Focused(true)),
+        );
+        assert_eq!(platform.maximized_queries.get(), 2);
+
+        runner.event(
+            &mut platform,
+            WindowId(1),
+            InputEvent::Window(WindowEvent::ScaleFactorChanged(2.0)),
+        );
+        assert_eq!(platform.maximized_queries.get(), 3);
     }
 
     #[test]
@@ -1475,5 +1711,185 @@ mod tests {
                 ImeCall::Area(None),
             ]
         );
+    }
+
+    #[test]
+    fn register_fonts_accepts_valid_data_and_reports_broken_data() {
+        let font = include_bytes!("../../rui-text/tests/assets/static-outline.ttf").to_vec();
+        let mut text = ParleyTextSystem::without_system_fonts();
+        register_fonts(
+            &mut text,
+            vec![(String::from("RuiTestStatic"), font.clone())],
+        )
+        .expect("valid fixture font");
+
+        let mut broken = ParleyTextSystem::without_system_fonts();
+        let error = register_fonts(
+            &mut broken,
+            vec![(String::from("Broken Family"), vec![1, 2, 3, 4])],
+        )
+        .expect_err("broken font data must fail");
+        match error {
+            PlatformError::Other(message) => {
+                assert!(message.contains("font 'Broken Family'"));
+                assert!(message.contains("font load error"));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn registered_font_family_reaches_text_through_classes_and_theme_tokens() {
+        use rui_core::traits::{ParagraphStyle, TextSpan, TextStyle};
+        use rui_style::{ComputedStyle, ResolveCx, Rgba, Theme, parse_class, resolve};
+
+        let font = include_bytes!("../../rui-text/tests/assets/static-outline.ttf").to_vec();
+        let mut text = ParleyTextSystem::without_system_fonts();
+        let font_id = text
+            .register_font("RuiTestStatic", font)
+            .expect("valid fixture font");
+
+        let class =
+            parse_class("font-[RuiTestStatic]", &Theme::default()).expect("font class parses");
+        let theme = Theme::from_toml("[font]\ndisplay = \"RuiTestStatic\"\n")
+            .expect("theme with font token");
+        let token = parse_class("font-display", &theme).expect("theme font token parses");
+
+        for class in [class, token] {
+            let style = resolve(&[&class], &ResolveCx::default(), &ComputedStyle::default());
+            assert_eq!(style.font_family, "RuiTestStatic");
+            let mut span_style = TextStyle::new(16.0, Rgba::BLACK);
+            span_style.font_family = Some(style.font_family.to_owned());
+            let layout = text
+                .layout(
+                    &[TextSpan::new("A", span_style)],
+                    &ParagraphStyle::default(),
+                    None,
+                    1.0,
+                )
+                .expect("layout");
+            assert_eq!(layout.glyph_runs()[0].font, font_id);
+        }
+    }
+
+    #[test]
+    fn headless_app_accepts_custom_fonts() {
+        use rui_core::view::text;
+        use rui_style::{Theme, parse_class};
+        use rui_test::HeadlessApp;
+
+        let font = include_bytes!("../../rui-text/tests/assets/static-outline.ttf").to_vec();
+        let class =
+            parse_class("font-[RuiTestStatic]", &Theme::default()).expect("font class parses");
+        let root = div().class(class).child(text("A"));
+        match HeadlessApp::new_with_fonts(
+            Size::new(120.0, 60.0),
+            1.0,
+            root,
+            [("RuiTestStatic", font)],
+        ) {
+            Ok(app) => {
+                let root = app.tree().root().expect("root mounted");
+                assert_eq!(
+                    app.tree().node(root).unwrap().computed_style().font_family,
+                    "RuiTestStatic"
+                );
+                let has_custom_font = app.scene().layers().iter().any(|layer| {
+                    layer.items.iter().any(|item| match item {
+                        rui_core::scene::SceneItem::GlyphRun(run) => run.font.0 >= 5,
+                        _ => false,
+                    })
+                });
+                assert!(has_custom_font, "text is shaped with the registered font");
+            }
+            Err(error) => {
+                if std::env::var_os("CI").is_some() || std::env::var_os("RUI_REQUIRE_GPU").is_some()
+                {
+                    panic!("headless test requires a wgpu adapter: {error}");
+                }
+                eprintln!("skipping custom font headless test: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn font_family_with_two_faces_and_a_space_selects_bold() {
+        use rui_core::traits::{
+            GlyphRasterRequest, ParagraphStyle, TextSpan, TextStyle, TextSystem,
+        };
+        use rui_style::{ComputedStyle, ResolveCx, Rgba, Theme, parse_class, resolve};
+
+        let upright = include_bytes!("../../rui-text/assets/InterVariable.ttf").to_vec();
+        let italic = include_bytes!("../../rui-text/assets/InterVariable-Italic.ttf").to_vec();
+        let mut text = ParleyTextSystem::without_system_fonts();
+        register_fonts(
+            &mut text,
+            vec![
+                (String::from("Display Face"), upright),
+                (String::from("Display Face"), italic),
+            ],
+        )
+        .expect("both faces register under one family");
+
+        let run_for = |text: &mut ParleyTextSystem, classes: &str| {
+            let class = parse_class(classes, &Theme::default()).expect("class parses");
+            let style = resolve(&[&class], &ResolveCx::default(), &ComputedStyle::default());
+            assert_eq!(style.font_family, "Display Face");
+            let mut span_style = TextStyle::new(24.0, Rgba::BLACK);
+            span_style.font_family = Some(style.font_family.to_owned());
+            span_style.font_weight = style.font_weight;
+            span_style.font_style = style.font_style;
+            let layout = text
+                .layout(
+                    &[TextSpan::new("A", span_style)],
+                    &ParagraphStyle::default(),
+                    None,
+                    1.0,
+                )
+                .expect("layout");
+            let run = &layout.glyph_runs()[0];
+            (run.font, run.glyphs[0].glyph_id)
+        };
+
+        let regular = run_for(&mut text, "font-[Display_Face] font-normal");
+        let bold = run_for(&mut text, "font-[Display_Face] font-bold");
+        let italic_regular = run_for(&mut text, "font-[Display_Face] font-normal italic");
+        let italic_bold = run_for(&mut text, "font-[Display_Face] font-bold italic");
+        assert_ne!(regular.0, bold.0, "bold selects a different face instance");
+        assert_ne!(regular.0, italic_regular.0, "italic face is registered");
+        assert_ne!(italic_regular.0, italic_bold.0);
+        assert_ne!(bold.0, italic_bold.0);
+
+        let coverage = |text: &mut ParleyTextSystem, run: (rui_core::traits::FontId, u32)| {
+            let bitmap = text
+                .rasterize_glyph(&GlyphRasterRequest {
+                    font: run.0,
+                    size_px: 32.0,
+                    glyph_id: run.1,
+                    subpixel_x: 0.0,
+                    synthetic_oblique: None,
+                    variations: &[],
+                })
+                .expect("glyph rasterizes");
+            bitmap
+                .data
+                .iter()
+                .map(|&value| u64::from(value))
+                .sum::<u64>()
+        };
+        let regular_coverage = coverage(&mut text, regular);
+        let bold_coverage = coverage(&mut text, bold);
+        assert!(
+            bold_coverage > regular_coverage,
+            "font-bold must render the heavier face: {bold_coverage} vs {regular_coverage}"
+        );
+    }
+
+    #[test]
+    fn builder_keeps_custom_fonts() {
+        let app = App::window("Fonts", Size::new(320.0, 200.0)).with_font("Display", vec![1, 2, 3]);
+        assert_eq!(app.fonts.len(), 1);
+        assert_eq!(app.fonts[0].0, "Display");
+        assert_eq!(app.fonts[0].1, vec![1, 2, 3]);
     }
 }

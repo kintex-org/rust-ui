@@ -33,7 +33,10 @@ use crate::reactive::{Effect, Owner, Prop, Signal, batch, effect, flush_effects,
 use crate::scene::{ImageSource, ImageSrc, SurfaceId};
 use crate::scroll::{ScrollAxis, apply_scroll_delta, scroll_into_view_delta};
 use crate::text_selection::TextSelectionState;
-use crate::traits::{Clipboard, EditorFactory, EditorHandle, MemoryClipboard, WindowCommand};
+use crate::traits::{
+    Clipboard, EditorFactory, EditorHandle, MemoryClipboard, UrlError, WindowCommand,
+    validate_open_url,
+};
 use crate::view::{AnyView, ElementPatch, NodeRef, SourceLocation, View};
 
 /// Identifier of a node in a [`UiTree`].
@@ -1328,6 +1331,61 @@ impl TreeHandle {
         }
     }
 
+    /// Returns a reactive signal tracking whether the window is maximized.
+    ///
+    /// The signal is created lazily in the tree owner and updated by the app
+    /// runner from the platform's window state or by
+    /// [`UiTree::set_window_maximized`].
+    ///
+    /// ```rust
+    /// use rui_core::tree::UiTree;
+    ///
+    /// let tree = UiTree::new();
+    /// assert!(!tree.handle().window_maximized().get());
+    /// ```
+    pub fn window_maximized(&self) -> crate::reactive::Signal<bool> {
+        match self.shared.upgrade() {
+            Some(shared) => window_maximized_signal(&shared),
+            None => crate::reactive::signal(false),
+        }
+    }
+
+    /// Validates a URL and queues [`WindowCommand::OpenUrl`] for the app runner.
+    ///
+    /// The URL is validated immediately with [`validate_open_url`]; an invalid
+    /// URL returns the error and queues nothing. The queued command wakes the
+    /// app runner so it is flushed to [`Platform::open_url`](crate::traits::Platform::open_url)
+    /// even without an event.
+    ///
+    /// ```rust
+    /// use rui_core::tree::UiTree;
+    /// use rui_core::traits::{UrlError, WindowCommand};
+    ///
+    /// let mut tree = UiTree::new();
+    /// let handle = tree.handle();
+    /// assert_eq!(
+    ///     handle.open_url("file:///etc/passwd"),
+    ///     Err(UrlError::UnsupportedScheme(String::from("file")))
+    /// );
+    /// handle.open_url("https://example.com").unwrap();
+    /// assert_eq!(
+    ///     tree.take_window_commands(),
+    ///     vec![WindowCommand::OpenUrl(String::from("https://example.com"))]
+    /// );
+    /// ```
+    pub fn open_url(&self, url: &str) -> Result<(), UrlError> {
+        validate_open_url(url)?;
+        if let Some(shared) = self.shared.upgrade() {
+            let url = url.to_owned();
+            notify_request(&shared, |state| {
+                state
+                    .window_command_requests
+                    .push(WindowCommand::OpenUrl(url));
+            });
+        }
+        Ok(())
+    }
+
     /// Returns whether the currently focused node is `root` or one of its
     /// descendants.
     ///
@@ -1659,6 +1717,10 @@ pub(crate) struct TreeShared {
     /// Queued color scheme overrides from `TreeHandle::set_color_scheme`,
     /// applied by `apply_requests`.
     pub(crate) color_scheme_requests: Vec<Option<ColorScheme>>,
+    /// Mirror of the window's maximized state for `TreeHandle` readers.
+    pub(crate) window_maximized: bool,
+    /// Reactive signal of the window's maximized state, created lazily.
+    pub(crate) window_maximized_signal: Option<crate::reactive::Signal<bool>>,
     /// Branch roots that should receive focus once their subtree has been
     /// style-resolved, with an optional preferred target (the element that
     /// was focused when the branch was last active). Queued by `Switch` and
@@ -1682,6 +1744,8 @@ pub(crate) struct TreeShared {
     pub(crate) selected_text_requested: bool,
     /// Set by `TreeHandle::clear_text_selection`, applied by `apply_requests`.
     pub(crate) clear_text_selection: bool,
+    /// Window commands queued through `TreeHandle` outside event dispatch.
+    pub(crate) window_command_requests: Vec<WindowCommand>,
 }
 
 /// Geometry of one node published to `TreeHandle` readers after layout.
@@ -1819,6 +1883,22 @@ fn color_scheme_signal(shared: &Rc<RefCell<TreeShared>>) -> crate::reactive::Sig
     sig
 }
 
+/// Returns the lazy reactive signal of the maximized state, creating it in the
+/// tree owner on first use so it outlives individual consumers.
+fn window_maximized_signal(shared: &Rc<RefCell<TreeShared>>) -> crate::reactive::Signal<bool> {
+    let mut state = shared.borrow_mut();
+    if let Some(sig) = state.window_maximized_signal {
+        return sig;
+    }
+    let initial = state.window_maximized;
+    let sig = match &state.owner {
+        Some(owner) => owner.with(|| crate::reactive::signal(initial)),
+        None => crate::reactive::signal(initial),
+    };
+    state.window_maximized_signal = Some(sig);
+    sig
+}
+
 struct PointerDown {
     chain: Vec<NodeId>,
     start: Point,
@@ -1935,6 +2015,8 @@ pub struct UiTree {
     pub(crate) hovered: Option<NodeId>,
     pub(crate) pressed: Option<NodeId>,
     pointer_down: Option<PointerDown>,
+    /// Region that received a primary press, consumed on the matching up.
+    drag_region_press: Option<NodeId>,
     drag: Option<DragState>,
     click: Option<ClickState>,
     file_drag: Option<FileDragState>,
@@ -2013,6 +2095,7 @@ impl UiTree {
             hovered: None,
             pressed: None,
             pointer_down: None,
+            drag_region_press: None,
             drag: None,
             click: None,
             file_drag: None,
@@ -2114,6 +2197,7 @@ impl UiTree {
             || !shared.focus_requests.is_empty()
             || !shared.scroll_requests.is_empty()
             || !shared.child_updates.is_empty()
+            || !shared.window_command_requests.is_empty()
         {
             return true;
         }
@@ -2606,6 +2690,55 @@ impl UiTree {
         }
     }
 
+    /// Returns a reactive signal tracking whether the window is maximized.
+    ///
+    /// The signal is updated by [`UiTree::set_window_maximized`] and read by
+    /// window-control components to choose between maximize and restore icons.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::tree::UiTree;
+    ///
+    /// let mut tree = UiTree::new();
+    /// let maximized = tree.window_maximized();
+    /// assert!(!maximized.get());
+    /// tree.set_window_maximized(true);
+    /// assert!(maximized.get());
+    /// ```
+    pub fn window_maximized(&self) -> crate::reactive::Signal<bool> {
+        window_maximized_signal(&self.shared)
+    }
+
+    /// Updates the window's maximized state and notifies readers of
+    /// [`UiTree::window_maximized`].
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::tree::UiTree;
+    ///
+    /// let mut tree = UiTree::new();
+    /// tree.set_window_maximized(true);
+    /// assert!(tree.window_maximized().get());
+    /// ```
+    pub fn set_window_maximized(&mut self, maximized: bool) {
+        let signal = {
+            let mut shared = self.shared.borrow_mut();
+            if shared.window_maximized == maximized {
+                return;
+            }
+            shared.window_maximized = maximized;
+            shared.window_maximized_signal
+        };
+        self.request_frame_internal();
+        if let Some(signal) = signal
+            && signal.get_untracked() != maximized
+        {
+            signal.set(maximized);
+        }
+    }
+
     /// Returns whether any root has running animations.
     ///
     /// Used by the test harness to query "animation done" and by `Presence` to
@@ -2893,6 +3026,11 @@ impl UiTree {
     /// assert!(tree.take_window_commands().is_empty());
     /// ```
     pub fn take_window_commands(&mut self) -> Vec<WindowCommand> {
+        {
+            let mut shared = self.shared.borrow_mut();
+            let pending = std::mem::take(&mut shared.window_command_requests);
+            self.window_commands.extend(pending);
+        }
         std::mem::take(&mut self.window_commands)
     }
 
@@ -3025,6 +3163,7 @@ impl UiTree {
             shared.focus_requests.clear();
             shared.scroll_requests.clear();
             shared.child_updates.clear();
+            shared.window_command_requests.clear();
             shared.boxes.clear();
             shared.frame_requested = false;
             shared.frame_notified = false;
@@ -4504,6 +4643,8 @@ impl UiTree {
                 handled
             }
             PointerPhase::Down => {
+                // A previous window drag may have swallowed its pointer up.
+                self.drag_region_press = None;
                 self.pointer_modality = true;
                 let hit = self.hit_test(pointer.position);
                 let mut handled = self.update_hover(hit, input);
@@ -4513,6 +4654,23 @@ impl UiTree {
                     && self.dismiss_top_if_outside_pointer(hit, primary)
                 {
                     handled = true;
+                }
+                if primary
+                    && self.pointer_capture.is_none()
+                    && let Some(hit) = hit
+                    && let Some(region) = crate::window_drag::drag_region_for(self, hit)
+                {
+                    let count = self.click_count(region, pointer.position, now);
+                    self.next_click_count(region, pointer.position, now);
+                    if count == 2 {
+                        self.window_commands
+                            .push(WindowCommand::TitleBarDoubleClick);
+                        self.drag_region_press = None;
+                    } else {
+                        self.window_commands.push(WindowCommand::StartDrag);
+                        self.drag_region_press = Some(region);
+                    }
+                    return true;
                 }
                 let click_count = hit.map_or(1, |hit| self.click_count(hit, pointer.position, now));
                 let target = self.pointer_capture.or(hit);
@@ -4563,6 +4721,14 @@ impl UiTree {
             PointerPhase::Up => {
                 let hit = self.hit_test(pointer.position);
                 let mut handled = self.update_hover(hit, input);
+                let primary =
+                    pointer.button.is_none() || matches!(pointer.button, Some(MouseButton::Left));
+                if self.drag_region_press.is_some() {
+                    if primary {
+                        self.drag_region_press = None;
+                    }
+                    return handled;
+                }
                 let drag_active = self.drag.as_ref().is_some_and(|drag| drag.active);
                 let drag_started = self.drag.as_ref().is_some_and(|drag| drag.started);
                 if drag_active
@@ -4588,8 +4754,6 @@ impl UiTree {
                     let result = self.dispatch_event(Event::Release, input, target, true);
                     handled |= result.handled;
                 }
-                let primary =
-                    pointer.button.is_none() || matches!(pointer.button, Some(MouseButton::Left));
                 if primary
                     && !drag_started
                     && !selected_by_drag
@@ -4638,6 +4802,7 @@ impl UiTree {
                     let _ = self.dispatch_event(Event::Release, input, target, true);
                 }
                 self.pointer_down = None;
+                self.drag_region_press = None;
                 self.drag = None;
                 self.text_selection.cancel_drag();
                 self.pointer_capture = None;
@@ -6741,6 +6906,7 @@ impl UiTree {
                 invalidations,
                 child_updates,
                 color_scheme_requests,
+                window_command_requests,
             ) = {
                 let mut shared = self.shared.borrow_mut();
                 let frame_requested = shared.frame_requested;
@@ -6753,11 +6919,13 @@ impl UiTree {
                     std::mem::take(&mut shared.invalidations),
                     std::mem::take(&mut shared.child_updates),
                     std::mem::take(&mut shared.color_scheme_requests),
+                    std::mem::take(&mut shared.window_command_requests),
                 )
             };
             if frame_requested {
                 self.force_frame = true;
             }
+            self.window_commands.extend(window_command_requests);
             if std::mem::take(&mut self.shared.borrow_mut().clear_text_selection) {
                 self.clear_text_selection();
             }
@@ -6810,6 +6978,7 @@ impl UiTree {
                     || !shared.scroll_to_requests.is_empty()
                     || !shared.child_updates.is_empty()
                     || !shared.color_scheme_requests.is_empty()
+                    || !shared.window_command_requests.is_empty()
                     || shared.clear_text_selection
             };
             if !more {
