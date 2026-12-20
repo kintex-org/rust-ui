@@ -63,6 +63,7 @@ registry_item!(input_group, "input-group.rs");
 registry_item!(table, "table.rs");
 registry_item!(resizable, "resizable.rs");
 registry_item!(sheet, "sheet.rs");
+registry_item!(sidebar, "sidebar.rs");
 
 #[cfg(test)]
 mod tests {
@@ -83,8 +84,8 @@ mod tests {
         alert, alert_dialog, app_shell, avatar, badge, button, card, checkbox, collapsible,
         combobox, context_menu, dialog, dropdown_menu, empty, field, icon, input, input_group, kbd,
         label, popover, progress, radio_group, resizable, scroll_area, select, separator,
-        settings_page, sheet, skeleton, slider, spinner, switch, table, tabs, textarea, toast,
-        toggle, toggle_group, tooltip,
+        settings_page, sheet, sidebar, skeleton, slider, spinner, switch, table, tabs, textarea,
+        toast, toggle, toggle_group, tooltip,
     };
 
     fn headless_app(root: impl View) -> Option<HeadlessApp> {
@@ -4943,5 +4944,871 @@ mod tests {
                 }
             }
         }
+    }
+    #[component]
+    fn SidebarShortcutProbe() -> impl View {
+        let sidebar = sidebar::use_sidebar();
+        view! {
+            <button
+                class="h-8 rounded-md border border-border px-3 text-sm"
+                on:click={move |_cx: &mut EventCtx<'_>| sidebar.toggle()}
+            >
+                "Toggle from context"
+            </button>
+        }
+    }
+
+    fn sidebar_frame(open: Prop<bool>, collapsible: sidebar::Collapsible) -> impl View {
+        view! {
+            <div class="flex h-full w-full bg-background text-foreground">
+                <sidebar::SidebarProvider open={open} class="h-full">
+                    <sidebar::Sidebar collapsible={collapsible}>
+                        <sidebar::SidebarHeader>
+                            <span>"Sidebar header"</span>
+                        </sidebar::SidebarHeader>
+                        <sidebar::SidebarContent>
+                            <sidebar::SidebarGroup>
+                                <sidebar::SidebarGroupLabel>"Platform"</sidebar::SidebarGroupLabel>
+                                <sidebar::SidebarGroupContent>
+                                    <sidebar::SidebarMenu>
+                                        <sidebar::SidebarMenuItem>
+                                            <sidebar::SidebarMenuButton
+                                                icon={rui::icons::HOUSE}
+                                                tooltip="Home"
+                                                label="Home"
+                                                active=true
+                                            >
+                                                "Home"
+                                            </sidebar::SidebarMenuButton>
+                                            <sidebar::SidebarMenuBadge>"3"</sidebar::SidebarMenuBadge>
+                                        </sidebar::SidebarMenuItem>
+                                        <sidebar::SidebarMenuItem>
+                                            <sidebar::SidebarMenuButton
+                                                icon={rui::icons::INBOX}
+                                                tooltip="Inbox"
+                                                label="Inbox"
+                                            >
+                                                "Inbox"
+                                            </sidebar::SidebarMenuButton>
+                                        </sidebar::SidebarMenuItem>
+                                    </sidebar::SidebarMenu>
+                                </sidebar::SidebarGroupContent>
+                            </sidebar::SidebarGroup>
+                        </sidebar::SidebarContent>
+                        <sidebar::SidebarRail />
+                    </sidebar::Sidebar>
+                    <sidebar::SidebarInset>
+                        <div class="flex h-12 items-center gap-2 px-3">
+                            <sidebar::SidebarTrigger label="Toggle navigation" />
+                            <span>"Main content"</span>
+                        </div>
+                    </sidebar::SidebarInset>
+                </sidebar::SidebarProvider>
+            </div>
+        }
+    }
+
+    #[test]
+    fn registry_sidebar_trigger_and_rail_toggle() {
+        let Some(mut app) = headless_app(sidebar_frame(
+            Prop::Value(true),
+            sidebar::Collapsible::Offcanvas,
+        )) else {
+            return;
+        };
+        let trigger = Query::by_role(AccessRole::Button).name("Toggle navigation");
+        let rail = Query::by_role(AccessRole::Button).name("Toggle sidebar");
+        let content = Query::by_text("Inbox");
+        let state = |app: &HeadlessApp| {
+            app.tree()
+                .nodes()
+                .find(|node| attr(app, node.id(), "data-slot").as_deref() == Some("sidebar"))
+                .and_then(|node| attr(app, node.id(), "data-state"))
+        };
+        assert_eq!(state(&app).as_deref(), Some("expanded"));
+        app.query_one(&content).expect("content visible");
+
+        app.click(trigger.clone()).expect("trigger closes");
+        settle(&mut app);
+        assert_eq!(state(&app).as_deref(), Some("collapsed"));
+        assert!(app.query(&content).expect("query").is_empty());
+        app.click(trigger.clone()).expect("trigger opens");
+        settle(&mut app);
+        assert_eq!(state(&app).as_deref(), Some("expanded"));
+        app.query_one(&content).expect("content visible again");
+
+        app.click(rail).expect("rail closes");
+        settle(&mut app);
+        assert_eq!(state(&app).as_deref(), Some("collapsed"));
+        assert!(app.query(&content).expect("query").is_empty());
+        app.click(trigger).expect("trigger opens again");
+        settle(&mut app);
+        app.query_one(&content).expect("content visible");
+    }
+
+    #[test]
+    fn registry_sidebar_controlled_state_and_context_toggle() {
+        let open = signal(true);
+        let changes = Rc::new(RefCell::new(Vec::<bool>::new()));
+        let recorded = changes.clone();
+        let Some(mut app) = headless_app(view! {
+            <div class="flex h-full w-full bg-background text-foreground">
+                <sidebar::SidebarProvider
+                    open={open}
+                    class="h-full"
+                    on_open_change={move |next: bool| recorded.borrow_mut().push(next)}
+                >
+                    <sidebar::Sidebar>
+                        <sidebar::SidebarContent>
+                            <span>"Controlled content"</span>
+                        </sidebar::SidebarContent>
+                        <sidebar::SidebarRail />
+                    </sidebar::Sidebar>
+                    <sidebar::SidebarInset>
+                        <div class="flex h-12 items-center gap-2 px-3">
+                            <sidebar::SidebarTrigger label="Toggle navigation" />
+                            <SidebarShortcutProbe />
+                        </div>
+                    </sidebar::SidebarInset>
+                </sidebar::SidebarProvider>
+            </div>
+        }) else {
+            return;
+        };
+        let content = Query::by_text("Controlled content");
+        app.query_one(&content).expect("initially open");
+        app.click(Query::by_role(AccessRole::Button).name("Toggle navigation"))
+            .expect("toggle request");
+        settle(&mut app);
+        // The callback fires, but the controlled binding stays open.
+        assert_eq!(*changes.borrow(), vec![false]);
+        app.query_one(&content)
+            .expect("controlled state does not change alone");
+        assert_eq!(
+            app.query(&Query::by_text("Controlled content"))
+                .expect("query")
+                .len(),
+            1
+        );
+
+        // The context toggle can be called from another handler.
+        app.click(Query::by_role(AccessRole::Button).name("Toggle from context"))
+            .expect("context toggle");
+        settle(&mut app);
+        assert_eq!(*changes.borrow(), vec![false, false]);
+
+        // The owner's binding changes the sidebar.
+        open.set(false);
+        settle(&mut app);
+        assert!(
+            app.query(&content).expect("query").is_empty(),
+            "offcanvas content leaves the tree"
+        );
+        assert!(
+            app.query(&Query::by_role(AccessRole::Button).name("Home"))
+                .expect("query")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn registry_sidebar_offcanvas_content_is_inert_and_focusable_when_open() {
+        let open = signal(true);
+        let Some(mut app) = headless_app(view! {
+            <div class="flex h-full w-full bg-background text-foreground">
+                <sidebar::SidebarProvider open={open} on_open_change={move |next: bool| open.set(next)} class="h-full">
+                    <sidebar::Sidebar>
+                        <sidebar::SidebarContent>
+                            <sidebar::SidebarInput label="Search" placeholder="Search..." />
+                            <sidebar::SidebarMenu>
+                                <sidebar::SidebarMenuItem>
+                                    <sidebar::SidebarMenuButton label="Home">"Home"</sidebar::SidebarMenuButton>
+                                </sidebar::SidebarMenuItem>
+                            </sidebar::SidebarMenu>
+                        </sidebar::SidebarContent>
+                        <sidebar::SidebarRail />
+                    </sidebar::Sidebar>
+                    <sidebar::SidebarInset>
+                        <div class="flex h-12 items-center gap-2 px-3">
+                            <sidebar::SidebarTrigger label="Toggle navigation" />
+                        </div>
+                    </sidebar::SidebarInset>
+                </sidebar::SidebarProvider>
+            </div>
+        }) else {
+            return;
+        };
+        let search = Query::by_role(AccessRole::TextInput).name("Search");
+        let home = Query::by_role(AccessRole::Button).name("Home");
+        app.query_one(&search).expect("search visible");
+        app.click(Query::by_role(AccessRole::Button).name("Toggle navigation"))
+            .expect("close");
+        settle(&mut app);
+        assert!(app.query(&search).expect("query").is_empty());
+        assert!(app.query(&home).expect("query").is_empty());
+        // Tabbing never reaches the closed offcanvas content.
+        for _ in 0..4 {
+            app.key("Tab").expect("tab");
+            if let Some(element) = focused(&mut app) {
+                assert_ne!(element.name.as_deref(), Some("Home"));
+                assert_ne!(element.name.as_deref(), Some("Search"));
+            }
+        }
+        open.set(true);
+        settle(&mut app);
+        app.query_one(&search).expect("search focusable again");
+        app.click(search).expect("focus search");
+        assert_eq!(
+            focused(&mut app).and_then(|element| element.name),
+            Some(String::from("Search"))
+        );
+    }
+
+    #[test]
+    fn registry_sidebar_icon_mode_keeps_names_and_shows_tooltips_only_collapsed() {
+        let open = signal(true);
+        let Some(mut app) = headless_app(view! {
+            <div class="flex h-full w-full bg-background text-foreground">
+                <sidebar::SidebarProvider open={open} on_open_change={move |next: bool| open.set(next)} class="h-full">
+                    <sidebar::Sidebar collapsible={sidebar::Collapsible::Icon}>
+                        <sidebar::SidebarContent>
+                            <sidebar::SidebarGroup>
+                                <sidebar::SidebarGroupLabel>"Platform"</sidebar::SidebarGroupLabel>
+                                <sidebar::SidebarGroupContent>
+                                    <sidebar::SidebarMenu>
+                                        <sidebar::SidebarMenuItem>
+                                            <sidebar::SidebarMenuButton icon={rui::icons::HOUSE} tooltip="Home">
+                                                "Home"
+                                            </sidebar::SidebarMenuButton>
+                                            <sidebar::SidebarMenuBadge>"9"</sidebar::SidebarMenuBadge>
+                                        </sidebar::SidebarMenuItem>
+                                        <sidebar::SidebarMenuItem>
+                                            <sidebar::SidebarMenuButton icon={rui::icons::INBOX} tooltip="Inbox" label="Inbox">
+                                                "Inbox"
+                                            </sidebar::SidebarMenuButton>
+                                        </sidebar::SidebarMenuItem>
+                                    </sidebar::SidebarMenu>
+                                </sidebar::SidebarGroupContent>
+                            </sidebar::SidebarGroup>
+                            <sidebar::SidebarMenuSub>
+                                <sidebar::SidebarMenuSubItem>
+                                    <sidebar::SidebarMenuSubButton label="Nested">"Nested"</sidebar::SidebarMenuSubButton>
+                                </sidebar::SidebarMenuSubItem>
+                            </sidebar::SidebarMenuSub>
+                        </sidebar::SidebarContent>
+                        <sidebar::SidebarRail />
+                    </sidebar::Sidebar>
+                    <sidebar::SidebarInset>
+                        <div class="flex h-12 items-center gap-2 px-3">
+                            <sidebar::SidebarTrigger label="Toggle navigation" />
+                        </div>
+                    </sidebar::SidebarInset>
+                </sidebar::SidebarProvider>
+            </div>
+        }) else {
+            return;
+        };
+        let home = Query::by_role(AccessRole::Button).name("Home");
+        let inbox = Query::by_role(AccessRole::Button).name("Inbox");
+        app.query_one(&home).expect("Home accessible when expanded");
+        app.query_one(&inbox)
+            .expect("Inbox accessible when expanded");
+        // Expanded: hover shows no tooltip, labels and badges are visible.
+        app.hover(home.clone()).expect("hover expanded");
+        app.advance_time(Duration::ZERO).expect("hover frame");
+        assert!(
+            app.query(&Query::by_role(AccessRole::Tooltip))
+                .expect("query")
+                .is_empty(),
+            "tooltip stays closed while expanded"
+        );
+        app.query_one(&Query::by_text("9")).expect("badge visible");
+        app.query_one(&Query::by_text("Platform"))
+            .expect("group label visible");
+        app.query_one(&Query::by_text("Nested"))
+            .expect("sub menu visible");
+
+        // Collapsed icon mode: labels, badges, sub menus, and group labels hide,
+        // buttons keep their names, and the tooltip opens on hover.
+        open.set(false);
+        settle(&mut app);
+        app.query_one(&home)
+            .expect("Home keeps its name in icon mode");
+        app.query_one(&inbox)
+            .expect("Inbox keeps its name in icon mode");
+        assert!(app.query(&Query::by_text("9")).expect("query").is_empty());
+        assert!(
+            app.query(&Query::by_text("Platform"))
+                .expect("query")
+                .is_empty()
+        );
+        assert!(
+            app.query(&Query::by_text("Nested"))
+                .expect("query")
+                .is_empty()
+        );
+        let home_node = app.query_one(&home).expect("Home").node_id();
+        let home_bounds = app.tree().node(home_node).expect("home").bounds();
+        assert!(
+            (home_bounds.size.width - 32.0).abs() < 0.5,
+            "{home_bounds:?}"
+        );
+        app.hover(home).expect("hover collapsed");
+        app.advance_time(Duration::ZERO)
+            .expect("tooltip timer frame");
+        let tooltip = app
+            .query_one(&Query::by_role(AccessRole::Tooltip))
+            .expect("tooltip opens while collapsed");
+        assert_eq!(
+            attr(&app, tooltip.node_id(), "data-state").as_deref(),
+            Some("open")
+        );
+        app.query_one(&Query::by_text("Home"))
+            .expect("tooltip text");
+
+        open.set(true);
+        settle(&mut app);
+        assert!(
+            app.query(&Query::by_role(AccessRole::Tooltip))
+                .expect("query")
+                .is_empty(),
+            "tooltip closes when expanded again"
+        );
+        app.query_one(&Query::by_text("9")).expect("badge back");
+    }
+
+    #[test]
+    fn registry_sidebar_drag_and_keyboard_resize_limits_and_report_width() {
+        let open = signal(true);
+        let reported = Rc::new(Cell::new(0.0_f64));
+        let sink = reported.clone();
+        let Some(mut app) = headless_app(view! {
+            <div class="flex h-full w-full bg-background text-foreground">
+                <sidebar::SidebarProvider
+                    open={open}
+                    width={256.0}
+                    on_open_change={move |next: bool| open.set(next)}
+                    on_width_change={move |next: f64| sink.set(next)}
+                    class="h-full"
+                >
+                    <sidebar::Sidebar resizable=true min_width=200.0 max_width=320.0>
+                        <sidebar::SidebarContent>
+                            <sidebar::SidebarMenu>
+                                <sidebar::SidebarMenuItem>
+                                    <sidebar::SidebarMenuButton label="Home">"Home"</sidebar::SidebarMenuButton>
+                                </sidebar::SidebarMenuItem>
+                            </sidebar::SidebarMenu>
+                        </sidebar::SidebarContent>
+                        <sidebar::SidebarRail />
+                    </sidebar::Sidebar>
+                    <sidebar::SidebarInset>
+                        <div class="flex h-12 items-center gap-2 px-3">
+                            <sidebar::SidebarTrigger label="Toggle navigation" />
+                        </div>
+                    </sidebar::SidebarInset>
+                </sidebar::SidebarProvider>
+            </div>
+        }) else {
+            return;
+        };
+        let sidebar_width = |app: &HeadlessApp| {
+            app.tree()
+                .nodes()
+                .find(|node| attr(app, node.id(), "data-slot").as_deref() == Some("sidebar"))
+                .expect("sidebar root")
+                .bounds()
+                .size
+                .width
+        };
+        let rail = Query::by_role(AccessRole::Separator).name("Resize sidebar");
+        let rail_id = app.query_one(&rail).expect("resizable rail").node_id();
+        assert_eq!(app.access_map()[&rail_id].numeric_value, Some(256.0));
+        assert_eq!(app.access_map()[&rail_id].min_numeric_value, Some(200.0));
+        assert_eq!(app.access_map()[&rail_id].max_numeric_value, Some(320.0));
+        assert_eq!(
+            attr(&app, rail_id, "aria-orientation").as_deref(),
+            Some("vertical")
+        );
+
+        // Drag right past max clamps at 320 and reports the width.
+        let center = app.tree().node(rail_id).expect("rail").bounds().center();
+        app.drag(center, Point::new(center.x + 300.0, center.y))
+            .expect("drag right");
+        settle(&mut app);
+        assert_eq!(reported.get(), 320.0);
+        assert!(open.get(), "drag must not toggle");
+        assert!((sidebar_width(&app) - 320.0).abs() < 0.5);
+        let rail_id = app.query_one(&rail).expect("rail").node_id();
+        assert_eq!(app.access_map()[&rail_id].numeric_value, Some(320.0));
+
+        // Drag left past min clamps at 200.
+        let center = app.tree().node(rail_id).expect("rail").bounds().center();
+        app.drag(center, Point::new(center.x - 400.0, center.y))
+            .expect("drag left");
+        settle(&mut app);
+        assert_eq!(reported.get(), 200.0);
+        assert!(open.get(), "drag release must not toggle");
+        assert!((sidebar_width(&app) - 200.0).abs() < 0.5);
+
+        // Clicking the separator focuses it without toggling.
+        app.click(rail.clone()).expect("focus rail");
+        settle(&mut app);
+        assert!(open.get(), "click in resizable mode must not toggle");
+        assert_eq!(
+            focused(&mut app).map(|element| element.role),
+            Some(AccessRole::Separator)
+        );
+        app.key("End").expect("end");
+        settle(&mut app);
+        assert_eq!(reported.get(), 320.0);
+        app.key("ArrowRight").expect("arrow at max");
+        settle(&mut app);
+        assert_eq!(reported.get(), 320.0);
+        app.key("Home").expect("home");
+        settle(&mut app);
+        assert_eq!(reported.get(), 200.0);
+        app.key("ArrowLeft").expect("arrow at min");
+        settle(&mut app);
+        assert_eq!(reported.get(), 200.0);
+        app.key("ArrowRight").expect("arrow right");
+        settle(&mut app);
+        assert_eq!(reported.get(), 216.0);
+        let rail_id = app.query_one(&rail).expect("rail").node_id();
+        assert_eq!(app.access_map()[&rail_id].numeric_value, Some(216.0));
+        assert_eq!(app.access_map()[&rail_id].value.as_deref(), Some("216"));
+    }
+
+    #[test]
+    fn registry_sidebar_right_side_mirrors_drag_direction() {
+        let reported = Rc::new(Cell::new(0.0_f64));
+        let sink = reported.clone();
+        let Some(mut app) = headless_app(view! {
+            <div class="flex h-full w-full bg-background text-foreground">
+                <sidebar::SidebarProvider
+                    width={256.0}
+                    on_width_change={move |next: f64| sink.set(next)}
+                    class="h-full"
+                >
+                    <sidebar::Sidebar side={sidebar::Side::Right} resizable=true min_width=200.0 max_width=320.0>
+                        <sidebar::SidebarContent>
+                            <span>"Right sidebar"</span>
+                        </sidebar::SidebarContent>
+                        <sidebar::SidebarRail />
+                    </sidebar::Sidebar>
+                    <sidebar::SidebarInset>
+                        <span>"Main"</span>
+                    </sidebar::SidebarInset>
+                </sidebar::SidebarProvider>
+            </div>
+        }) else {
+            return;
+        };
+        let rail = Query::by_role(AccessRole::Separator).name("Resize sidebar");
+        let rail_id = app.query_one(&rail).expect("rail").node_id();
+        let center = app.tree().node(rail_id).expect("rail").bounds().center();
+        app.drag(center, Point::new(center.x - 40.0, center.y))
+            .expect("drag left");
+        settle(&mut app);
+        assert_eq!(reported.get(), 296.0);
+        let sidebar_root = app
+            .tree()
+            .nodes()
+            .find(|node| attr(&app, node.id(), "data-slot").as_deref() == Some("sidebar"))
+            .expect("root")
+            .bounds();
+        assert!(
+            (sidebar_root.size.width - 296.0).abs() < 0.5,
+            "{sidebar_root:?}"
+        );
+        assert!(
+            (sidebar_root.origin.x - (640.0 - 296.0)).abs() < 0.5,
+            "{sidebar_root:?}"
+        );
+        assert_eq!(
+            attr(&app, rail_id, "data-slot").as_deref(),
+            Some("sidebar-rail")
+        );
+        let rail_id = app.query_one(&rail).expect("rail").node_id();
+        let center = app.tree().node(rail_id).expect("rail").bounds().center();
+        app.drag(center, Point::new(center.x + 400.0, center.y))
+            .expect("drag right");
+        settle(&mut app);
+        assert_eq!(reported.get(), 200.0);
+        let main = app
+            .tree()
+            .nodes()
+            .find(|node| attr(&app, node.id(), "data-slot").as_deref() == Some("sidebar-inset"))
+            .expect("inset")
+            .bounds();
+        assert!((main.origin.x - 0.0).abs() < 0.5, "{main:?}");
+    }
+
+    #[test]
+    fn registry_sidebar_nested_group_opens_and_closes() {
+        let Some(mut app) = headless_app(view! {
+            <div class="flex h-full w-full bg-background text-foreground">
+                <sidebar::SidebarProvider class="h-full">
+                    <sidebar::Sidebar>
+                        <sidebar::SidebarContent>
+                            <sidebar::SidebarMenu>
+                                <sidebar::SidebarMenuItem>
+                                    <collapsible::Collapsible open=false class="w-full">
+                                        <collapsible::CollapsibleTrigger as_child=true>
+                                            <sidebar::SidebarMenuButton
+                                                icon={rui::icons::FOLDERS}
+                                                tooltip="Projects"
+                                                label="Projects"
+                                            >
+                                                "Projects"
+                                            </sidebar::SidebarMenuButton>
+                                        </collapsible::CollapsibleTrigger>
+                                        <collapsible::CollapsibleContent>
+                                            <sidebar::SidebarMenuSub>
+                                                <sidebar::SidebarMenuSubItem>
+                                                    <sidebar::SidebarMenuSubButton label="Design System">
+                                                        "Design System"
+                                                    </sidebar::SidebarMenuSubButton>
+                                                </sidebar::SidebarMenuSubItem>
+                                            </sidebar::SidebarMenuSub>
+                                        </collapsible::CollapsibleContent>
+                                    </collapsible::Collapsible>
+                                </sidebar::SidebarMenuItem>
+                            </sidebar::SidebarMenu>
+                        </sidebar::SidebarContent>
+                    </sidebar::Sidebar>
+                    <sidebar::SidebarInset><span>"Main"</span></sidebar::SidebarInset>
+                </sidebar::SidebarProvider>
+            </div>
+        }) else {
+            return;
+        };
+        let trigger = Query::by_role(AccessRole::Button).name("Projects");
+        let sub = Query::by_role(AccessRole::Link).name("Design System");
+        assert!(app.query(&sub).expect("query").is_empty());
+        app.click(trigger.clone()).expect("open nested group");
+        settle(&mut app);
+        app.query_one(&sub).expect("nested item visible");
+        let trigger_node = app.query_one(&trigger).expect("trigger").node_id();
+        assert_eq!(
+            attr(&app, trigger_node, "aria-expanded").as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            attr(&app, trigger_node, "data-state").as_deref(),
+            Some("open")
+        );
+        app.click(trigger).expect("close nested group");
+        settle(&mut app);
+        assert!(app.query(&sub).expect("query").is_empty());
+    }
+
+    #[test]
+    fn registry_sidebar_active_and_disabled_items() {
+        let presses = Rc::new(Cell::new(0_u32));
+        let active_press = {
+            let presses = presses.clone();
+            move || presses.set(presses.get() + 1)
+        };
+        let disabled_press = {
+            let presses = presses.clone();
+            move || presses.set(presses.get() + 1)
+        };
+        let sub_presses = Rc::new(Cell::new(0_u32));
+        let active_sub_press = {
+            let sub_presses = sub_presses.clone();
+            move || sub_presses.set(sub_presses.get() + 1)
+        };
+        let disabled_sub_press = {
+            let sub_presses = sub_presses.clone();
+            move || sub_presses.set(sub_presses.get() + 1)
+        };
+        let Some(mut app) = headless_app(view! {
+            <div class="flex h-full w-full bg-background text-foreground">
+                <sidebar::SidebarProvider class="h-full">
+                    <sidebar::Sidebar>
+                        <sidebar::SidebarContent>
+                            <sidebar::SidebarMenu>
+                                <sidebar::SidebarMenuItem>
+                                    <sidebar::SidebarMenuButton
+                                        label="Active"
+                                        active=true
+                                        on_press={active_press}
+                                    >
+                                        "Active"
+                                    </sidebar::SidebarMenuButton>
+                                </sidebar::SidebarMenuItem>
+                                <sidebar::SidebarMenuItem>
+                                    <sidebar::SidebarMenuButton
+                                        label="Disabled"
+                                        disabled=true
+                                        on_press={disabled_press}
+                                    >
+                                        "Disabled"
+                                    </sidebar::SidebarMenuButton>
+                                </sidebar::SidebarMenuItem>
+                                <sidebar::SidebarMenuItem>
+                                    <sidebar::SidebarMenuSub>
+                                        <sidebar::SidebarMenuSubItem>
+                                            <sidebar::SidebarMenuSubButton
+                                                label="Active sub"
+                                                active=true
+                                                on_press={active_sub_press}
+                                            >
+                                                "Active sub"
+                                            </sidebar::SidebarMenuSubButton>
+                                        </sidebar::SidebarMenuSubItem>
+                                        <sidebar::SidebarMenuSubItem>
+                                            <sidebar::SidebarMenuSubButton
+                                                label="Disabled sub"
+                                                disabled=true
+                                                on_press={disabled_sub_press}
+                                            >
+                                                "Disabled sub"
+                                            </sidebar::SidebarMenuSubButton>
+                                        </sidebar::SidebarMenuSubItem>
+                                    </sidebar::SidebarMenuSub>
+                                </sidebar::SidebarMenuItem>
+                            </sidebar::SidebarMenu>
+                        </sidebar::SidebarContent>
+                    </sidebar::Sidebar>
+                    <sidebar::SidebarInset><span>"Main"</span></sidebar::SidebarInset>
+                </sidebar::SidebarProvider>
+            </div>
+        }) else {
+            return;
+        };
+        let active = app
+            .query_one(&Query::by_role(AccessRole::Button).name("Active"))
+            .expect("active");
+        let active_id = active.node_id();
+        assert_eq!(
+            attr(&app, active_id, "data-active").as_deref(),
+            Some("true")
+        );
+        let style = app
+            .tree()
+            .node(active_id)
+            .expect("active node")
+            .computed_style();
+        assert_eq!(
+            style.background_color.to_u8(),
+            token_rgba("sidebar-accent", false)
+        );
+        assert_eq!(
+            style.foreground.to_u8(),
+            token_rgba("sidebar-accent-foreground", false)
+        );
+        app.click(Query::by_role(AccessRole::Button).name("Active"))
+            .expect("press active");
+        assert_eq!(presses.get(), 1);
+        let disabled = app
+            .query_one(&Query::by_role(AccessRole::Button).name("Disabled"))
+            .expect("disabled");
+        assert!(disabled.disabled);
+        app.click(Query::by_role(AccessRole::Button).name("Disabled"))
+            .expect("click disabled");
+        assert_eq!(presses.get(), 1, "disabled item ignores clicks");
+
+        let active_sub = app
+            .query_one(&Query::by_role(AccessRole::Link).name("Active sub"))
+            .expect("active sub");
+        let active_sub_id = active_sub.node_id();
+        assert_eq!(
+            attr(&app, active_sub_id, "data-active").as_deref(),
+            Some("true")
+        );
+        let style = app
+            .tree()
+            .node(active_sub_id)
+            .expect("active sub node")
+            .computed_style();
+        assert_eq!(
+            style.background_color.to_u8(),
+            token_rgba("sidebar-accent", false)
+        );
+        app.click(Query::by_role(AccessRole::Link).name("Active sub"))
+            .expect("press active sub");
+        assert_eq!(sub_presses.get(), 1);
+        let disabled_sub = app
+            .query_one(&Query::by_role(AccessRole::Link).name("Disabled sub"))
+            .expect("disabled sub");
+        assert!(disabled_sub.disabled);
+        app.click(Query::by_role(AccessRole::Link).name("Disabled sub"))
+            .expect("click disabled sub");
+        assert_eq!(sub_presses.get(), 1, "disabled sub item ignores clicks");
+    }
+
+    #[test]
+    fn registry_sidebar_content_scrolls() {
+        let Some(mut app) = headless_app(view! {
+            <div class="flex h-48 w-full bg-background text-foreground">
+                <sidebar::SidebarProvider class="h-full">
+                    <sidebar::Sidebar>
+                        <sidebar::SidebarContent>
+                            <For each={(1..=20).collect::<Vec<u32>>()} key={|item: &u32| *item}>
+                                <div class="h-8 shrink-0 text-sm">{format!("Row {item}")}</div>
+                            </For>
+                        </sidebar::SidebarContent>
+                    </sidebar::Sidebar>
+                    <sidebar::SidebarInset><span>"Main"</span></sidebar::SidebarInset>
+                </sidebar::SidebarProvider>
+            </div>
+        }) else {
+            return;
+        };
+        let content = app
+            .tree()
+            .nodes()
+            .find(|node| attr(&app, node.id(), "data-slot").as_deref() == Some("sidebar-content"))
+            .expect("sidebar content")
+            .id();
+        let center = app.tree().node(content).expect("content").bounds().center();
+        app.scroll(center, 0.0, 120.0).expect("scroll content");
+        settle(&mut app);
+        assert!(
+            app.tree().scroll_offset(content).y > 0.0,
+            "sidebar content scrolls"
+        );
+    }
+
+    #[test]
+    fn registry_sidebar_text_meets_contrast_in_light_and_dark() {
+        let mut failures = Vec::new();
+        for dark in [false, true] {
+            let mode = if dark { "dark" } else { "light" };
+            let Some(mut app) = headless_app(view! {
+                <div class="flex h-full w-full bg-background text-foreground">
+                    <sidebar::SidebarProvider class="h-full">
+                        <sidebar::Sidebar class="w-64">
+                            <sidebar::SidebarHeader>
+                                <div class="flex items-center gap-2 p-2">
+                                    <span class="flex size-6 items-center justify-center rounded-md bg-sidebar-primary text-xs font-bold text-sidebar-primary-foreground">
+                                        "A"
+                                    </span>
+                                    <span class="text-sm font-semibold text-sidebar-foreground">"Acme Inc"</span>
+                                </div>
+                            </sidebar::SidebarHeader>
+                            <sidebar::SidebarContent>
+                                <sidebar::SidebarGroup>
+                                    <sidebar::SidebarGroupLabel>"Platform"</sidebar::SidebarGroupLabel>
+                                    <sidebar::SidebarGroupContent>
+                                        <sidebar::SidebarMenu>
+                                            <sidebar::SidebarMenuItem>
+                                                <sidebar::SidebarMenuButton label="Home">"Home"</sidebar::SidebarMenuButton>
+                                            </sidebar::SidebarMenuItem>
+                                            <sidebar::SidebarMenuItem>
+                                                <sidebar::SidebarMenuButton label="Inbox" active=true>
+                                                    "Inbox"
+                                                </sidebar::SidebarMenuButton>
+                                                <sidebar::SidebarMenuBadge>"24"</sidebar::SidebarMenuBadge>
+                                            </sidebar::SidebarMenuItem>
+                                            <sidebar::SidebarMenuItem>
+                                                <sidebar::SidebarMenuSub>
+                                                    <sidebar::SidebarMenuSubItem>
+                                                        <sidebar::SidebarMenuSubButton label="Design" active=true>
+                                                            "Design"
+                                                        </sidebar::SidebarMenuSubButton>
+                                                    </sidebar::SidebarMenuSubItem>
+                                                </sidebar::SidebarMenuSub>
+                                            </sidebar::SidebarMenuItem>
+                                        </sidebar::SidebarMenu>
+                                    </sidebar::SidebarGroupContent>
+                                </sidebar::SidebarGroup>
+                            </sidebar::SidebarContent>
+                        </sidebar::Sidebar>
+                        <sidebar::SidebarInset><span>"Main"</span></sidebar::SidebarInset>
+                    </sidebar::SidebarProvider>
+                </div>
+            }) else {
+                return;
+            };
+            if dark {
+                app.set_dark_mode(true).expect("dark mode");
+                app.advance_time(Duration::ZERO).expect("dark frame");
+            }
+            let sidebar_bg = token_color("sidebar", dark);
+            let accent_bg = token_color("sidebar-accent", dark);
+            let node_style = |app: &HeadlessApp, id: NodeId| {
+                app.tree().node(id).expect("node").computed_style().clone()
+            };
+            let group_label = app
+                .query_one(&Query::by_text("Platform"))
+                .expect("group label")
+                .node_id();
+            let style = node_style(&app, group_label);
+            check(
+                &format!("{mode} sidebar group label"),
+                style.foreground,
+                style.background_color,
+                sidebar_bg,
+                &mut failures,
+            );
+            let home = app
+                .query_one(&Query::by_role(AccessRole::Button).name("Home"))
+                .expect("home")
+                .node_id();
+            let style = node_style(&app, home);
+            check(
+                &format!("{mode} sidebar menu button"),
+                style.foreground,
+                style.background_color,
+                sidebar_bg,
+                &mut failures,
+            );
+            let inbox = app
+                .query_one(&Query::by_role(AccessRole::Button).name("Inbox"))
+                .expect("inbox")
+                .node_id();
+            let style = node_style(&app, inbox);
+            assert_eq!(
+                style.background_color.to_u8(),
+                token_rgba("sidebar-accent", dark)
+            );
+            check(
+                &format!("{mode} sidebar active item"),
+                style.foreground,
+                style.background_color,
+                sidebar_bg,
+                &mut failures,
+            );
+            let badge = app
+                .query_one(&Query::by_text("24"))
+                .expect("badge")
+                .node_id();
+            let style = node_style(&app, badge);
+            check(
+                &format!("{mode} sidebar active badge"),
+                style.foreground,
+                style.background_color,
+                accent_bg,
+                &mut failures,
+            );
+            let sub = app
+                .query_one(&Query::by_role(AccessRole::Link).name("Design"))
+                .expect("sub")
+                .node_id();
+            let style = node_style(&app, sub);
+            check(
+                &format!("{mode} sidebar active sub item"),
+                style.foreground,
+                style.background_color,
+                sidebar_bg,
+                &mut failures,
+            );
+            let mark = node_with_class(&app, "bg-sidebar-primary");
+            let style = node_style(&app, mark);
+            check(
+                &format!("{mode} sidebar primary mark"),
+                style.foreground,
+                style.background_color,
+                sidebar_bg,
+                &mut failures,
+            );
+        }
+        assert!(
+            failures.is_empty(),
+            "contrast below 4.5:1:\n{}",
+            failures.join("\n")
+        );
     }
 }

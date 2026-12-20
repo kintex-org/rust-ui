@@ -4,8 +4,8 @@
 # `cargo rui add button card input switch tabs settings-page dialog
 # dropdown-menu select tooltip toast app-shell`: the init template tokens plus
 # the card, muted-foreground, destructive, destructive-foreground,
-# destructive-text, popover, popover-foreground and overlay tokens brought by
-# the items, all in light and dark variants. The macros bake these values
+# destructive-text, popover, popover-foreground, overlay and sidebar tokens
+# brought by the items, all in light and dark variants. The macros bake these values
 # into class declarations and check class literals against this file.
 
 [color]
@@ -30,6 +30,14 @@ destructive-text = "oklch(0.577 0.245 27.325)"
 popover = "oklch(1 0 0)"
 popover-foreground = "oklch(0.141 0.005 285.823)"
 overlay = "oklch(0 0 0 / 0.5)"
+sidebar = "oklch(0.985 0 0)"
+sidebar-foreground = "oklch(0.141 0.005 285.823)"
+sidebar-primary = "oklch(0.21 0.006 285.885)"
+sidebar-primary-foreground = "oklch(0.985 0 0)"
+sidebar-accent = "oklch(0.967 0.001 286.375)"
+sidebar-accent-foreground = "oklch(0.21 0.006 285.885)"
+sidebar-border = "oklch(0.92 0.004 286.32)"
+sidebar-ring = "oklch(0.705 0.015 286.067)"
 
 [color.dark]
 background = "oklch(0.141 0.005 285.823)"
@@ -53,6 +61,14 @@ destructive-text = "oklch(0.704 0.191 22.216)"
 popover = "oklch(0.21 0.006 285.885)"
 popover-foreground = "oklch(0.985 0 0)"
 overlay = "oklch(0 0 0 / 0.5)"
+sidebar = "oklch(0.21 0.006 285.885)"
+sidebar-foreground = "oklch(0.985 0 0)"
+sidebar-primary = "oklch(0.488 0.243 264.376)"
+sidebar-primary-foreground = "oklch(0.985 0 0)"
+sidebar-accent = "oklch(0.274 0.006 286.033)"
+sidebar-accent-foreground = "oklch(0.985 0 0)"
+sidebar-border = "oklch(1 0 0 / 0.1)"
+sidebar-ring = "oklch(0.552 0.016 285.938)"
 
 # Corner radii of shadcn/ui, derived from its 10 px base radius.
 [radius]

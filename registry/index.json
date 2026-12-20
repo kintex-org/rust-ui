@@ -320,6 +320,14 @@
       "version": "0.1.0",
       "categories": ["overlay"],
       "item": "items/sheet.json"
+    },
+    {
+      "name": "sidebar",
+      "type": "component",
+      "description": "Collapsible, resizable application sidebar with groups, nested collapsible groups, icon-only mode, and floating or inset frames",
+      "version": "0.1.0",
+      "categories": ["layout", "navigation"],
+      "item": "items/sidebar.json"
     }
   ]
 }

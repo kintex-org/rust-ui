@@ -92,8 +92,12 @@ against it and produces a hostable registry directory with inline contents.
   `muted-foreground`, Popover, DropdownMenu, ContextMenu, Select and
   Combobox `popover`, `popover-foreground` and `muted-foreground`, Toast
   `popover`, `popover-foreground` and `muted-foreground`, Sheet `overlay` and
-  `muted-foreground`, Table `muted-foreground`; Tooltip and Resizable use the
-  init tokens and bring no own tokens.
+  `muted-foreground`, Table `muted-foreground`, Sidebar the eight `sidebar*`
+  tokens (`sidebar`, `sidebar-foreground`, `sidebar-primary`,
+  `sidebar-primary-foreground`, `sidebar-accent`,
+  `sidebar-accent-foreground`, `sidebar-border`, `sidebar-ring`) in their zinc
+  light and dark values; Tooltip and Resizable use the init tokens and bring
+  no own tokens.
 - **Contrast of the token pairs** (by WCAG relative luminance; measured in
   the fixture tests `registry_overlay_text_meets_contrast_in_light_and_dark`
   and `registry_contrast_for_button_variants_tabs_and_placeholder`, which fail
@@ -172,6 +176,38 @@ against it and produces a hostable registry directory with inline contents.
     finite non-negative values summing to 100. Enter toggles the adjacent
     collapsible panel, and the grip uses `rui::icons::GRIP_VERTICAL`
     (`icons` feature).
+  - Sidebar takes the classes and parts from shadcn/ui `sidebar.tsx` in the
+    eight `sidebar*` zinc tokens. The mobile sheet is omitted: there is no
+    breakpoint hiding and no sheet fallback, so the desktop frame is always
+    shown. Widths in pixels live in the provider context instead of
+    `--sidebar-width` variables, and width transitions do not run. Because
+    `group-data-*`, `peer-data-*`, `has-data-*`, `in-data-*`, `after:*`, child
+    selectors, and `aria-disabled:` do not exist, the parts read open state,
+    active state, menu-button size, and action presence through context and
+    apply reactive classes; the rail line is an absolute child,
+    `group-hover:` stands in for `peer-hover:`, text children are wrapped in a
+    truncating span, and icons carry `size-4 shrink-0` themselves. `outline`
+    uses `ring-1 ring-sidebar-border` with `hover:ring-sidebar-accent` instead
+    of the `var(...)` shadow ring, and `tabular-nums` is omitted. Icon mode
+    uses `hidden` for labels, badges, sub menus, group labels, and actions
+    instead of `-mt-8 opacity-0` or group selectors, so they leave the
+    accessibility tree too; `SidebarMenuButton` keeps its accessible name from
+    `label` or its tooltip while collapsed, and its tooltip is gated to the
+    collapsed state through context. `SidebarTrigger` is a pressable with the
+    ghost icon-button classes and an accessible label instead of a `sr-only`
+    span. `SidebarContent` uses `min-h-full` instead of `min-h-svh`, the frame
+    is positioned inside its root (not fixed to the viewport) so previews and
+    embedded layouts clip it, and the right side mirrors with `order-last` and
+    a right container. Offcanvas content is `display: none` when collapsed, so
+    it takes no focus and is not exposed to accessibility. Nested groups
+    compose the Collapsible item; with `resizable` on the sidebar, the rail is
+    a focusable `separator` named "Resize sidebar" with its pixel width value,
+    pointer capture, arrow keys, and Home/End, and a plain click does not
+    toggle in that mode so it can be focused without collapsing. Dragging never
+    toggles. Cookie persistence and the app-wide Cmd/Ctrl+B shortcut are not
+    part of the item; `use_sidebar().toggle()` can be called from such a
+    handler. `SidebarMenuSkeleton` takes a deterministic `width` percentage
+    (default 70) instead of a random width.
   - Sheet uses `bg-overlay` instead of `bg-black/50`, adds `max-h-full`,
     `overflow-hidden` and `text-foreground` to the panel (scrolling body and no
     document text color), adds `border-border` on side borders, and adds
@@ -213,9 +249,16 @@ against it and produces a hostable registry directory with inline contents.
   `w-fit` list, trigger, content with `data-[state=active]:`), ScrollArea
   (viewport with rounded scrollbar thumb), Table (shared grid columns,
   header/body/footer, selected rows, hover, horizontal scrolling, truncating
-  cells) and Resizable (panel group, panels, handle with grip, horizontal,
+  cells), Resizable (panel group, panels, handle with grip, horizontal,
   vertical and nested groups, controlled sizes, min/max, collapsible panels,
-  pointer capture, keyboard resizing and the `separator` role).
+  pointer capture, keyboard resizing and the `separator` role) and Sidebar
+  (provider with controlled or uncontrolled `open` and width, left/right side,
+  docked/floating/inset variants, offcanvas/icon/none collapsing, header,
+  scrolling content, footer, input, separator, groups with label and action,
+  menu with buttons/actions/badges/skeletons and sub menus, active and
+  disabled items, nested collapsible groups, icon-only mode with collapsed
+  tooltips, and an optional pixel-resizable rail with keyboard support and the
+  `separator` role).
 - Display and feedback components:
   - Kbd (`Kbd` for one key, `KbdGroup` for a combination). It only shows its
     children and registers no shortcut.
