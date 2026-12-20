@@ -88,7 +88,7 @@ rui-icons        no other rui crate (generated Lucide constants)
 rui-code         no other rui crate (syntax highlighter)
 rui-markdown     no other rui crate (+ pulldown-cmark)
 cargo-rui        -> rui-style (+ serde, toml, getrandom)
-rui              facade; wires all implementations (+ rui-template optional with feature hot-reload, rui-icons optional with feature icons, rui-code optional with feature code)
+rui              facade; wires all implementations (+ rui-template optional with feature hot-reload, rui-icons optional with feature icons, rui-code optional with feature code, rui-markdown optional with feature markdown)
 ```
 
 - `rui-test` is the documented exception to "one rui crate per direction": the
@@ -107,6 +107,8 @@ rui              facade; wires all implementations (+ rui-template optional with
   crate without languages. `code-<language>` enables one lexer (`code-rust`,
   `code-markdown`, ...) and `code-all` enables all of them; the language
   features forward to `rui-code`.
+- `rui-markdown` is optional in `rui` behind the feature `markdown`, which
+  exposes the parser as `rui::markdown`.
 
 - Each external crate knows exactly one rui crate. Exceptions: `raw-window-handle`,
   `serde`, `serde_json`, `getrandom` (in `rui-inspect` and `cargo-rui`), `toml`, `tiny-skia` (in
