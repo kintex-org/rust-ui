@@ -4477,6 +4477,8 @@ impl UiTree {
                 handled
             }
             PointerPhase::Down => {
+                // A previous window drag may have swallowed its pointer up.
+                self.drag_region_press = None;
                 self.pointer_modality = true;
                 let hit = self.hit_test(pointer.position);
                 let mut handled = self.update_hover(hit, input);
@@ -4553,7 +4555,12 @@ impl UiTree {
             PointerPhase::Up => {
                 let hit = self.hit_test(pointer.position);
                 let mut handled = self.update_hover(hit, input);
-                if self.drag_region_press.take().is_some() {
+                let primary =
+                    pointer.button.is_none() || matches!(pointer.button, Some(MouseButton::Left));
+                if self.drag_region_press.is_some() {
+                    if primary {
+                        self.drag_region_press = None;
+                    }
                     return handled;
                 }
                 let drag_active = self.drag.as_ref().is_some_and(|drag| drag.active);
@@ -4581,8 +4588,6 @@ impl UiTree {
                     let result = self.dispatch_event(Event::Release, input, target, true);
                     handled |= result.handled;
                 }
-                let primary =
-                    pointer.button.is_none() || matches!(pointer.button, Some(MouseButton::Left));
                 if primary
                     && !drag_started
                     && !selected_by_drag

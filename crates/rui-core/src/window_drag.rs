@@ -50,7 +50,7 @@ pub(crate) fn drag_region_for(tree: &UiTree, hit: NodeId) -> Option<NodeId> {
         if is_interactive(node) {
             return None;
         }
-        current = node.logical_parent.or(node.parent);
+        current = node.parent;
     }
     None
 }
@@ -76,6 +76,9 @@ fn is_interactive(node: &Node) -> bool {
             | AccessRole::ComboBox
             | AccessRole::Option
             | AccessRole::ScrollBar
+            | AccessRole::TreeItem
+            | AccessRole::Separator
+            | AccessRole::Splitter
     ) {
         return true;
     }
@@ -86,7 +89,16 @@ fn is_interactive(node: &Node) -> bool {
         list.iter().any(|(event, _)| {
             matches!(
                 event,
-                Event::Press | Event::Click | Event::KeyDown | Event::TextInput
+                Event::Press
+                    | Event::Release
+                    | Event::Click
+                    | Event::DoubleClick
+                    | Event::TripleClick
+                    | Event::KeyDown
+                    | Event::TextInput
+                    | Event::DragStart
+                    | Event::Drag
+                    | Event::DragEnd
             )
         })
     };

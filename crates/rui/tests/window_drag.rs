@@ -4,13 +4,14 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use rui::events::{Event, InputEvent, PointerEvent, PointerPhase};
+use rui::events::{Event, InputEvent, MouseButton, PointerEvent, PointerPhase};
 use rui::layout::TaffyLayoutEngine;
+use rui::overlay::Portal;
 use rui::style::{Theme, parse_class};
 use rui::text_backend::ParleyTextSystem;
 use rui::traits::WindowCommand;
 use rui::window_drag::DRAG_REGION_ATTRIBUTE;
-use rui::{AccessRole, FrameServices, NodeRef, Point, Size, UiTree, div, text};
+use rui::{AccessRole, FrameServices, NodeRef, Point, Size, UiTree, View, div, text};
 
 fn class(source: &str) -> rui::Class {
     parse_class(source, &Theme::default())
@@ -196,4 +197,195 @@ fn maximized_state_is_readable_and_reactive() {
     assert!(tree.handle().window_maximized().get());
     tree.set_window_maximized(false);
     assert!(!maximized.get());
+}
+
+#[test]
+fn drag_region_press_does_not_swallow_the_next_button_click() {
+    let clicks = Rc::new(Cell::new(0));
+    let mut fixture = fixture(Rc::clone(&clicks));
+    let start = Instant::now();
+    let in_region = Point::new(40.0, 20.0);
+    let button_id = fixture.button.id().expect("button bound");
+    let button_point = fixture
+        .tree
+        .node(button_id)
+        .expect("button node")
+        .bounds()
+        .center();
+
+    // The OS swallows the Up after StartDrag, so no Up arrives here.
+    pointer(&mut fixture.tree, PointerPhase::Down, in_region, start);
+    assert_eq!(
+        fixture.tree.take_window_commands(),
+        vec![WindowCommand::StartDrag]
+    );
+
+    click(
+        &mut fixture.tree,
+        button_point,
+        start + Duration::from_millis(50),
+    );
+    assert_eq!(clicks.get(), 1, "the next button click still arrives");
+}
+
+#[test]
+fn another_mouse_button_up_does_not_consume_the_drag_region_press() {
+    let releases = Rc::new(Cell::new(0));
+    let mut tree = UiTree::new();
+    let counter = Rc::clone(&releases);
+    tree.mount_view(
+        div()
+            .class(class("w-[200px] h-[40px]"))
+            .attr(DRAG_REGION_ATTRIBUTE, true)
+            .on(Event::Release, move |_cx| counter.set(counter.get() + 1)),
+    );
+    let mut layout = TaffyLayoutEngine::new();
+    let mut text_system = ParleyTextSystem::without_system_fonts();
+    frame(&mut tree, &mut layout, &mut text_system);
+    let point = Point::new(40.0, 20.0);
+    let start = Instant::now();
+    pointer(&mut tree, PointerPhase::Down, point, start);
+    assert_eq!(tree.take_window_commands(), vec![WindowCommand::StartDrag]);
+
+    let mut right = PointerEvent::new(PointerPhase::Up, point);
+    right.button = Some(MouseButton::Right);
+    tree.handle_event_at(InputEvent::Pointer(right), start);
+    assert_eq!(releases.get(), 0);
+    pointer(&mut tree, PointerPhase::Up, point, start);
+    assert_eq!(
+        releases.get(),
+        0,
+        "the primary Up is still consumed by the drag region press"
+    );
+}
+
+#[test]
+fn overlay_content_from_a_region_trigger_does_not_start_a_window_drag() {
+    let mut tree = UiTree::new();
+    let panel = NodeRef::new();
+    tree.mount_view(
+        div().class(class("relative w-[320px] h-[200px]")).child(
+            div()
+                .class(class("absolute left-0 top-0 w-[320px] h-[40px]"))
+                .attr(DRAG_REGION_ATTRIBUTE, true)
+                .child(
+                    Portal::new()
+                        .class(class("fixed left-[200px] top-[100px] w-[80px] h-[60px]"))
+                        .child(
+                            div()
+                                .class(class("w-[80px] h-[60px]"))
+                                .node_ref(panel.clone()),
+                        ),
+                ),
+        ),
+    );
+    let mut layout = TaffyLayoutEngine::new();
+    let mut text_system = ParleyTextSystem::without_system_fonts();
+    frame(&mut tree, &mut layout, &mut text_system);
+    let panel_id = panel.id().expect("panel bound");
+    let bounds = tree.node(panel_id).expect("panel node").bounds();
+    let point = bounds.center();
+    assert!(
+        tree.hit_test(point).is_some(),
+        "the overlay panel is hittable"
+    );
+    pointer(&mut tree, PointerPhase::Down, point, Instant::now());
+    assert!(
+        tree.take_window_commands().is_empty(),
+        "overlay content is physically under the overlay root, not the title bar"
+    );
+}
+
+fn region_with_child(child: impl View) -> Fixture {
+    let mut tree = UiTree::new();
+    tree.mount_view(
+        div().class(class("relative w-[200px] h-[80px]")).child(
+            div()
+                .class(class("absolute left-0 top-0 w-[200px] h-[40px]"))
+                .attr(DRAG_REGION_ATTRIBUTE, true)
+                .child(
+                    div()
+                        .class(class("absolute left-[20px] top-[8px] w-[100px] h-[24px]"))
+                        .child(child),
+                ),
+        ),
+    );
+    let mut layout = TaffyLayoutEngine::new();
+    let mut text_system = ParleyTextSystem::without_system_fonts();
+    frame(&mut tree, &mut layout, &mut text_system);
+    Fixture {
+        tree,
+        button: NodeRef::new(),
+        selectable: NodeRef::new(),
+    }
+}
+
+#[test]
+fn drag_region_descendants_with_pointer_handlers_keep_their_drags() {
+    for event in [
+        Event::Press,
+        Event::Release,
+        Event::Click,
+        Event::DoubleClick,
+        Event::TripleClick,
+        Event::DragStart,
+        Event::Drag,
+        Event::DragEnd,
+    ] {
+        let mut fixture =
+            region_with_child(div().class(class("w-full h-full")).on(event, |_cx| {}));
+        pointer(
+            &mut fixture.tree,
+            PointerPhase::Down,
+            Point::new(40.0, 20.0),
+            Instant::now(),
+        );
+        assert!(
+            fixture.tree.take_window_commands().is_empty(),
+            "handler {event:?} must keep its clicks and drags"
+        );
+    }
+}
+
+#[test]
+fn drag_region_roles_and_handlers_on_the_region_itself() {
+    for role in [
+        AccessRole::TreeItem,
+        AccessRole::Splitter,
+        AccessRole::Separator,
+    ] {
+        let mut fixture = region_with_child(div().class(class("w-full h-full")).role(role));
+        pointer(
+            &mut fixture.tree,
+            PointerPhase::Down,
+            Point::new(40.0, 20.0),
+            Instant::now(),
+        );
+        assert!(
+            fixture.tree.take_window_commands().is_empty(),
+            "role {role:?} must keep its clicks and drags"
+        );
+    }
+
+    let mut tree = UiTree::new();
+    tree.mount_view(
+        div()
+            .class(class("w-[200px] h-[40px]"))
+            .attr(DRAG_REGION_ATTRIBUTE, true)
+            .on(Event::Press, |_cx| {}),
+    );
+    let mut layout = TaffyLayoutEngine::new();
+    let mut text_system = ParleyTextSystem::without_system_fonts();
+    frame(&mut tree, &mut layout, &mut text_system);
+    pointer(
+        &mut tree,
+        PointerPhase::Down,
+        Point::new(40.0, 20.0),
+        Instant::now(),
+    );
+    assert_eq!(
+        tree.take_window_commands(),
+        vec![WindowCommand::StartDrag],
+        "handlers on the region itself do not disable dragging"
+    );
 }
