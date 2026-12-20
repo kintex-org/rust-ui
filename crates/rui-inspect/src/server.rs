@@ -35,6 +35,10 @@ const WAIT_FOR_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 /// Maximum time a rejection worker spends draining before answering 503.
 const REJECT_DEADLINE: Duration = Duration::from_millis(250);
 
+/// How long a rejection worker keeps reading after the 503, so a client that
+/// is still sending receives the answer before the socket closes.
+const REJECT_LINGER: Duration = Duration::from_millis(100);
+
 /// Maximum number of rejected connections served with 503 concurrently.
 const MAX_CONCURRENT_REJECTIONS: usize = 8;
 
@@ -865,6 +869,25 @@ fn reject_connection(mut stream: TcpStream, shared: &Shared) {
         &[("Retry-After", "1")],
         &body,
     );
+    // Closing with unread bytes sends a reset, and some systems drop the
+    // answer the client has not read yet when the reset arrives. The FIN marks
+    // the end of the answer; reading on until the client is done or the linger
+    // ends lets the answer through.
+    if stream.shutdown(Shutdown::Write).is_err() {
+        return;
+    }
+    let deadline = Instant::now() + REJECT_LINGER;
+    while !shared.is_shutdown() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))));
+        match stream.read(&mut scratch) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
 }
 
 fn security_body(code: &str, message: &str) -> Vec<u8> {

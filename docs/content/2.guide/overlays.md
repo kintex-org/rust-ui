@@ -228,18 +228,29 @@ fn main() {
 - **Parts:** `Provider` (queue and defaults: `max_visible` =
   `DEFAULT_MAX_VISIBLE` = 3, `duration` = `DEFAULT_DURATION` = 5 s) and
   `Viewport` (the notification layer). `Queue` holds `ToastData` entries
-  (`ToastData::info`/`ToastData::error`, optional `description`,
-  `duration`, own `id`); the viewport shows the oldest `max_visible`
+  (`info`, `success`, `warning`, `error`, `loading`; optional
+  `description`, `duration`, own `id`, buttons); the viewport shows the oldest `max_visible`
   entries and moves waiting ones up as soon as one leaves.
-- **Roles:** `ToastKind::Info` yields role `status`, `ToastKind::Error`
-  role `alert`.
+- **Roles:** `ToastKind::Error` yields role `alert`, every other kind role
+  `status`. A warning is advisory and waits its turn in the screen reader;
+  use an error for a message that has to interrupt.
 - **Timing:** every entry fades out after its duration on the tree clock.
-  Hover over the toast or focus on its close button pauses the timer;
-  leaving or blur resumes.
+  Hover over the toast or focus on one of its buttons pauses the timer;
+  leaving or blur resumes. A loading toast stays until it is replaced or
+  dismissed, even with a `duration`.
+- **Actions:** `ToastData::action` and `ToastData::cancel` add one button
+  each. Activating one runs its callback and closes the toast, unless the
+  callback calls `ToastActionEvent::prevent_dismiss` or replaced the toast.
+- **Replacing:** `Queue::push` with a queued `id` updates that toast in
+  place: it keeps its position and focus, and the timer starts again with
+  the new duration. `Queue::update` does the same but returns `false` when
+  the user already dismissed the toast.
 - **Closing:** the close button per toast removes the entry from the
   queue. Since the viewport renders the button itself, it gets its hit
   area via the `close_class` hook of the viewport; the styling of the
-  toast elements runs via `item_class`.
+  toast elements runs via `item_class`, `action_class`, and
+  `cancel_class`. `content_class` wraps title and description in one
+  element for a toast laid out as a row.
 - **Layer:** the viewport runs as a notification layer: drawn above
   normal layers and clickable, visible for screen readers despite an open
   modal, but not part of the dismiss stack. A press on a notification
@@ -265,6 +276,12 @@ fn main() {
             .description("Please try again."),
     );
     assert_eq!(queue.len(), 2);
+
+    let upload = toast::ToastData::loading("Uploading").cancel("Stop", |_| {});
+    let id = upload.id;
+    queue.push(upload);
+    queue.update(id, toast::ToastData::success("Uploaded").action("Open", |_| {}));
+    assert_eq!(queue.len(), 3);
 }
 ```
 

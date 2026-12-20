@@ -68,7 +68,32 @@
 //!   [`mod@test`]: the implementation crates
 //! - `inspect` and [`hot_reload`]: optional integrations behind the `inspect`
 //!   and `hot-reload` Cargo features
+//! - `icons`: the Lucide icons as constants, behind the `icons` Cargo feature;
+//!   `icons-lookup` adds the lookup by name
+//! - `code`: the syntax highlighter, behind the `code` Cargo feature. `code`
+//!   enables the crate without languages, `code-<language>` enables one lexer
+//!   (`code-rust`, `code-typescript`, `code-python`, `code-markdown`, ...),
+//!   and `code-all` enables every language; disabled or unknown names fall
+//!   back to plain text in `code::Language::from_name`. `code_view` adds the
+//!   incremental line model and the worker for large code blocks.
+//! - `markdown`: the Markdown document model and incremental parser behind
+//!   the `markdown` Cargo feature, re-exported as `markdown`.
 //! - [`__rt`]: runtime support surface used by macro expansions
+//!
+//! Streaming Markdown keeps finished blocks and reparses only the trailing
+//! open block:
+//!
+//! ```rust
+//! use rui::markdown::{Block, MarkdownStream};
+//!
+//! let mut stream = MarkdownStream::new();
+//! let delta = stream.append("# Hello\n\nSome **bold** text");
+//! assert_eq!(delta.added.len(), 2);
+//! assert!(matches!(stream.blocks()[0].block, Block::Heading { level: 1, .. }));
+//! stream.append(" and more");
+//! stream.finish();
+//! assert_eq!(stream.blocks().len(), 2);
+//! ```
 
 pub use rui_core as core;
 pub use rui_core::__rt;
@@ -90,7 +115,13 @@ pub use rui_style::{
     UserSelect, WhiteSpace, auto, parse_class, percent, px, rem,
 };
 
+#[cfg(feature = "code")]
+pub use rui_code as code;
+#[cfg(feature = "icons")]
+pub use rui_icons as icons;
 pub use rui_layout as layout;
+#[cfg(feature = "markdown")]
+pub use rui_markdown as markdown;
 pub use rui_platform as platform;
 pub use rui_primitives as primitives;
 pub use rui_render as render;
@@ -101,6 +132,8 @@ pub use rui_text as text_backend;
 pub mod app;
 /// Canvas drawing integration.
 pub mod canvas;
+#[cfg(feature = "code")]
+pub mod code_view;
 /// GPU types for applications sharing a wgpu device.
 pub mod gpu;
 /// Hot-reload integration hooks.
@@ -138,9 +171,12 @@ pub mod prelude {
     pub use crate::reactive::{
         IntoProp, Prop, Signal, batch, effect, memo, provide_context, signal, use_context,
     };
+    pub use crate::shortcut::{
+        Shortcut, ShortcutCtx, ShortcutError, ShortcutHandle, TextPlatform, use_shortcut,
+    };
     pub use crate::style::{Class, Condition, Theme};
     pub use crate::tree::{ColorScheme, NodeId, UiTree};
-    pub use crate::view::{AnyView, Switch, View, div, img, svg, text};
+    pub use crate::view::{AnyView, Switch, View, div, img, rich_text, svg, text};
     pub use crate::{AccessRole, component, story, tw, variants, view};
 }
 
@@ -177,5 +213,15 @@ mod tests {
         let _style_prop = StyleProp::Opacity(0.5);
         let _style_shadow = StyleShadow::new(0.0, 1.0, 2.0, 0.0, ThemeColor::same(Rgba::BLACK));
         let _ = backend::TaffyLayoutEngine::new();
+    }
+
+    #[cfg(feature = "markdown")]
+    #[test]
+    fn facade_reexports_markdown() {
+        let mut stream = markdown::MarkdownStream::new();
+        let delta = stream.append("# Title\n\nBody");
+        assert_eq!(delta.added.len(), 2);
+        stream.finish();
+        assert_eq!(stream.blocks().len(), 2);
     }
 }

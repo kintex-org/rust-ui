@@ -1632,7 +1632,14 @@ fn spawn_paced_rejected_client(addr: SocketAddr, host: String) -> JoinHandle<Opt
         let mut response = Vec::new();
         let result = stream.read_to_end(&mut response);
         let _ = writer_thread.join();
-        if result.is_ok() && !response.is_empty() {
+        // The server closes while the client still sends, so the peer may
+        // reset the connection after the answer arrived; the bytes read
+        // before the reset are the answer.
+        let ended = match result {
+            Ok(_) => true,
+            Err(error) => error.kind() == std::io::ErrorKind::ConnectionReset,
+        };
+        if ended && !response.is_empty() {
             Some(parse_response(&response))
         } else {
             None

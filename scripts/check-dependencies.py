@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 # Upper bound for all external packages in the workspace's transitive hull,
-# including multiple versions. As of December 2026: 423 packages.
+# including multiple versions. As of December 2026: 425 packages.
 MAX_TRANSITIVE_DEPENDENCIES = 460
 
 FORBIDDEN_CRATES = {"rfd"}
@@ -25,8 +25,11 @@ FORBIDDEN_CRATES = {"rfd"}
 # Checked to keep them optional so they do not pull external crates into
 # every build.
 ALLOWED_OPTIONAL_INTERNAL_EDGES: dict[str, set[str]] = {
-    # Facade -> template comparison, only with feature `hot-reload`.
-    "rui": {"rui-template"},
+    # Facade -> template comparison, only with feature `hot-reload`;
+    # facade -> icon constants, only with feature `icons`;
+    # facade -> highlighter, only with feature `code`;
+    # facade -> markdown parser, only with feature `markdown`.
+    "rui": {"rui-template", "rui-icons", "rui-code", "rui-markdown"},
 }
 
 # Directly used external crates and the rui crates they belong to according to
@@ -41,12 +44,14 @@ ALLOWED_EXTERNAL_OWNERS: dict[str, set[str]] = {
     "objc2": {"rui-platform"},
     "objc2-app-kit": {"rui-platform"},
     "objc2-foundation": {"rui-platform"},
+    "png": {"rui-platform"},
     "smithay-client-toolkit": {"rui-platform"},
     "tray-icon": {"rui-platform"},
     "windows": {"rui-platform"},
     "winit": {"rui-platform"},
     "zbus": {"rui-platform"},
     # rui-render
+    "image": {"rui-render"},
     "kurbo": {"rui-render"},
     "resvg": {"rui-render"},
     "wgpu": {"rui-render"},
@@ -57,6 +62,8 @@ ALLOWED_EXTERNAL_OWNERS: dict[str, set[str]] = {
     "unicode-segmentation": {"rui-text"},
     # rui-layout
     "taffy": {"rui-layout"},
+    # rui-markdown
+    "pulldown-cmark": {"rui-markdown"},
     # rui-macros, rui-template
     "proc-macro2": {"rui-macros", "rui-template"},
     "quote": {"rui-macros", "rui-template"},
@@ -168,7 +175,7 @@ def main() -> int:
             if dependency["name"] in optional_edges and not dependency.get("optional"):
                 errors.append(
                     f"{member} depends non-optionally on {dependency['name']}, "
-                    "the edge is only allowed as optional (feature hot-reload)"
+                    "the edge is only allowed as optional (behind a feature)"
                 )
 
     for error in errors:

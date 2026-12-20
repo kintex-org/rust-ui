@@ -79,18 +79,36 @@ rui-core         -> rui-style (+ raw-window-handle)
 rui-macros       -> rui-style, rui-template (+ syn, quote, proc-macro2)
 rui-layout       -> rui-core, rui-style (+ taffy)
 rui-text         -> rui-core, rui-style (+ parley, fontique, skrifa, tiny-skia)
-rui-render       -> rui-core, rui-style (+ wgpu, tiny-skia, resvg, kurbo, raw-window-handle)
-rui-platform     -> rui-core, rui-style (+ winit, accesskit, accesskit_winit, arboard, muda, tray-icon, raw-window-handle, objc2, objc2-app-kit, objc2-foundation, block2, windows, zbus, smithay-client-toolkit)
+rui-render       -> rui-core, rui-style (+ wgpu, tiny-skia, resvg, kurbo, image, raw-window-handle)
+rui-platform     -> rui-core, rui-style (+ winit, accesskit, accesskit_winit, arboard, muda, tray-icon, raw-window-handle, objc2, objc2-app-kit, objc2-foundation, block2, windows, zbus, smithay-client-toolkit, png)
 rui-primitives   -> rui-core, rui-style
 rui-inspect      -> rui-core (+ serde, serde_json, getrandom)
 rui-test         -> rui-core, rui-layout, rui-text, rui-render (+ serde)
+rui-icons        no other rui crate (generated Lucide constants)
+rui-code         no other rui crate (syntax highlighter)
+rui-markdown     no other rui crate (+ pulldown-cmark)
 cargo-rui        -> rui-style (+ serde, toml, getrandom)
-rui              facade; wires all implementations (+ rui-template optional with feature hot-reload)
+rui              facade; wires all implementations (+ rui-template optional with feature hot-reload, rui-icons optional with feature icons, rui-code optional with feature code, rui-markdown optional with feature markdown)
 ```
 
 - `rui-test` is the documented exception to "one rui crate per direction": the
   headless app deliberately drives the real implementations (Taffy, Parley, Wgpu),
   so snapshot and interaction tests exercise the same path as the window.
+
+- `image` is a direct dependency of `rui-render` with default features off and
+  only the `jpeg` and `webp` decoders enabled; it is already in the transitive
+  graph through `arboard` and `resvg`.
+
+- `rui-icons` is optional in `rui` and otherwise only a dev-dependency of
+  `rui-render`, whose test rasterizes every icon. `src/generated.rs` comes from
+  `python3 -I scripts/generate-icons.py`; do not edit it by hand.
+
+- `rui-code` is optional in `rui` behind the feature `code`, which enables the
+  crate without languages. `code-<language>` enables one lexer (`code-rust`,
+  `code-markdown`, ...) and `code-all` enables all of them; the language
+  features forward to `rui-code`.
+- `rui-markdown` is optional in `rui` behind the feature `markdown`, which
+  exposes the parser as `rui::markdown`.
 
 - Each external crate knows exactly one rui crate. Exceptions: `raw-window-handle`,
   `serde`, `serde_json`, `getrandom` (in `rui-inspect` and `cargo-rui`), `toml`, `tiny-skia` (in
@@ -114,7 +132,7 @@ rui              facade; wires all implementations (+ rui-template optional with
   `view`, `events`, `focus`, `pipeline`, `anim`, `scroll`, `list`, `overlay`,
   `access`, `scene`, `traits`, `hot_patch`, `hash`. `lib.rs` re-exports the core
   types and holds `__rt`.
-- `crates/rui-primitives/src/` has one file per primitive (24 files). New
+- `crates/rui-primitives/src/` has one file per primitive (30 files). New
   primitives need their own file and a `pub mod` line in `lib.rs`; do not split
   existing files.
 - `lib.rs` files and `mod` lines are kept complete so parallel tasks can work
@@ -165,6 +183,8 @@ rui              facade; wires all implementations (+ rui-template optional with
 - Examples must run as doc tests unless the element is an explicit placeholder;
   for placeholders use `no_run` (compiles but does not run) or `ignore` (requires
   missing context, for example `::rui` in `rui-macros`) with a reason in the text.
+- Exception: the generated icon constants in `rui-icons` have a one-line doc
+  each; the examples are at the crate and at `Icon`.
 - `missing_docs` is a warning and becomes an error with `-D warnings`; `cargo doc`
   must be warning-free.
 

@@ -83,13 +83,44 @@ pub fn IconButton(
 /// are dispatched to the focused node.
 pub struct CaptureHandle<V> {
     slot: Rc<RefCell<Option<TreeHandle>>>,
+    dark: Option<Signal<bool>>,
     child: V,
 }
 
 impl<V> CaptureHandle<V> {
     /// Wraps `child` and captures the handle into `slot` at mount.
     pub fn new(slot: Rc<RefCell<Option<TreeHandle>>>, child: V) -> Self {
-        Self { slot, child }
+        Self {
+            slot,
+            dark: None,
+            child,
+        }
+    }
+
+    /// Wraps `child`, captures the handle, and keeps the tree color scheme in
+    /// sync with the app's own dark-theme signal so semantic tokens (Markdown,
+    /// code blocks, tables) follow the settings switch.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use std::cell::RefCell;
+    /// use std::rc::Rc;
+    /// use agent_desktop::widgets::CaptureHandle;
+    /// use rui::prelude::*;
+    ///
+    /// let slot = Rc::new(RefCell::new(None));
+    /// let dark = signal(true);
+    /// let mut tree = UiTree::new();
+    /// let root = tree.mount_view(CaptureHandle::with_theme(slot, dark, div()));
+    /// assert!(tree.node(root).is_some());
+    /// ```
+    pub fn with_theme(slot: Rc<RefCell<Option<TreeHandle>>>, dark: Signal<bool>, child: V) -> Self {
+        Self {
+            slot,
+            dark: Some(dark),
+            child,
+        }
     }
 }
 
@@ -98,6 +129,18 @@ impl<V: View> View for CaptureHandle<V> {
         let handle = cx.handle();
         *self.slot.borrow_mut() = Some(handle.clone());
         let id = self.child.mount(cx);
+        if let Some(dark) = self.dark {
+            let apply = |handle: &TreeHandle, dark: bool| {
+                handle.set_color_scheme(Some(if dark {
+                    ColorScheme::Dark
+                } else {
+                    ColorScheme::Light
+                }));
+            };
+            apply(&handle, dark.get_untracked());
+            let effect_handle = handle.clone();
+            effect(move || apply(&effect_handle, dark.get()));
+        }
         handle.request_focus(id, false);
         id
     }

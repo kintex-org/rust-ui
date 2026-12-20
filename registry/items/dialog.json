@@ -1,7 +1,7 @@
 {
   "name": "dialog",
   "type": "component",
-  "description": "Modal dialog with overlay, content, title, description, and close button",
+  "description": "Modal dialog with overlay, content, title, description, scrolling body, and close button",
   "version": "0.1.0",
   "crates": [],
   "registry_dependencies": [],

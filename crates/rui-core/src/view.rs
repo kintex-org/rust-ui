@@ -12,7 +12,7 @@ use crate::canvas::CanvasDraw;
 use crate::events::{Event, EventCtx, EventHandler};
 use crate::geom::Rect;
 use crate::reactive::{IntoProp, Memo, Owner, Prop, Signal, effect, untrack};
-use crate::scene::SurfaceId;
+use crate::scene::{ImageSrc, SurfaceId};
 use crate::tree::{
     AttributeBinding, BuildCx, ClassBinding, NodeId, NodeKind, PresenceExit, PresenceLifecycle,
     TreeHandle,
@@ -2077,9 +2077,10 @@ impl View for ExitVisibility {
 
 enum BuilderKind {
     Div,
+    RichText,
     Text(Prop<String>),
     Image {
-        src: Prop<String>,
+        src: Prop<ImageSrc>,
         alt: Prop<String>,
     },
     Svg(Prop<String>),
@@ -2145,6 +2146,34 @@ pub fn div() -> Element {
     Element::new(BuilderKind::Div)
 }
 
+/// Creates a rich text paragraph builder whose inline children are measured and
+/// painted as one paragraph.
+///
+/// Text nodes and element nodes added as children keep their classes, roles,
+/// labels, handlers, `node_ref`, `tabindex` and reactive structure, but do not
+/// receive layout boxes of their own. Inline backgrounds, radii, horizontal
+/// padding, borders and focus rings paint per line fragment; hit testing uses
+/// line fragments while `bounds()` and `scroll_into_view()` use their union.
+///
+/// # Example
+///
+/// ```rust
+/// use rui_core::tree::UiTree;
+/// use rui_core::view::{rich_text, text};
+/// use rui_style::Class;
+///
+/// let mut tree = UiTree::new();
+/// let root = tree.mount_view(
+///     rich_text()
+///         .child(text("Hello "))
+///         .child(text("world").class(Class::EMPTY)),
+/// );
+/// assert_eq!(tree.node(root).unwrap().children().len(), 2);
+/// ```
+pub fn rich_text() -> Element {
+    Element::new(BuilderKind::RichText)
+}
+
 /// Creates a text element builder that accepts static text, strings, signals, memos,
 /// or closures through [`Prop<String>`].
 ///
@@ -2161,12 +2190,21 @@ pub fn text<M>(content: impl IntoProp<String, M>) -> Element {
 
 /// Creates an image element builder.
 ///
+/// `src` accepts a file path or inline SVG string, pre-decoded RGBA pixels
+/// (`Image` or `Arc<Image>`), or encoded image bytes (`Arc<[u8]>`) through
+/// [`ImageSrc`]. String properties, signals, memos, and closures keep working.
+///
 /// ```rust
+/// use std::sync::Arc;
+/// use rui_core::scene::Image;
 /// use rui_core::view::img;
 ///
 /// let _image = img("logo.svg", "Logo");
+/// let _rgba = img(Image::new(1, 1, vec![255; 4]), "Pixel");
+/// let _shared = img(Arc::new(Image::new(1, 1, vec![255; 4])), "Shared");
+/// let _bytes = img(Arc::<[u8]>::from(vec![0_u8; 4]), "Bytes");
 /// ```
-pub fn img<SM, AM>(src: impl IntoProp<String, SM>, alt: impl IntoProp<String, AM>) -> Element {
+pub fn img<SM, AM>(src: impl IntoProp<ImageSrc, SM>, alt: impl IntoProp<String, AM>) -> Element {
     Element::new(BuilderKind::Image {
         src: src.into_prop(),
         alt: alt.into_prop(),
@@ -2460,6 +2498,7 @@ impl View for Element {
             BuilderKind::Div => NodeKind::Element {
                 tag: Cow::Borrowed("div"),
             },
+            BuilderKind::RichText => NodeKind::RichText,
             BuilderKind::Text(content) => NodeKind::Text { content },
             BuilderKind::Image { src, alt } => NodeKind::Image { src, alt },
             BuilderKind::Svg(markup) => NodeKind::Svg { markup },

@@ -236,7 +236,7 @@ fn build_tree_node(
             node.and_then(Node::label),
             None,
             node.and_then(Node::test_id).map(str::to_string),
-            node.map(|node| inspect_rect(node.bounds()))
+            node.map(|node| inspect_rect(tree.visual_bounds(id).unwrap_or(node.bounds())))
                 .unwrap_or_default(),
             false,
             false,
@@ -455,6 +455,7 @@ fn dispatch_key_event(
 ) {
     let event = KeyEvent {
         physical_key: key.clone(),
+        key_without_modifiers: key.clone(),
         key,
         state,
         modifiers,

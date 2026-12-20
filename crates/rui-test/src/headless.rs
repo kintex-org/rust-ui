@@ -10,17 +10,17 @@ use rui_core::FrameServices;
 use rui_core::access::AccessNode;
 use rui_core::dialog::{DialogQueueGuard, DialogRequest, take_dialog_requests};
 use rui_core::events::{
-    InputEvent, Key, KeyEvent, KeyState, Modifiers, MouseButton, PointerEvent, PointerKind,
-    PointerPhase, ScrollEvent, WindowEvent,
+    InputEvent, Key, KeyEvent, KeyState, Modifiers, MouseButton, MouseButtons, PointerEvent,
+    PointerKind, PointerPhase, ScrollEvent, WindowEvent,
 };
 use rui_core::geom::{Point, Rect, Size};
 use rui_core::reactive::run_ready_tasks;
 use rui_core::scene::{Image, Scene};
-use rui_core::traits::{PlatformError, Renderer};
+use rui_core::traits::{PlatformError, Renderer, TextSystem};
 use rui_core::tree::{NodeId, NodeKind, UiTree};
 use rui_core::view::View;
 use rui_layout::TaffyLayoutEngine;
-use rui_render::{GpuContext, WgpuRenderer, image_to_png, png_to_image};
+use rui_render::{GpuContext, ImageLoadingMode, WgpuRenderer, image_to_png, png_to_image};
 use rui_text::ParleyTextSystem;
 
 use crate::command::{
@@ -146,6 +146,7 @@ pub struct HeadlessApp {
     initialized: bool,
     dialogs: VecDeque<DialogRequest>,
     _dialog_guard: DialogQueueGuard,
+    buttons: MouseButtons,
 }
 
 impl HeadlessApp {
@@ -168,6 +169,48 @@ impl HeadlessApp {
     /// ```
     pub fn new(size: Size, scale: f32, root: impl View) -> Result<Self, TestError> {
         Self::new_with_dark_mode(size, scale, root, false)
+    }
+
+    /// Creates a headless app with additional font families registered on the
+    /// bundled-font text system.
+    ///
+    /// Each family name is the value used by `font-[Family]` classes and theme
+    /// `font` tokens. Invalid font data returns [`TestError::InvalidArgument`]
+    /// before initialization proceeds.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui_core::geom::Size;
+    /// use rui_core::view::div;
+    /// use rui_test::HeadlessApp;
+    ///
+    /// let font = std::fs::read("Display.ttf").unwrap_or_default();
+    /// let app = HeadlessApp::new_with_fonts(
+    ///     Size::new(400.0, 300.0),
+    ///     1.0,
+    ///     div(),
+    ///     [("Display", font)],
+    /// )
+    /// .unwrap();
+    /// assert_eq!(app.size(), Size::new(400.0, 300.0));
+    /// ```
+    pub fn new_with_fonts<N, D, I>(
+        size: Size,
+        scale: f32,
+        root: impl View,
+        fonts: I,
+    ) -> Result<Self, TestError>
+    where
+        N: Into<String>,
+        D: Into<Vec<u8>>,
+        I: IntoIterator<Item = (N, D)>,
+    {
+        let fonts = fonts
+            .into_iter()
+            .map(|(name, data)| (name.into(), data.into()))
+            .collect();
+        Self::new_inner(size, scale, root, false, fonts)
     }
 
     /// Creates a headless app with the theme selected before the first frame.
@@ -193,6 +236,16 @@ impl HeadlessApp {
         root: impl View,
         dark: bool,
     ) -> Result<Self, TestError> {
+        Self::new_inner(size, scale, root, dark, Vec::new())
+    }
+
+    fn new_inner(
+        size: Size,
+        scale: f32,
+        root: impl View,
+        dark: bool,
+        fonts: Vec<(String, Vec<u8>)>,
+    ) -> Result<Self, TestError> {
         if !size.width.is_finite()
             || !size.height.is_finite()
             || size.width <= 0.0
@@ -208,19 +261,25 @@ impl HeadlessApp {
                 "scale must be positive and finite, got {scale}"
             )));
         }
+        let mut text = ParleyTextSystem::without_system_fonts();
+        for (family, data) in fonts {
+            text.register_font(&family, data)
+                .map_err(|error| TestError::InvalidArgument(format!("font '{family}': {error}")))?;
+        }
         let renderer = {
             let _guard = RENDERER_INIT
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let context = shared_gpu_context()?;
-            WgpuRenderer::with_context(context)
+            let mut renderer = WgpuRenderer::with_context(context);
+            renderer.set_image_loading_mode(ImageLoadingMode::Sync);
+            renderer
         };
         // Activate the dialog queue before mounting so view constructors and
         // event handlers can queue file dialog requests; the guard fails
         // requests that are still queued when the app is dropped.
         let dialog_guard = DialogQueueGuard::new();
         let mut tree = UiTree::new();
-        let text = ParleyTextSystem::without_system_fonts();
         tree.set_editor_factory(text.editor_factory());
         tree.set_image_sizer(rui_render::image_size::image_sizer());
         let _root = tree.mount_view(root);
@@ -241,6 +300,7 @@ impl HeadlessApp {
             initialized: false,
             dialogs: VecDeque::new(),
             _dialog_guard: dialog_guard,
+            buttons: MouseButtons::default(),
         };
         if dark {
             let now = app.now();
@@ -757,6 +817,12 @@ impl HeadlessApp {
                     }
                     let step = (deadline - self.elapsed).min(Duration::from_millis(16));
                     self.elapsed += step;
+                    // An idle tree renders nothing on its own, so a due timer
+                    // or caret blink has to request its frame here.
+                    let now = self.now();
+                    if self.next_wakeup.is_some_and(|wakeup| wakeup <= now) {
+                        self.tree.handle().request_frame();
+                    }
                 }
             }
             Command::AdvanceTime { ms } => {
@@ -1037,8 +1103,26 @@ impl HeadlessApp {
                 point.x, point.y
             )));
         }
+        if kind == PointerKind::Mouse {
+            match phase {
+                PointerPhase::Down => {
+                    if let Some(button) = button {
+                        set_mouse_button(&mut self.buttons, button, true);
+                    }
+                }
+                PointerPhase::Up | PointerPhase::Cancel => {
+                    if let Some(button) = button {
+                        set_mouse_button(&mut self.buttons, button, false);
+                    } else {
+                        self.buttons = MouseButtons::default();
+                    }
+                }
+                PointerPhase::Move | PointerPhase::Enter | PointerPhase::Leave => {}
+            }
+        }
         let mut event = PointerEvent::new(phase, point);
         event.button = button;
+        event.buttons = self.buttons;
         event.kind = kind;
         self.tree
             .handle_event_at(InputEvent::Pointer(event), self.now());
@@ -1194,22 +1278,47 @@ impl HeadlessApp {
         if self.initialized && !self.tree.needs_frame() {
             return;
         }
-        let now = self.now();
-        let size = self.size;
-        let scale = self.scale;
-        let mut services = FrameServices::new(&mut self.layout, &mut self.text);
-        let output = self.tree.frame(&mut services, size, scale, now);
-        for node in &output.a11y.nodes {
-            self.access.insert(node.id, node.clone());
+        let mut attempts = 0;
+        loop {
+            if self.initialized && !self.tree.needs_frame() {
+                break;
+            }
+            if attempts >= 4 {
+                break;
+            }
+            let now = self.now();
+            let size = self.size;
+            let scale = self.scale;
+            let mut services = FrameServices::new(&mut self.layout, &mut self.text);
+            let output = self.tree.frame(&mut services, size, scale, now);
+            for node in &output.a11y.nodes {
+                self.access.insert(node.id, node.clone());
+            }
+            for id in &output.a11y.removed {
+                self.access.remove(id);
+            }
+            self.scene = output.scene;
+            self.next_wakeup = match (output.next_wakeup, self.renderer.next_image_wakeup()) {
+                (Some(left), Some(right)) => Some(left.min(right)),
+                (left, right) => left.or(right),
+            };
+            self.ime_area = output.ime_area;
+            self.frames += 1;
+            self.initialized = true;
+            attempts += 1;
+            let changed = self.renderer.preload_scene_images(&self.scene, self.now());
+            let layout_changes = self.renderer.take_image_layout_changes();
+            if !layout_changes.is_empty() {
+                self.tree.invalidate_images(&layout_changes);
+            }
+            self.next_wakeup = match (self.next_wakeup, self.renderer.next_image_wakeup()) {
+                (Some(left), Some(right)) => Some(left.min(right)),
+                (left, right) => left.or(right),
+            };
+            if !changed && layout_changes.is_empty() {
+                break;
+            }
         }
-        for id in &output.a11y.removed {
-            self.access.remove(id);
-        }
-        self.scene = output.scene;
-        self.next_wakeup = output.next_wakeup;
-        self.ime_area = output.ime_area;
-        self.frames += 1;
-        self.initialized = true;
     }
 
     /// Moves requests from the thread-local core queue into the parked list.
@@ -1282,8 +1391,17 @@ impl HeadlessApp {
     }
 
     fn dispatch_pointer(&mut self, phase: PointerPhase, point: Point) {
-        let event = InputEvent::Pointer(PointerEvent::new(phase, point));
-        self.tree.handle_event_at(event, self.now());
+        match phase {
+            PointerPhase::Down => self.buttons.left = true,
+            PointerPhase::Up | PointerPhase::Cancel => {
+                self.buttons = MouseButtons::default();
+            }
+            PointerPhase::Move | PointerPhase::Enter | PointerPhase::Leave => {}
+        }
+        let mut event = PointerEvent::new(phase, point);
+        event.buttons = self.buttons;
+        self.tree
+            .handle_event_at(InputEvent::Pointer(event), self.now());
     }
 
     fn dispatch_character(&mut self, character: &str, modifiers: Modifiers) {
@@ -1311,6 +1429,7 @@ impl HeadlessApp {
     ) {
         let event = KeyEvent {
             physical_key: key.clone(),
+            key_without_modifiers: key.clone(),
             key,
             state,
             modifiers,
@@ -1320,6 +1439,17 @@ impl HeadlessApp {
         };
         self.tree
             .handle_event_at(InputEvent::Key(event), self.now());
+    }
+}
+
+fn set_mouse_button(buttons: &mut MouseButtons, button: MouseButton, pressed: bool) {
+    match button {
+        MouseButton::Left => buttons.left = pressed,
+        MouseButton::Right => buttons.right = pressed,
+        MouseButton::Middle => buttons.middle = pressed,
+        MouseButton::Back => buttons.back = pressed,
+        MouseButton::Forward => buttons.forward = pressed,
+        MouseButton::Other(_) => {}
     }
 }
 
@@ -1354,6 +1484,23 @@ mod tests {
             HeadlessApp::new(Size::new(10.0, 10.0), 0.0, rui_core::view::div()),
             Err(TestError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn invalid_font_is_rejected_before_gpu_setup() {
+        match HeadlessApp::new_with_fonts(
+            Size::new(10.0, 10.0),
+            1.0,
+            rui_core::view::div(),
+            [("Broken Family", vec![1, 2, 3, 4])],
+        ) {
+            Err(TestError::InvalidArgument(message)) => {
+                assert!(message.contains("Broken Family"));
+                assert!(message.contains("font"));
+            }
+            Ok(_) => panic!("expected an invalid font error, got a running app"),
+            Err(other) => panic!("expected an invalid font error, got {other:?}"),
+        }
     }
 
     /// Builds a headless app or skips the test when no adapter is available.

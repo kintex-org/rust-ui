@@ -29,6 +29,7 @@ order: 1
 | `rui-primitives` | Headless UI primitives (one file per primitive) |
 | `rui-inspect` | Local MCP/JSON-RPC inspect server (debug builds only) |
 | `rui-test` | `HeadlessApp` test harness and RGBA8 snapshot comparison |
+| `rui-icons` | Lucide icons as constants, optional through the feature `icons` |
 | `cargo-rui` | CLI: `init`, `add`, `diff`, `update`, `search`, `screenshot`, `dev`, `bundle`, `theme`, `explain` |
 
 ## Next Steps
@@ -36,4 +37,4 @@ order: 1
 - [Installation](/getting-started/installation) — install `cargo-rui` and add `rui` to your project.
 - [Theming](/getting-started/theming) — customize semantic light and dark tokens in `theme.toml`.
 - [CLI Reference](/getting-started/cli) — overview of all `cargo rui` commands.
-- [Browse Components](/components) — explore the 22 registry components and 2 composed blocks.
+- [Browse Components](/components) — explore the registry components and composed blocks.

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use rui_style::{
     Class, ComputedStyle, Display, InlineStyle, Length, Overflow, Overscroll, PointerEvents,
-    Transform,
+    Position, Transform,
 };
 
 use crate::access::{AccessAction, AccessRole, AccessTextPosition, AccessTextSelection};
@@ -17,8 +17,9 @@ use crate::anim::{AnimProperty, AnimValue, NodeAnimations};
 use crate::canvas::{CanvasDraw, CanvasState};
 use crate::events::{
     AccessEvent, Event, EventActions, EventCtx, EventHandler, EventPhase, FileDropEvent, ImeEvent,
-    InputEvent, Key, KeyEvent, KeyState, Modifiers, MouseButton, NamedKey, PointerEvent,
-    PointerPhase, ResizeEvent, ScrollEvent, TimerAction, TimerId, WindowEvent,
+    InputEvent, Key, KeyEvent, KeyState, Modifiers, MouseButton, MouseButtons, NamedKey,
+    PointerEvent, PointerKind, PointerPhase, ResizeEvent, ScrollEvent, TimerAction, TimerId,
+    WindowEvent,
 };
 use crate::focus::{FocusManager, FocusRestore, FocusScope};
 use crate::geom::{Affine, Corners, Insets, Point, Rect, Size};
@@ -30,9 +31,13 @@ use crate::overlay::{
 };
 use crate::pipeline::{FrameOutput, FrameServices, PipelineState};
 use crate::reactive::{Effect, Owner, Prop, Signal, batch, effect, flush_effects, untrack};
-use crate::scene::{ImageSource, SurfaceId};
+use crate::scene::{ImageSource, ImageSrc, SurfaceId};
 use crate::scroll::{ScrollAxis, apply_scroll_delta, scroll_into_view_delta};
-use crate::traits::{Clipboard, EditorFactory, EditorHandle, MemoryClipboard, WindowCommand};
+use crate::text_selection::TextSelectionState;
+use crate::traits::{
+    Clipboard, EditorFactory, EditorHandle, MemoryClipboard, UrlError, WindowCommand,
+    validate_open_url,
+};
 use crate::view::{AnyView, ElementPatch, NodeRef, SourceLocation, View};
 
 /// Identifier of a node in a [`UiTree`].
@@ -82,10 +87,28 @@ pub enum NodeKind {
         /// Text value, possibly reactive.
         content: Prop<String>,
     },
+    /// Rich text paragraph whose inline children are measured and painted as
+    /// one block.
+    ///
+    /// The children are ordinary nodes (text runs and inline elements) that
+    /// keep their computed style, events, focus and accessibility, but they
+    /// do not get layout boxes of their own.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::tree::NodeKind;
+    /// use rui_core::view::rich_text;
+    ///
+    /// let kind = NodeKind::RichText;
+    /// assert!(matches!(kind, NodeKind::RichText));
+    /// let _view = rich_text();
+    /// ```
+    RichText,
     /// Image element.
     Image {
-        /// Image source URL or data URI.
-        src: Prop<String>,
+        /// Image source: a path or inline SVG string, decoded RGBA, or encoded bytes.
+        src: Prop<ImageSrc>,
         /// Alternative text.
         alt: Prop<String>,
     },
@@ -314,6 +337,9 @@ pub struct Node {
     pub(crate) effects: Vec<Effect>,
     pub(crate) reactive_effect: Option<Effect>,
     pub(crate) bounds: Rect,
+    /// Line fragment rectangles of an inline child of a rich text node,
+    /// relative to the node's bounds origin.
+    pub(crate) inline_fragments: Vec<Rect>,
     pub(crate) layout_content_size: Size,
     pub(crate) layout_padding: Insets,
     pub(crate) layout_border: Insets,
@@ -323,6 +349,9 @@ pub struct Node {
     pub(crate) repainted_last_frame: bool,
     pub(crate) layout_style_dirty: bool,
     pub(crate) scroll_offset: Point,
+    /// Incremental visual shift applied by sticky positioning, relative to the
+    /// parent's visual position. Zero for every non-sticky node.
+    pub(crate) sticky_offset: Point,
     pub(crate) scroll_content_size: Size,
     /// Set by `Presence` while the subtree is playing its exit animation.
     /// Exiting nodes are skipped by hit testing, focus, and accessibility.
@@ -600,6 +629,7 @@ impl Node {
         matches!(
             self.kind,
             NodeKind::Element { .. }
+                | NodeKind::RichText
                 | NodeKind::Image { .. }
                 | NodeKind::Svg { .. }
                 | NodeKind::Canvas(_)
@@ -688,6 +718,7 @@ impl Node {
             .or_else(|| self.attribute("role").and_then(|v| role_from_name(&v)))
             .unwrap_or(match &self.kind {
                 NodeKind::Text { .. } => AccessRole::StaticText,
+                NodeKind::RichText => AccessRole::Paragraph,
                 NodeKind::Image { .. } => AccessRole::Image,
                 _ => AccessRole::Generic,
             })
@@ -717,18 +748,19 @@ impl Node {
                 | AccessRole::Tab
                 | AccessRole::ComboBox
                 | AccessRole::Option
+                | AccessRole::Splitter
+                | AccessRole::TreeItem
         ) {
             return true;
         }
-        let interactive = |list: &[(Event, EventHandler)]| {
-            list.iter().any(|(event, _)| {
-                matches!(
-                    event,
-                    Event::Press | Event::Click | Event::KeyDown | Event::TextInput
-                )
-            })
-        };
-        interactive(&self.handlers) || interactive(&self.capture_handlers)
+        // Capture handlers watch the events of descendants. They do not make
+        // the element a control, so they add no tab stop.
+        self.handlers.iter().any(|(event, _)| {
+            matches!(
+                event,
+                Event::Press | Event::Click | Event::KeyDown | Event::TextInput
+            )
+        })
     }
 
     pub(crate) fn tab_index(&self) -> Option<i32> {
@@ -737,6 +769,122 @@ impl Node {
         }
         if self.is_focusable() { Some(0) } else { None }
     }
+}
+
+/// Accumulated visual offsets of a node's ancestors.
+///
+/// Layout bounds are stored without scroll or sticky shifts. Descending the
+/// tree carries the scroll offsets and incremental sticky offsets of the
+/// ancestors, so every place that maps layout bounds to visual positions uses
+/// the same formula.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct VisualAccum {
+    /// Sum of the scroll offsets of all ancestors.
+    pub(crate) scroll: Point,
+    /// Sum of the sticky offsets of all ancestors.
+    pub(crate) sticky: Point,
+}
+
+impl VisualAccum {
+    /// Visual origin of `node` given its ancestors' offsets. Includes the
+    /// node's own sticky shift.
+    pub(crate) fn origin(&self, node: &Node) -> Point {
+        Point::new(
+            node.bounds.origin.x - self.scroll.x + self.sticky.x + node.sticky_offset.x,
+            node.bounds.origin.y - self.scroll.y + self.sticky.y + node.sticky_offset.y,
+        )
+    }
+
+    /// Visual border box of `node` given its ancestors' offsets.
+    pub(crate) fn rect(&self, node: &Node) -> Rect {
+        Rect::from_origin_size(self.origin(node), node.bounds.size)
+    }
+
+    /// Offsets carried by the children of `node`.
+    pub(crate) fn descend(&self, node: &Node) -> Self {
+        Self {
+            scroll: Point::new(
+                self.scroll.x + node.scroll_offset.x,
+                self.scroll.y + node.scroll_offset.y,
+            ),
+            sticky: Point::new(
+                self.sticky.x + node.sticky_offset.x,
+                self.sticky.y + node.sticky_offset.y,
+            ),
+        }
+    }
+}
+
+/// Geometry carried down the single sticky-positioning pass.
+#[derive(Clone, Copy, Default)]
+struct StickyContext {
+    /// Scroll and sticky offsets accumulated from ancestors.
+    accum: VisualAccum,
+    /// Visual padding box of the nearest horizontal scroll container.
+    container_x: Option<Rect>,
+    /// Visual padding box of the nearest vertical scroll container.
+    container_y: Option<Rect>,
+    /// Visual content box of the structural parent, used as containing block.
+    containing_block: Option<Rect>,
+}
+
+/// Clamps a sticky shift so the node's margin box stays inside the containing
+/// block without ever moving the node against its sticky direction: a positive
+/// shift stays positive and a negative shift stays negative.
+fn clamp_sticky_shift(shift: f32, origin: f32, min: f32, max: f32) -> f32 {
+    if shift > 0.0 {
+        shift.min((max - origin).max(0.0))
+    } else if shift < 0.0 {
+        shift.max((min - origin).min(0.0))
+    } else {
+        0.0
+    }
+}
+
+/// Visual origin of a node relative to `parent_origin`, where `parent_origin`
+/// is the parent's layout origin plus its scroll offset (plus the root offset
+/// for top-level nodes). Includes the node's own sticky shift.
+pub(crate) fn visual_offset_from_parent_origin(node: &Node, parent_origin: Point) -> Point {
+    Point::new(
+        node.bounds.origin.x + node.sticky_offset.x - parent_origin.x,
+        node.bounds.origin.y + node.sticky_offset.y - parent_origin.y,
+    )
+}
+
+/// Visual origin of a child relative to its containing node's local space.
+pub(crate) fn child_visual_offset(parent: &Node, child: &Node) -> Point {
+    visual_offset_from_parent_origin(
+        child,
+        Point::new(
+            parent.bounds.origin.x + parent.scroll_offset.x,
+            parent.bounds.origin.y + parent.scroll_offset.y,
+        ),
+    )
+}
+
+/// Visual origin of a root node (no ancestors, but it may itself be sticky).
+pub(crate) fn root_visual_offset(node: &Node) -> Point {
+    visual_offset_from_parent_origin(node, Point::ZERO)
+}
+
+/// Sorts a sibling list into paint and hit-test order.
+///
+/// `z-index` remains the primary key and the sort is stable, so document order
+/// breaks ties. When the list contains a sticky child, positioned children
+/// (`relative`, `absolute`, `fixed`, `sticky`) move after static siblings at
+/// the same z-index while keeping their relative document order. Sibling lists
+/// without a sticky child keep the existing z-index-only order unchanged.
+pub(crate) fn sort_paint_order(tree: &UiTree, children: &mut [NodeId]) {
+    let has_sticky = children.iter().any(|child| {
+        tree.node(*child)
+            .is_some_and(|node| node.computed_style.position == Position::Sticky)
+    });
+    children.sort_by_key(|child| {
+        tree.node(*child).map_or((0, 0), |node| {
+            let rank = u8::from(has_sticky && node.computed_style.position != Position::Static);
+            (node.computed_style.z_index, rank)
+        })
+    });
 }
 
 /// Dirty categories reported to a tree when a node changes.
@@ -883,7 +1031,7 @@ impl BitOr for DirtyFlags {
 /// ```
 #[derive(Clone, Debug, Default)]
 pub struct TreeHandle {
-    shared: Weak<RefCell<TreeShared>>,
+    pub(crate) shared: Weak<RefCell<TreeShared>>,
 }
 
 impl TreeHandle {
@@ -1181,6 +1329,61 @@ impl TreeHandle {
                 state.color_scheme_requests.push(scheme);
             });
         }
+    }
+
+    /// Returns a reactive signal tracking whether the window is maximized.
+    ///
+    /// The signal is created lazily in the tree owner and updated by the app
+    /// runner from the platform's window state or by
+    /// [`UiTree::set_window_maximized`].
+    ///
+    /// ```rust
+    /// use rui_core::tree::UiTree;
+    ///
+    /// let tree = UiTree::new();
+    /// assert!(!tree.handle().window_maximized().get());
+    /// ```
+    pub fn window_maximized(&self) -> crate::reactive::Signal<bool> {
+        match self.shared.upgrade() {
+            Some(shared) => window_maximized_signal(&shared),
+            None => crate::reactive::signal(false),
+        }
+    }
+
+    /// Validates a URL and queues [`WindowCommand::OpenUrl`] for the app runner.
+    ///
+    /// The URL is validated immediately with [`validate_open_url`]; an invalid
+    /// URL returns the error and queues nothing. The queued command wakes the
+    /// app runner so it is flushed to [`Platform::open_url`](crate::traits::Platform::open_url)
+    /// even without an event.
+    ///
+    /// ```rust
+    /// use rui_core::tree::UiTree;
+    /// use rui_core::traits::{UrlError, WindowCommand};
+    ///
+    /// let mut tree = UiTree::new();
+    /// let handle = tree.handle();
+    /// assert_eq!(
+    ///     handle.open_url("file:///etc/passwd"),
+    ///     Err(UrlError::UnsupportedScheme(String::from("file")))
+    /// );
+    /// handle.open_url("https://example.com").unwrap();
+    /// assert_eq!(
+    ///     tree.take_window_commands(),
+    ///     vec![WindowCommand::OpenUrl(String::from("https://example.com"))]
+    /// );
+    /// ```
+    pub fn open_url(&self, url: &str) -> Result<(), UrlError> {
+        validate_open_url(url)?;
+        if let Some(shared) = self.shared.upgrade() {
+            let url = url.to_owned();
+            notify_request(&shared, |state| {
+                state
+                    .window_command_requests
+                    .push(WindowCommand::OpenUrl(url));
+            });
+        }
+        Ok(())
     }
 
     /// Returns whether the currently focused node is `root` or one of its
@@ -1514,6 +1717,10 @@ pub(crate) struct TreeShared {
     /// Queued color scheme overrides from `TreeHandle::set_color_scheme`,
     /// applied by `apply_requests`.
     pub(crate) color_scheme_requests: Vec<Option<ColorScheme>>,
+    /// Mirror of the window's maximized state for `TreeHandle` readers.
+    pub(crate) window_maximized: bool,
+    /// Reactive signal of the window's maximized state, created lazily.
+    pub(crate) window_maximized_signal: Option<crate::reactive::Signal<bool>>,
     /// Branch roots that should receive focus once their subtree has been
     /// style-resolved, with an optional preferred target (the element that
     /// was focused when the branch was last active). Queued by `Switch` and
@@ -1531,6 +1738,14 @@ pub(crate) struct TreeShared {
     /// node (inverse ancestor transform chain plus content origin minus scroll
     /// offset), published by the frame pipeline.
     pub(crate) layout_origins: FastMap<NodeId, Affine>,
+    /// Signal of the selected static text, created lazily.
+    pub(crate) selected_text_signal: Option<crate::reactive::Signal<Option<String>>>,
+    /// Set when the signal was just created and has no current value yet.
+    pub(crate) selected_text_requested: bool,
+    /// Set by `TreeHandle::clear_text_selection`, applied by `apply_requests`.
+    pub(crate) clear_text_selection: bool,
+    /// Window commands queued through `TreeHandle` outside event dispatch.
+    pub(crate) window_command_requests: Vec<WindowCommand>,
 }
 
 /// Geometry of one node published to `TreeHandle` readers after layout.
@@ -1668,6 +1883,22 @@ fn color_scheme_signal(shared: &Rc<RefCell<TreeShared>>) -> crate::reactive::Sig
     sig
 }
 
+/// Returns the lazy reactive signal of the maximized state, creating it in the
+/// tree owner on first use so it outlives individual consumers.
+fn window_maximized_signal(shared: &Rc<RefCell<TreeShared>>) -> crate::reactive::Signal<bool> {
+    let mut state = shared.borrow_mut();
+    if let Some(sig) = state.window_maximized_signal {
+        return sig;
+    }
+    let initial = state.window_maximized;
+    let sig = match &state.owner {
+        Some(owner) => owner.with(|| crate::reactive::signal(initial)),
+        None => crate::reactive::signal(initial),
+    };
+    state.window_maximized_signal = Some(sig);
+    sig
+}
+
 struct PointerDown {
     chain: Vec<NodeId>,
     start: Point,
@@ -1776,6 +2007,7 @@ pub struct UiTree {
     pub(crate) modifiers: Modifiers,
     pub(crate) last_pointer: Option<Point>,
     pub(crate) shared: Rc<RefCell<TreeShared>>,
+    pub(crate) shortcut_registry: Rc<RefCell<crate::shortcut::ShortcutRegistry>>,
     pub(crate) clipboard: Rc<dyn Clipboard>,
     pub(crate) editor_factory: Option<Rc<dyn EditorFactory>>,
     pub(crate) image_sizer: Option<ImageSizer>,
@@ -1784,6 +2016,8 @@ pub struct UiTree {
     pub(crate) hovered: Option<NodeId>,
     pub(crate) pressed: Option<NodeId>,
     pointer_down: Option<PointerDown>,
+    /// Region that received a primary press, consumed on the matching up.
+    drag_region_press: Option<NodeId>,
     drag: Option<DragState>,
     click: Option<ClickState>,
     file_drag: Option<FileDragState>,
@@ -1791,7 +2025,7 @@ pub struct UiTree {
     /// Whether the last press or key input came from the pointer. Programmatic
     /// focus shows `focus-visible` only while this is false.
     pointer_modality: bool,
-    ime_composition: Option<NodeId>,
+    pub(crate) ime_composition: Option<NodeId>,
     pub(crate) dark_mode: bool,
     /// Latest platform-reported dark flag, before the app override.
     pub(crate) system_dark_mode: bool,
@@ -1805,9 +2039,12 @@ pub struct UiTree {
     pub(crate) scroll_lock_count: usize,
     /// Monotonic counter bumped whenever a node's scroll offset changes.
     scroll_revision: u64,
+    /// Number of nodes whose computed position is `sticky`. Zero lets the
+    /// frame pipeline skip the sticky positioning pass entirely.
+    sticky_node_count: usize,
     /// Timestamp of the input event currently being dispatched; handed to
     /// every `EventCtx` built while dispatching it.
-    event_now: Instant,
+    pub(crate) event_now: Instant,
     /// Latent root of all portal layers, framed after the document roots.
     pub(crate) overlay_root: Option<NodeId>,
     /// Open overlay layers in stacking order from bottom to top.
@@ -1820,6 +2057,7 @@ pub struct UiTree {
     event_active: bool,
     /// Hot-reload overrides applied to this tree (see [`crate::hot_patch`]).
     pub(crate) hot_overrides: HotOverrides,
+    pub(crate) text_selection: TextSelectionState,
 }
 
 impl Default for UiTree {
@@ -1840,6 +2078,12 @@ impl UiTree {
         let owner = Owner::new();
         let shared = Rc::new(RefCell::new(TreeShared::default()));
         shared.borrow_mut().owner = Some(owner.clone());
+        let shortcut_registry = Rc::new(RefCell::new(crate::shortcut::ShortcutRegistry::default()));
+        owner.with(|| {
+            crate::reactive::provide_context(crate::shortcut::ShortcutHost::new(Rc::clone(
+                &shortcut_registry,
+            )));
+        });
         Self {
             nodes: Vec::new(),
             node_generations: Vec::new(),
@@ -1850,6 +2094,7 @@ impl UiTree {
             modifiers: Modifiers::NONE,
             last_pointer: None,
             shared,
+            shortcut_registry,
             clipboard: Rc::new(MemoryClipboard::new()),
             editor_factory: None,
             image_sizer: None,
@@ -1858,6 +2103,7 @@ impl UiTree {
             hovered: None,
             pressed: None,
             pointer_down: None,
+            drag_region_press: None,
             drag: None,
             click: None,
             file_drag: None,
@@ -1874,6 +2120,7 @@ impl UiTree {
             pipeline: PipelineState::default(),
             scroll_lock_count: 0,
             scroll_revision: 0,
+            sticky_node_count: 0,
             event_now: Instant::now(),
             overlay_root: None,
             overlay_entries: Vec::new(),
@@ -1882,6 +2129,7 @@ impl UiTree {
             event_dismissed: Vec::new(),
             event_active: false,
             hot_overrides: HotOverrides::new(),
+            text_selection: TextSelectionState::default(),
         }
     }
 
@@ -1922,12 +2170,9 @@ impl UiTree {
         if self.force_frame {
             return true;
         }
-        if self
-            .nodes
-            .iter()
-            .flatten()
-            .any(|node| !node.dirty.is_empty() || node.paint_subtree_dirty)
-        {
+        if self.nodes.iter().flatten().any(|node| {
+            (!node.dirty.is_empty() || node.paint_subtree_dirty) && self.is_framed(node.id)
+        }) {
             return true;
         }
         // Active animations (past their delay, not yet finished) keep frames
@@ -1957,6 +2202,7 @@ impl UiTree {
             || !shared.focus_requests.is_empty()
             || !shared.scroll_requests.is_empty()
             || !shared.child_updates.is_empty()
+            || !shared.window_command_requests.is_empty()
         {
             return true;
         }
@@ -1972,6 +2218,20 @@ impl UiTree {
                 .unwrap_or(0)
                 != shared.frame_generation
         })
+    }
+
+    /// Returns whether `id` hangs below a root that frames visit.
+    ///
+    /// A mounted subtree that was never attached keeps its initial dirty
+    /// flags, because no frame reaches it. Counting those flags as pending
+    /// work would redraw the window forever. Attaching the subtree marks its
+    /// new parent dirty, which requests the frame.
+    fn is_framed(&self, id: NodeId) -> bool {
+        let mut current = id;
+        while let Some(parent) = self.node(current).and_then(|node| node.parent) {
+            current = parent;
+        }
+        self.overlay_root == Some(current) || self.roots.contains(&current)
     }
 
     /// Returns whether any root has animation entries, including animations
@@ -2420,6 +2680,8 @@ impl UiTree {
             return;
         }
         self.color_scheme_override = scheme;
+        self.window_commands
+            .push(WindowCommand::SetColorScheme(scheme));
         self.apply_color_scheme();
     }
 
@@ -2446,6 +2708,55 @@ impl UiTree {
             && signal.get_untracked() != scheme
         {
             signal.set(scheme);
+        }
+    }
+
+    /// Returns a reactive signal tracking whether the window is maximized.
+    ///
+    /// The signal is updated by [`UiTree::set_window_maximized`] and read by
+    /// window-control components to choose between maximize and restore icons.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::tree::UiTree;
+    ///
+    /// let mut tree = UiTree::new();
+    /// let maximized = tree.window_maximized();
+    /// assert!(!maximized.get());
+    /// tree.set_window_maximized(true);
+    /// assert!(maximized.get());
+    /// ```
+    pub fn window_maximized(&self) -> crate::reactive::Signal<bool> {
+        window_maximized_signal(&self.shared)
+    }
+
+    /// Updates the window's maximized state and notifies readers of
+    /// [`UiTree::window_maximized`].
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::tree::UiTree;
+    ///
+    /// let mut tree = UiTree::new();
+    /// tree.set_window_maximized(true);
+    /// assert!(tree.window_maximized().get());
+    /// ```
+    pub fn set_window_maximized(&mut self, maximized: bool) {
+        let signal = {
+            let mut shared = self.shared.borrow_mut();
+            if shared.window_maximized == maximized {
+                return;
+            }
+            shared.window_maximized = maximized;
+            shared.window_maximized_signal
+        };
+        self.request_frame_internal();
+        if let Some(signal) = signal
+            && signal.get_untracked() != maximized
+        {
+            signal.set(maximized);
         }
     }
 
@@ -2589,6 +2900,49 @@ impl UiTree {
         self.image_sizer = Some(sizer);
     }
 
+    /// Marks image nodes using any of `sources` dirty for layout and paint.
+    ///
+    /// Called when a late file load or retry changes the intrinsic size of a
+    /// source, so an image without explicit dimensions is measured again.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use std::sync::Arc;
+    /// use rui_core::scene::ImageSource;
+    /// use rui_core::tree::UiTree;
+    ///
+    /// let mut tree = UiTree::new();
+    /// tree.invalidate_images(&[ImageSource::File(Arc::from("photo.png"))]);
+    /// ```
+    pub fn invalidate_images(&mut self, sources: &[ImageSource]) {
+        if sources.is_empty() {
+            return;
+        }
+        let matched: Vec<NodeId> = self
+            .nodes
+            .iter()
+            .flatten()
+            .filter_map(|node| match &node.kind {
+                NodeKind::Image { src, .. } => {
+                    let src = untrack(|| src.get());
+                    let source = ImageSource::from(src);
+                    sources
+                        .iter()
+                        .any(|changed| changed == &source)
+                        .then_some(node.id)
+                }
+                _ => None,
+            })
+            .collect();
+        for id in matched {
+            self.mark_node_dirty(
+                id,
+                DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::ACCESS,
+            );
+        }
+    }
+
     /// Returns the editor factory, if one was installed.
     ///
     /// Primitives create their [`TextEditor`](crate::traits::TextEditor)
@@ -2693,6 +3047,11 @@ impl UiTree {
     /// assert!(tree.take_window_commands().is_empty());
     /// ```
     pub fn take_window_commands(&mut self) -> Vec<WindowCommand> {
+        {
+            let mut shared = self.shared.borrow_mut();
+            let pending = std::mem::take(&mut shared.window_command_requests);
+            self.window_commands.extend(pending);
+        }
         std::mem::take(&mut self.window_commands)
     }
 
@@ -2807,9 +3166,11 @@ impl UiTree {
         self.click = None;
         self.file_drag = None;
         self.suspended_focus = None;
+        self.text_selection.reset();
         self.focus_dispatch_depth = 0;
         self.overlay_root = None;
         self.overlay_entries.clear();
+        self.shortcut_registry.borrow_mut().clear();
         self.overlay_next_id = 0;
         self.explicit_scroll_locks = 0;
         self.scroll_lock_count = 0;
@@ -2824,6 +3185,7 @@ impl UiTree {
             shared.focus_requests.clear();
             shared.scroll_requests.clear();
             shared.child_updates.clear();
+            shared.window_command_requests.clear();
             shared.boxes.clear();
             shared.frame_requested = false;
             shared.frame_notified = false;
@@ -3286,6 +3648,11 @@ impl UiTree {
             };
             let entry = &mut self.overlay_entries[index];
             if entry.last_anchor != Some(anchor) || entry.last_viewport != Some(viewport) {
+                // The size limit of the old viewport must not shape the size
+                // that decides about the side in the new one.
+                if entry.last_viewport != Some(viewport) {
+                    entry.position = None;
+                }
                 entry.last_anchor = Some(anchor);
                 entry.last_viewport = Some(viewport);
                 marks.push(entry.content);
@@ -3379,6 +3746,13 @@ impl UiTree {
             let Some(content_node) = self.node(content) else {
                 continue;
             };
+            // Hidden content has no size. Forgetting its position also drops
+            // the size limit derived from it, so the content is measured at
+            // its natural size when it opens and can flip to a larger side.
+            if content_node.computed_style.display == Display::None {
+                self.overlay_entries[index].position = None;
+                continue;
+            }
             let size = content_node.bounds.size;
             let result = compute_position(Anchor::Rect(anchor_rect), size, &options, viewport);
             let position_changed = previous != Some(result);
@@ -3673,7 +4047,7 @@ impl UiTree {
         self.dismiss_overlay_at(index, DismissReason::OutsidePointer)
     }
 
-    fn scroll_allowed_for(&self, target: Option<NodeId>) -> bool {
+    pub(crate) fn scroll_allowed_for(&self, target: Option<NodeId>) -> bool {
         if self.explicit_scroll_locks > 0 {
             return false;
         }
@@ -3989,7 +4363,7 @@ impl UiTree {
         subtree
     }
 
-    fn root_ancestor(&self, id: NodeId) -> NodeId {
+    pub(crate) fn root_ancestor(&self, id: NodeId) -> NodeId {
         let mut current = id;
         while let Some(parent) = self.node(current).and_then(|node| node.parent) {
             current = parent;
@@ -4011,8 +4385,34 @@ impl UiTree {
         if let Some(node) = self.node_mut(id) {
             node.dirty = node.dirty.union(flags);
         }
+        if flags.intersects(DirtyFlags::LAYOUT | DirtyFlags::CHILDREN) {
+            self.mark_rich_text_ancestor_layout_dirty(id);
+        }
         if flags.intersects(DirtyFlags::PAINT | DirtyFlags::LAYOUT | DirtyFlags::CHILDREN) {
             self.mark_paint_ancestors(id);
+        }
+    }
+
+    /// Marks the nearest rich text ancestor of an inline descendant layout
+    /// dirty so its measured paragraph is shaped again.
+    pub(crate) fn mark_rich_text_ancestor_layout_dirty(&mut self, id: NodeId) {
+        let mut current = self.node(id).and_then(|node| node.parent);
+        let mut guard = 0_usize;
+        while let Some(ancestor) = current {
+            guard += 1;
+            if guard > self.nodes.len() + 1 {
+                break;
+            }
+            let Some(node) = self.node(ancestor) else {
+                break;
+            };
+            if matches!(node.kind, NodeKind::RichText) {
+                if let Some(node) = self.node_mut(ancestor) {
+                    node.dirty = node.dirty.union(DirtyFlags::LAYOUT);
+                }
+                break;
+            }
+            current = node.parent;
         }
     }
 
@@ -4187,6 +4587,7 @@ impl UiTree {
         self.event_active = true;
         let handled = batch(|| self.handle_event_inner(&event, now));
         self.apply_requests();
+        self.yield_selection_to_editor();
         self.event_active = false;
         self.event_dismissed.clear();
         handled
@@ -4227,6 +4628,13 @@ impl UiTree {
                 handled
             }
             PointerPhase::Enter | PointerPhase::Move => {
+                if pointer.phase == PointerPhase::Move
+                    && pointer.kind == PointerKind::Mouse
+                    && pointer.buttons == MouseButtons::default()
+                    && self.has_active_pointer_sequence()
+                {
+                    let _ = self.cancel_pointer(input);
+                }
                 let hit = self.hit_test(pointer.position);
                 let mut handled = self.update_hover(hit, input);
                 let should_start = self
@@ -4264,9 +4672,20 @@ impl UiTree {
                     let result = self.dispatch_event(Event::Drag, input, target, true);
                     handled |= result.handled;
                 }
+                let (passed, claimed) = self
+                    .drag
+                    .as_ref()
+                    .map_or((false, false), |drag| (drag.active, drag.started));
+                if self.drag_static_text(pointer.position, passed, claimed) {
+                    // The next press starts counting clicks anew.
+                    self.click = None;
+                    handled = true;
+                }
                 handled
             }
             PointerPhase::Down => {
+                // A previous window drag may have swallowed its pointer up.
+                self.drag_region_press = None;
                 self.pointer_modality = true;
                 let hit = self.hit_test(pointer.position);
                 let mut handled = self.update_hover(hit, input);
@@ -4277,6 +4696,24 @@ impl UiTree {
                 {
                     handled = true;
                 }
+                if primary
+                    && self.pointer_capture.is_none()
+                    && let Some(hit) = hit
+                    && let Some(region) = crate::window_drag::drag_region_for(self, hit)
+                {
+                    let count = self.click_count(region, pointer.position, now);
+                    self.next_click_count(region, pointer.position, now);
+                    if count == 2 {
+                        self.window_commands
+                            .push(WindowCommand::TitleBarDoubleClick);
+                        self.drag_region_press = None;
+                    } else {
+                        self.window_commands.push(WindowCommand::StartDrag);
+                        self.drag_region_press = Some(region);
+                    }
+                    return true;
+                }
+                let click_count = hit.map_or(1, |hit| self.click_count(hit, pointer.position, now));
                 let target = self.pointer_capture.or(hit);
                 let press_chain = target
                     .map(|target| self.chain_root_to_node(Some(target)))
@@ -4307,6 +4744,16 @@ impl UiTree {
                             active: false,
                             started: false,
                         });
+                        if result.default_prevented || self.pointer_capture.is_some() {
+                            self.text_selection.cancel_drag();
+                        } else {
+                            self.press_static_text(
+                                target,
+                                pointer.position,
+                                pointer.modifiers.shift,
+                                click_count,
+                            );
+                        }
                         self.request_frame_internal();
                     }
                 }
@@ -4315,6 +4762,14 @@ impl UiTree {
             PointerPhase::Up => {
                 let hit = self.hit_test(pointer.position);
                 let mut handled = self.update_hover(hit, input);
+                let primary =
+                    pointer.button.is_none() || matches!(pointer.button, Some(MouseButton::Left));
+                if self.drag_region_press.is_some() {
+                    if primary {
+                        self.drag_region_press = None;
+                    }
+                    return handled;
+                }
                 let drag_active = self.drag.as_ref().is_some_and(|drag| drag.active);
                 let drag_started = self.drag.as_ref().is_some_and(|drag| drag.started);
                 if drag_active
@@ -4325,6 +4780,7 @@ impl UiTree {
                     handled |= result.handled;
                 }
                 self.drag = None;
+                let selected_by_drag = self.release_static_text();
                 let down = self.pointer_down.take();
                 let down_target = down
                     .as_ref()
@@ -4339,10 +4795,9 @@ impl UiTree {
                     let result = self.dispatch_event(Event::Release, input, target, true);
                     handled |= result.handled;
                 }
-                let primary =
-                    pointer.button.is_none() || matches!(pointer.button, Some(MouseButton::Left));
                 if primary
                     && !drag_started
+                    && !selected_by_drag
                     && !capture_blocks
                     && let Some(down_target) = down_target
                     && self.node(down_target).is_some()
@@ -4352,6 +4807,9 @@ impl UiTree {
                     let count = self.next_click_count(click_target, pointer.position, now);
                     let result = self.dispatch_event(Event::Click, input, click_target, true);
                     handled |= result.handled;
+                    if !result.default_prevented {
+                        handled |= self.activate_label(click_target, input);
+                    }
                     if count == 2 {
                         let result =
                             self.dispatch_event(Event::DoubleClick, input, click_target, true);
@@ -4370,34 +4828,64 @@ impl UiTree {
                 handled
             }
             PointerPhase::Cancel => {
-                let had_press = self.pressed.take().is_some() || self.pointer_down.is_some();
-                // Cancel ends presses and drags without a click: dispatch Release to
-                // the captured or pressed target so handlers can clean up, then
-                // drop all pointer state.
-                let release_target = self.pointer_capture.or_else(|| {
-                    self.pointer_down
-                        .as_ref()
-                        .and_then(|down| self.resolve_surviving(&down.chain, None))
-                });
-                if let Some(target) = release_target
-                    && self.node(target).is_some()
-                {
-                    let _ = self.dispatch_event(Event::Release, input, target, true);
-                }
-                self.pointer_down = None;
-                self.drag = None;
-                self.pointer_capture = None;
-                self.shared.borrow_mut().pointer_capture = None;
-                if had_press {
-                    self.request_frame_internal();
-                }
+                let _ = self.cancel_pointer(input);
                 false
             }
         }
     }
 
-    fn next_click_count(&mut self, target: NodeId, position: Point, now: Instant) -> u8 {
-        let count = match &self.click {
+    /// Whether a press, capture, or drag is still waiting for its pointer up.
+    fn has_active_pointer_sequence(&self) -> bool {
+        self.pressed.is_some()
+            || self.pointer_down.is_some()
+            || self.pointer_capture.is_some()
+            || self.drag_region_press.is_some()
+            || self.drag.is_some()
+    }
+
+    /// Ends presses and drags without a click: dispatches `Release` to the
+    /// captured or pressed target so handlers can clean up, then drops all
+    /// pointer state.
+    fn cancel_pointer(&mut self, input: &InputEvent) -> bool {
+        let had_press =
+            self.pressed.is_some() || self.pointer_down.is_some() || self.pointer_capture.is_some();
+        let release_target = self.pointer_capture.or_else(|| {
+            self.pointer_down
+                .as_ref()
+                .and_then(|down| self.resolve_surviving(&down.chain, None))
+        });
+        let mut handled = false;
+        if let Some(target) = release_target
+            && self.node(target).is_some()
+        {
+            handled = self
+                .dispatch_event(Event::Release, input, target, true)
+                .handled;
+        }
+        if let Some(drag) = self.file_drag.take()
+            && drag.active
+            && let Some(target) = drag.target
+            && self.node(target).is_some()
+        {
+            let result = self.dispatch_event(Event::DragEnd, input, target, true);
+            handled |= result.handled;
+        }
+        self.pressed = None;
+        self.pointer_down = None;
+        self.drag_region_press = None;
+        self.drag = None;
+        self.text_selection.cancel_drag();
+        self.pointer_capture = None;
+        self.shared.borrow_mut().pointer_capture = None;
+        if had_press {
+            self.request_frame_internal();
+        }
+        handled
+    }
+
+    /// Returns the click count a click on `target` would have now.
+    fn click_count(&self, target: NodeId, position: Point, now: Instant) -> u8 {
+        match &self.click {
             Some(click)
                 if click.target == target
                     && click.position.distance(position) <= 4.0
@@ -4410,7 +4898,11 @@ impl UiTree {
                 }
             }
             _ => 1,
-        };
+        }
+    }
+
+    fn next_click_count(&mut self, target: NodeId, position: Point, now: Instant) -> u8 {
+        let count = self.click_count(target, position, now);
         self.click = Some(ClickState {
             target,
             position,
@@ -4455,6 +4947,40 @@ impl UiTree {
                     && matches!(key.key, Key::Named(NamedKey::Escape))
                     && self.dismiss_top_overlay(DismissReason::Escape)
                 {
+                    handled = true;
+                    default_prevented = true;
+                }
+                if !default_prevented
+                    && !key.is_composing
+                    && crate::shortcut::handle_key_shortcut(
+                        self,
+                        key,
+                        input,
+                        crate::shortcut::TextPlatform::default(),
+                    )
+                {
+                    handled = true;
+                    default_prevented = true;
+                }
+                if !default_prevented
+                    && !key.is_composing
+                    && !key.repeat
+                    && matches!(key.key, Key::Named(NamedKey::Enter))
+                    && let Some(target) = self.focus.focused().filter(|id| {
+                        self.node(*id)
+                            .is_some_and(|node| node.resolved_role() == AccessRole::Link)
+                    })
+                {
+                    let center = self
+                        .node(target)
+                        .map(|node| node.bounds.center())
+                        .unwrap_or(Point::ZERO);
+                    let click_input = synthetic_pointer_input(PointerPhase::Up, center);
+                    self.last_pointer = Some(center);
+                    let result = self.dispatch_event(Event::Click, &click_input, target, true);
+                    handled |= result.handled;
+                }
+                if !default_prevented && !key.is_composing && self.static_text_key(key) {
                     handled = true;
                     default_prevented = true;
                 }
@@ -4765,7 +5291,7 @@ impl UiTree {
     /// stored on the node. Measured from the padding-box origin, including
     /// start padding, all in-flow and absolutely positioned children, and end
     /// padding.
-    fn scroll_content_size(&self, id: NodeId) -> Size {
+    pub(crate) fn scroll_content_size(&self, id: NodeId) -> Size {
         self.node(id)
             .map(|n| n.scroll_content_size)
             .unwrap_or(Size::ZERO)
@@ -4810,7 +5336,7 @@ impl UiTree {
 
     /// Returns the padding-box size of a node (bounds minus border). This is
     /// the viewport extent used for scroll range calculations.
-    fn scroll_viewport_size(&self, id: NodeId) -> Size {
+    pub(crate) fn scroll_viewport_size(&self, id: NodeId) -> Size {
         let Some(node) = self.node(id) else {
             return Size::ZERO;
         };
@@ -4823,7 +5349,7 @@ impl UiTree {
 
     /// Returns whether a node can scroll along an axis based on its overflow
     /// style and whether its content overflows its viewport.
-    fn node_can_scroll(&self, id: NodeId, axis: ScrollAxis) -> bool {
+    pub(crate) fn node_can_scroll(&self, id: NodeId, axis: ScrollAxis) -> bool {
         let Some(node) = self.node(id) else {
             return false;
         };
@@ -4901,6 +5427,10 @@ impl UiTree {
             }
             current = parent;
         }
+        if total_consumed != Point::ZERO {
+            let root = self.root_ancestor(target);
+            self.update_sticky_offsets(root);
+        }
         total_consumed
     }
 
@@ -4922,6 +5452,8 @@ impl UiTree {
             self.scroll_revision = self.scroll_revision.wrapping_add(1);
             self.mark_node_dirty(id, DirtyFlags::PAINT);
             self.request_frame_internal();
+            let root = self.root_ancestor(id);
+            self.update_sticky_offsets(root);
         }
         result.consumed
     }
@@ -5015,6 +5547,211 @@ impl UiTree {
         }
     }
 
+    /// Updates the tree-level counter that tracks how many nodes are sticky.
+    pub(crate) fn track_sticky_transition(&mut self, was_sticky: bool, is_sticky: bool) {
+        if was_sticky && !is_sticky {
+            self.sticky_node_count = self.sticky_node_count.saturating_sub(1);
+        } else if !was_sticky && is_sticky {
+            self.sticky_node_count = self.sticky_node_count.saturating_add(1);
+        }
+    }
+
+    /// Recomputes the sticky offsets of the subtree rooted at `root` in one
+    /// top-down pass. Trees without sticky nodes return immediately.
+    pub(crate) fn update_sticky_offsets(&mut self, root: NodeId) {
+        if self.sticky_node_count == 0 {
+            return;
+        }
+        let mut updates = Vec::new();
+        self.collect_sticky_offsets(root, StickyContext::default(), &mut updates);
+        let mut changed = false;
+        let mut changed_ids = Vec::new();
+        for (id, offset) in updates {
+            if let Some(node) = self.node_mut(id)
+                && node.sticky_offset != offset
+            {
+                node.sticky_offset = offset;
+                changed = true;
+                changed_ids.push(id);
+            }
+        }
+        if !changed {
+            return;
+        }
+        // Parents must rebuild so cached subtrees are placed at their new
+        // offset; the sticky node itself can keep its cached picture because
+        // `paint_node` translates cached output by the passed offset.
+        for id in changed_ids {
+            let mut parent = self.node(id).and_then(|node| node.parent);
+            if parent.is_none() {
+                self.mark_node_dirty(id, DirtyFlags::PAINT);
+            }
+            while let Some(parent_id) = parent {
+                match self.node_mut(parent_id) {
+                    Some(node) => node.paint_subtree_dirty = true,
+                    None => break,
+                }
+                parent = self.node(parent_id).and_then(|node| node.parent);
+            }
+        }
+    }
+
+    fn collect_sticky_offsets(
+        &self,
+        id: NodeId,
+        ctx: StickyContext,
+        updates: &mut Vec<(NodeId, Point)>,
+    ) {
+        let Some(node) = self.node(id) else {
+            return;
+        };
+        let is_fragment = node.is_fragment();
+        let hidden = node.computed_style.display == Display::None;
+        if is_fragment {
+            if node.sticky_offset != Point::ZERO {
+                updates.push((id, Point::ZERO));
+            }
+            let child_ctx = StickyContext {
+                accum: ctx.accum.descend(node),
+                ..ctx
+            };
+            for child in node.children.iter().copied() {
+                self.collect_sticky_offsets(child, child_ctx, updates);
+            }
+            return;
+        }
+        let pre_origin = Point::new(
+            node.bounds.origin.x - ctx.accum.scroll.x + ctx.accum.sticky.x,
+            node.bounds.origin.y - ctx.accum.scroll.y + ctx.accum.sticky.y,
+        );
+        let size = node.bounds.size;
+        let style = &node.computed_style;
+        let sticky_active = style.position == Position::Sticky && !hidden;
+        let offset = if sticky_active {
+            let mut shift = Point::ZERO;
+            if let Some(container) = ctx.container_y {
+                let basis = container.size.height.max(0.0);
+                let top = style
+                    .inset_top
+                    .resolve(16.0, basis)
+                    .filter(|value| value.is_finite());
+                let bottom = style
+                    .inset_bottom
+                    .resolve(16.0, basis)
+                    .filter(|value| value.is_finite());
+                if let Some(top) = top {
+                    let target = container.top() + top;
+                    if pre_origin.y < target {
+                        shift.y = target - pre_origin.y;
+                    }
+                } else if let Some(bottom) = bottom {
+                    let target_bottom = container.bottom() - bottom;
+                    if pre_origin.y + size.height > target_bottom {
+                        shift.y = target_bottom - (pre_origin.y + size.height);
+                    }
+                }
+            }
+            if let Some(container) = ctx.container_x {
+                let basis = container.size.width.max(0.0);
+                let left = style
+                    .inset_left
+                    .resolve(16.0, basis)
+                    .filter(|value| value.is_finite());
+                let right = style
+                    .inset_right
+                    .resolve(16.0, basis)
+                    .filter(|value| value.is_finite());
+                if let Some(left) = left {
+                    let target = container.left() + left;
+                    if pre_origin.x < target {
+                        shift.x = target - pre_origin.x;
+                    }
+                } else if let Some(right) = right {
+                    let target_right = container.right() - right;
+                    if pre_origin.x + size.width > target_right {
+                        shift.x = target_right - (pre_origin.x + size.width);
+                    }
+                }
+            }
+            if let Some(block) = ctx.containing_block {
+                let basis = block.size.width.max(0.0);
+                let margin = |length: Length| {
+                    length
+                        .resolve(16.0, basis)
+                        .filter(|value| value.is_finite())
+                        .unwrap_or(0.0)
+                };
+                let min_x = block.left() + margin(style.margin_left);
+                let max_x = block.right() - size.width - margin(style.margin_right);
+                let min_y = block.top() + margin(style.margin_top);
+                let max_y = block.bottom() - size.height - margin(style.margin_bottom);
+                shift.x = clamp_sticky_shift(shift.x, pre_origin.x, min_x, max_x);
+                shift.y = clamp_sticky_shift(shift.y, pre_origin.y, min_y, max_y);
+            }
+            if shift.x.is_finite() && shift.y.is_finite() {
+                shift
+            } else {
+                Point::ZERO
+            }
+        } else {
+            Point::ZERO
+        };
+        if node.sticky_offset != offset {
+            updates.push((id, offset));
+        }
+
+        let visual_bounds = Rect::from_origin_size(
+            Point::new(pre_origin.x + offset.x, pre_origin.y + offset.y),
+            size,
+        );
+        let inset_rect = |rect: Rect, by: Insets| {
+            Rect::from_origin_size(
+                Point::new(rect.origin.x + by.left, rect.origin.y + by.top),
+                Size::new(
+                    (rect.size.width - by.horizontal()).max(0.0),
+                    (rect.size.height - by.vertical()).max(0.0),
+                ),
+            )
+        };
+        let padding_box = inset_rect(visual_bounds, node.layout_border);
+        let mut content_box = inset_rect(padding_box, node.layout_padding);
+        if style.overflow_x != Overflow::Visible {
+            let extent = (node.scroll_content_size.width
+                - node.layout_padding.left
+                - node.layout_padding.right)
+                .max(0.0);
+            if extent > content_box.size.width {
+                content_box.size.width = extent;
+            }
+        }
+        if style.overflow_y != Overflow::Visible {
+            let extent = (node.scroll_content_size.height
+                - node.layout_padding.top
+                - node.layout_padding.bottom)
+                .max(0.0);
+            if extent > content_box.size.height {
+                content_box.size.height = extent;
+            }
+        }
+        let child_ctx = StickyContext {
+            accum: ctx.accum.descend(node),
+            container_x: if style.overflow_x != Overflow::Visible {
+                Some(padding_box)
+            } else {
+                ctx.container_x
+            },
+            container_y: if style.overflow_y != Overflow::Visible {
+                Some(padding_box)
+            } else {
+                ctx.container_y
+            },
+            containing_block: Some(content_box),
+        };
+        for child in node.children.iter().copied() {
+            self.collect_sticky_offsets(child, child_ctx, updates);
+        }
+    }
+
     /// Revision counter bumped whenever any scroll offset changes.
     pub(crate) fn scroll_revision(&self) -> u64 {
         self.scroll_revision
@@ -5045,6 +5782,8 @@ impl UiTree {
             self.scroll_revision = self.scroll_revision.wrapping_add(1);
             self.mark_node_dirty(id, DirtyFlags::PAINT);
             self.request_frame_internal();
+            let root = self.root_ancestor(id);
+            self.update_sticky_offsets(root);
         }
     }
 
@@ -5203,11 +5942,18 @@ impl UiTree {
                     },
                 );
                 if axis_delta != Point::ZERO {
+                    let before = self.visual_bounds(target).map(|bounds| bounds.origin);
                     let consumed = self.scroll_node_by(id, axis_delta);
                     if consumed != Point::ZERO {
                         changed = true;
-                        rect.origin.x -= consumed.x;
-                        rect.origin.y -= consumed.y;
+                        let after = self.visual_bounds(target).map(|bounds| bounds.origin);
+                        if let (Some(before), Some(after)) = (before, after) {
+                            rect.origin.x += after.x - before.x;
+                            rect.origin.y += after.y - before.y;
+                        } else {
+                            rect.origin.x -= consumed.x;
+                            rect.origin.y -= consumed.y;
+                        }
                     }
                 }
             }
@@ -5490,6 +6236,61 @@ impl UiTree {
             current = node.logical_parent.or(node.parent);
         }
         None
+    }
+
+    /// Returns the element that a click on `id` activates through a label.
+    ///
+    /// The nearest ancestor with a `for` attribute names its control by `id`.
+    /// Focusable content between the two handles its own clicks. A control
+    /// that cannot take the focus itself, such as a radio group, passes it to
+    /// its first tab stop; a disabled control yields nothing. The flag tells
+    /// whether the element is the named control itself.
+    fn label_target(&self, id: NodeId) -> Option<(NodeId, bool)> {
+        let mut current = Some(id);
+        while let Some(node_id) = current {
+            let node = self.node(node_id)?;
+            if node.is_focusable() {
+                return None;
+            }
+            if let Some(reference) = node.attribute("for") {
+                let control = crate::pipeline::resolve_dom_id(self, &reference)?;
+                let control_node = self.node(control)?;
+                if control_node.is_focusable() {
+                    return Some((control, true));
+                }
+                if control_node.is_disabled() {
+                    return None;
+                }
+                let mut stops = Vec::new();
+                self.collect_tabbables(control, &mut stops, &mut 0);
+                return stops.first().map(|(_, _, stop)| (*stop, false));
+            }
+            current = node.logical_parent.or(node.parent);
+        }
+        None
+    }
+
+    /// Focuses the control of a clicked label and clicks it when it is a
+    /// button, checkbox, switch, or radio button.
+    fn activate_label(&mut self, id: NodeId, input: &InputEvent) -> bool {
+        let Some((target, direct)) = self.label_target(id) else {
+            return false;
+        };
+        let mut handled = self.set_focus(Some(target), false, input);
+        let Some(node) = self.node(target) else {
+            return handled;
+        };
+        let clickable = matches!(
+            node.resolved_role(),
+            AccessRole::Button | AccessRole::Checkbox | AccessRole::Switch | AccessRole::Radio
+        );
+        if direct && clickable {
+            let click = synthetic_pointer_input(PointerPhase::Up, node.bounds.center());
+            handled |= self
+                .dispatch_event(Event::Click, &click, target, true)
+                .handled;
+        }
+        handled
     }
 
     fn collect_tabbables(
@@ -5847,7 +6648,7 @@ impl UiTree {
         (matched, false)
     }
 
-    fn apply_event_actions(
+    pub(crate) fn apply_event_actions(
         &mut self,
         actions: &Rc<RefCell<EventActions>>,
         input: &InputEvent,
@@ -6033,6 +6834,8 @@ impl UiTree {
     ) -> FrameOutput {
         let output = crate::pipeline::run_frame(self, services, size, scale, now);
         self.refresh_hover_after_frame();
+        self.finish_selection_frame();
+        crate::scene::prune_image_load_states();
         output
     }
 
@@ -6061,6 +6864,8 @@ impl UiTree {
     ) -> FrameOutput {
         let output = crate::pipeline::run_frame_root(self, Some(root), services, size, scale, now);
         self.refresh_hover_after_frame();
+        self.finish_selection_frame();
+        crate::scene::prune_image_load_states();
         output
     }
 
@@ -6101,6 +6906,7 @@ impl UiTree {
             effects: Vec::new(),
             reactive_effect: None,
             bounds: Rect::ZERO,
+            inline_fragments: Vec::new(),
             layout_content_size: Size::ZERO,
             layout_padding: Insets::ZERO,
             layout_border: Insets::ZERO,
@@ -6109,6 +6915,7 @@ impl UiTree {
             repainted_last_frame: false,
             layout_style_dirty: false,
             scroll_offset: Point::ZERO,
+            sticky_offset: Point::ZERO,
             scroll_content_size: Size::ZERO,
             presence_exiting: false,
             keep_alive_hidden: false,
@@ -6129,12 +6936,16 @@ impl UiTree {
         if let Some(slot) = self.nodes.get_mut(index)
             && let Some(mut taken) = slot.take()
         {
+            if taken.computed_style.position == Position::Sticky {
+                self.sticky_node_count = self.sticky_node_count.saturating_sub(1);
+            }
             dispose_node(&mut taken);
             // Remove reactive signals associated with this node (C17).
             {
                 let mut shared = self.shared.borrow_mut();
                 shared.scroll_metrics_signals.remove(&id);
                 shared.size_signals.remove(&id);
+                self.text_selection.remove_rows(id);
             }
             if let Some(generation) = self.node_generations.get_mut(index) {
                 *generation = generation.wrapping_add(1);
@@ -6174,6 +6985,7 @@ impl UiTree {
                 invalidations,
                 child_updates,
                 color_scheme_requests,
+                window_command_requests,
             ) = {
                 let mut shared = self.shared.borrow_mut();
                 let frame_requested = shared.frame_requested;
@@ -6186,10 +6998,15 @@ impl UiTree {
                     std::mem::take(&mut shared.invalidations),
                     std::mem::take(&mut shared.child_updates),
                     std::mem::take(&mut shared.color_scheme_requests),
+                    std::mem::take(&mut shared.window_command_requests),
                 )
             };
             if frame_requested {
                 self.force_frame = true;
+            }
+            self.window_commands.extend(window_command_requests);
+            if std::mem::take(&mut self.shared.borrow_mut().clear_text_selection) {
+                self.clear_text_selection();
             }
             for node in scroll_requests {
                 if self.node(node).is_some() {
@@ -6240,6 +7057,8 @@ impl UiTree {
                     || !shared.scroll_to_requests.is_empty()
                     || !shared.child_updates.is_empty()
                     || !shared.color_scheme_requests.is_empty()
+                    || !shared.window_command_requests.is_empty()
+                    || shared.clear_text_selection
             };
             if !more {
                 break;
@@ -6349,7 +7168,7 @@ impl UiTree {
     /// position which does not include scroll offsets.
     pub fn visual_bounds(&self, id: NodeId) -> Option<Rect> {
         let node = self.node(id)?;
-        let mut bounds = node.bounds;
+        let mut offsets = VisualAccum::default();
         let mut current = node.parent;
         let mut guard = 0_usize;
         while let Some(ancestor_id) = current {
@@ -6360,11 +7179,10 @@ impl UiTree {
             let Some(ancestor) = self.node(ancestor_id) else {
                 break;
             };
-            bounds.origin.x -= ancestor.scroll_offset.x;
-            bounds.origin.y -= ancestor.scroll_offset.y;
+            offsets = offsets.descend(ancestor);
             current = ancestor.parent;
         }
-        Some(bounds)
+        Some(offsets.rect(node))
     }
 
     pub(crate) fn publish_bounds(&mut self, root: NodeId) {
@@ -6375,15 +7193,15 @@ impl UiTree {
         let mut shared = self.shared.borrow_mut();
         shared.bounds_publish_count = shared.bounds_publish_count.wrapping_add(1);
         let mut order = 0;
-        self.publish_node_boxes(root, Point::ZERO, &mut order, &mut shared.boxes);
+        self.publish_node_boxes(root, VisualAccum::default(), &mut order, &mut shared.boxes);
     }
 
-    /// Publishes a subtree in document order. `accum_offset` is the sum of the
-    /// scroll offsets of all ancestors of the current node.
+    /// Publishes a subtree in document order. `offsets` holds the accumulated
+    /// scroll and sticky offsets of the ancestors of the current node.
     fn publish_node_boxes(
         &self,
         id: NodeId,
-        accum_offset: Point,
+        offsets: VisualAccum,
         order: &mut u32,
         out: &mut FastMap<NodeId, PublishedBoxes>,
     ) {
@@ -6399,7 +7217,7 @@ impl UiTree {
                 ),
             )
         };
-        let bounds = Rect::from_origin_size(node.bounds.origin - accum_offset, node.bounds.size);
+        let bounds = offsets.rect(node);
         let padding = inset(bounds, node.layout_border);
         out.insert(
             id,
@@ -6411,10 +7229,10 @@ impl UiTree {
             },
         );
         *order += 1;
-        // Children inherit this node's offset plus this node's own scroll offset.
-        let child_accum = accum_offset + node.scroll_offset;
+        // Children inherit this node's offsets plus its own scroll and sticky shift.
+        let child_offsets = offsets.descend(node);
         for child in node.children.iter().copied() {
-            self.publish_node_boxes(child, child_accum, order, out);
+            self.publish_node_boxes(child, child_offsets, order, out);
         }
     }
 
@@ -6454,11 +7272,7 @@ impl UiTree {
             };
             if node.is_fragment() {
                 let mut children = self.effective_children(root);
-                children.sort_by_key(|child| {
-                    self.node(*child)
-                        .map(|node| node.computed_style.z_index)
-                        .unwrap_or(0)
-                });
+                sort_paint_order(self, &mut children);
                 for child in children.into_iter().rev() {
                     if let Some(hit) = self.hit_test_node(child, point, Point::ZERO, false) {
                         return Some(hit);
@@ -6518,7 +7332,7 @@ impl UiTree {
             return None;
         }
         let size = node.bounds.size;
-        let offset = node.bounds.origin - parent_origin;
+        let offset = visual_offset_from_parent_origin(node, parent_origin);
         let transform = self.effective_transform(id, &style.transform, size, None);
         let needs_transform = !transform_is_identity(&transform);
         let needs_clip = style_has_clip(style);
@@ -6547,11 +7361,7 @@ impl UiTree {
         };
         if children_visible {
             let mut children = self.effective_children(id);
-            children.sort_by_key(|child| {
-                self.node(*child)
-                    .map(|node| node.computed_style.z_index)
-                    .unwrap_or(0)
-            });
+            sort_paint_order(self, &mut children);
             // Children are visually shifted by the scroll offset; adjust the
             // parent origin so child hit-testing uses scrolled positions.
             let child_parent_origin = node.bounds.origin + node.scroll_offset;
@@ -6563,6 +7373,13 @@ impl UiTree {
         }
         if style.pointer_events == PointerEvents::None {
             return None;
+        }
+        if !node.inline_fragments.is_empty() {
+            return node
+                .inline_fragments
+                .iter()
+                .any(|fragment| fragment.contains(local))
+                .then_some(id);
         }
         if size.width > 0.0 && size.height > 0.0 && rounded_rect_contains(size, radii, local) {
             Some(id)
@@ -6625,7 +7442,7 @@ impl UiTree {
             if node.is_fragment() {
                 continue;
             }
-            let offset = node.bounds.origin - parent_origin;
+            let offset = visual_offset_from_parent_origin(node, parent_origin);
             let translate = Affine::translate(offset.x, offset.y);
             // The same effective transform hit_test_node uses, so pointer
             // mapping follows running transform animations like painting does.
@@ -6643,8 +7460,12 @@ impl UiTree {
             acc = acc.then(map.inverse()?);
             // Children are visually shifted by this node's scroll offset;
             // adjust the parent origin so descendant offset computations
-            // use scrolled positions, exactly as hit_test_node does.
-            parent_origin = node.bounds.origin + node.scroll_offset;
+            // use scrolled positions, exactly as hit_test_node does. A sticky
+            // node's own shift is part of its map and cancels for its children.
+            parent_origin = Point::new(
+                node.bounds.origin.x + node.scroll_offset.x,
+                node.bounds.origin.y + node.scroll_offset.y,
+            );
         }
         Some(acc)
     }
@@ -6702,6 +7523,7 @@ impl UiTree {
                 | AccessRole::MenuItemCheckbox
                 | AccessRole::MenuItemRadio
         ) || node_ref.attribute("aria-checked").is_some()
+            || node_ref.attribute("aria-pressed").is_some()
         {
             actions.push(AccessAction::Toggle);
         }
@@ -6812,6 +7634,7 @@ impl UiTree {
                     let input = InputEvent::Key(KeyEvent {
                         key: Key::Named(named),
                         physical_key: Key::Unidentified,
+                        key_without_modifiers: Key::Unidentified,
                         state: KeyState::Pressed,
                         modifiers: Modifiers::NONE,
                         text: None,
@@ -6854,7 +7677,7 @@ impl UiTree {
         handled
     }
 
-    fn is_within(&self, node: NodeId, ancestor: NodeId) -> bool {
+    pub(crate) fn is_within(&self, node: NodeId, ancestor: NodeId) -> bool {
         let mut current = Some(node);
         let mut guard = 0_usize;
         while let Some(id) = current {
@@ -7266,7 +8089,7 @@ fn merge_inline_style(base: &InlineStyle, patch: &InlineStyle) -> InlineStyle {
 struct BindingSnapshot {
     text: Option<String>,
     markup: Option<String>,
-    src: Option<String>,
+    src: Option<ImageSrc>,
     alt: Option<String>,
     surface: Option<SurfaceId>,
     classes: Vec<Class>,
@@ -7301,7 +8124,10 @@ fn evaluate_bindings(
             snapshot.alt = Some(alt.get());
         }
         NodeKind::Surface(id) => snapshot.surface = Some(id.get()),
-        NodeKind::Element { .. } | NodeKind::Fragment | NodeKind::Canvas(_) => {}
+        NodeKind::Element { .. }
+        | NodeKind::RichText
+        | NodeKind::Fragment
+        | NodeKind::Canvas(_) => {}
     }
     snapshot
 }
@@ -7356,6 +8182,13 @@ pub(crate) fn role_from_name(name: &str) -> Option<AccessRole> {
         "img" | "image" => AccessRole::Image,
         "list" => AccessRole::List,
         "listitem" => AccessRole::ListItem,
+        "table" => AccessRole::Table,
+        "row" => AccessRole::Row,
+        "cell" => AccessRole::Cell,
+        "columnheader" | "column-header" => AccessRole::ColumnHeader,
+        "rowheader" | "row-header" => AccessRole::RowHeader,
+        "tree" => AccessRole::Tree,
+        "treeitem" | "tree-item" => AccessRole::TreeItem,
         "menu" => AccessRole::Menu,
         "menubar" => AccessRole::MenuBar,
         "menuitem" => AccessRole::MenuItem,
@@ -7372,6 +8205,7 @@ pub(crate) fn role_from_name(name: &str) -> Option<AccessRole> {
         "option" => AccessRole::Option,
         "progressbar" => AccessRole::ProgressIndicator,
         "separator" => AccessRole::Separator,
+        "splitter" => AccessRole::Splitter,
         "group" => AccessRole::Group,
         "region" => AccessRole::Region,
         "status" => AccessRole::Status,
@@ -7499,6 +8333,294 @@ fn rounded_rect_contains(size: Size, radii: Corners, point: Point) -> bool {
 mod tests {
     use super::*;
     use crate::view::div;
+
+    fn set_test_node(tree: &mut UiTree, id: NodeId, bounds: Rect, style: ComputedStyle) {
+        let was_sticky = tree
+            .node(id)
+            .is_some_and(|node| node.computed_style.position == Position::Sticky);
+        let is_sticky = style.position == Position::Sticky;
+        if let Some(node) = tree.node_mut(id) {
+            node.computed_style = Rc::new(style);
+            node.bounds = bounds;
+            node.layout_border = Insets::ZERO;
+            node.layout_padding = Insets::ZERO;
+        }
+        tree.track_sticky_transition(was_sticky, is_sticky);
+    }
+
+    fn sticky_style() -> ComputedStyle {
+        ComputedStyle {
+            position: Position::Sticky,
+            inset_top: Length::Px(0.0),
+            ..ComputedStyle::default()
+        }
+    }
+
+    #[test]
+    fn sticky_offsets_follow_scroll_and_clamp_in_parent() {
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div().child(div().child(div())));
+        let wrapper = tree.node(root).unwrap().children()[0];
+        let header = tree.node(wrapper).unwrap().children()[0];
+
+        let root_style = ComputedStyle {
+            overflow_y: Overflow::Auto,
+            ..ComputedStyle::default()
+        };
+        set_test_node(
+            &mut tree,
+            root,
+            Rect::new(0.0, 0.0, 200.0, 100.0),
+            root_style,
+        );
+        set_test_node(
+            &mut tree,
+            wrapper,
+            Rect::new(0.0, 0.0, 200.0, 220.0),
+            ComputedStyle::default(),
+        );
+        let mut header_style = sticky_style();
+        header_style.margin_top = Length::Px(0.0);
+        set_test_node(
+            &mut tree,
+            header,
+            Rect::new(0.0, 40.0, 200.0, 20.0),
+            header_style,
+        );
+        tree.node_mut(root).unwrap().scroll_content_size = Size::new(200.0, 420.0);
+        tree.node_mut(root).unwrap().scroll_offset = Point::new(0.0, 50.0);
+        tree.update_sticky_offsets(root);
+        assert_eq!(
+            tree.node(header).unwrap().sticky_offset,
+            Point::new(0.0, 10.0)
+        );
+        assert_eq!(tree.visual_bounds(header).unwrap().origin.y, 0.0);
+
+        // Fractional scroll around the containing-block handover: the header
+        // holds until scroll 200 and then moves up with a fractional offset.
+        tree.node_mut(root).unwrap().scroll_offset = Point::new(0.0, 200.5);
+        tree.update_sticky_offsets(root);
+        assert_eq!(tree.visual_bounds(header).unwrap().origin.y, -0.5);
+
+        // Negative scroll offsets do not panic and add no sticky shift.
+        tree.node_mut(root).unwrap().scroll_offset = Point::new(0.0, -25.0);
+        tree.update_sticky_offsets(root);
+        assert_eq!(tree.node(header).unwrap().sticky_offset, Point::ZERO);
+        assert_eq!(tree.visual_bounds(header).unwrap().origin.y, 65.0);
+
+        // display: none clears the stored offset.
+        tree.node_mut(root).unwrap().scroll_offset = Point::new(0.0, 50.0);
+        tree.update_sticky_offsets(root);
+        assert_eq!(tree.node(header).unwrap().sticky_offset.y, 10.0);
+        let mut hidden = sticky_style();
+        hidden.display = Display::None;
+        set_test_node(&mut tree, header, Rect::new(0.0, 40.0, 200.0, 20.0), hidden);
+        tree.update_sticky_offsets(root);
+        assert_eq!(tree.node(header).unwrap().sticky_offset, Point::ZERO);
+    }
+
+    #[test]
+    fn sticky_shift_stays_in_its_direction_outside_parent() {
+        let run = |root_bounds: Rect,
+                   wrapper_bounds: Rect,
+                   header_bounds: Rect,
+                   scroll: Point,
+                   style: ComputedStyle|
+         -> (Point, Rect) {
+            let mut tree = UiTree::new();
+            let root = tree.mount_view(div().child(div().child(div())));
+            let wrapper = tree.node(root).unwrap().children()[0];
+            let header = tree.node(wrapper).unwrap().children()[0];
+            let root_style = ComputedStyle {
+                overflow_x: Overflow::Auto,
+                overflow_y: Overflow::Auto,
+                ..ComputedStyle::default()
+            };
+            set_test_node(&mut tree, root, root_bounds, root_style);
+            set_test_node(&mut tree, wrapper, wrapper_bounds, ComputedStyle::default());
+            set_test_node(&mut tree, header, header_bounds, style);
+            tree.node_mut(root).unwrap().scroll_content_size = Size::new(500.0, 500.0);
+            tree.node_mut(root).unwrap().scroll_offset = scroll;
+            tree.update_sticky_offsets(root);
+            (
+                tree.node(header).unwrap().sticky_offset,
+                tree.visual_bounds(header).unwrap(),
+            )
+        };
+
+        // top-0: flow box lies below the parent's bottom edge.
+        let (offset, bounds) = run(
+            Rect::new(0.0, 0.0, 200.0, 100.0),
+            Rect::new(0.0, 0.0, 200.0, 40.0),
+            Rect::new(0.0, 40.0, 200.0, 20.0),
+            Point::new(0.0, 50.0),
+            ComputedStyle {
+                position: Position::Sticky,
+                inset_top: Length::Px(0.0),
+                ..ComputedStyle::default()
+            },
+        );
+        assert_eq!(offset, Point::ZERO, "top shift must not move up");
+        assert_eq!(bounds.origin, Point::new(0.0, -10.0));
+
+        // left-0: flow box lies right of the parent's right edge.
+        let (offset, bounds) = run(
+            Rect::new(0.0, 0.0, 200.0, 100.0),
+            Rect::new(0.0, 0.0, 40.0, 100.0),
+            Rect::new(40.0, 0.0, 20.0, 100.0),
+            Point::new(50.0, 0.0),
+            ComputedStyle {
+                position: Position::Sticky,
+                inset_left: Length::Px(0.0),
+                ..ComputedStyle::default()
+            },
+        );
+        assert_eq!(offset, Point::ZERO, "left shift must not move left");
+        assert_eq!(bounds.origin, Point::new(-10.0, 0.0));
+
+        // bottom-0: flow box lies above the parent's top edge.
+        let (offset, bounds) = run(
+            Rect::new(0.0, 0.0, 200.0, 100.0),
+            Rect::new(0.0, 100.0, 200.0, 100.0),
+            Rect::new(0.0, 90.0, 200.0, 20.0),
+            Point::ZERO,
+            ComputedStyle {
+                position: Position::Sticky,
+                inset_bottom: Length::Px(0.0),
+                ..ComputedStyle::default()
+            },
+        );
+        assert_eq!(offset, Point::ZERO, "bottom shift must not move down");
+        assert_eq!(bounds.origin, Point::new(0.0, 90.0));
+
+        // right-0: flow box lies left of the parent's left edge.
+        let (offset, bounds) = run(
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+            Rect::new(100.0, 0.0, 100.0, 100.0),
+            Rect::new(90.0, 0.0, 20.0, 100.0),
+            Point::ZERO,
+            ComputedStyle {
+                position: Position::Sticky,
+                inset_right: Length::Px(0.0),
+                ..ComputedStyle::default()
+            },
+        );
+        assert_eq!(offset, Point::ZERO, "right shift must not move right");
+        assert_eq!(bounds.origin, Point::new(90.0, 0.0));
+    }
+
+    #[test]
+    fn sticky_offset_handles_tall_element_and_oversized_parent() {
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div().child(div().child(div())));
+        let wrapper = tree.node(root).unwrap().children()[0];
+        let header = tree.node(wrapper).unwrap().children()[0];
+        let root_style = ComputedStyle {
+            overflow_y: Overflow::Auto,
+            ..ComputedStyle::default()
+        };
+        set_test_node(
+            &mut tree,
+            root,
+            Rect::new(0.0, 0.0, 200.0, 100.0),
+            root_style,
+        );
+        set_test_node(
+            &mut tree,
+            wrapper,
+            Rect::new(0.0, 0.0, 200.0, 300.0),
+            ComputedStyle::default(),
+        );
+        set_test_node(
+            &mut tree,
+            header,
+            Rect::new(0.0, 0.0, 200.0, 120.0),
+            sticky_style(),
+        );
+        tree.node_mut(root).unwrap().scroll_content_size = Size::new(200.0, 320.0);
+        tree.node_mut(root).unwrap().scroll_offset = Point::new(0.0, 50.0);
+        tree.update_sticky_offsets(root);
+        let bounds = tree.visual_bounds(header).expect("bounds");
+        assert_eq!(bounds.origin.y, 0.0);
+        assert_eq!(bounds.size.height, 120.0);
+
+        // The element is taller than its containing block: clamping remains
+        // deterministic and never produces NaN/infinity.
+        set_test_node(
+            &mut tree,
+            wrapper,
+            Rect::new(0.0, 0.0, 200.0, 50.0),
+            ComputedStyle::default(),
+        );
+        tree.update_sticky_offsets(root);
+        let bounds = tree.visual_bounds(header).expect("bounds");
+        assert!(bounds.origin.x.is_finite() && bounds.origin.y.is_finite());
+        assert!(bounds.size.width.is_finite() && bounds.size.height.is_finite());
+    }
+
+    #[test]
+    fn paint_order_groups_positioned_siblings_only_with_sticky() {
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div().child(div()).child(div()).child(div()).child(div()));
+        let children = tree.node(root).unwrap().children().to_vec();
+        let static_node = children[0];
+        let sticky_node = children[1];
+        let absolute_node = children[2];
+        let relative_node = children[3];
+        set_test_node(&mut tree, sticky_node, Rect::ZERO, sticky_style());
+        set_test_node(
+            &mut tree,
+            absolute_node,
+            Rect::ZERO,
+            ComputedStyle {
+                position: Position::Absolute,
+                ..ComputedStyle::default()
+            },
+        );
+        set_test_node(
+            &mut tree,
+            relative_node,
+            Rect::ZERO,
+            ComputedStyle {
+                position: Position::Relative,
+                ..ComputedStyle::default()
+            },
+        );
+
+        let mut list = vec![sticky_node, static_node];
+        sort_paint_order(&tree, &mut list);
+        assert_eq!(list, vec![static_node, sticky_node]);
+
+        let mut list = vec![sticky_node, absolute_node, relative_node, static_node];
+        sort_paint_order(&tree, &mut list);
+        assert_eq!(
+            list,
+            vec![static_node, sticky_node, absolute_node, relative_node],
+            "positioned siblings keep their document order"
+        );
+
+        let mut list = vec![absolute_node, static_node];
+        sort_paint_order(&tree, &mut list);
+        assert_eq!(
+            list,
+            vec![absolute_node, static_node],
+            "without a sticky sibling the existing order is unchanged"
+        );
+
+        let negative_sticky = ComputedStyle {
+            position: Position::Sticky,
+            z_index: -1,
+            ..ComputedStyle::default()
+        };
+        set_test_node(&mut tree, sticky_node, Rect::ZERO, negative_sticky);
+        let mut list = vec![sticky_node, static_node];
+        sort_paint_order(&tree, &mut list);
+        assert_eq!(
+            list,
+            vec![sticky_node, static_node],
+            "z-index remains the primary paint order key"
+        );
+    }
 
     #[test]
     fn node_slots_are_reused_and_bounded() {

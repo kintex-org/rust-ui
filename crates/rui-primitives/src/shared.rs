@@ -436,6 +436,16 @@ impl PartRoot {
         }
     }
 
+    /// Sets every attribute of a list.
+    pub(crate) fn attrs(
+        self,
+        attributes: impl IntoIterator<Item = (&'static str, Prop<Option<String>>)>,
+    ) -> Self {
+        attributes
+            .into_iter()
+            .fold(self, |root, (name, value)| root.attr(name, value))
+    }
+
     /// Sets the accessibility role when one is given.
     pub(crate) fn role(self, role: Option<AccessRole>) -> Self {
         match (self, role) {

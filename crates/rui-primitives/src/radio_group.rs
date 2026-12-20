@@ -45,6 +45,7 @@ use rui_core::reactive::{
 use rui_core::view::{Children, NodeRef, SourceLocation, View, component};
 use rui_style::Class;
 
+use crate::field::{connect_control, inherit_disabled, invalid_attributes, isolate_field};
 use crate::roving::{Direction, Orientation, RovingGroup, RovingItem};
 use crate::shared::{PartRoot, SpacePress, controllable};
 
@@ -370,6 +371,11 @@ pub fn Root(props: RootProps) -> impl View {
                 children,
             } = props;
             let control = controllable(value, default_value, on_change);
+            let disabled = inherit_disabled(disabled);
+            let field = connect_control(None);
+            let invalid = invalid_attributes();
+            // The group is the control of the field, not its first item.
+            isolate_field();
             let context = RadioGroupContext {
                 value: control.read.clone(),
                 select: control.write.clone(),
@@ -384,6 +390,8 @@ pub fn Root(props: RootProps) -> impl View {
                 .role(Some(AccessRole::RadioGroup))
                 .label(label)
                 .test_id(test_id)
+                .attrs(field)
+                .attrs(invalid)
                 .attr("data-disabled", move || disabled.get())
                 .attr("data-orientation", orientation.as_str())
                 .finish(children)
@@ -615,6 +623,18 @@ pub fn Item(props: ItemProps) -> impl View {
             } = props;
             let context = use_context::<RadioGroupContext>()
                 .expect("RadioGroup.Item must be placed inside RadioGroup.Root");
+            let disabled = inherit_disabled(disabled);
+            let field = connect_control(Some({
+                let context = context.clone();
+                let value = value.clone();
+                Prop::closure(move || {
+                    String::from(if context.value.get() == value {
+                        "checked"
+                    } else {
+                        "unchecked"
+                    })
+                })
+            }));
             let node_ref = NodeRef::new();
             let item = RovingItem::new(
                 value.clone(),
@@ -636,6 +656,8 @@ pub fn Item(props: ItemProps) -> impl View {
                 .label(label)
                 .test_id(test_id)
                 .node_ref(node_ref)
+                .attrs(field)
+                .attrs(invalid_attributes())
                 .attr("disabled", {
                     let context = context.clone();
                     let disabled = disabled.clone();

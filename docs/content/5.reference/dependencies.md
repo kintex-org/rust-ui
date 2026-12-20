@@ -36,8 +36,9 @@ that large projects build on. Small one-person crates are replaced by in-house c
   re-evaluated in the quarterly check.
 - **Budget and assignment:** `python3 scripts/check-dependencies.py` reads
   `cargo metadata --locked` and checks:
-  - at most **460** external transitive packages (as of December 2026: **423**,
-    including multiple versions),
+  - at most **460** external transitive packages (as of December 2026: **425**,
+    including multiple versions; the `image` crate was already in the graph via
+    `arboard` and `resvg`, so enabling its JPEG/WebP decoders adds no packages),
   - every externally and directly used crate is assigned to exactly the allowed rui crates
     (`raw-window-handle`, `serde`, `serde_json`, `getrandom`, `tiny-skia`, `toml`,
     `syn`, `quote`, `proc-macro2` as documented exceptions),
@@ -54,6 +55,7 @@ As of December 2026.
 | `wgpu` | `rui-render` | gfx-rs project; WebGPU in Firefox | Low | Not needed; emergency `cargo vendor` |
 | `winit` | `rui-platform` | rust-windowing, several maintainers | Low | In-house popups if necessary via Wayland backend with smithay-client-toolkit; `cargo vendor` |
 | `taffy` | `rui-layout` | DioxusLabs; Servo, Bevy, Zed/GPUI, Slint, Blitz | Low | Fork under our own organization; `cargo vendor` |
+| `pulldown-cmark` | `rui-markdown` | pulldown-cmark GitHub organization; used by rustdoc, mdBook, iced and Slint | Low | Fork; `cargo vendor` |
 | `parley` | `rui-text` | Linebender, funded among others by NLnet | Medium | Fork; monitor funding; `cargo vendor` |
 | `fontique` | `rui-text` | Linebender | Medium | Fork; `cargo vendor` |
 | `skrifa` | `rui-text` | Linebender | Medium | Fork; `cargo vendor` |
@@ -61,6 +63,7 @@ As of December 2026.
 | `tiny-skia` | `rui-render`, `rui-text` (exception) | Linebender | Medium | Fork; `cargo vendor` |
 | `resvg` | `rui-render` | Linebender | Medium | Fork; `cargo vendor` |
 | `kurbo` | `rui-render` | Linebender | Medium | Fork; `cargo vendor` |
+| `image` | `rui-render` (JPEG/WebP only) | image-rs organization (`github.com/image-rs/image`); authors "The image-rs Developers"; two maintainers listed in the crate README (`@197g`, `@fintelia`); release 0.25.10 in the registry cache/lockfile; already transitive via `arboard` and `resvg` | Low | Fork; `cargo vendor` |
 | `accesskit` | `rui-platform` | AccessKit project, funding Google/NLnet | Medium | Fork; adapter code remains manageable; `cargo vendor` |
 | `accesskit_winit` | `rui-platform` | AccessKit project | Medium | Fork; `cargo vendor` |
 | `arboard` | `rui-platform` | Repo at 1Password, not an official product | Medium | In-house clipboard via OS bindings; `cargo vendor` |
@@ -70,6 +73,7 @@ As of December 2026.
 | `windows` | `rui-platform` | Microsoft; Windows ecosystem | Low | Encapsulate Win32/COM access; `cargo vendor` |
 | `zbus` | `rui-platform` | dbus2 project; among others accesskit and XDG portal | Medium | Fork; `cargo vendor` |
 | `smithay-client-toolkit` | `rui-platform` | Smithay project; also basis of winit's Wayland backend | Medium | Fork; `cargo vendor` |
+| `png` | `rui-platform` (Linux) | image-rs organization; already used transitively via arboard and resvg | Low | Fork; `cargo vendor` |
 | `raw-window-handle` | `rui-core`, `rui-platform`, `rui-render` (exception) | rust-windowing | Low | Small trait crate; fork or own types; `cargo vendor` |
 | `serde` | `rui-inspect`, `cargo-rui`, `rui-test` (exception) | serde team, David Tolnay | Low | Fork; `cargo vendor` |
 | `serde_json` | `rui-inspect` | serde team, David Tolnay; standard JSON parser, used in many large Rust projects | Low | Fork; `cargo vendor` |
@@ -100,6 +104,12 @@ Mozilla (graphics CC-BY-4.0, code Apache-2.0). Origin, attribution and the
 references to the full license texts are in
 [THIRD_PARTY_LICENSES.md](https://github.com/kintex-org/rust-ui/blob/main/THIRD_PARTY_LICENSES.md); the license files
 lie next to the fonts in `crates/rui-text/assets/`.
+
+`rui-icons` contains the Lucide icons (ISC, parts from Feather under MIT) as generated
+constants. `scripts/generate-icons.py` pins the release version and the SHA-256 of the
+archive and of the license text; `python3 -I scripts/generate-icons.py --check` compares
+the committed files with the pinned release. The license text is in
+`crates/rui-icons/assets/Lucide-LICENSE.txt`. Builds need no network.
 
 ## General exit plan
 

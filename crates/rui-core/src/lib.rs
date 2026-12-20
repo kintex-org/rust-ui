@@ -34,9 +34,12 @@ pub mod pipeline;
 pub mod reactive;
 pub mod scene;
 pub mod scroll;
+pub mod shortcut;
+pub mod text_selection;
 pub mod traits;
 pub mod tree;
 pub mod view;
+pub mod window_drag;
 
 pub use access::{
     AccessAction, AccessChecked, AccessInvalid, AccessLive, AccessNode, AccessOrientation,
@@ -73,21 +76,27 @@ pub use reactive::{
     resource, signal, spawn_local, untrack, use_context,
 };
 pub use scene::{
-    Blur, Border, Brush, Clip, GlyphRun, Gradient, GradientStop, Image, ImagePrimitive,
-    ImageSource, Layer, LayerId, LineCap, LineJoin, ObjectFit, PathCommand, PathPrimitive,
-    PositionedGlyph, Quad, Scene, SceneItem, Shadow, Stroke, Surface, SurfaceId,
+    Blur, Border, Brush, Clip, EncodedImage, GlyphRun, Gradient, GradientStop, Image, ImageId,
+    ImageLoadState, ImagePrimitive, ImageSource, ImageSrc, Layer, LayerId, LineCap, LineJoin,
+    ObjectFit, PathCommand, PathPrimitive, PositionedGlyph, Quad, Scene, SceneItem, Shadow, Stroke,
+    Surface, SurfaceId, image_load_state, set_image_load_state,
 };
 pub use scroll::{
     ScrollApply, ScrollAxis, ScrollMetrics, ScrollState, apply_scroll_delta, scroll_into_view_delta,
 };
+pub use shortcut::{
+    Shortcut, ShortcutCtx, ShortcutError, ShortcutHandle, TextPlatform, use_shortcut,
+};
+pub use text_selection::TextRows;
 pub use traits::{
     Affinity, AppHandler, AvailableSpace, Clipboard, Cursor, CursorMovement, DeleteGranularity,
-    FileFilter, FontId, GlyphBitmap, GlyphFormat, GlyphRasterRequest, LayoutEngine, LayoutId,
-    LayoutOutput, LineMetrics, MeasureInput, MemoryClipboard, MenuEntry, MenuSpec, NodeLayout,
-    OpenDialogCallback, OpenDialogOptions, ParagraphStyle, Platform, PlatformError, Preedit,
-    RenderError, Renderer, ResizeEdge, SaveDialogCallback, SaveDialogOptions, SelectionMode,
-    TextEditor, TextError, TextHit, TextLayout, TextSelection, TextSpan, TextStyle, TextSystem,
-    TraySpec, WindowCommand, WindowHandle, WindowId, WindowOptions, WindowTarget,
+    FileFilter, FontId, GlyphBitmap, GlyphFormat, GlyphRasterRequest, InlineSpanPadding,
+    LayoutEngine, LayoutId, LayoutOutput, LineMetrics, MeasureInput, MemoryClipboard, MenuEntry,
+    MenuSpec, NodeLayout, OpenDialogCallback, OpenDialogOptions, ParagraphStyle, Platform,
+    PlatformError, Preedit, RenderError, Renderer, ResizeEdge, SaveDialogCallback,
+    SaveDialogOptions, SelectionMode, TextEditor, TextError, TextHit, TextLayout, TextSelection,
+    TextSpan, TextStyle, TextSystem, TitleBarOptions, TraySpec, UrlError, WindowCommand,
+    WindowHandle, WindowId, WindowOptions, WindowTarget, validate_open_url,
 };
 pub use tree::{
     AttributeBinding, BuildCx, ClassBinding, ColorScheme, DirtyFlags, Node, NodeId, NodeKind,
@@ -95,8 +104,10 @@ pub use tree::{
 };
 pub use view::{
     AnyView, Children, ComponentView, Element, ElementPatch, ExitVisibility, For, Fragment,
-    NodeRef, Presence, Show, SourceLocation, Switch, View, component, div, img, svg, text,
+    NodeRef, Presence, Show, SourceLocation, Switch, View, component, div, img, rich_text, svg,
+    text,
 };
+pub use window_drag::DRAG_REGION_ATTRIBUTE;
 
 /// Runtime support surface used by code generated from `view!`, `variants!`,
 /// `#[component]`, and `#[story]`.
@@ -150,6 +161,6 @@ pub mod __rt {
     pub use crate::view::{
         AnyView, Children, ComponentView, Element, ElementPatch, ExitVisibility, For, Fragment,
         NodeRef, Presence, Show, SourceLocation, Switch, View, component, component_call,
-        component_def, div, img, svg, text,
+        component_def, div, img, rich_text, svg, text,
     };
 }

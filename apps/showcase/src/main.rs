@@ -55,6 +55,19 @@ catalog! {
         "label", "Label", "Renders a consistent form label paired with controls.", true, false, items::labels;
         "separator", "Separator", "Visually or semantically separates content.", true, false, items::separator::default;
         "tabs", "Tabs", "Layered sections of content navigated with arrow keys or clicks.", true, false, items::tabs_demo;
+        "kbd", "Kbd", "Displays keyboard keys and key combinations.", true, false, items::kbd::default;
+        "spinner", "Spinner", "Rotating loading indicator announced as a status.", true, false, items::spinner::default;
+        "skeleton", "Skeleton", "Pulsing placeholder in the shape of loading content.", true, false, items::skeleton::default;
+        "progress", "Progress", "Progress bar with a reactive value and an indeterminate state.", true, false, items::progress_demo;
+        "alert", "Alert", "Message with icon, title, and description in two variants.", true, false, items::alert::default;
+        "avatar", "Avatar", "User picture with fallback, sizes, status badge, and group.", true, false, items::avatar::default;
+        "empty", "Empty", "Placeholder for a view without content, with actions.", true, false, items::empty_demo;
+        "icon", "Icon", "Lucide icon in the current text color with size, stroke width, and label.", true, false, items::icon::default;
+        "collapsible", "Collapsible", "Section that a trigger shows and hides.", true, false, items::collapsible::default;
+        "table", "Table", "Table with shared grid columns, selected rows, hover, horizontal scrolling, and truncation.", true, true, items::table::default;
+        "window-controls", "Window Controls", "Minimize, maximize or restore, and close buttons for frameless windows.", true, false, items::window_controls::default;
+        "code-block", "Code Block", "Syntax-highlighted code block with language label, copy button, line numbers, wrapping, and diff rows.", true, true, items::code_block::default;
+        "markdown", "Markdown", "Markdown document with CommonMark blocks, inline spans, tables, task lists, callbacks, and streaming updates.", true, true, items::markdown::default;
     ]
     "Form Controls" => [
         "input", "Input", "Single-line text field with placeholder, validation error, and disabled states.", true, false, items::inputs;
@@ -65,18 +78,26 @@ catalog! {
         "slider", "Slider", "Select a single value or range by dragging or pressing arrow keys.", true, false, items::sliders;
         "select", "Select", "Anchored listbox picker with keyboard type-ahead and selection checkmark.", true, false, items::selects;
         "combobox", "Combobox", "Searchable autocomplete input filtering a floating option list.", true, false, items::combobox::default;
+        "toggle", "Toggle", "Button that stays pressed, in two variants and three sizes.", true, false, items::toggle::variants;
+        "toggle-group", "Toggle Group", "Toggles that share a single or multiple selection, with arrow keys.", true, false, items::toggle_group::variants;
+        "field", "Field", "Connects a control with its label, description, and error.", true, false, items::field_demo;
+        "input-group", "Input Group", "Text field with text, icons, and buttons inside its frame.", true, false, items::input_group::variants;
     ]
     "Overlays" => [
-        "dialog", "Dialog", "Modal window with focus trap, backdrop, and Escape dismissal.", true, false, items::dialogs;
+        "dialog", "Dialog", "Modal window with focus trap, backdrop, Escape dismissal, and a scrolling body.", true, false, items::dialogs;
         "alert-dialog", "Alert Dialog", "Confirmation modal that focuses Cancel and requires an explicit choice.", true, false, items::alert_dialog::default;
         "popover", "Popover", "Non-modal floating panel anchored to a trigger.", true, false, items::popover::default;
         "dropdown-menu", "Dropdown Menu", "Action menu with checkbox items, radio groups, and submenus.", true, false, items::dropdown_menu::default;
         "context-menu", "Context Menu", "Right-click action menu positioned at the pointer.", true, false, items::context_menu::default;
         "tooltip", "Tooltip", "Short popup hint opened on hover or keyboard focus.", true, false, items::tooltip::default;
-        "toast", "Toast", "Queued status and error notifications with dismiss controls.", true, false, items::toasts;
+        "toast", "Toast", "Queued notifications with kinds, action buttons, and updates in place.", true, false, items::toasts;
+        "sheet", "Sheet", "Side panel sliding from an edge with overlay, header, scrolling body, and footer.", true, false, items::sheet::default;
+        "command", "Command", "Searchable command palette with groups, shortcuts, empty and loading states, and a dialog.", true, false, items::command_preview;
     ]
     "Layout" => [
         "scroll-area", "Scroll Area", "Scrollable viewport paired with a subtle draggable scrollbar thumb.", true, false, items::scroll_area::default;
+        "resizable", "Resizable", "Panel groups with draggable handles, collapsible panels, and keyboard resizing.", true, true, items::resizable::default;
+        "sidebar", "Sidebar", "Collapsible, resizable application sidebar with nested groups, icon mode, and floating or inset frames.", true, true, items::sidebar_preview;
         "virtual-list", "Virtual List", "Mounts only visible rows and a small overscan buffer across 10,000 items.", false, false, examples::list;
         "layout", "Flexbox and Grid", "Compare flexible rows with multi-column CSS Grid layouts.", false, true, examples::layout;
         "pressable", "Pressable", "Low-level press primitive handling pointer, Enter, and Space.", false, false, examples::press;
@@ -93,15 +114,17 @@ catalog! {
 
 fn matches(query: &str) -> Vec<Page> {
     let q = query.trim().to_lowercase();
-    PAGES
-        .iter()
-        .copied()
-        .filter(|p| {
-            p.id.contains(&q)
-                || p.title.to_lowercase().contains(&q)
-                || p.group.to_lowercase().contains(&q)
-        })
-        .collect()
+    let pages = |wanted: &dyn Fn(&Page) -> bool| -> Vec<Page> {
+        PAGES.iter().copied().filter(|p| wanted(p)).collect()
+    };
+    let named = pages(&|p| p.id.contains(&q) || p.title.to_lowercase().contains(&q));
+    if named.is_empty() {
+        // Group names share letters with many pages ("co" is in "Components"),
+        // so they only count when no page has a matching name.
+        pages(&|p| p.group.to_lowercase().contains(&q))
+    } else {
+        named
+    }
 }
 
 struct Gallery;

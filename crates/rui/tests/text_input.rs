@@ -90,6 +90,7 @@ fn key_event(key: Key, mods: Modifiers, composing: bool) -> InputEvent {
     InputEvent::Key(KeyEvent {
         key: key.clone(),
         physical_key: key,
+        key_without_modifiers: Key::Unidentified,
         state: KeyState::Pressed,
         modifiers: mods,
         text: None,
@@ -255,6 +256,59 @@ fn dragging_selects_a_range() {
         selection.1 > selection.0,
         "drag selects a range: {selection:?}"
     );
+}
+
+#[test]
+fn buttonless_move_after_focus_loss_ends_field_selection_drag() {
+    let Some(mut app) = app(wrapped(field())) else {
+        return;
+    };
+    app.click(Query::by_test_id("field")).unwrap();
+    app.type_text("hello world").unwrap();
+    let bounds = element(&mut app).bounds;
+    let from = Point::new(bounds.origin.x + 2.0, bounds.origin.y + 5.0);
+    let to = Point::new(bounds.origin.x + 60.0, bounds.origin.y + 5.0);
+    pointer(&mut app, PointerPhase::Down, from);
+    pointer(&mut app, PointerPhase::Move, to);
+    let selection = element(&mut app).text_selection.expect("drag selection");
+    assert!(selection.1 > selection.0);
+    assert_eq!(
+        app.tree().pointer_capture(),
+        Some(element(&mut app).node_id())
+    );
+
+    app.input(InputEvent::Window(rui::core::events::WindowEvent::Focused(
+        false,
+    )))
+    .unwrap();
+    app.input(InputEvent::Window(rui::core::events::WindowEvent::Focused(
+        true,
+    )))
+    .unwrap();
+    let further = Point::new(bounds.origin.x + 200.0, bounds.origin.y + 5.0);
+    let stale = PointerEvent {
+        pointer_id: rui::core::events::PointerId(0),
+        phase: PointerPhase::Move,
+        position: further,
+        delta: Point::ZERO,
+        button: Some(MouseButton::Left),
+        buttons: rui::core::events::MouseButtons::default(),
+        modifiers: Modifiers::NONE,
+        kind: rui::core::events::PointerKind::Mouse,
+    };
+    app.input(InputEvent::Pointer(stale)).unwrap();
+    assert_eq!(
+        app.tree().pointer_capture(),
+        None,
+        "the buttonless move releases pointer capture"
+    );
+    assert_eq!(
+        element(&mut app).text_selection,
+        Some(selection),
+        "the buttonless move must not extend the field selection"
+    );
+    pointer(&mut app, PointerPhase::Up, further);
+    assert_eq!(element(&mut app).text_selection, Some(selection));
 }
 
 #[test]
@@ -1147,7 +1201,10 @@ fn shift_click_keeps_the_existing_anchor() {
             position,
             delta: Point::ZERO,
             button: (phase == PointerPhase::Down).then_some(MouseButton::Left),
-            buttons: rui::core::events::MouseButtons::default(),
+            buttons: rui::core::events::MouseButtons {
+                left: matches!(phase, PointerPhase::Down | PointerPhase::Move),
+                ..rui::core::events::MouseButtons::default()
+            },
             modifiers: shift(),
             kind: rui::core::events::PointerKind::Mouse,
         };
@@ -1241,6 +1298,7 @@ fn key_event_with_text(key: Key, mods: Modifiers, text: &str) -> InputEvent {
     InputEvent::Key(KeyEvent {
         key: key.clone(),
         physical_key: key,
+        key_without_modifiers: Key::Unidentified,
         state: KeyState::Pressed,
         modifiers: mods,
         text: Some(text.to_string()),
@@ -1860,6 +1918,41 @@ fn single_line_content_is_centered_in_a_taller_field() {
     }
 }
 
+/// The padding of the palette field leaves less height than one line. The text
+/// stays centered before, while, and after the caret is in the field.
+#[test]
+fn single_line_content_stays_centered_when_padding_is_larger_than_the_field() {
+    let theme = rui::style::Theme::default();
+    let natural = parse_class("leading-[20px]", &theme).expect("class");
+    let tight = parse_class("leading-[20px] h-10 py-3", &theme).expect("class");
+    let Some(reference) = app(wrapped(view! {
+        <TextInput test_id="field" class={natural} placeholder="Name" />
+    })) else {
+        return;
+    };
+    let Some(mut app) = app(wrapped(view! {
+        <TextInput test_id="field" class={tight} placeholder="Name" />
+    })) else {
+        return;
+    };
+    // A 20px line in a 40px field leaves 10px above and below.
+    let expected = glyph_baselines(&reference)[0] + 10.0;
+    let assert_centered = |app: &HeadlessApp, step: &str| {
+        let baselines = glyph_baselines(app);
+        assert!(!baselines.is_empty(), "{step}: nothing is painted");
+        for y in baselines {
+            assert!((y - expected).abs() < 0.01, "{step}: {y}, not {expected}");
+        }
+    };
+    assert_centered(&app, "mounted");
+    app.set_dark_mode(true).unwrap();
+    assert_centered(&app, "after a theme change");
+    app.click(Query::by_test_id("field")).unwrap();
+    assert_centered(&app, "focused");
+    app.type_text("Name").unwrap();
+    assert_centered(&app, "typed");
+}
+
 #[test]
 fn multi_line_content_stays_at_the_top_of_a_taller_field() {
     let theme = rui::style::Theme::default();
@@ -1927,7 +2020,10 @@ fn pointer(app: &mut HeadlessApp, phase: PointerPhase, position: Point) {
         position,
         delta: Point::ZERO,
         button: (phase == PointerPhase::Down).then_some(MouseButton::Left),
-        buttons: rui::core::events::MouseButtons::default(),
+        buttons: rui::core::events::MouseButtons {
+            left: matches!(phase, PointerPhase::Down | PointerPhase::Move),
+            ..rui::core::events::MouseButtons::default()
+        },
         modifiers: Modifiers::NONE,
         kind: rui::core::events::PointerKind::Mouse,
     };

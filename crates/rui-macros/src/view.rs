@@ -142,6 +142,13 @@ fn role_variant(name: &str) -> Option<&'static str> {
         "heading" => "Heading",
         "list" => "List",
         "listitem" | "list-item" => "ListItem",
+        "table" => "Table",
+        "row" => "Row",
+        "cell" => "Cell",
+        "columnheader" | "column-header" => "ColumnHeader",
+        "rowheader" | "row-header" => "RowHeader",
+        "tree" => "Tree",
+        "treeitem" | "tree-item" => "TreeItem",
         "menu" => "Menu",
         "menubar" | "menu-bar" => "MenuBar",
         "menuitem" | "menu-item" => "MenuItem",
@@ -159,6 +166,7 @@ fn role_variant(name: &str) -> Option<&'static str> {
         "progressbar" | "progress-indicator" => "ProgressIndicator",
         "scrollbar" | "scroll-bar" => "ScrollBar",
         "separator" => "Separator",
+        "splitter" => "Splitter",
         "group" => "Group",
         "region" => "Region",
         "status" => "Status",
@@ -179,6 +187,10 @@ fn tag_role(name: &str) -> Option<&'static str> {
         "nav" | "main" | "section" | "article" | "header" | "footer" | "aside" | "form" => "Region",
         "ul" | "ol" => "List",
         "li" => "ListItem",
+        "table" => "Table",
+        "tr" => "Row",
+        "td" => "Cell",
+        "th" => "ColumnHeader",
         "input" => "TextInput",
         "textarea" => "MultilineTextInput",
         "select" => "ComboBox",
@@ -584,9 +596,15 @@ fn element_tokens(element: &ElementNode, diagnostics: &mut Diagnostics) -> Token
                         let variant = Ident::new(variant, element.span);
                         quote!(.role(::rui::__rt::AccessRole::#variant))
                     });
-                    quote!(
-                        ::rui::__rt::view::div() #role #methods .source_location(#loc)
-                    )
+                    if name == "rich_text" {
+                        quote!(
+                            ::rui::__rt::view::rich_text() #role #methods .source_location(#loc)
+                        )
+                    } else {
+                        quote!(
+                            ::rui::__rt::view::div() #role #methods .source_location(#loc)
+                        )
+                    }
                 }
             }
         }

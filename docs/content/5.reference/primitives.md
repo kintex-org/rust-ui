@@ -7,8 +7,9 @@ order: 3
 
 This document defines the pattern that all headless primitives in
 `rui-primitives` follow. It describes the M3 primitives `pressable`,
-`checkbox`, `switch`, `radio_group`, `slider`, `tabs` as well as the shared
-navigation in `roving`. Radix UI and Base UI are the role models: primitives
+`checkbox`, `switch`, `radio_group`, `slider`, `tabs`, the later
+`collapsible`, `toggle`, `toggle_group`, `field`, and `input_group`, and the
+shared navigation in `roving`. Radix UI and Base UI are the role models: primitives
 provide behavior, state, and accessibility, but no pixel styling. The copied
 components in the project (registry) depend on this crate and bring the
 styling with them.
@@ -97,9 +98,17 @@ components can style without knowing the primitives:
 | `data-state` | `checked` / `unchecked` / `indeterminate` | Checkbox, Switch |
 | `data-state` | `checked` / `unchecked` | Radio item |
 | `data-state` | `active` / `inactive` | Tab, Panel |
+| `data-state` | `open` / `closed` | Collapsible |
+| `data-state` | `on` / `off` | Toggle, ToggleGroup item |
+| `data-first`, `data-last` | `true` at the ends of the group | ToggleGroup item |
+| `data-invalid` | `true` when invalid | Field, its control, text fields, InputGroup |
+| `data-field`, `data-state` | `true` around a Field, with the state of its control | Field label |
+| `data-in-label` | `true` inside a label | Field |
+| `data-focused`, `data-multiline` | `true` for the field inside | InputGroup (root), `data-multiline` also on addons |
+| `data-inline-start`, `data-inline-end`, `data-block-start`, `data-block-end` | `true` when an addon sits there | InputGroup (root) and its field |
 | `data-pressed` | present while pressed | Pressable |
 | `data-disabled` | present when disabled | all interactive parts |
-| `data-orientation` | `horizontal` / `vertical` | RadioGroup, Slider, Tabs |
+| `data-orientation` | `horizontal` / `vertical` | RadioGroup, Slider, Tabs, ToggleGroup |
 
 In addition, the parts set the real semantic attributes: `disabled`,
 `aria-checked` (`true`/`false`/`mixed`), `aria-selected`, `aria-valuenow`,
@@ -148,6 +157,12 @@ Roles and keyboard models follow the WAI-ARIA Authoring Practices (APG):
 | RadioGroup | `radiogroup`, `radio` | all four arrow keys move focus and selection, Home/End jump to the first/last element, space selects |
 | Slider | `slider` (per thumb) | arrows by `step`, PageUp/PageDown by `big_step`, Home/End to `min`/reached maximum; left/right swap in RTL |
 | Tabs | `tablist`, `tab`, `tabpanel` | arrows per orientation, Home/End; automatic or manual (Enter/space) |
+| Collapsible | `button` (trigger, with `aria-expanded`) | Enter and space open and close |
+| Toggle | `button` with `aria-pressed` | Enter and space toggle |
+| ToggleGroup | `group` with `radio` (single) or `button` items with `aria-pressed` (`multiple`) | arrows per orientation and Home/End only move the focus, Enter and space toggle |
+| Field | `group` (field and set), `alert` (error) | none of its own |
+| InputGroup | `group` (root and addons) | none of its own |
+| Command | `combobox` (input), `listbox`, `group`, `option`, `status` | ArrowUp/Down, Home/End move the highlight, Enter selects, optional looping; focus stays in the input |
 
 Pressable activates exactly once per press: Enter on key-down, space on
 key-up. Auto-repeat is ignored; if the element loses focus between down
@@ -195,6 +210,101 @@ only if the key-down happened on the same element. The shared helper
 `shared::SpacePress` arms on down (repeat excluded), disarms on blur, and
 activates only on an armed up; if focus moves on between down and up,
 nothing toggles.
+
+## Collapsible
+
+`collapsible::Root` holds the open state, `Trigger` switches it, and `Content`
+shows or hides the section. The trigger refers to the content through
+`aria-controls`. Content takes its body in one of two ways:
+
+- `children` mounts the body once. Closed content is hidden, takes no focus, and
+  keeps its state, for example the text of an input.
+- `content` takes a factory. The body exists only while the section is open,
+  unless `force_mount(true)` keeps it mounted.
+
+The height changes at once, because the engine cannot animate it.
+
+## Field
+
+`field::Root` connects one control with its texts. No ids are needed: the first
+control inside registers itself, and the parts refer to each other.
+
+- `Label` and `Title` name the control through `aria-labelledby`. A control with
+  a non-empty `label` of its own keeps that name.
+- `Description` and `Error` describe it through `aria-describedby`, in this
+  order. `Error` has the role `alert`.
+- A click on `Label` focuses the control and also toggles a checkbox, a switch,
+  or a radio item. It uses the `for` attribute (contract 9 in
+  `architecture.md`), so the label itself takes no focus.
+- `disabled` and `invalid` of the field are merged with those of the control.
+  A field validates nothing.
+
+These controls connect: `text_input`, `text_area`, `select::Trigger`,
+`combobox::Input`, `checkbox`, `switch`, `radio_group::Root`, and
+`radio_group::Item` in a field of its own inside the group. The slider does not
+connect.
+
+A `Label` around a whole `Root` makes the field a card: the click area is the
+label, and its `data-state` follows the control. `field::Set` with `Legend`
+groups several fields, is named by the legend, and can disable all of them.
+
+## InputGroup
+
+`input_group::Root` frames one `text_input` or `text_area` and its `Addon`
+parts. The text field registers itself, and the root publishes its focus,
+invalid, and disabled state, so the frame can draw the focus ring. Root and
+field also know on which sides addons sit, for their padding. A click on an
+addon focuses the field through the `for` attribute; focusable content such as a
+button keeps its own click.
+
+## Command
+
+`command::Root` hosts a searchable, keyboard-driven list of actions, modeled
+on shadcn/ui's Command (cmdk). The parts are `Input` (role `combobox`), `List`
+(role `listbox`), `Group` (role `group`, named by its heading through
+`aria-labelledby`), `Item` (role `option`), `Empty`, `Loading` (both role
+`status` with `aria-live="polite"`), and `Separator`.
+
+- Filtering: each item has a `value` that is unique within its root, optional
+  `keywords`, `disabled`, and an `on_select` callback. The default filter ranks
+  exact, prefix, start of a word, contiguous, and scattered-letter matches,
+  ignores case, and works on Unicode scalar values. `Root::filter` replaces it;
+  an empty or whitespace-only search shows every item and never calls the
+  filter, and `filtering(false)` keeps every item visible for asynchronously
+  fetched results. `force_mount(true)` keeps an item or group visible. The
+  filter must depend only on its arguments: scores are cached once per search
+  and item revision, so filtering and navigation do not re-run the filter per
+  item and signal reads inside a filter do not trigger a new scoring pass.
+- Visibility: a group with no visible item hides together with its heading
+  (`heading_class` styles the heading), and `Separator` hides while the search
+  text is non-empty. `Empty` shows when
+  no item is visible; `Loading` is mounted by the app while it waits.
+- Highlight and order: a changed search highlights the best ranked match (ties:
+  first in document order) and scrolls it into view. Arrow up/down, Home, and
+  End walk the visible, enabled items in document order. The DOM order stays
+  the document order of the composed children, because the parts mount as
+  static children; filtering updates reactive visibility on the mounted items
+  and never rebuilds unchanged item views. Navigation uses
+  `NodeRef::document_order` from the last published frame as `roving` does, so
+  `For` insertions and reorders work without remounting; new nodes wait for the
+  next frame before a highlight fallback uses their position.
+- Highlight behavior: when asynchronous items arrive, a highlight whose value
+  still exists stays, otherwise it falls back to the first visible item in
+  document order. Hovering highlights an item and a click selects it. The
+  highlighted item scrolls into view.
+- Keyboard and focus: the input has role `combobox` with `aria-expanded="true"`
+  and points at the highlighted option through `aria-activedescendant`. Arrow
+  up/down, Home, and End move the highlight in document order, Enter selects,
+  and `loops(true)` wraps at the ends, skipping disabled and hidden items.
+  Enter during an IME composition does not select. Items carry
+  `tabindex="-1"` and never enter the tab order or steal focus from the input;
+  the selected option exposes `aria-selected`.
+- State: the search text (`value`/`default_value`/`on_value_change`) and the
+  highlighted value
+  (`highlighted_value`/`default_highlighted_value`/`on_highlighted_value_change`)
+  are controlled or uncontrolled.
+- Dialog: inside `dialog::Content` the dialog's initial focus lands in the
+  command input, and Escape closes the dialog.
 
 ## Slider geometry
 

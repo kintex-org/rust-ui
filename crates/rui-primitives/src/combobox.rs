@@ -58,6 +58,7 @@ use rui_core::reactive::{
 use rui_core::view::{Children, NodeRef, SourceLocation, View, component, text};
 use rui_style::Class;
 
+use crate::field::{connect_control, inherit_disabled, invalid_attributes};
 use crate::popper::{Align, DismissReason, Popper, PopperProps, Side, mounted_list, placed_panel};
 use crate::roving::{Orientation, RovingGroup, RovingItem};
 use crate::shared::{
@@ -834,6 +835,13 @@ pub fn Input(props: InputProps) -> impl View {
             } = props;
             let context = use_context::<ComboboxContext>()
                 .expect("Combobox.Input must be placed inside Combobox.Root");
+            let disabled = inherit_disabled(disabled);
+            // With an editor, the text field inside connects to the field.
+            let (field, invalid) = if editor {
+                (Vec::new(), Vec::new())
+            } else {
+                (connect_control(None), invalid_attributes())
+            };
             let node_ref = context.input.clone();
             let open = context.open.clone();
             let context_for_key = context.clone();
@@ -874,6 +882,8 @@ pub fn Input(props: InputProps) -> impl View {
                 .attr("tabindex", "0")
                 .attr("aria-haspopup", "listbox")
                 .attr("aria-autocomplete", "list")
+                .attrs(field)
+                .attrs(invalid)
                 .attr("aria-expanded", {
                     let open = open.clone();
                     move || if open.get() { "true" } else { "false" }

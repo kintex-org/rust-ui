@@ -464,6 +464,7 @@ impl EventTranslator {
     pub(crate) fn key(
         &mut self,
         logical: &WinitKey,
+        key_without_modifiers: &WinitKey,
         physical: PhysicalKey,
         text: Option<&str>,
         state: ElementState,
@@ -481,6 +482,7 @@ impl EventTranslator {
         InputEvent::Key(KeyEvent {
             key: logical_key(logical),
             physical_key: physical_key(physical),
+            key_without_modifiers: logical_key(key_without_modifiers),
             state,
             modifiers: self.modifiers,
             text: text.map(str::to_owned),
@@ -572,6 +574,7 @@ mod tests {
         let mut translator = EventTranslator::new(2.0);
         let event = key_event(translator.key(
             &WinitKey::Character("z".into()),
+            &WinitKey::Character("z".into()),
             PhysicalKey::Code(KeyCode::KeyY),
             Some("z"),
             ElementState::Pressed,
@@ -579,6 +582,10 @@ mod tests {
         ));
         assert_eq!(event.key, Key::Character(String::from("z")));
         assert_eq!(event.physical_key, Key::Character(String::from("y")));
+        assert_eq!(
+            event.key_without_modifiers,
+            Key::Character(String::from("z"))
+        );
         assert_eq!(event.state, KeyState::Pressed);
         assert_eq!(event.text.as_deref(), Some("z"));
         assert!(!event.repeat);
@@ -587,10 +594,29 @@ mod tests {
     }
 
     #[test]
+    fn key_carries_key_without_modifiers() {
+        let mut translator = EventTranslator::new(1.0);
+        let event = key_event(translator.key(
+            &WinitKey::Character("@".into()),
+            &WinitKey::Character("l".into()),
+            PhysicalKey::Code(KeyCode::KeyL),
+            Some("@"),
+            ElementState::Pressed,
+            false,
+        ));
+        assert_eq!(event.key, Key::Character(String::from("@")));
+        assert_eq!(
+            event.key_without_modifiers,
+            Key::Character(String::from("l"))
+        );
+    }
+
+    #[test]
     fn key_repeat_and_release_keep_modifiers() {
         let mut translator = EventTranslator::new(1.0);
         translator.modifiers_changed(ModifiersState::SHIFT | ModifiersState::SUPER);
         let event = key_event(translator.key(
+            &WinitKey::Named(WinitNamedKey::F5),
             &WinitKey::Named(WinitNamedKey::F5),
             PhysicalKey::Code(KeyCode::F5),
             None,
@@ -604,6 +630,7 @@ mod tests {
         assert!(event.repeat);
 
         let released = key_event(translator.key(
+            &WinitKey::Character("A".into()),
             &WinitKey::Character("A".into()),
             PhysicalKey::Code(KeyCode::KeyA),
             None,
@@ -654,6 +681,7 @@ mod tests {
         let mut translator = EventTranslator::new(1.0);
         let pressed = key_event(translator.key(
             &WinitKey::Named(WinitNamedKey::CapsLock),
+            &WinitKey::Named(WinitNamedKey::CapsLock),
             PhysicalKey::Code(KeyCode::CapsLock),
             None,
             ElementState::Pressed,
@@ -661,6 +689,7 @@ mod tests {
         ));
         assert!(pressed.modifiers.caps_lock);
         let repeat = key_event(translator.key(
+            &WinitKey::Named(WinitNamedKey::CapsLock),
             &WinitKey::Named(WinitNamedKey::CapsLock),
             PhysicalKey::Code(KeyCode::CapsLock),
             None,
@@ -670,6 +699,7 @@ mod tests {
         assert!(repeat.modifiers.caps_lock);
         let released = key_event(translator.key(
             &WinitKey::Named(WinitNamedKey::CapsLock),
+            &WinitKey::Named(WinitNamedKey::CapsLock),
             PhysicalKey::Code(KeyCode::CapsLock),
             None,
             ElementState::Released,
@@ -677,6 +707,7 @@ mod tests {
         ));
         assert!(released.modifiers.caps_lock);
         let second = key_event(translator.key(
+            &WinitKey::Named(WinitNamedKey::CapsLock),
             &WinitKey::Named(WinitNamedKey::CapsLock),
             PhysicalKey::Code(KeyCode::CapsLock),
             None,
@@ -702,6 +733,7 @@ mod tests {
         );
         let composing = key_event(translator.key(
             &WinitKey::Named(WinitNamedKey::Enter),
+            &WinitKey::Named(WinitNamedKey::Enter),
             PhysicalKey::Code(KeyCode::Enter),
             None,
             ElementState::Pressed,
@@ -714,6 +746,7 @@ mod tests {
             InputEvent::Ime(ImeEvent::Commit(String::from("日本")))
         );
         let committed = key_event(translator.key(
+            &WinitKey::Character("a".into()),
             &WinitKey::Character("a".into()),
             PhysicalKey::Code(KeyCode::KeyA),
             Some("a"),
@@ -825,6 +858,11 @@ mod tests {
             translator.mouse_input(ElementState::Pressed, WinitMouseButton::Other(7)),
         );
         assert_eq!(other.button, Some(MouseButton::Other(7)));
+        let dragged = pointer_event(translator.cursor_moved(PhysicalPosition::new(40.0, 60.0)));
+        assert!(
+            dragged.buttons.left,
+            "mouse moves while the button is held report it pressed"
+        );
         let up =
             pointer_event(translator.mouse_input(ElementState::Released, WinitMouseButton::Left));
         assert_eq!(up.phase, PointerPhase::Up);
@@ -848,6 +886,10 @@ mod tests {
         assert_eq!(down.kind, PointerKind::Touch);
         assert_eq!(down.phase, PointerPhase::Down);
         assert_eq!(down.position, Point::new(5.0, 10.0));
+        assert!(
+            down.buttons == MouseButtons::default(),
+            "touch events carry no mouse buttons"
+        );
         let moved = pointer_event(translator.touch(
             3,
             TouchPhase::Moved,
@@ -855,6 +897,7 @@ mod tests {
         ));
         assert_eq!(moved.phase, PointerPhase::Move);
         assert_eq!(moved.delta, Point::new(2.0, 3.0));
+        assert!(moved.buttons == MouseButtons::default());
         let up = pointer_event(translator.touch(
             3,
             TouchPhase::Ended,

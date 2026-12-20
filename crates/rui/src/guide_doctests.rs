@@ -25,6 +25,9 @@ pub mod lists_scrolling {}
 #[doc = include_str!("../../../docs/content/2.guide/navigation.md")]
 pub mod navigation {}
 
+#[doc = include_str!("../../../docs/content/2.guide/rich-text.md")]
+pub mod rich_text {}
+
 #[doc = include_str!("../../../docs/content/2.guide/overlays.md")]
 pub mod overlays {}
 
@@ -45,6 +48,12 @@ pub mod inspect {}
 
 #[doc = include_str!("../../../docs/content/2.guide/packaging.md")]
 pub mod packaging {}
+
+#[doc = include_str!("../../../docs/content/2.guide/icons.md")]
+pub mod icons {}
+
+#[doc = include_str!("../../../docs/content/2.guide/shortcuts.md")]
+pub mod shortcuts {}
 
 #[doc = include_str!("../../../.agents/skills/build-component/SKILL.md")]
 pub mod skill_build_component {}

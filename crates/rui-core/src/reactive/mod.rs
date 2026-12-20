@@ -53,10 +53,11 @@ pub use graph::{
     Effect, Memo, Signal, SignalInfo, SignalObserver, Store, batch, effect, flush_effects, memo,
     signal, store_field, store_field_opaque, untrack,
 };
-pub(crate) use graph::{replace_observer_deps, run_observed_versions};
+pub(crate) use graph::{replace_observer_deps, run_observed_versions, signal_subscriber_count};
+pub(crate) use owner::WeakOwner;
 pub use owner::{Owner, on_cleanup, provide_context, use_context};
 pub use props::{
     AttrClosureTag, AttrMemoTag, AttrSignalTag, AttrTag, AttrValue, Callback, CallbackTag,
-    ClosureTag, FnArgTag, FnZeroTag, IntoCallback, IntoProp, MemoTag, Prop, PropTag, SignalTag,
-    StrTag, ValueTag,
+    ClosureTag, FnArgTag, FnZeroTag, ImageClosureTag, ImageSrcTag, IntoCallback, IntoProp, MemoTag,
+    Prop, PropTag, SignalTag, StrTag, ValueTag,
 };

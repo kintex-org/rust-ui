@@ -1,0 +1,21 @@
+{
+  "name": "icon",
+  "type": "component",
+  "description": "Lucide icon in the current text color with size, stroke width, and optional label",
+  "version": "0.1.0",
+  "crates": [],
+  "features": ["icons"],
+  "registry_dependencies": [],
+  "files": [{ "path": "icon.rs", "target": "src/ui/icon.rs" }],
+  "tokens": {
+    "light": {
+      "destructive": "oklch(0.577 0.245 27.325)",
+      "muted-foreground": "oklch(0.552 0.016 285.938)"
+    },
+    "dark": {
+      "destructive": "oklch(0.704 0.191 22.216)",
+      "muted-foreground": "oklch(0.705 0.015 286.067)"
+    }
+  },
+  "categories": ["display"]
+}

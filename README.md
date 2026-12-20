@@ -95,7 +95,7 @@ its evidence.
 
 Run one from a checkout with `cargo run -p showcase`, `agent-desktop` or
 `editor-shell`. [apps/README.md](apps/README.md) describes all of them, and
-[registry/](registry/README.md) holds the 22 components and 2 blocks.
+[registry/](registry/README.md) holds the copy-paste components and blocks.
 
 ## Crates
 
@@ -112,6 +112,8 @@ Run one from a checkout with `cargo run -p showcase`, `agent-desktop` or
 | `rui-primitives` | Headless primitives |
 | `rui-inspect` | Inspect/MCP server for debug builds |
 | `rui-test` | Test harness and snapshot comparison |
+| `rui-icons` | Lucide icons as constants, optional through the feature `icons` |
+| `rui-code` | Incremental syntax highlighter, optional through the feature `code` (with `code-<language>` and `code-all`) |
 | `cargo-rui` | The `cargo rui` CLI |
 
 ## Documentation

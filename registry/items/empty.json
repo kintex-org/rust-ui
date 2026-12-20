@@ -1,0 +1,20 @@
+{
+  "name": "empty",
+  "type": "component",
+  "description": "Placeholder for views without content with media, title, description, and actions",
+  "version": "0.1.0",
+  "crates": [],
+  "registry_dependencies": [],
+  "files": [{ "path": "empty.rs", "target": "src/ui/empty.rs" }],
+  "tokens": {
+    "light": {
+      "muted": "oklch(0.967 0.001 286.375)",
+      "muted-foreground": "oklch(0.552 0.016 285.938)"
+    },
+    "dark": {
+      "muted": "oklch(0.274 0.006 286.033)",
+      "muted-foreground": "oklch(0.705 0.015 286.067)"
+    }
+  },
+  "categories": ["feedback", "layout"]
+}

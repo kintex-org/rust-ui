@@ -663,13 +663,103 @@ mod tests {
     }
 
     #[test]
+    fn shortcut_menu_form_matches_muda_accelerator() {
+        use rui_core::shortcut::{Shortcut, TextPlatform};
+
+        for text in [
+            "CmdOrCtrl+Q",
+            "Alt+T",
+            "Shift+F5",
+            "Escape",
+            "CmdOrCtrl+Shift+K",
+            "Ctrl+Shift+/",
+            "CmdOrCtrl+=",
+            "CmdOrCtrl+Minus",
+        ] {
+            let shortcut = Shortcut::parse(text).unwrap();
+            let via_shortcut = plan_menu(&spec(vec![item(
+                "action",
+                "Action",
+                false,
+                Some(&shortcut.menu_shortcut()),
+            )]))
+            .unwrap();
+            let via_menu =
+                plan_menu(&spec(vec![item("action", "Action", false, Some(text))])).unwrap();
+            match (via_shortcut.as_slice(), via_menu.as_slice()) {
+                (
+                    [
+                        PlannedEntry::Item {
+                            accelerator: left, ..
+                        },
+                    ],
+                    [
+                        PlannedEntry::Item {
+                            accelerator: right, ..
+                        },
+                    ],
+                ) => assert_eq!(left, right, "shortcut {text:?} disagrees with menu"),
+                _ => panic!("expected one item for {text:?}"),
+            }
+        }
+
+        let mac = Shortcut::parse_for("CmdOrCtrl+Shift+K", TextPlatform::MacOs).unwrap();
+        let via_shortcut = plan_menu(&spec(vec![item(
+            "action",
+            "Action",
+            false,
+            Some(&mac.menu_shortcut()),
+        )]))
+        .unwrap();
+        let via_menu = plan_menu(&spec(vec![item(
+            "action",
+            "Action",
+            false,
+            Some("Command+Shift+K"),
+        )]))
+        .unwrap();
+        match (via_shortcut.as_slice(), via_menu.as_slice()) {
+            (
+                [
+                    PlannedEntry::Item {
+                        accelerator: left, ..
+                    },
+                ],
+                [
+                    PlannedEntry::Item {
+                        accelerator: right, ..
+                    },
+                ],
+            ) => assert_eq!(left, right, "macOS Cmd form disagrees with menu"),
+            _ => panic!("expected one item"),
+        }
+    }
+
+    #[test]
     fn plan_accepts_common_shortcuts() {
-        for shortcut in ["CmdOrCtrl+Q", "Shift+Alt+KeyX", "F12", "CmdOrCtrl+Shift+P"] {
+        for shortcut in [
+            "CmdOrCtrl+Q",
+            "Shift+Alt+KeyX",
+            "F12",
+            "CmdOrCtrl+Shift+P",
+            "CmdOrCtrl+=",
+            "CmdOrCtrl+Minus",
+            "NumpadPlus",
+        ] {
             let menu = spec(vec![item("quit", "Quit", false, Some(shortcut))]);
             assert!(
                 plan_menu(&menu).is_ok(),
                 "shortcut {shortcut:?} rejected: {:?}",
                 plan_menu(&menu).unwrap_err()
+            );
+        }
+        // The menu parser has no name for the main-keyboard plus key; only
+        // the numeric keypad plus is named (NumpadPlus/NumpadAdd).
+        for shortcut in ["CmdOrCtrl+Plus", "Ctrl++", "CmdOrCtrl+-Plus"] {
+            let menu = spec(vec![item("quit", "Quit", false, Some(shortcut))]);
+            assert!(
+                plan_menu(&menu).is_err(),
+                "shortcut {shortcut:?} unexpectedly accepted"
             );
         }
     }

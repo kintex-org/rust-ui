@@ -33,6 +33,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use rui_core::access::AccessRole;
 use rui_core::events::{Event, EventCtx, InputEvent, MouseButton, PointerKind};
 use rui_core::geom::{Point, Size};
 use rui_core::reactive::{Signal, effect, on_cleanup, provide_context, signal, use_context};
@@ -392,6 +393,9 @@ impl View for RootView {
 pub struct ViewportProps {
     /// Optional class applied to the viewport element.
     pub class: Option<Class>,
+    /// Accessible name of the tab stop the viewport becomes while its content
+    /// overflows; without a name it is no tab stop.
+    pub tab_stop: Option<String>,
     /// Content children placed inside the scrollable viewport.
     pub children: Children,
 }
@@ -400,6 +404,7 @@ pub struct ViewportProps {
 #[derive(Default)]
 pub struct ViewportPropsBuilder {
     class: Option<Class>,
+    tab_stop: Option<String>,
     children: Children,
 }
 
@@ -429,6 +434,23 @@ impl ViewportPropsBuilder {
     /// ```
     pub fn class(mut self, class: Class) -> Self {
         self.class = Some(class);
+        self
+    }
+
+    /// Makes the viewport a tab stop with this accessible name while its
+    /// content overflows.
+    ///
+    /// Keyboard scrolling starts at the focused element, so content without
+    /// focusable elements is out of reach for the keyboard otherwise.
+    ///
+    /// ```rust
+    /// use rui_primitives::scroll_area::ViewportProps;
+    ///
+    /// let props = ViewportProps::builder().tab_stop("License text").build();
+    /// assert_eq!(props.tab_stop.as_deref(), Some("License text"));
+    /// ```
+    pub fn tab_stop(mut self, label: impl Into<String>) -> Self {
+        self.tab_stop = Some(label.into());
         self
     }
 
@@ -473,6 +495,7 @@ impl ViewportPropsBuilder {
     pub fn build(self) -> ViewportProps {
         ViewportProps {
             class: self.class,
+            tab_stop: self.tab_stop,
             children: self.children,
         }
     }
@@ -482,6 +505,7 @@ impl ViewportPropsBuilder {
 /// signal into the context.
 struct ViewportView {
     class: Option<Class>,
+    tab_stop: Option<String>,
     children: Children,
 }
 
@@ -500,8 +524,25 @@ impl View for ViewportView {
             Some(class) => element.class(class),
             None => element,
         };
+        // The metrics belong to the node, which only exists after the mount.
+        let published: Signal<Option<Signal<ScrollMetrics>>> = signal(None);
+        let element = match self.tab_stop {
+            Some(label) => {
+                element
+                    .role(AccessRole::Group)
+                    .label(label)
+                    .attr("tabindex", move || {
+                        let metrics = published.get()?.get();
+                        let overflows = metrics.content.height > metrics.viewport.height
+                            || metrics.content.width > metrics.viewport.width;
+                        overflows.then(|| String::from("0"))
+                    })
+            }
+            None => element,
+        };
         let node = element.mount(cx);
         let metrics = handle.scroll_metrics(node);
+        published.set(Some(metrics));
         context.bind_viewport(node, metrics);
         let cleanup_context = context.clone();
         on_cleanup(move || cleanup_context.unbind_viewport(node));
@@ -530,6 +571,7 @@ pub fn Viewport(props: ViewportProps) -> impl View {
         SourceLocation::new(file!(), line!(), column!()),
         move || ViewportView {
             class: props.class,
+            tab_stop: props.tab_stop,
             children: props.children,
         },
     )
@@ -961,9 +1003,12 @@ impl View for ThumbView {
             let Some(m) = read_metrics(&context_for_class) else {
                 return Class::EMPTY;
             };
-            if track_size_for_class.get().is_none() {
+            // The boxes below are not reactive; the size is, and it changes when
+            // a track that was hidden until now gets laid out.
+            let Some(track_size) = track_size_for_class.get() else {
                 return Class::EMPTY;
-            }
+            };
+            track_size.get();
             let Some(track_node) = track_node_for_class.get() else {
                 return Class::EMPTY;
             };

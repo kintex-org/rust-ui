@@ -23,8 +23,8 @@ stories: ["default"]
 use rui::prelude::*;
 use rui::primitives::radio_group::{Item, ItemProps, Root, RootProps};
 
-const GROUP_CLASS: Class = tw!("grid gap-3");
-const ITEM_CLASS: Class = tw!("inline-flex size-4 shrink-0 items-center justify-center rounded-full border border-input text-primary shadow-xs transition-[color,box-shadow] outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-input/30 motion-reduce:transition-none");
+const GROUP_CLASS: Class = tw!("grid grid-cols-1 gap-3");
+const ITEM_CLASS: Class = tw!("inline-flex size-4 shrink-0 items-center justify-center rounded-full border border-input text-primary shadow-xs transition-[color,box-shadow] outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-input/30 data-[invalid=true]:border-destructive data-[invalid=true]:ring-destructive/20 dark:data-[invalid=true]:ring-destructive/40 motion-reduce:transition-none");
 const DOT_CLASS: Class = tw!("size-2 rounded-full bg-primary");
 
 /// The active value shared from [`RadioGroup`] to its items.
@@ -135,25 +135,37 @@ pub fn RadioGroupItem(
 /// A radio group story with three density options.
 #[story]
 pub fn default() -> impl View {
+    use rui::primitives::field;
+
     let density = signal(String::from("comfortable"));
+    // The field links the text with its radio button, so the text is part of
+    // the click area.
+    let option = |value: &'static str, label: &'static str| {
+        field::Root(
+            field::RootProps::builder()
+                .class(tw!("flex items-center gap-3"))
+                .children(
+                    rui::Children::new()
+                        .child(view! { <RadioGroupItem value={value} label={label} /> })
+                        .child(field::Label(
+                            field::PartProps::builder()
+                                .class(tw!("select-none text-sm font-medium"))
+                                .children(rui::Children::new().child(text(label)))
+                                .build(),
+                        )),
+                )
+                .build(),
+        )
+    };
     view! {
         <RadioGroup
             label="Layout density"
             value={density}
             on:change={move |next: String| density.set(next)}
         >
-            <div class="flex items-center gap-3">
-                <RadioGroupItem value="default" label="Default" />
-                <span class="text-sm font-medium">"Default"</span>
-            </div>
-            <div class="flex items-center gap-3">
-                <RadioGroupItem value="comfortable" label="Comfortable" />
-                <span class="text-sm font-medium">"Comfortable"</span>
-            </div>
-            <div class="flex items-center gap-3">
-                <RadioGroupItem value="compact" label="Compact" />
-                <span class="text-sm font-medium">"Compact"</span>
-            </div>
+            {option("default", "Default")}
+            {option("comfortable", "Comfortable")}
+            {option("compact", "Compact")}
         </RadioGroup>
     }
 }

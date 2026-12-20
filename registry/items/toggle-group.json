@@ -1,0 +1,21 @@
+{
+  "name": "toggle-group",
+  "type": "component",
+  "description": "Set of toggles with single or multiple selection, arrow keys, and joined or spaced items",
+  "version": "0.1.0",
+  "crates": [],
+  "features": ["icons"],
+  "registry_dependencies": ["toggle"],
+  "files": [{ "path": "toggle-group.rs", "target": "src/ui/toggle_group.rs" }],
+  "tokens": {
+    "light": {
+      "muted": "oklch(0.967 0.001 286.375)",
+      "muted-foreground": "oklch(0.552 0.016 285.938)"
+    },
+    "dark": {
+      "muted": "oklch(0.274 0.006 286.033)",
+      "muted-foreground": "oklch(0.705 0.015 286.067)"
+    }
+  },
+  "categories": ["form", "action"]
+}

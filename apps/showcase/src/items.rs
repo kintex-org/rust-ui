@@ -1,194 +1,61 @@
-/// The button component, included verbatim from the registry.
-pub(super) mod button {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/button.rs"
-    ));
+macro_rules! registry_item {
+    ($module:ident, $file:literal) => {
+        /// Included verbatim from the registry.
+        pub(super) mod $module {
+            include!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../registry/items/",
+                $file
+            ));
+        }
+    };
 }
 
-/// The badge component, included verbatim from the registry.
-pub(super) mod badge {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/badge.rs"
-    ));
-}
-
-/// The card components, included verbatim from the registry.
-pub(super) mod card {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/card.rs"
-    ));
-}
-
-/// The label component, included verbatim from the registry.
-pub(super) mod label {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/label.rs"
-    ));
-}
-
-/// The separator component, included verbatim from the registry.
-pub(super) mod separator {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/separator.rs"
-    ));
-}
-
-/// The input component, included verbatim from the registry.
-pub(super) mod input {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/input.rs"
-    ));
-}
-
-/// The textarea component, included verbatim from the registry.
-pub(super) mod textarea {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/textarea.rs"
-    ));
-}
-
-/// The checkbox component, included verbatim from the registry.
-pub(super) mod checkbox {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/checkbox.rs"
-    ));
-}
-
-/// The radio group component, included verbatim from the registry.
-pub(super) mod radio_group {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/radio-group.rs"
-    ));
-}
-
-/// The switch component, included verbatim from the registry.
-pub(super) mod switch {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/switch.rs"
-    ));
-}
-
-/// The slider component, included verbatim from the registry.
-pub(super) mod slider {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/slider.rs"
-    ));
-}
-
-/// The tabs components, included verbatim from the registry.
-pub(super) mod tabs {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/tabs.rs"
-    ));
-}
-
-/// The scroll area component, included verbatim from the registry.
-pub(super) mod scroll_area {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/scroll-area.rs"
-    ));
-}
-
-/// The settings page block, included verbatim from the registry.
-pub(super) mod settings_page {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/settings-page.rs"
-    ));
-}
-
-/// The dialog component, included verbatim from the registry.
-pub(super) mod dialog {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/dialog.rs"
-    ));
-}
-
-/// The alert dialog component, included verbatim from the registry.
-pub(super) mod alert_dialog {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/alert-dialog.rs"
-    ));
-}
-
-/// The popover component, included verbatim from the registry.
-pub(super) mod popover {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/popover.rs"
-    ));
-}
-
-/// The dropdown menu component, included verbatim from the registry.
-pub(super) mod dropdown_menu {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/dropdown-menu.rs"
-    ));
-}
-
-/// The context menu component, included verbatim from the registry.
-pub(super) mod context_menu {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/context-menu.rs"
-    ));
-}
-
-/// The select component, included verbatim from the registry.
-pub(super) mod select {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/select.rs"
-    ));
-}
-
-/// The combobox component, included verbatim from the registry.
-pub(super) mod combobox {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/combobox.rs"
-    ));
-}
-
-/// The tooltip component, included verbatim from the registry.
-pub(super) mod tooltip {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/tooltip.rs"
-    ));
-}
-
-/// The toast component, included verbatim from the registry.
-pub(super) mod toast {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/toast.rs"
-    ));
-}
-
-/// The app shell block, included verbatim from the registry.
-pub(super) mod app_shell {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../registry/items/app-shell.rs"
-    ));
-}
+registry_item!(button, "button.rs");
+registry_item!(card, "card.rs");
+registry_item!(input, "input.rs");
+registry_item!(switch, "switch.rs");
+registry_item!(tabs, "tabs.rs");
+registry_item!(settings_page, "settings-page.rs");
+registry_item!(dialog, "dialog.rs");
+registry_item!(dropdown_menu, "dropdown-menu.rs");
+registry_item!(select, "select.rs");
+registry_item!(tooltip, "tooltip.rs");
+registry_item!(toast, "toast.rs");
+registry_item!(app_shell, "app-shell.rs");
+registry_item!(badge, "badge.rs");
+registry_item!(separator, "separator.rs");
+registry_item!(label, "label.rs");
+registry_item!(checkbox, "checkbox.rs");
+registry_item!(radio_group, "radio-group.rs");
+registry_item!(slider, "slider.rs");
+registry_item!(textarea, "textarea.rs");
+registry_item!(alert_dialog, "alert-dialog.rs");
+registry_item!(popover, "popover.rs");
+registry_item!(context_menu, "context-menu.rs");
+registry_item!(combobox, "combobox.rs");
+registry_item!(command, "command.rs");
+registry_item!(scroll_area, "scroll-area.rs");
+registry_item!(kbd, "kbd.rs");
+registry_item!(spinner, "spinner.rs");
+registry_item!(skeleton, "skeleton.rs");
+registry_item!(progress, "progress.rs");
+registry_item!(alert, "alert.rs");
+registry_item!(avatar, "avatar.rs");
+registry_item!(empty, "empty.rs");
+registry_item!(icon, "icon.rs");
+registry_item!(collapsible, "collapsible.rs");
+registry_item!(toggle, "toggle.rs");
+registry_item!(toggle_group, "toggle-group.rs");
+registry_item!(field, "field.rs");
+registry_item!(input_group, "input-group.rs");
+registry_item!(table, "table.rs");
+registry_item!(resizable, "resizable.rs");
+registry_item!(sheet, "sheet.rs");
+registry_item!(code_block, "code-block.rs");
+registry_item!(markdown, "markdown.rs");
+registry_item!(sidebar, "sidebar.rs");
+registry_item!(window_controls, "window-controls.rs");
 
 use rui::prelude::*;
 
@@ -233,14 +100,14 @@ pub(super) fn buttons() -> impl View {
                         {move || format!("Clicks {}", count.get())}
                     </badge::Badge>
                 </div>
-                <div class="flex items-center gap-2.5">
+                <Linked class={tw!("flex items-center gap-2.5")}>
                     <switch::Switch
                         label="Disable"
                         checked={disabled}
                         on:change={move |v| disabled.set(v)}
                     />
-                    <label::Label>"Disable button"</label::Label>
-                </div>
+                    <LinkedLabel>"Disable button"</LinkedLabel>
+                </Linked>
             </div>
         </div>
     }
@@ -257,17 +124,17 @@ pub(super) fn cards() -> impl View {
                 <card::CardDescription>"Deploy your new project in one click."</card::CardDescription>
             </card::CardHeader>
             <card::CardContent class="flex flex-col gap-4">
-                <div class="flex flex-col gap-1.5">
-                    <label::Label>"Name"</label::Label>
+                <Linked class={tw!("flex flex-col gap-1.5")}>
+                    <LinkedLabel>"Name"</LinkedLabel>
                     <input::Input
                         label="Project name"
                         placeholder="Name of your project"
                         value={project}
                         on:change={move |s: String| project.set(s)}
                     />
-                </div>
-                <div class="flex flex-col gap-1.5">
-                    <label::Label>"Framework"</label::Label>
+                </Linked>
+                <Linked class={tw!("flex flex-col gap-1.5")}>
+                    <LinkedLabel>"Framework"</LinkedLabel>
                     <select::Select
                         placeholder="Select framework"
                         value={framework}
@@ -282,7 +149,7 @@ pub(super) fn cards() -> impl View {
                             <select::SelectItem value="egui" label="egui" />
                         </select::SelectContent>
                     </select::Select>
-                </div>
+                </Linked>
                 <span class="text-xs text-muted-foreground">{move || status.get()}</span>
             </card::CardContent>
             <card::CardFooter class="justify-between">
@@ -316,8 +183,8 @@ pub(super) fn inputs() -> impl View {
     let email = signal(String::new());
     view! {
         <div class="flex w-80 flex-col gap-5">
-            <div class="flex flex-col gap-1.5">
-                <label::Label>"Email"</label::Label>
+            <Linked class={tw!("flex flex-col gap-1.5")}>
+                <LinkedLabel>"Email"</LinkedLabel>
                 <input::Input
                     label="Email"
                     placeholder="email@example.com"
@@ -325,18 +192,18 @@ pub(super) fn inputs() -> impl View {
                     on:change={move |s: String| email.set(s)}
                 />
                 <span class="text-xs text-muted-foreground">"We will never share your email."</span>
-            </div>
-            <div class="flex flex-col gap-1.5">
-                <label::Label>"Validation error"</label::Label>
+            </Linked>
+            <Linked class={tw!("flex flex-col gap-1.5")}>
+                <LinkedLabel>"Validation error"</LinkedLabel>
                 <input::Input label="Error" invalid=true value="not-an-email" />
                 <span class="text-xs font-medium text-destructive-text">
                     "Enter a valid email address."
                 </span>
-            </div>
-            <div class="flex flex-col gap-1.5">
-                <label::Label disabled=true>"Disabled"</label::Label>
+            </Linked>
+            <Linked class={tw!("flex flex-col gap-1.5")} disabled=true>
+                <LinkedLabel>"Disabled"</LinkedLabel>
                 <input::Input label="Locked" disabled=true value="Read-only value" />
-            </div>
+            </Linked>
         </div>
     }
 }
@@ -346,35 +213,35 @@ pub(super) fn checkboxes() -> impl View {
     let select_all = signal(checkbox::CheckState::Indeterminate);
     view! {
         <div class="flex w-96 flex-col gap-4">
-            <div class="flex items-start gap-3">
+            <Linked class={tw!("flex items-start gap-3")}>
                 <checkbox::Checkbox
                     label="Accept terms and conditions"
                     checked={terms}
                     on:change={move |v| terms.set(v)}
                 />
                 <div class="flex flex-col gap-1">
-                    <label::Label>"Accept terms and conditions"</label::Label>
+                    <LinkedLabel>"Accept terms and conditions"</LinkedLabel>
                     <span class="text-xs text-muted-foreground">
                         "You agree to our terms of service and privacy policy."
                     </span>
                 </div>
-            </div>
-            <div class="flex items-center gap-3">
+            </Linked>
+            <Linked class={tw!("flex items-center gap-3")}>
                 <checkbox::Checkbox
                     label="Select all items"
                     checked={select_all}
                     on:change={move |v| select_all.set(v)}
                 />
-                <label::Label>"Indeterminate state (click to check)"</label::Label>
-            </div>
-            <div class="flex items-center gap-3">
+                <LinkedLabel>"Indeterminate state (click to check)"</LinkedLabel>
+            </Linked>
+            <Linked class={tw!("flex items-center gap-3")} disabled=true>
                 <checkbox::Checkbox
                     label="Disabled option"
                     checked={checkbox::CheckState::Unchecked}
                     disabled=true
                 />
-                <label::Label disabled=true>"Disabled option"</label::Label>
-            </div>
+                <LinkedLabel>"Disabled option"</LinkedLabel>
+            </Linked>
         </div>
     }
 }
@@ -384,9 +251,9 @@ pub(super) fn switches() -> impl View {
     let marketing = signal(false);
     view! {
         <div class="flex w-96 flex-col gap-3">
-            <div class="flex items-center justify-between gap-4 rounded-lg border border-border bg-card p-4">
+            <Linked class={tw!("flex items-center justify-between gap-4 rounded-lg border border-border bg-card p-4")}>
                 <div class="flex flex-col gap-0.5">
-                    <label::Label>"Airplane mode"</label::Label>
+                    <LinkedLabel>"Airplane mode"</LinkedLabel>
                     <span class="text-xs text-muted-foreground">"Disable wireless connections."</span>
                 </div>
                 <switch::Switch
@@ -394,10 +261,10 @@ pub(super) fn switches() -> impl View {
                     checked={airplane}
                     on:change={move |v| airplane.set(v)}
                 />
-            </div>
-            <div class="flex items-center justify-between gap-4 rounded-lg border border-border bg-card p-4">
+            </Linked>
+            <Linked class={tw!("flex items-center justify-between gap-4 rounded-lg border border-border bg-card p-4")}>
                 <div class="flex flex-col gap-0.5">
-                    <label::Label>"Product updates"</label::Label>
+                    <LinkedLabel>"Product updates"</LinkedLabel>
                     <span class="text-xs text-muted-foreground">"Receive release notes by email."</span>
                 </div>
                 <switch::Switch
@@ -405,14 +272,14 @@ pub(super) fn switches() -> impl View {
                     checked={marketing}
                     on:change={move |v| marketing.set(v)}
                 />
-            </div>
-            <div class="flex items-center justify-between gap-4 rounded-lg border border-border bg-card p-4">
+            </Linked>
+            <Linked class={tw!("flex items-center justify-between gap-4 rounded-lg border border-border bg-card p-4")} disabled=true>
                 <div class="flex flex-col gap-0.5">
-                    <label::Label disabled=true>"Locked"</label::Label>
+                    <LinkedLabel>"Locked"</LinkedLabel>
                     <span class="text-xs text-muted-foreground">"Managed by workspace policy."</span>
                 </div>
                 <switch::Switch label="Locked" disabled=true />
-            </div>
+            </Linked>
         </div>
     }
 }
@@ -422,9 +289,9 @@ pub(super) fn sliders() -> impl View {
     let range = signal(slider::SliderValue::Range(25.0, 75.0));
     view! {
         <div class="flex w-80 flex-col gap-6">
-            <div class="flex flex-col gap-2.5">
+            <Linked class={tw!("flex flex-col gap-2.5")}>
                 <div class="flex items-center justify-between text-sm">
-                    <label::Label>"Volume"</label::Label>
+                    <LinkedLabel>"Volume"</LinkedLabel>
                     <span class="font-mono text-xs text-muted-foreground">
                         {move || format!("{} %", volume.get().thumb(0))}
                     </span>
@@ -434,11 +301,11 @@ pub(super) fn sliders() -> impl View {
                     value={volume}
                     on:change={move |v| volume.set(v)}
                 />
-            </div>
+            </Linked>
             <separator::Separator />
-            <div class="flex flex-col gap-2.5">
+            <Linked class={tw!("flex flex-col gap-2.5")}>
                 <div class="flex items-center justify-between text-sm">
-                    <label::Label>"Price range"</label::Label>
+                    <LinkedLabel>"Price range"</LinkedLabel>
                     <span class="font-mono text-xs text-muted-foreground">
                         {move || format!("${} - ${}", range.get().thumb(0), range.get().thumb(1))}
                     </span>
@@ -448,9 +315,38 @@ pub(super) fn sliders() -> impl View {
                     value={range}
                     on:change={move |v| range.set(v)}
                 />
-            </div>
+            </Linked>
         </div>
     }
+}
+
+/// Groups one control with its [`LinkedLabel`], like `htmlFor` on the web: a
+/// click on the label focuses or toggles the control.
+#[component]
+fn Linked(
+    class: Class,
+    #[prop(default)] disabled: Prop<bool>,
+    children: rui::Children,
+) -> impl View {
+    rui::primitives::field::Root(
+        rui::primitives::field::RootProps::builder()
+            .class(class)
+            .disabled(disabled)
+            .children(children)
+            .build(),
+    )
+}
+
+/// A registry label that belongs to the control of its [`Linked`] group.
+#[component]
+fn LinkedLabel(children: rui::Children) -> impl View {
+    let label = view! { <label::Label>{children}</label::Label> };
+    rui::primitives::field::Label(
+        rui::primitives::field::PartProps::builder()
+            .as_child(true)
+            .children(rui::Children::new().child(label))
+            .build(),
+    )
 }
 
 pub(super) fn labels() -> impl View {
@@ -459,17 +355,17 @@ pub(super) fn labels() -> impl View {
     let email = signal(String::new());
     view! {
         <div class="flex w-80 flex-col gap-5">
-            <div class="flex items-center gap-2.5">
+            <Linked class={tw!("flex items-center gap-2.5")}>
                 <checkbox::Checkbox
                     label="Accept terms and conditions"
                     checked={accepted}
                     on:change={move |v| accepted.set(v)}
                 />
-                <label::Label>"Accept terms and conditions"</label::Label>
-            </div>
+                <LinkedLabel>"Accept terms and conditions"</LinkedLabel>
+            </Linked>
             <separator::Separator />
-            <div class="flex flex-col gap-1.5">
-                <label::Label disabled={disabled}>"Email address"</label::Label>
+            <Linked class={tw!("flex flex-col gap-1.5")} disabled={disabled}>
+                <LinkedLabel>"Email address"</LinkedLabel>
                 <input::Input
                     label="Email address"
                     placeholder="name@example.com"
@@ -478,15 +374,15 @@ pub(super) fn labels() -> impl View {
                     on:change={move |s: String| email.set(s)}
                 />
                 <span class="text-xs text-muted-foreground">"Used for account notifications."</span>
-            </div>
-            <div class="flex items-center justify-between rounded-lg border border-border bg-card px-3.5 py-2.5">
-                <label::Label>"Disable field"</label::Label>
+            </Linked>
+            <Linked class={tw!("flex items-center justify-between rounded-lg border border-border bg-card px-3.5 py-2.5")}>
+                <LinkedLabel>"Disable field"</LinkedLabel>
                 <switch::Switch
                     label="Disable field"
                     checked={disabled}
                     on:change={move |v| disabled.set(v)}
                 />
-            </div>
+            </Linked>
         </div>
     }
 }
@@ -513,22 +409,22 @@ pub(super) fn tabs_demo() -> impl View {
                             </card::CardDescription>
                         </card::CardHeader>
                         <card::CardContent class="flex flex-col gap-3">
-                            <div class="flex flex-col gap-1.5">
-                                <label::Label>"Name"</label::Label>
+                            <Linked class={tw!("flex flex-col gap-1.5")}>
+                                <LinkedLabel>"Name"</LinkedLabel>
                                 <input::Input
                                     label="Name"
                                     value={name}
                                     on:change={move |s: String| name.set(s)}
                                 />
-                            </div>
-                            <div class="flex flex-col gap-1.5">
-                                <label::Label>"Username"</label::Label>
+                            </Linked>
+                            <Linked class={tw!("flex flex-col gap-1.5")}>
+                                <LinkedLabel>"Username"</LinkedLabel>
                                 <input::Input
                                     label="Username"
                                     value={username}
                                     on:change={move |s: String| username.set(s)}
                                 />
-                            </div>
+                            </Linked>
                         </card::CardContent>
                         <card::CardFooter class="justify-between">
                             <span class="text-xs text-muted-foreground">{move || status.get()}</span>
@@ -549,24 +445,24 @@ pub(super) fn tabs_demo() -> impl View {
                             </card::CardDescription>
                         </card::CardHeader>
                         <card::CardContent class="flex flex-col gap-3">
-                            <div class="flex flex-col gap-1.5">
-                                <label::Label>"Current password"</label::Label>
+                            <Linked class={tw!("flex flex-col gap-1.5")}>
+                                <LinkedLabel>"Current password"</LinkedLabel>
                                 <input::Input
                                     label="Current password"
                                     placeholder="Current password"
                                     value={current_pw}
                                     on:change={move |s: String| current_pw.set(s)}
                                 />
-                            </div>
-                            <div class="flex flex-col gap-1.5">
-                                <label::Label>"New password"</label::Label>
+                            </Linked>
+                            <Linked class={tw!("flex flex-col gap-1.5")}>
+                                <LinkedLabel>"New password"</LinkedLabel>
                                 <input::Input
                                     label="New password"
                                     placeholder="New password"
                                     value={new_pw}
                                     on:change={move |s: String| new_pw.set(s)}
                                 />
-                            </div>
+                            </Linked>
                         </card::CardContent>
                         <card::CardFooter class="justify-between">
                             <span class="text-xs text-muted-foreground">{move || status.get()}</span>
@@ -602,22 +498,22 @@ pub(super) fn dialogs() -> impl View {
                             </dialog::DialogDescription>
                         </dialog::DialogHeader>
                         <div class="flex flex-col gap-3 py-1">
-                            <div class="flex flex-col gap-1.5">
-                                <label::Label>"Name"</label::Label>
+                            <Linked class={tw!("flex flex-col gap-1.5")}>
+                                <LinkedLabel>"Name"</LinkedLabel>
                                 <input::Input
                                     label="Name"
                                     value={name}
                                     on:change={move |s: String| name.set(s)}
                                 />
-                            </div>
-                            <div class="flex flex-col gap-1.5">
-                                <label::Label>"Username"</label::Label>
+                            </Linked>
+                            <Linked class={tw!("flex flex-col gap-1.5")}>
+                                <LinkedLabel>"Username"</LinkedLabel>
                                 <input::Input
                                     label="Username"
                                     value={username}
                                     on:change={move |s: String| username.set(s)}
                                 />
-                            </div>
+                            </Linked>
                         </div>
                         <dialog::DialogFooter>
                             <dialog::DialogClose label="Cancel">"Cancel"</dialog::DialogClose>
@@ -640,6 +536,7 @@ pub(super) fn dialogs() -> impl View {
             <span class="text-xs text-muted-foreground">
                 {move || format!("Profile: {}", saved.get())}
             </span>
+            {dialog::scrollable()}
         </div>
     }
 }
@@ -652,49 +549,93 @@ pub(super) fn app_shell_preview() -> impl View {
     }
 }
 
+/// Reserves the full height, so the palette stays in place while the list
+/// shrinks under the search.
+pub(super) fn command_preview() -> impl View {
+    view! { <div class="h-80">{command::default()}</div> }
+}
+
+/// The sidebar fills its parent, so the preview gives it a window-like frame.
+pub(super) fn sidebar_preview() -> impl View {
+    view! {
+        <div class="h-[480px] w-full overflow-hidden rounded-xl border border-border shadow-sm">
+            {sidebar::default()}
+        </div>
+    }
+}
+
 pub(super) fn selects() -> impl View {
     view! {
-        <div class="flex w-60 flex-col gap-5">
-            <div class="flex flex-col gap-1.5">
-                <label::Label>"Workspace"</label::Label>
+        <div class="flex w-48 flex-col gap-5">
+            <Linked class={tw!("flex flex-col gap-1.5")}>
+                <LinkedLabel>"Workspace"</LinkedLabel>
                 {select::default()}
-            </div>
-            <div class="flex flex-col gap-1.5">
-                <label::Label>"Unselected placeholder"</label::Label>
+            </Linked>
+            <Linked class={tw!("flex flex-col gap-1.5")}>
+                <LinkedLabel>"Unselected placeholder"</LinkedLabel>
                 {select::placeholder()}
-            </div>
+            </Linked>
         </div>
     }
 }
 
 pub(super) fn toasts() -> impl View {
     let queue = toast::Queue::new();
-    let info_queue = queue.clone();
-    let error_queue = queue.clone();
+    let show = |toast: fn() -> toast::ToastData| {
+        let queue = queue.clone();
+        move || queue.push(toast())
+    };
+    let info = show(|| {
+        toast::ToastData::info("Version 2.1 is available")
+            .description("Restart the app to install it.")
+    });
+    let success = show(|| {
+        toast::ToastData::success("Changes saved")
+            .description("Your workspace configuration is up to date.")
+    });
+    let warning = show(|| {
+        toast::ToastData::warning("Storage almost full").description("1.2 GB of 50 GB left.")
+    });
+    let error = show(|| {
+        toast::ToastData::error("Upload failed").description("Check your connection and try again.")
+    });
+    let action = show(|| {
+        toast::ToastData::success("Thread archived")
+            .cancel("Open archive", |_| {})
+            .action("Undo", |_| {})
+    });
+    let upload = signal(None::<u64>);
+    let start = queue.clone();
+    let finish = queue.clone();
     view! {
         <toast::ToastProvider queue={queue.clone()}>
-            <div class="flex flex-wrap items-center gap-3">
+            <div class="flex flex-wrap items-center justify-center gap-3">
+                <button::Button variant={button::Variant::Outline} on_press={info}>"Info"</button::Button>
+                <button::Button variant={button::Variant::Outline} on_press={success}>"Success"</button::Button>
+                <button::Button variant={button::Variant::Outline} on_press={warning}>"Warning"</button::Button>
+                <button::Button variant={button::Variant::Outline} on_press={error}>"Error"</button::Button>
+                <button::Button variant={button::Variant::Outline} on_press={action}>"With actions"</button::Button>
                 <button::Button
                     variant={button::Variant::Outline}
                     on_press={move || {
-                        info_queue.push(
-                            toast::ToastData::info("Changes saved")
-                                .description("Your workspace configuration is up to date."),
-                        );
+                        let toast = toast::ToastData::loading("Uploading 3 files");
+                        upload.set(Some(toast.id));
+                        start.push(toast);
                     }}
                 >
-                    "Show toast"
+                    "Start upload"
                 </button::Button>
                 <button::Button
-                    variant={button::Variant::Destructive}
+                    variant={button::Variant::Outline}
+                    disabled={move || upload.get().is_none()}
                     on_press={move || {
-                        error_queue.push(
-                            toast::ToastData::error("Upload failed")
-                                .description("Check your connection and try again."),
-                        );
+                        if let Some(id) = upload.get_untracked() {
+                            finish.update(id, toast::ToastData::success("3 files uploaded"));
+                            upload.set(None);
+                        }
                     }}
                 >
-                    "Show error"
+                    "Finish upload"
                 </button::Button>
             </div>
             <toast::ToastViewport />
@@ -721,6 +662,190 @@ pub(super) fn motion() -> impl View {
                 </badge::Badge>
             </div>
             {switches()}
+        </div>
+    }
+}
+
+pub(super) fn progress_demo() -> impl View {
+    let value = signal(40.0_f64);
+    view! {
+        <div class="flex w-96 flex-col gap-8">
+            <div class="flex flex-col gap-3">
+                <div class="flex items-center justify-between text-sm">
+                    <label::Label>"Uploading files"</label::Label>
+                    <span class="text-muted-foreground">{move || format!("{} %", value.get())}</span>
+                </div>
+                <progress::Progress label="Uploading files" value={value} />
+                <div class="flex gap-2">
+                    <button::Button
+                        size={button::Size::Sm}
+                        variant={button::Variant::Outline}
+                        on_press={move || value.update(|v| *v = (*v - 20.0).max(0.0))}
+                    >
+                        "Back"
+                    </button::Button>
+                    <button::Button
+                        size={button::Size::Sm}
+                        on_press={move || value.update(|v| *v = (*v + 20.0).min(100.0))}
+                    >
+                        "Advance"
+                    </button::Button>
+                </div>
+            </div>
+            <div class="flex flex-col gap-3">
+                <label::Label>"Connecting"</label::Label>
+                <progress::Progress label="Connecting" indeterminate=true />
+            </div>
+        </div>
+    }
+}
+
+const FOLDER_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z\"/></svg>";
+
+pub(super) fn empty_demo() -> impl View {
+    let status = signal(String::from("No project selected."));
+    view! {
+        <empty::Empty class="w-full border">
+            <empty::EmptyHeader>
+                <empty::EmptyMedia variant={empty::Variant::Icon}>
+                    <svg src={FOLDER_SVG} class="pointer-events-none size-6 shrink-0" />
+                </empty::EmptyMedia>
+                <empty::EmptyTitle>"No projects yet"</empty::EmptyTitle>
+                <empty::EmptyDescription>
+                    "You have not created any projects yet. Create your first project to get started."
+                </empty::EmptyDescription>
+            </empty::EmptyHeader>
+            <empty::EmptyContent>
+                <div class="flex gap-2">
+                    <button::Button on_press={move || status.set(String::from("Project created."))}>
+                        "Create project"
+                    </button::Button>
+                    <button::Button
+                        variant={button::Variant::Outline}
+                        on_press={move || status.set(String::from("Project imported."))}
+                    >
+                        "Import project"
+                    </button::Button>
+                </div>
+                <span class="text-xs text-muted-foreground">{move || status.get()}</span>
+            </empty::EmptyContent>
+        </empty::Empty>
+    }
+}
+
+/// Every control inside a field, with live validation of the email address.
+pub(super) fn field_demo() -> impl View {
+    use field::*;
+    let email = signal(String::from("ada@example"));
+    let invalid = move || !email.with(|email| email.contains('@') && email.contains('.'));
+    let plan = |value: &'static str, title: &'static str, hint: &'static str| {
+        view! {
+            <FieldLabel>
+                <Field orientation={Orientation::Horizontal}>
+                    <FieldContent>
+                        <FieldTitle>{title}</FieldTitle>
+                        <FieldDescription>{hint}</FieldDescription>
+                    </FieldContent>
+                    <radio_group::RadioGroupItem value={value} />
+                </Field>
+            </FieldLabel>
+        }
+    };
+    view! {
+        <FieldGroup class="max-w-md">
+            <FieldSet>
+                <FieldLegend>"Account"</FieldLegend>
+                <FieldDescription>"Used for sign-in and invoices."</FieldDescription>
+                <FieldGroup>
+                    <Field invalid={invalid}>
+                        <FieldLabel>"Email"</FieldLabel>
+                        <input::Input
+                            value={email}
+                            on:change={move |next: String| email.set(next)}
+                        />
+                        <Show when={invalid}>
+                            <FieldError>"Enter a complete email address."</FieldError>
+                        </Show>
+                    </Field>
+                    <Field>
+                        <FieldLabel>"Region"</FieldLabel>
+                        <select::Select value="eu">
+                            <select::SelectTrigger class="w-full"><select::SelectValue /></select::SelectTrigger>
+                            <select::SelectContent>
+                                <select::SelectItem value="eu" label="Europe" />
+                                <select::SelectItem value="us" label="North America" />
+                            </select::SelectContent>
+                        </select::Select>
+                        <FieldDescription>"Where your data is stored."</FieldDescription>
+                    </Field>
+                </FieldGroup>
+            </FieldSet>
+            <FieldSeparator>"Plan"</FieldSeparator>
+            <FieldSet compact=true>
+                <FieldLegend variant={Variant::Label}>"Billing period"</FieldLegend>
+                <radio_group::RadioGroup value="year">
+                    {plan("month", "Monthly", "Cancel at the end of any month.")}
+                    {plan("year", "Yearly", "Two months free.")}
+                </radio_group::RadioGroup>
+            </FieldSet>
+            <FieldSeparator />
+            <FieldGroup compact=true>
+                <Field orientation={Orientation::Horizontal}>
+                    <checkbox::Checkbox checked={checkbox::CheckState::Checked} />
+                    <FieldLabel>"Send a receipt by email"</FieldLabel>
+                </Field>
+                <Field orientation={Orientation::Horizontal} disabled=true>
+                    <checkbox::Checkbox />
+                    <FieldLabel>"Send a paper invoice"</FieldLabel>
+                </Field>
+            </FieldGroup>
+            <Field orientation={Orientation::Horizontal}>
+                <FieldContent>
+                    <FieldLabel>"Two-factor login"</FieldLabel>
+                    <FieldDescription>"Asks for a code on every new device."</FieldDescription>
+                </FieldContent>
+                <switch::Switch />
+            </Field>
+        </FieldGroup>
+    }
+}
+
+/// Responsive fields in a group of the given width, for the snapshots.
+#[cfg(test)]
+pub(super) fn responsive_fields(width: f32) -> impl View {
+    use field::*;
+    let width = Class::from_static("", &[]).merge(rui::style::Class {
+        decls: vec![rui::StyleDecl::new(
+            Condition::Always,
+            StyleProp::Width(rui::Length::Px(width)),
+        )]
+        .into(),
+        source: "width".into(),
+        group: false,
+    });
+    view! {
+        <div class={width}>
+            <FieldGroup>
+                <Field orientation={Orientation::Responsive}>
+                    <FieldContent>
+                        <FieldLabel>"Name"</FieldLabel>
+                        <FieldDescription>"As on your passport."</FieldDescription>
+                    </FieldContent>
+                    <input::Input class="max-w-60" placeholder="Ada Lovelace" />
+                </Field>
+                <FieldSeparator />
+                <Field orientation={Orientation::Responsive} invalid=true>
+                    <FieldContent>
+                        <FieldLabel>"Message"</FieldLabel>
+                        <FieldError errors={vec![
+                            String::from("At least 10 characters."),
+                            String::from("No links."),
+                            String::from("No links."),
+                        ]} />
+                    </FieldContent>
+                    <textarea::Textarea class="max-w-60" />
+                </Field>
+            </FieldGroup>
         </div>
     }
 }

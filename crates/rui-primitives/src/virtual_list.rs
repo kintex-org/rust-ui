@@ -57,8 +57,38 @@
 //! surviving row in the old order is used (the following row wins ties with
 //! the preceding row). Because the anchor is recomputed from row spans, height
 //! changes that cancel out in total height are still detected. At offset zero
-//! the top stays pinned; otherwise the corrected offset is clamped to the new
-//! scroll range.
+//! the top stays pinned unless the list is in follow mode; otherwise the
+//! corrected offset is clamped to the new scroll range.
+//!
+//! A correction that needs the new content size (for example after rows were
+//! prepended near the end) is applied after the layout of the same frame, so
+//! it is not clamped to the old scroll range.
+//!
+//! # Following the end
+//!
+//! With [`crate::virtual_list::VirtualList::follow_end`] the list stays at the
+//! end while content grows. While following, the end of the content replaces
+//! the keyed anchor: after every layout pass the offset is set to the end of
+//! the scroll range, before the frame is painted.
+//!
+//! Every scroll that the list did not request itself counts as a user scroll:
+//! wheel, trackpad, keyboard, focus moving to another row, and
+//! `TreeHandle::scroll_to` from a scrollbar or other code. Moving up by any
+//! distance releases the list. Moving down to within
+//! [`crate::virtual_list::FOLLOW_END_THRESHOLD`] of the end engages it again.
+//! Offsets that only shrink because the scroll range shrank are not user
+//! scrolls. A released list whose range shrinks so far that it rests exactly
+//! at the end (including content that fits the viewport) follows again,
+//! because no scroll gesture could get it there.
+//!
+//! # Text selection
+//!
+//! With `select-text` on the list or an ancestor, text can be selected across
+//! rows. The selection names its end rows by key, so it stays in place when a
+//! row is recycled and mounted again. Copied text includes rows that are not
+//! mounted only when [`crate::virtual_list::VirtualList::copy_text`] supplies
+//! their text; otherwise they are skipped. In a list nested inside a row of
+//! another list, only mounted rows count.
 //!
 //! # Scroll cost
 //!
@@ -66,8 +96,11 @@
 //! full item clone, no scan over all keys, and no height-map clone. Windowing
 //! reads the cached snapshot and height index (O(1) arithmetic in fixed mode,
 //! O(log n) prefix/offset lookup in measured mode). O(n) work happens only when
-//! the items list changes (snapshot and index rebuild, pruning removed keys).
+//! the items list changes. If the keys and their order are unchanged, for
+//! example when the last message of a chat grows, that work is cloning the
+//! items and comparing the keys; the key map and height index are kept.
 
+use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -77,6 +110,7 @@ use rui_core::access::AccessRole;
 use rui_core::geom::Point;
 use rui_core::reactive::{IntoProp, Memo, Prop, Signal, effect, memo, on_cleanup, signal};
 use rui_core::scroll::ScrollMetrics;
+use rui_core::text_selection::TextRows;
 use rui_core::tree::{BuildCx, NodeId, TreeHandle};
 use rui_core::view::{AnyView, For, NodeRef, SourceLocation, View, component, div};
 use rui_style::{Class, InlineStyle, Length, Position, Prop as StyleProp};
@@ -463,10 +497,104 @@ pub struct VirtualListHandle {
     metrics: Signal<ScrollMetrics>,
     index: Rc<RefCell<HeightIndex>>,
     viewport_height: Rc<Cell<f64>>,
+    follow: FollowState,
 }
 
 impl VirtualListHandle {
+    /// Returns whether the list currently follows its end.
+    ///
+    /// Always `false` without [`VirtualList::follow_end`]. The signal turns
+    /// `false` when the user scrolls up and `true` when they return to the end
+    /// or [`VirtualListHandle::scroll_to_end`] is called.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use std::cell::RefCell;
+    /// use std::rc::Rc;
+    /// use rui_core::tree::UiTree;
+    /// use rui_core::view::{div, text};
+    /// use rui_primitives::virtual_list::VirtualList;
+    ///
+    /// let slot = Rc::new(RefCell::new(None));
+    /// let mut tree = UiTree::new();
+    /// tree.mount_view(
+    ///     VirtualList::new(vec![1_u32, 2], |item| *item, |item, _| {
+    ///         div().child(text(item.to_string()))
+    ///     })
+    ///     .follow_end(true)
+    ///     .handle(Rc::clone(&slot)),
+    /// );
+    /// let handle = slot.borrow().clone().expect("handle is set on mount");
+    /// assert!(handle.following().get());
+    /// ```
+    pub fn following(&self) -> Signal<bool> {
+        self.follow.following
+    }
+
+    /// Returns whether the viewport is within [`FOLLOW_END_THRESHOLD`] of the
+    /// end of the content.
+    ///
+    /// Works with and without [`VirtualList::follow_end`]. An empty list and
+    /// content shorter than the viewport are at the end. The signal does not
+    /// flicker while a following list grows.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::view::{Show, View, div, text};
+    /// use rui_primitives::virtual_list::VirtualListHandle;
+    ///
+    /// fn jump_to_latest(handle: &VirtualListHandle) -> impl View + use<> {
+    ///     let at_end = handle.at_end();
+    ///     Show::new(
+    ///         move || !at_end.get(),
+    ///         || div().child(text("Jump to latest")),
+    ///         div,
+    ///     )
+    /// }
+    /// # let _ = jump_to_latest;
+    /// ```
+    pub fn at_end(&self) -> Signal<bool> {
+        self.follow.at_end
+    }
+
+    /// Scrolls to the end of the content and follows it again when
+    /// [`VirtualList::follow_end`] is on.
+    ///
+    /// Rows measured on the way are taken into account, so the list ends up at
+    /// the real end even when the estimated heights are off. Without
+    /// `follow_end` the list scrolls to the end once.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::events::Event;
+    /// use rui_core::view::{View, div, text};
+    /// use rui_primitives::virtual_list::VirtualListHandle;
+    ///
+    /// fn jump_button(handle: VirtualListHandle) -> impl View {
+    ///     div()
+    ///         .child(text("Jump to latest"))
+    ///         .on(Event::Click, move |_| handle.scroll_to_end())
+    /// }
+    /// # let _ = jump_button;
+    /// ```
+    pub fn scroll_to_end(&self) {
+        if self.follow.enabled.get() {
+            set_if_changed(self.follow.following, true);
+        } else {
+            self.follow.end_requested.set(true);
+        }
+        // The tree clamps the total height to the end of its scroll range.
+        let total = self.index.borrow().total_height();
+        self.follow.request(&self.tree, self.container, total);
+    }
+
     /// Scrolls so that the row at `index` is visible with the given alignment.
+    ///
+    /// A target away from the end releases a list that follows its end, see
+    /// [`VirtualList::follow_end`].
     pub fn scroll_to_index(&self, index: usize, align: ScrollAlign) {
         let height_index = self.index.borrow();
         if height_index.is_empty() || index >= height_index.len() {
@@ -492,8 +620,48 @@ impl VirtualListHandle {
             }
         };
         let clamped = target.clamp(0.0, max_offset);
-        self.tree
-            .scroll_to(self.container, Point::new(0.0, clamped as f32));
+        drop(height_index);
+        self.follow.end_requested.set(false);
+        self.follow.jumped.set(true);
+        let near_end = max_offset - clamped <= f64::from(FOLLOW_END_THRESHOLD);
+        set_if_changed(self.follow.following, self.follow.enabled.get() && near_end);
+        self.follow.request(&self.tree, self.container, clamped);
+    }
+}
+
+/// State of following the end, shared by the list effects and its handle.
+#[derive(Clone)]
+struct FollowState {
+    /// Whether the follow mode is switched on.
+    enabled: Rc<Cell<bool>>,
+    following: Signal<bool>,
+    at_end: Signal<bool>,
+    /// One-shot scroll to the end that waits for layout and measurements.
+    end_requested: Rc<Cell<bool>>,
+    /// Offset the list requested itself, until the tree acknowledges it.
+    requested: Rc<Cell<Option<f32>>>,
+    /// Whether that request is a jump that gives up the current anchor.
+    jumped: Rc<Cell<bool>>,
+}
+
+impl FollowState {
+    /// Whether the offset sticks to the end instead of the keyed anchor.
+    fn pinned(&self) -> bool {
+        self.following.get_untracked() || self.end_requested.get()
+    }
+
+    /// Scrolls without being mistaken for a user scroll.
+    fn request(&self, tree: &TreeHandle, container: NodeId, offset: f64) {
+        let offset = offset as f32;
+        self.requested.set(Some(offset));
+        tree.scroll_to(container, Point::new(0.0, offset));
+    }
+}
+
+/// Sets a signal only when the value differs, so dependents do not rerun.
+fn set_if_changed(signal: Signal<bool>, value: bool) {
+    if signal.get_untracked() != value {
+        signal.set(value);
     }
 }
 
@@ -547,8 +715,8 @@ struct WindowRange {
 /// Item list snapshot rebuilt only when the items property changes.
 struct ItemSnapshot<T, K> {
     items: Vec<T>,
-    keys: Vec<K>,
-    index_by_key: HashMap<K, usize>,
+    keys: Rc<Vec<K>>,
+    index_by_key: Rc<HashMap<K, usize>>,
 }
 
 impl<T, K> ItemSnapshot<T, K>
@@ -565,8 +733,29 @@ where
         }
         Self {
             items,
-            keys,
-            index_by_key,
+            keys: Rc::new(keys),
+            index_by_key: Rc::new(index_by_key),
+        }
+    }
+
+    /// Builds the snapshot that follows `self` and returns whether the keys and
+    /// their order are unchanged. Unchanged keys share the key map instead of
+    /// hashing every key again.
+    fn next(&self, items: Vec<T>, key_fn: &Rc<dyn Fn(&T) -> K>) -> (Self, bool) {
+        let same_keys = items.len() == self.keys.len()
+            && items
+                .iter()
+                .zip(self.keys.iter())
+                .all(|(item, key)| key_fn(item) == *key);
+        if same_keys {
+            let next = Self {
+                items,
+                keys: Rc::clone(&self.keys),
+                index_by_key: Rc::clone(&self.index_by_key),
+            };
+            (next, true)
+        } else {
+            (Self::new(items, key_fn), false)
         }
     }
 }
@@ -674,8 +863,29 @@ struct LiveRow<T> {
     state: RowState<T>,
 }
 
-const MEASURE_EPSILON: f64 = 0.5;
+/// Distance from the end in logical pixels within which a [`VirtualList`]
+/// counts as being at the end.
+///
+/// A user scroll down that stops within this distance engages
+/// [`VirtualList::follow_end`] again, and [`VirtualListHandle::at_end`] is
+/// `true` within it. Scrolling up releases the list at any distance.
+///
+/// # Example
+///
+/// ```rust
+/// use rui_primitives::virtual_list::FOLLOW_END_THRESHOLD;
+///
+/// let (offset, max_offset) = (995.0_f32, 1000.0_f32);
+/// assert!(max_offset - offset <= FOLLOW_END_THRESHOLD);
+/// ```
+pub const FOLLOW_END_THRESHOLD: f32 = 8.0;
+
+/// Smallest measured height change that is applied. Below one device pixel at
+/// scale 3, so a row growing by one device pixel still moves the end.
+const MEASURE_EPSILON: f64 = 0.3;
 const ANCHOR_EPSILON: f64 = 0.25;
+/// Total height change that is certain to change the laid out content size.
+const LAYOUT_EPSILON: f64 = 1.0;
 
 /// Drops measured heights for keys that are no longer in the list.
 fn prune_measured_heights<K: Eq + Hash>(
@@ -690,14 +900,16 @@ fn prune_measured_heights<K: Eq + Hash>(
 /// The anchor key is the first visible row. If it no longer exists in
 /// `new_index_by_key`, the nearest surviving row in the old order is used,
 /// preferring the following row over the preceding row at the same distance.
-/// Returns the anchor key and `offset - old_row_top`.
+/// Returns the anchor key and `offset - old_row_top`. With `pin_top` there is
+/// no anchor at offset zero, so the list stays at its top.
 fn find_anchor<K: Eq + Hash + Clone>(
     old_keys: &[K],
     old_index: &HeightIndex,
     offset: f64,
     new_index_by_key: &HashMap<K, usize>,
+    pin_top: bool,
 ) -> Option<(K, f64)> {
-    if offset <= 0.0 || old_keys.is_empty() {
+    if (pin_top && offset <= 0.0) || old_keys.is_empty() {
         return None;
     }
     let old_len = old_keys.len().min(old_index.len());
@@ -735,7 +947,7 @@ fn find_anchor<K: Eq + Hash + Clone>(
 
 /// Computes the new scroll offset for an anchor, clamping to the scroll range.
 fn anchored_offset<K: Eq + Hash>(
-    anchor: Option<(K, f64)>,
+    anchor: Option<&(K, f64)>,
     index_by_key: &HashMap<K, usize>,
     index: &HeightIndex,
     offset: f64,
@@ -743,7 +955,7 @@ fn anchored_offset<K: Eq + Hash>(
 ) -> f64 {
     let max_offset = (index.total_height() - viewport).max(0.0);
     let target = anchor.and_then(|(key, intra)| {
-        let row = *index_by_key.get(&key)?;
+        let row = *index_by_key.get(key)?;
         if row >= index.len() {
             return None;
         }
@@ -756,6 +968,345 @@ fn anchored_offset<K: Eq + Hash>(
     }
 }
 
+/// Keeps the scroll position when the layout model (items or row heights)
+/// changes: at the end while following, at a keyed anchor otherwise.
+struct Positioner<T, K> {
+    container: NodeId,
+    spacer: NodeRef,
+    tree: TreeHandle,
+    metrics: Signal<ScrollMetrics>,
+    snapshot: Signal<Rc<ItemSnapshot<T, K>>>,
+    index: Rc<RefCell<HeightIndex>>,
+    measured: Rc<RefCell<HashMap<K, f64>>>,
+    measured_mode: bool,
+    offset_override: Signal<Option<f64>>,
+    revision: Signal<u64>,
+    follow: FollowState,
+    /// Anchor still to be restored once the changed model is laid out.
+    pending_anchor: Rc<RefCell<Option<(K, f64)>>>,
+}
+
+impl<T, K> Clone for Positioner<T, K> {
+    fn clone(&self) -> Self {
+        Self {
+            container: self.container,
+            spacer: self.spacer.clone(),
+            tree: self.tree.clone(),
+            metrics: self.metrics,
+            snapshot: self.snapshot,
+            index: Rc::clone(&self.index),
+            measured: Rc::clone(&self.measured),
+            measured_mode: self.measured_mode,
+            offset_override: self.offset_override,
+            revision: self.revision,
+            follow: self.follow.clone(),
+            pending_anchor: Rc::clone(&self.pending_anchor),
+        }
+    }
+}
+
+impl<T: 'static, K: Eq + Hash + Clone + 'static> Positioner<T, K> {
+    fn offset(&self) -> f64 {
+        self.offset_override
+            .get_untracked()
+            .unwrap_or_else(|| f64::from(self.metrics.get_untracked().offset.y))
+    }
+
+    fn total_height(&self) -> f64 {
+        self.index.borrow().total_height()
+    }
+
+    /// Anchor to keep across a model change. Call before changing the index.
+    fn anchor(&self, next_index_by_key: &HashMap<K, usize>) -> Option<(K, f64)> {
+        if self.follow.pinned() {
+            return None;
+        }
+        let pending = self.pending_anchor.borrow().clone();
+        if let Some(anchor) = pending.filter(|(key, _)| next_index_by_key.contains_key(key)) {
+            return Some(anchor);
+        }
+        let snapshot = self.snapshot.get_untracked();
+        find_anchor(
+            &snapshot.keys,
+            &self.index.borrow(),
+            self.offset(),
+            next_index_by_key,
+            // A chat loads older rows above its top, so it keeps its place.
+            !self.follow.enabled.get(),
+        )
+    }
+
+    /// Restores the position after the index changed. The snapshot signal must
+    /// already hold the new items.
+    fn model_changed(&self, anchor: Option<(K, f64)>) {
+        let metrics = self.metrics.get_untracked();
+        let viewport = f64::from(metrics.viewport.height);
+        // Before the layout of a new content size the tree clamps to the old
+        // scroll range, so `metrics_changed` corrects the offset after it. The
+        // override moves the mounted window right away. Comparing with the
+        // layout instead of the previous total matters because measurements
+        // arrive row by row and can cancel out.
+        let laid_out = self.is_laid_out();
+        if self.follow.pinned() {
+            let end = (self.total_height() - viewport).max(0.0);
+            self.offset_override.set((!laid_out).then_some(end));
+        } else {
+            let offset = self.offset();
+            let target = anchored_offset(
+                anchor.as_ref(),
+                &self.snapshot.get_untracked().index_by_key,
+                &self.index.borrow(),
+                offset,
+                viewport,
+            );
+            if (target - offset).abs() > ANCHOR_EPSILON {
+                self.offset_override.set(Some(target));
+                *self.pending_anchor.borrow_mut() = anchor;
+            }
+            if laid_out && self.offset_override.with_untracked(Option::is_some) {
+                self.follow.request(&self.tree, self.container, target);
+            }
+        }
+        self.revision.update(|value| *value = value.wrapping_add(1));
+    }
+
+    /// Whether the last layout already contains the current total height.
+    fn is_laid_out(&self) -> bool {
+        self.spacer
+            .id()
+            .and_then(|spacer| self.tree.bounds(spacer))
+            .is_some_and(|bounds| {
+                (f64::from(bounds.size.height) - self.total_height()).abs() < LAYOUT_EPSILON
+            })
+    }
+
+    /// Whether no visible row still has an estimated height.
+    fn visible_rows_measured(&self, metrics: ScrollMetrics) -> bool {
+        if !self.measured_mode {
+            return true;
+        }
+        let (start, end) = self.index.borrow().visible_range(
+            f64::from(metrics.offset.y),
+            f64::from(metrics.viewport.height),
+            0,
+        );
+        let snapshot = self.snapshot.get_untracked();
+        let measured = self.measured.borrow();
+        snapshot.keys[start..end]
+            .iter()
+            .all(|key| measured.contains_key(key))
+    }
+
+    /// Handles new metrics: classifies who moved the offset, then moves it to
+    /// where it belongs in the current layout.
+    fn metrics_changed(&self, previous: ScrollMetrics, metrics: ScrollMetrics) {
+        let requested = self.follow.requested.take();
+        if self.follow.jumped.take() {
+            self.pending_anchor.borrow_mut().take();
+        }
+        if metrics.viewport.height <= 0.0 {
+            // Hidden or not laid out yet: there is no position to keep.
+            self.pending_anchor.borrow_mut().take();
+            self.offset_override.set(None);
+            return;
+        }
+        let max = metrics.max_offset().y;
+        let offset = metrics.offset.y;
+        let own = requested.is_some_and(|target| target.clamp(0.0, max) == offset);
+        // The tree clamps with the same arithmetic, so any difference left is a
+        // scroll from outside the list.
+        let moved = if own {
+            0.0
+        } else {
+            offset - previous.offset.y.min(max)
+        };
+        if moved != 0.0 {
+            self.follow.end_requested.set(false);
+            let laid_out = self.is_laid_out();
+            let mut pending = self.pending_anchor.borrow_mut();
+            if laid_out {
+                // A scroll between the model change and its layout.
+                if let Some((_, intra)) = pending.as_mut() {
+                    *intra += f64::from(moved);
+                }
+            } else {
+                *pending = None;
+            }
+        }
+        if moved < 0.0 {
+            self.keep_rows_below_unmeasured(previous, metrics);
+            set_if_changed(self.follow.following, false);
+        } else if moved > 0.0 && self.follow.enabled.get() && max - offset <= FOLLOW_END_THRESHOLD {
+            set_if_changed(self.follow.following, true);
+        }
+
+        let pending_anchor = self.pending_anchor.borrow().clone();
+        if self.follow.pinned() {
+            self.pending_anchor.borrow_mut().take();
+            set_if_changed(self.follow.at_end, true);
+            if offset < max {
+                let target = f64::from(max);
+                self.offset_override.set(Some(target));
+                self.follow.request(&self.tree, self.container, target);
+                return;
+            }
+        } else if let Some(anchor) = pending_anchor {
+            let target = anchored_offset(
+                Some(&anchor),
+                &self.snapshot.get_untracked().index_by_key,
+                &self.index.borrow(),
+                f64::from(offset),
+                f64::from(metrics.viewport.height),
+            );
+            if !self.is_laid_out() {
+                self.offset_override.set(Some(target));
+                return;
+            }
+            let reachable = target.min(f64::from(max));
+            if (reachable - f64::from(offset)).abs() > ANCHOR_EPSILON {
+                self.offset_override.set(Some(reachable));
+                self.follow.request(&self.tree, self.container, reachable);
+                return;
+            }
+        }
+        if self.offset_override.with_untracked(Option::is_some) {
+            self.offset_override.set(None);
+        }
+        if !self.follow.pinned() {
+            set_if_changed(self.follow.at_end, max - offset <= FOLLOW_END_THRESHOLD);
+        }
+        self.settle();
+    }
+
+    /// Anchors the rows that stay visible when a scroll up reveals rows whose
+    /// height is still an estimate. Measuring those must not push the rows the
+    /// user already sees.
+    fn keep_rows_below_unmeasured(&self, previous: ScrollMetrics, metrics: ScrollMetrics) {
+        if !self.measured_mode || self.pending_anchor.borrow().is_some() {
+            return;
+        }
+        let index = self.index.borrow();
+        if index.is_empty() {
+            return;
+        }
+        let snapshot = self.snapshot.get_untracked();
+        let offset = f64::from(metrics.offset.y);
+        let first = index.index_at_offset(offset);
+        if self.measured.borrow().contains_key(&snapshot.keys[first]) {
+            return;
+        }
+        let seen = index.index_at_offset(f64::from(previous.offset.y));
+        let top = index.offset_of(seen);
+        if top < offset + f64::from(metrics.viewport.height) {
+            *self.pending_anchor.borrow_mut() = Some((snapshot.keys[seen].clone(), offset - top));
+        }
+    }
+
+    /// Runs when the offset matches the model: drops the reached anchor,
+    /// finishes a one-shot scroll to the end, and follows again when the list
+    /// rests at the end without a scroll gesture that could do it.
+    fn settle(&self) {
+        let metrics = self.metrics.get_untracked();
+        let end_requested = self.follow.end_requested.get();
+        let released = self.follow.enabled.get() && !self.follow.following.get_untracked();
+        let anchored = self.pending_anchor.borrow().is_some();
+        if !(end_requested || released || anchored)
+            || metrics.viewport.height <= 0.0
+            || self.follow.requested.get().is_some()
+            || !self.is_laid_out()
+            || !self.visible_rows_measured(metrics)
+        {
+            return;
+        }
+        self.pending_anchor.borrow_mut().take();
+        if metrics.offset.y < metrics.max_offset().y {
+            return;
+        }
+        self.follow.end_requested.set(false);
+        if released {
+            set_if_changed(self.follow.following, true);
+        }
+    }
+
+    /// Drops a one-shot scroll to the end that already arrived, so it does not
+    /// carry over to new items.
+    fn expire_end_request(&self) {
+        let metrics = self.metrics.get_untracked();
+        if self.follow.end_requested.get()
+            && metrics.offset.y >= metrics.max_offset().y
+            && self.is_laid_out()
+        {
+            self.follow.end_requested.set(false);
+        }
+    }
+
+    /// Switches the follow mode. A list away from the end keeps its position
+    /// and starts following once the user returns to the end.
+    fn set_follow(&self, enabled: bool) {
+        self.follow.enabled.set(enabled);
+        let metrics = self.metrics.get_untracked();
+        let near_end = metrics.max_offset().y - metrics.offset.y <= FOLLOW_END_THRESHOLD;
+        set_if_changed(self.follow.following, enabled && near_end);
+        if enabled && near_end {
+            let total = self.total_height();
+            self.follow.request(&self.tree, self.container, total);
+        }
+    }
+}
+
+/// Supplies the text of a row that is not mounted.
+type RowText<T> = Rc<dyn Fn(&T) -> String>;
+
+/// Connects the rows of a list to static text selection.
+struct SelectableRows<T, K> {
+    snapshot: Signal<Rc<ItemSnapshot<T, K>>>,
+    mounted: Rc<RefCell<HashMap<NodeId, K>>>,
+    copy_text: Option<RowText<T>>,
+}
+
+impl<T: 'static, K: Eq + Hash + Clone + 'static> SelectableRows<T, K> {
+    fn with_snapshot<R>(&self, read: impl FnOnce(&ItemSnapshot<T, K>) -> R) -> Option<R> {
+        let snapshot = self.snapshot.try_get_untracked()?;
+        Some(read(&snapshot))
+    }
+}
+
+impl<T: 'static, K: Eq + Hash + Clone + 'static> TextRows for SelectableRows<T, K> {
+    fn row_count(&self) -> usize {
+        self.with_snapshot(|snapshot| snapshot.keys.len())
+            .unwrap_or(0)
+    }
+
+    fn mounted(&self) -> Vec<(usize, NodeId)> {
+        let mounted = self.mounted.borrow();
+        let mut rows: Vec<(usize, NodeId)> = self
+            .with_snapshot(|snapshot| {
+                mounted
+                    .iter()
+                    .filter_map(|(node, key)| Some((*snapshot.index_by_key.get(key)?, *node)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        rows.sort_unstable_by_key(|(index, _)| *index);
+        rows
+    }
+
+    fn key(&self, index: usize) -> Option<Rc<dyn Any>> {
+        let key = self.with_snapshot(|snapshot| snapshot.keys.get(index).cloned())??;
+        Some(Rc::new(key))
+    }
+
+    fn index_of(&self, key: &dyn Any) -> Option<usize> {
+        let key = key.downcast_ref::<K>()?;
+        self.with_snapshot(|snapshot| snapshot.index_by_key.get(key).copied())?
+    }
+
+    fn text(&self, index: usize) -> Option<String> {
+        let copy_text = self.copy_text.as_ref()?;
+        self.with_snapshot(|snapshot| snapshot.items.get(index).map(|item| copy_text(item)))?
+    }
+}
+
 /// Mounts a row subtree and tracks whether focus lies within it by reading the
 /// tree's focused node. Covers controls mounted later inside the subtree and
 /// keeps the row protected while focus moves between two of its controls.
@@ -764,11 +1315,17 @@ struct FocusTrackedRow<V, K> {
     key: K,
     focused_key: Signal<Option<K>>,
     handle: TreeHandle,
+    mounted: Rc<RefCell<HashMap<NodeId, K>>>,
 }
 
 impl<V: View, K: Clone + Eq + 'static> View for FocusTrackedRow<V, K> {
     fn mount(self, cx: &mut BuildCx<'_>) -> NodeId {
         let root = self.inner.mount(cx);
+        self.mounted.borrow_mut().insert(root, self.key.clone());
+        let mounted = self.mounted;
+        on_cleanup(move || {
+            mounted.borrow_mut().remove(&root);
+        });
         let focused_node = self.handle.focused_node();
         let handle = self.handle;
         let key = self.key;
@@ -802,6 +1359,8 @@ struct VirtualListInner<T, K, V> {
     role: Option<AccessRole>,
     label: Option<String>,
     handle_slot: Option<Rc<RefCell<Option<VirtualListHandle>>>>,
+    follow_end: Prop<bool>,
+    copy_text: Option<RowText<T>>,
 }
 
 impl<T, K, V> View for VirtualListInner<T, K, V>
@@ -844,6 +1403,17 @@ where
         // application.
         let offset_override: Signal<Option<f64>> = signal(None);
 
+        let follow_prop = self.follow_end;
+        let follow_initially = follow_prop.with_untracked(|follow| *follow);
+        let follow = FollowState {
+            enabled: Rc::new(Cell::new(follow_initially)),
+            following: signal(follow_initially),
+            at_end: signal(true),
+            end_requested: Rc::new(Cell::new(false)),
+            requested: Rc::new(Cell::new(None)),
+            jumped: Rc::new(Cell::new(false)),
+        };
+
         // Slot for the container's scroll metrics signal. Filled after the
         // container is mounted; the window memo reads it reactively.
         let metrics_slot: Signal<Option<Signal<ScrollMetrics>>> = signal(None);
@@ -875,6 +1445,12 @@ where
                 HeightIndex::Measured(FenwickIndex::from_heights(&row_heights))
             }
         }));
+
+        if follow_initially {
+            // Mount the last rows right away; the first layout sets the offset.
+            let total = height_index_cell.borrow().total_height();
+            offset_override.set(Some(total));
+        }
 
         // Viewport height for the handle.
         let viewport_height: Rc<Cell<f64>> = Rc::new(Cell::new(0.0));
@@ -978,38 +1554,18 @@ where
             })
         };
 
-        // --- Viewport height tracking effect ---
-        {
-            let viewport_height = Rc::clone(&viewport_height);
-            effect(move || {
-                if let Some(metrics) = metrics_slot.get() {
-                    let m = metrics.get();
-                    viewport_height.set(m.viewport.height as f64);
-                }
-            });
-        }
-
-        // --- Offset override cleanup ---
-        // Once the tree publishes new scroll metrics, they are authoritative.
-        {
-            effect(move || {
-                if let Some(metrics) = metrics_slot.get() {
-                    let _ = metrics.get();
-                    if offset_override.with_untracked(|value| value.is_some()) {
-                        offset_override.set(None);
-                    }
-                }
-            });
-        }
-
         // --- Build the view tree ---
 
-        let spacer = div().attr("data-virtual-list-spacer", "").class(move || {
-            let total = total_height.get();
-            InlineStyle::new()
-                .prop(StyleProp::Height(Length::Px(total as f32)))
-                .into_class()
-        });
+        let spacer_ref = NodeRef::new();
+        let spacer = div()
+            .attr("data-virtual-list-spacer", "")
+            .node_ref(spacer_ref.clone())
+            .class(move || {
+                let total = total_height.get();
+                InlineStyle::new()
+                    .prop(StyleProp::Height(Length::Px(total as f32)))
+                    .into_class()
+            });
 
         // Row wrapper builder: wraps the user's row view with reactive
         // positioning, ARIA attributes, focus tracking, and measurement.
@@ -1024,6 +1580,8 @@ where
         let measure_signal_for_wrapper = measure_signal;
         let handle_for_wrapper = handle.clone();
         let row_role_for_wrapper = row_role;
+        let mounted_rows: Rc<RefCell<HashMap<NodeId, K>>> = Rc::new(RefCell::new(HashMap::new()));
+        let mounted_for_wrapper = Rc::clone(&mounted_rows);
         let measured_mode = matches!(mode, RowHeightMode::Measured { .. });
         let row_wrapper = move |entry: &WindowEntry<K>| {
             let key_for_component = entry.key.clone();
@@ -1037,6 +1595,7 @@ where
             let measure_signal_for_row = measure_signal_for_wrapper;
             let handle_for_row = handle_for_wrapper.clone();
             let row_kind_for_row = row_kind_for_wrapper.clone();
+            let mounted_for_row = Rc::clone(&mounted_for_wrapper);
             component(
                 "VirtualListRow",
                 SourceLocation::new(file!(), line!(), column!()),
@@ -1158,6 +1717,7 @@ where
                         key: key_for_focus,
                         focused_key: focused_for_row,
                         handle: handle_for_row,
+                        mounted: mounted_for_row,
                     })
                 },
             )
@@ -1235,6 +1795,14 @@ where
         }
 
         let container_id = container.mount(cx);
+        cx.tree_mut().set_text_rows(
+            container_id,
+            Rc::new(SelectableRows {
+                snapshot: items_snapshot,
+                mounted: mounted_rows,
+                copy_text: self.copy_text,
+            }),
+        );
 
         // --- Post-mount wiring ---
 
@@ -1248,6 +1816,50 @@ where
                 metrics,
                 index: Rc::clone(&height_index_cell),
                 viewport_height: Rc::clone(&viewport_height),
+                follow: follow.clone(),
+            });
+        }
+
+        let positioner = Positioner {
+            container: container_id,
+            spacer: spacer_ref,
+            tree: handle.clone(),
+            metrics,
+            snapshot: items_snapshot,
+            index: Rc::clone(&height_index_cell),
+            measured: Rc::clone(&measured_heights_cell),
+            measured_mode,
+            offset_override,
+            revision,
+            follow,
+            pending_anchor: Rc::new(RefCell::new(None)),
+        };
+
+        // --- Metrics effect ---
+        // Published metrics are authoritative. They arrive after each layout
+        // pass and before painting, so corrections land in the same frame.
+        {
+            let positioner = positioner.clone();
+            let previous = Cell::new(metrics.get_untracked());
+            let first = Cell::new(true);
+            effect(move || {
+                let current = metrics.get();
+                viewport_height.set(f64::from(current.viewport.height));
+                let previous = previous.replace(current);
+                if !first.replace(false) {
+                    positioner.metrics_changed(previous, current);
+                }
+            });
+        }
+
+        // --- Follow mode effect ---
+        {
+            let positioner = positioner.clone();
+            effect(move || {
+                let enabled = follow_prop.with(|follow| *follow);
+                if enabled != positioner.follow.enabled.get() {
+                    positioner.set_follow(enabled);
+                }
             });
         }
 
@@ -1258,12 +1870,11 @@ where
             let items_prop = items_prop.clone();
             let key_fn = Rc::clone(&key_fn);
             let snapshot_signal = items_snapshot;
-            let revision_signal = revision;
             let height_index_cell = Rc::clone(&height_index_cell);
             let measured_heights_cell = Rc::clone(&measured_heights_cell);
             let pending_measurements = Rc::clone(&pending_measurements);
             let live_rows = Rc::clone(&live_rows);
-            let handle = handle.clone();
+            let positioner = positioner.clone();
             let reactive_equal = match &row_kind {
                 RowKind::Reactive { items_equal, .. } => Some(*items_equal),
                 RowKind::Simple(_) => None,
@@ -1275,26 +1886,16 @@ where
                     return;
                 }
                 let new_items = items_prop.with(|items| items.clone());
-                let new_snapshot = Rc::new(ItemSnapshot::new(new_items, &key_fn));
                 let old_snapshot = snapshot_signal.with_untracked(Rc::clone);
-                let (metrics_offset, viewport) = metrics_slot.with_untracked(|slot| match slot {
-                    Some(metrics) => {
-                        metrics.with_untracked(|m| (m.offset.y as f64, m.viewport.height as f64))
-                    }
-                    None => (0.0, 0.0),
-                });
-                let offset =
-                    offset_override.with_untracked(|value| value.unwrap_or(metrics_offset));
-                let anchor = {
-                    let index = height_index_cell.borrow();
-                    find_anchor(
-                        &old_snapshot.keys,
-                        &index,
-                        offset,
-                        &new_snapshot.index_by_key,
-                    )
+                positioner.expire_end_request();
+                let (new_snapshot, same_keys) = old_snapshot.next(new_items, &key_fn);
+                let new_snapshot = Rc::new(new_snapshot);
+                let anchor = if same_keys {
+                    None
+                } else {
+                    positioner.anchor(&new_snapshot.index_by_key)
                 };
-                {
+                if !same_keys {
                     let mut heights = measured_heights_cell.borrow_mut();
                     prune_measured_heights(&mut heights, &new_snapshot.index_by_key);
                     match mode {
@@ -1313,10 +1914,10 @@ where
                                 HeightIndex::Measured(FenwickIndex::from_heights(&row_heights));
                         }
                     }
+                    pending_measurements
+                        .borrow_mut()
+                        .retain(|key, _| new_snapshot.index_by_key.contains_key(key));
                 }
-                pending_measurements
-                    .borrow_mut()
-                    .retain(|key, _| new_snapshot.index_by_key.contains_key(key));
                 let mut item_updates: Vec<(Signal<T>, T)> = Vec::new();
                 let mut index_updates: Vec<(Signal<usize>, usize)> = Vec::new();
                 {
@@ -1353,15 +1954,9 @@ where
                 for (signal, index) in index_updates {
                     signal.set(index);
                 }
-                let target = {
-                    let index = height_index_cell.borrow();
-                    anchored_offset(anchor, &new_snapshot.index_by_key, &index, offset, viewport)
-                };
-                if (target - offset).abs() > ANCHOR_EPSILON {
-                    offset_override.set(Some(target));
-                    handle.scroll_to(container_id, Point::new(0.0, target as f32));
+                if !same_keys {
+                    positioner.model_changed(anchor);
                 }
-                revision_signal.update(|value| *value = value.wrapping_add(1));
             });
         }
 
@@ -1369,11 +1964,11 @@ where
         if let RowHeightMode::Measured { estimated } = mode {
             let size_signal = handle.size_signal(container_id);
             let snapshot_signal = items_snapshot;
-            let revision_signal = revision;
             let height_index_cell = Rc::clone(&height_index_cell);
             let measured_heights_cell = Rc::clone(&measured_heights_cell);
             let pending_measurements = Rc::clone(&pending_measurements);
-            let handle = handle.clone();
+            let live_rows = Rc::clone(&live_rows);
+            let positioner = positioner.clone();
             let last_width = Cell::new(0.0_f64);
             effect(move || {
                 let width = size_signal.get().width as f64;
@@ -1385,32 +1980,25 @@ where
                     return;
                 }
                 let snapshot = snapshot_signal.with_untracked(Rc::clone);
-                let (metrics_offset, viewport) = metrics_slot.with_untracked(|slot| match slot {
-                    Some(metrics) => {
-                        metrics.with_untracked(|m| (m.offset.y as f64, m.viewport.height as f64))
-                    }
-                    None => (0.0, 0.0),
-                });
-                let offset =
-                    offset_override.with_untracked(|value| value.unwrap_or(metrics_offset));
-                let anchor = {
+                let anchor = positioner.anchor(&snapshot.index_by_key);
+                // Mounted rows are measured again in this frame. Until then
+                // their old height is the better estimate: the rows around the
+                // anchor keep their place and the scroll range does not
+                // collapse near the end.
+                let mut row_heights = vec![estimated as f64; snapshot.keys.len()];
+                {
                     let index = height_index_cell.borrow();
-                    find_anchor(&snapshot.keys, &index, offset, &snapshot.index_by_key)
-                };
+                    for key in live_rows.borrow().keys() {
+                        if let Some(&row) = snapshot.index_by_key.get(key) {
+                            row_heights[row] = index.height_of(row);
+                        }
+                    }
+                }
                 measured_heights_cell.borrow_mut().clear();
                 pending_measurements.borrow_mut().clear();
-                let row_heights = vec![estimated as f64; snapshot.keys.len()];
                 *height_index_cell.borrow_mut() =
                     HeightIndex::Measured(FenwickIndex::from_heights(&row_heights));
-                let target = {
-                    let index = height_index_cell.borrow();
-                    anchored_offset(anchor, &snapshot.index_by_key, &index, offset, viewport)
-                };
-                if (target - offset).abs() > ANCHOR_EPSILON {
-                    offset_override.set(Some(target));
-                    handle.scroll_to(container_id, Point::new(0.0, target as f32));
-                }
-                revision_signal.update(|value| *value = value.wrapping_add(1));
+                positioner.model_changed(anchor);
             });
         }
 
@@ -1418,10 +2006,8 @@ where
         if matches!(mode, RowHeightMode::Measured { .. }) {
             let pending_measurements = Rc::clone(&pending_measurements);
             let snapshot_signal = items_snapshot;
-            let revision_signal = revision;
             let height_index_cell = Rc::clone(&height_index_cell);
             let measured_heights_cell = Rc::clone(&measured_heights_cell);
-            let handle = handle.clone();
             effect(move || {
                 let _ = measure_signal.get();
                 let batch: Vec<(K, f64)> = {
@@ -1432,18 +2018,7 @@ where
                     pending.drain().collect()
                 };
                 let snapshot = snapshot_signal.with_untracked(Rc::clone);
-                let (metrics_offset, viewport) = metrics_slot.with_untracked(|slot| match slot {
-                    Some(metrics) => {
-                        metrics.with_untracked(|m| (m.offset.y as f64, m.viewport.height as f64))
-                    }
-                    None => (0.0, 0.0),
-                });
-                let offset =
-                    offset_override.with_untracked(|value| value.unwrap_or(metrics_offset));
-                let anchor = {
-                    let index = height_index_cell.borrow();
-                    find_anchor(&snapshot.keys, &index, offset, &snapshot.index_by_key)
-                };
+                let anchor = positioner.anchor(&snapshot.index_by_key);
                 let mut changed = false;
                 {
                     let mut index = height_index_cell.borrow_mut();
@@ -1460,6 +2035,8 @@ where
                             .copied()
                             .unwrap_or_else(|| fenwick.height_of(row_index));
                         if (old - height).abs() <= MEASURE_EPSILON {
+                            // The estimate was right; remember it as measured.
+                            heights.entry(key).or_insert(old);
                             continue;
                         }
                         fenwick.set_height(row_index, height);
@@ -1467,18 +2044,11 @@ where
                         changed = true;
                     }
                 }
-                if !changed {
-                    return;
+                if changed {
+                    positioner.model_changed(anchor);
+                } else {
+                    positioner.settle();
                 }
-                let target = {
-                    let index = height_index_cell.borrow();
-                    anchored_offset(anchor, &snapshot.index_by_key, &index, offset, viewport)
-                };
-                if (target - offset).abs() > ANCHOR_EPSILON {
-                    offset_override.set(Some(target));
-                    handle.scroll_to(container_id, Point::new(0.0, target as f32));
-                }
-                revision_signal.update(|value| *value = value.wrapping_add(1));
             });
         }
 
@@ -1561,6 +2131,8 @@ pub struct VirtualList<T, K, V> {
     role: Option<AccessRole>,
     label: Option<String>,
     handle_slot: Option<Rc<RefCell<Option<VirtualListHandle>>>>,
+    follow_end: Prop<bool>,
+    copy_text: Option<RowText<T>>,
 }
 
 impl<T, K, V> VirtualList<T, K, V>
@@ -1617,6 +2189,8 @@ where
             role: None,
             label: None,
             handle_slot: None,
+            follow_end: Prop::Value(false),
+            copy_text: None,
         }
     }
 
@@ -1681,6 +2255,8 @@ where
             role: None,
             label: None,
             handle_slot: None,
+            follow_end: Prop::Value(false),
+            copy_text: None,
         }
     }
 
@@ -1729,6 +2305,73 @@ where
         self
     }
 
+    /// Keeps the list at its end while content grows, as in a streaming chat.
+    /// Off by default.
+    ///
+    /// The list starts at the end. While following, the end of the content
+    /// stays at the bottom of the viewport when rows are appended, rows change
+    /// height, or the viewport resizes, within the same frame. Scrolling up by
+    /// any distance releases the list: new content no longer moves the visible
+    /// rows. Scrolling down to within [`FOLLOW_END_THRESHOLD`] of the end, or
+    /// [`VirtualListHandle::scroll_to_end`], follows again. So does a list that
+    /// rests exactly at the end because its content shrank.
+    ///
+    /// Accepts a value, a signal, or a closure. Switching the mode on later
+    /// follows right away only when the list is at the end; switching it off
+    /// keeps the position. With the mode on, rows prepended while the list
+    /// rests at its top keep the visible rows in place instead of showing the
+    /// new top, so older messages can be loaded there.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::reactive::signal;
+    /// use rui_core::view::{div, text};
+    /// use rui_primitives::virtual_list::{RowHeightMode, RowState, VirtualList};
+    ///
+    /// let messages = signal(vec![(1_u32, String::from("Hello"))]);
+    /// let chat = VirtualList::reactive(
+    ///     messages,
+    ///     |message| message.0,
+    ///     |row: RowState<(u32, String)>| {
+    ///         let message = row.item();
+    ///         div().child(move || text(message.get().1))
+    ///     },
+    /// )
+    /// .row_height_mode(RowHeightMode::Measured { estimated: 48.0 })
+    /// .follow_end(true);
+    /// let _ = chat;
+    /// ```
+    pub fn follow_end<M>(mut self, follow: impl IntoProp<bool, M>) -> Self {
+        self.follow_end = follow.into_prop();
+        self
+    }
+
+    /// Supplies the text of selected rows that are not mounted.
+    ///
+    /// Static text selection works across the rows when the list or an ancestor
+    /// carries `select-text`. Rows outside the mounted window have no text
+    /// nodes, so copying asks this function for their text. Without it they are
+    /// missing from the copied text. Mounted rows always copy what they show.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::view::text;
+    /// use rui_primitives::virtual_list::VirtualList;
+    ///
+    /// let _ = VirtualList::new(
+    ///     vec![String::from("first"), String::from("second")],
+    ///     |message: &String| message.clone(),
+    ///     |message: &String, _index| text(message.clone()),
+    /// )
+    /// .copy_text(|message: &String| message.clone());
+    /// ```
+    pub fn copy_text(mut self, text: impl Fn(&T) -> String + 'static) -> Self {
+        self.copy_text = Some(Rc::new(text));
+        self
+    }
+
     /// Returns the key function.
     pub fn key_fn(&self) -> &Rc<dyn Fn(&T) -> K> {
         &self.key
@@ -1754,6 +2397,8 @@ where
             role: self.role,
             label: self.label,
             handle_slot: self.handle_slot,
+            follow_end: self.follow_end,
+            copy_text: self.copy_text,
         };
         component(
             "VirtualList",
@@ -1798,4 +2443,35 @@ pub fn anchor_scroll_offset(
     let new_offset = row_new_start + intra_row_offset;
     let max_offset = (new_index.total_height() - viewport_height).max(0.0);
     new_offset.clamp(0.0, max_offset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Item = (u32, &'static str);
+
+    #[test]
+    fn snapshot_shares_the_key_map_until_keys_change() {
+        let key: Rc<dyn Fn(&Item) -> u32> = Rc::new(|item| item.0);
+        let first = ItemSnapshot::new(vec![(1, "a"), (2, "b")], &key);
+
+        let (grown, same_keys) = first.next(vec![(1, "a"), (2, "b, longer")], &key);
+        assert!(same_keys);
+        assert!(Rc::ptr_eq(&first.index_by_key, &grown.index_by_key));
+        assert_eq!(grown.items[1].1, "b, longer");
+
+        for changed in [
+            vec![(2, "b"), (1, "a")],
+            vec![(1, "a")],
+            vec![(1, "a"), (2, "b"), (3, "c")],
+            vec![(1, "a"), (3, "c")],
+        ] {
+            let (next, same_keys) = grown.next(changed.clone(), &key);
+            assert!(!same_keys);
+            for (index, item) in changed.iter().enumerate() {
+                assert_eq!(next.index_by_key.get(&item.0), Some(&index));
+            }
+        }
+    }
 }

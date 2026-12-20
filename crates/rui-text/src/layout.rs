@@ -34,12 +34,15 @@ use parley::style::{
     FontWeight, GenericFamily, LineHeight as ParleyLineHeight, OverflowWrap, TextWrapMode,
     WhiteSpaceCollapse,
 };
-use parley::{Layout, TextStyle as ParleyTextStyle};
+use parley::{
+    InlineBox, Layout, LineBreakContext, LineBreakOverrideFn, TextStyle as ParleyTextStyle,
+    VerticalAlign,
+};
 use rui_core::geom::{Point, Rect, Size};
 use rui_core::scene::{GlyphRun, PositionedGlyph};
 use rui_core::traits::{
-    Affinity, LineMetrics, ParagraphStyle, TextDecorationLine, TextError, TextHit, TextLayout,
-    TextSpan, TextStyle,
+    Affinity, InlineSpanPadding, LineMetrics, ParagraphStyle, TextDecorationLine, TextError,
+    TextHit, TextLayout, TextSpan, TextStyle,
 };
 use rui_style::{FontStyle, LineHeight, Rgba, TextAlign, TextDecoration, TextOverflow, WhiteSpace};
 
@@ -228,9 +231,10 @@ struct SpanKey {
     font_size: u32,
     font_weight: u16,
     font_style: u8,
-    color: [u32; 4],
     decoration: u8,
     letter_spacing: u32,
+    padding_left: u32,
+    padding_right: u32,
 }
 
 /// Hashable line-height setting.
@@ -244,18 +248,28 @@ enum LineHeightKey {
 
 impl LayoutKey {
     /// Builds a cache key from the request.
-    fn new(spans: &[TextSpan], paragraph: &ParagraphStyle, max_width: Option<f32>) -> Self {
+    fn new(
+        spans: &[TextSpan],
+        padding: &[InlineSpanPadding],
+        paragraph: &ParagraphStyle,
+        max_width: Option<f32>,
+    ) -> Self {
         let spans = spans
             .iter()
-            .map(|span| SpanKey {
-                text: span.text.clone(),
-                font_family: span.style.font_family.clone(),
-                font_size: span.style.font_size.to_bits(),
-                font_weight: span.style.font_weight,
-                font_style: font_style_code(span.style.font_style),
-                color: color_bits(span.style.color),
-                decoration: decoration_code(span.style.decoration),
-                letter_spacing: span.style.letter_spacing.to_bits(),
+            .enumerate()
+            .map(|(index, span)| {
+                let padding = padding.get(index).copied().unwrap_or_default();
+                SpanKey {
+                    text: span.text.clone(),
+                    font_family: span.style.font_family.clone(),
+                    font_size: span.style.font_size.to_bits(),
+                    font_weight: span.style.font_weight,
+                    font_style: font_style_code(span.style.font_style),
+                    decoration: decoration_code(span.style.decoration),
+                    letter_spacing: span.style.letter_spacing.to_bits(),
+                    padding_left: padding.left.to_bits(),
+                    padding_right: padding.right.to_bits(),
+                }
             })
             .collect();
         let line_height = match paragraph.line_height {
@@ -285,6 +299,11 @@ pub(crate) struct ShapedLayout {
     glyph_runs: Vec<GlyphRun>,
     decorations: Vec<TextDecorationLine>,
     visible_lines: usize,
+    text: String,
+    span_ranges: Vec<Range<usize>>,
+    raw_to_clean: Vec<usize>,
+    padding_clean_positions: Vec<(usize, usize)>,
+    identity_indices: bool,
 }
 
 impl ShapedLayout {
@@ -297,26 +316,63 @@ impl ShapedLayout {
             glyph_runs: Vec::new(),
             decorations: Vec::new(),
             visible_lines: 0,
+            text: String::new(),
+            span_ranges: Vec::new(),
+            raw_to_clean: Vec::new(),
+            padding_clean_positions: Vec::new(),
+            identity_indices: false,
         }
     }
 
+    fn empty_with_span_count(span_count: usize) -> Self {
+        let mut empty = Self::empty();
+        empty.span_ranges = vec![0..0; span_count];
+        empty
+    }
+
     /// Builds the public layout view from shaped output.
-    fn new(built: BuiltText, visible_lines: usize, fonts: &mut FontStore) -> Self {
-        let BuiltText { layout, .. } = built;
+    fn new(
+        built: BuiltText,
+        visible_lines: usize,
+        fonts: &mut FontStore,
+        span_ranges: Vec<Range<usize>>,
+        identity_indices: bool,
+    ) -> Self {
+        let BuiltText {
+            layout,
+            text,
+            raw_to_clean,
+            padding_clean_positions,
+            marker_offsets,
+        } = built;
         let visible = visible_lines.min(layout.len());
         if visible == 0 {
-            return Self::empty();
+            let mut empty = Self::empty();
+            empty.text = text;
+            empty.span_ranges = span_ranges;
+            empty.raw_to_clean = raw_to_clean;
+            empty.padding_clean_positions = padding_clean_positions;
+            empty.identity_indices = identity_indices;
+            return empty;
         }
         let mut lines = Vec::with_capacity(visible);
         let mut height = 0.0_f64;
         let mut max_width = 0.0_f32;
+        let map = |raw: usize| {
+            if identity_indices {
+                raw
+            } else {
+                raw_to_clean.get(raw).copied().unwrap_or(text.len())
+            }
+        };
         for index in 0..visible {
             let Some(line) = layout.get(index) else {
                 break;
             };
             let metrics = line.metrics();
+            let raw_range = line.text_range();
             lines.push(LineMetrics {
-                range: line.text_range(),
+                range: map(raw_range.start)..map(raw_range.end),
                 baseline: metrics.baseline,
                 height: metrics.line_height,
             });
@@ -330,7 +386,8 @@ impl ShapedLayout {
         } else {
             max_width.max(0.0)
         };
-        let glyph_runs = collect_glyph_runs(&layout, fonts, visible);
+        let glyph_runs =
+            collect_glyph_runs(&layout, fonts, visible, &raw_to_clean, &marker_offsets);
         let decorations = collect_decorations(&layout, visible);
         Self {
             layout,
@@ -339,7 +396,39 @@ impl ShapedLayout {
             glyph_runs,
             decorations,
             visible_lines: visible,
+            text,
+            span_ranges,
+            raw_to_clean,
+            padding_clean_positions,
+            identity_indices,
         }
+    }
+
+    /// Maps a clean byte offset to the parley byte offset.
+    ///
+    /// `after_boxes` chooses whether padding boxes at the same clean boundary
+    /// count as preceding (`true`) or following (`false`) the offset.
+    fn clean_to_raw(&self, clean: usize, after_boxes: bool) -> usize {
+        if self.identity_indices {
+            return clean;
+        }
+        let mut skipped = 0usize;
+        for &(position, bytes) in &self.padding_clean_positions {
+            if position < clean || (after_boxes && position == clean) {
+                skipped += bytes;
+            }
+        }
+        clean + skipped
+    }
+
+    fn raw_to_clean(&self, raw: usize) -> usize {
+        if self.identity_indices {
+            return raw;
+        }
+        self.raw_to_clean
+            .get(raw)
+            .copied()
+            .unwrap_or(self.text.len())
     }
 
     /// Returns the line index containing the given block-axis coordinate.
@@ -381,19 +470,38 @@ impl TextLayout for ShapedLayout {
         let line = self.line_at_y(y);
         let cursor = parley::editing::Cursor::from_point(&self.layout, point.x, y);
         Some(TextHit {
-            byte_index: cursor.index(),
+            byte_index: self.raw_to_clean(cursor.index()),
             affinity: affinity_from_parley(cursor.affinity()),
             line,
         })
     }
 
+    fn word_range(&self, point: Point) -> Option<Range<usize>> {
+        if self.visible_lines == 0 || !point.x.is_finite() || !point.y.is_finite() {
+            return None;
+        }
+        let y = point.y.clamp(0.0, (self.size.height - 0.001).max(0.0));
+        let range =
+            parley::editing::Selection::word_from_point(&self.layout, point.x, y).text_range();
+        Some(self.raw_to_clean(range.start)..self.raw_to_clean(range.end))
+    }
+
     fn caret_rect(&self, byte_index: usize, affinity: Affinity) -> Option<Rect> {
-        if self.visible_lines == 0 || byte_index > self.layout.text_len() {
+        let text_len = if self.identity_indices {
+            self.layout.text_len()
+        } else {
+            self.text.len()
+        };
+        if self.visible_lines == 0 || byte_index > text_len {
+            return None;
+        }
+        let raw_index = self.clean_to_raw(byte_index, byte_index < text_len);
+        if raw_index > self.layout.text_len() {
             return None;
         }
         let cursor = parley::editing::Cursor::from_byte_index(
             &self.layout,
-            byte_index,
+            raw_index,
             affinity_to_parley(affinity),
         );
         let bbox = cursor.geometry(&self.layout, 1.0);
@@ -416,19 +524,34 @@ impl TextLayout for ShapedLayout {
     }
 
     fn selection_rects(&self, range: Range<usize>) -> Vec<Rect> {
-        let len = self.layout.text_len();
+        let len = if self.identity_indices {
+            self.layout.text_len()
+        } else {
+            self.text.len()
+        };
         let start = range.start.min(len);
         let end = range.end.min(len);
         if start >= end || self.visible_lines == 0 {
             return Vec::new();
         }
+        let raw_start = self.clean_to_raw(start, true);
+        let raw_end = self.clean_to_raw(end, false);
+        let raw_len = self.layout.text_len();
+        let raw_start = raw_start.min(raw_len);
+        let raw_end = raw_end.min(raw_len);
+        if raw_start >= raw_end {
+            return Vec::new();
+        }
         let anchor = parley::editing::Cursor::from_byte_index(
             &self.layout,
-            start,
+            raw_start,
             ParleyAffinity::Downstream,
         );
-        let focus =
-            parley::editing::Cursor::from_byte_index(&self.layout, end, ParleyAffinity::Upstream);
+        let focus = parley::editing::Cursor::from_byte_index(
+            &self.layout,
+            raw_end,
+            ParleyAffinity::Upstream,
+        );
         let selection = parley::editing::Selection::new(anchor, focus);
         let mut rects = Vec::new();
         for (bbox, line_index) in selection.geometry(&self.layout) {
@@ -462,21 +585,99 @@ impl TextLayout for ShapedLayout {
         &self.lines
     }
 
+    fn text(&self) -> &str {
+        &self.text
+    }
+
+    fn span_ranges(&self) -> &[Range<usize>] {
+        &self.span_ranges
+    }
+
     fn decorations(&self) -> Vec<TextDecorationLine> {
         self.decorations.clone()
+    }
+}
+
+/// One span ready for shaping, with its inline padding and source span index.
+#[derive(Clone)]
+struct LayoutSpan {
+    text: String,
+    style: TextStyle,
+    padding_left: f32,
+    padding_right: f32,
+    origin: usize,
+}
+
+impl LayoutSpan {
+    fn from_public(index: usize, span: &TextSpan, padding: InlineSpanPadding) -> Self {
+        Self {
+            text: span.text.clone(),
+            style: span.style.clone(),
+            padding_left: padding.left,
+            padding_right: padding.right,
+            origin: index,
+        }
     }
 }
 
 /// Shaped text together with the whitespace-processed built text.
 struct BuiltText {
     layout: Layout<Rgba>,
+    /// Laid-out text after whitespace processing, excluding internal padding
+    /// markers.
     text: String,
+    /// Maps every raw parley byte offset to the clean text.
+    raw_to_clean: Vec<usize>,
+    /// Clean byte boundary and byte length of each removed internal marker.
+    padding_clean_positions: Vec<(usize, usize)>,
+    /// Raw byte offsets of the removed internal marker characters.
+    marker_offsets: Vec<usize>,
 }
+
+/// Removes internal padding markers from the raw parley text and builds the
+/// byte-offset mapping.
+fn clean_text_and_mapping(
+    raw: &str,
+    marker_offsets: &[usize],
+) -> (String, Vec<usize>, Vec<(usize, usize)>) {
+    let mut clean = String::with_capacity(raw.len());
+    let mut raw_to_clean = vec![0usize; raw.len() + 1];
+    let mut padding_clean_positions = Vec::with_capacity(marker_offsets.len());
+    let mut next_marker = 0usize;
+    let mut clean_len = 0usize;
+    for (raw_index, ch) in raw.char_indices() {
+        if next_marker < marker_offsets.len() && raw_index == marker_offsets[next_marker] {
+            raw_to_clean[raw_index..raw_index + ch.len_utf8()].fill(clean_len);
+            padding_clean_positions.push((clean_len, ch.len_utf8()));
+            next_marker += 1;
+            continue;
+        }
+        for index in 0..ch.len_utf8() {
+            raw_to_clean[raw_index + index] = clean_len + index;
+        }
+        clean.push(ch);
+        clean_len += ch.len_utf8();
+    }
+    raw_to_clean[raw.len()] = clean_len;
+    (clean, raw_to_clean, padding_clean_positions)
+}
+
+/// Keeps word joiners next to inline padding boxes unbreakable.
+fn inline_padding_break_override(cx: LineBreakContext) -> Option<bool> {
+    if cx.before == '\u{2060}' || cx.after == '\u{2060}' {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+static INLINE_PADDING_BREAK_OVERRIDE: &LineBreakOverrideFn =
+    &(inline_padding_break_override as fn(LineBreakContext) -> Option<bool>);
 
 /// Shapes spans into a parley layout without applying ellipsis or clipping.
 fn shape_raw(
     fonts: &mut FontStore,
-    spans: &[TextSpan],
+    spans: &[LayoutSpan],
     paragraph: &ParagraphStyle,
     break_width: Option<f32>,
     align_width: Option<f32>,
@@ -495,19 +696,62 @@ fn shape_raw(
     };
     let (font_cx, layout_cx) = fonts.contexts();
     let mut builder = layout_cx.tree_builder(font_cx, 1.0, false, &root_style);
-    for span in spans {
-        if span.text.is_empty() {
-            continue;
+    builder.set_line_break_override(Some(INLINE_PADDING_BREAK_OVERRIDE));
+    // Word joiners keep each padding box attached to its text on the inner
+    // side while leaving the outer side breakable.
+    const WORD_JOINER: &str = "\u{2060}";
+    let mut marker_offsets = Vec::new();
+    let fffc_len = '\u{FFFC}'.len_utf8();
+    let word_joiner_len = WORD_JOINER.len();
+    let record_last = |marker_offsets: &mut Vec<usize>, bytes: usize, text_len: usize| {
+        if text_len >= bytes {
+            marker_offsets.push(text_len - bytes);
         }
-        let mut style = parley_style(&span.style, paragraph, line_height);
-        if min_content {
-            style.overflow_wrap = OverflowWrap::Normal;
+    };
+    for (index, span) in spans.iter().enumerate() {
+        if span.padding_left > 0.0 {
+            builder.push_inline_box(InlineBox {
+                id: (index as u64) * 2 + 1,
+                index: 0,
+                width: span.padding_left,
+                height: 0.0,
+                baseline: Some(0.0),
+                vertical_align: VerticalAlign::BASELINE,
+            });
+            let end = builder.text().len();
+            record_last(&mut marker_offsets, fffc_len, end);
+            builder.push_text(WORD_JOINER);
+            let end = builder.text().len();
+            record_last(&mut marker_offsets, word_joiner_len, end);
         }
-        builder.push_style_span(style);
-        builder.push_text(&span.text);
-        builder.pop_style_span();
+        if !span.text.is_empty() {
+            let mut style = parley_style(&span.style, paragraph, line_height);
+            if min_content {
+                style.overflow_wrap = OverflowWrap::Normal;
+            }
+            builder.push_style_span(style);
+            builder.push_text(&span.text);
+            builder.pop_style_span();
+        }
+        if span.padding_right > 0.0 {
+            builder.push_text(WORD_JOINER);
+            let end = builder.text().len();
+            record_last(&mut marker_offsets, word_joiner_len, end);
+            builder.push_inline_box(InlineBox {
+                id: (index as u64) * 2 + 2,
+                index: 0,
+                width: span.padding_right,
+                height: 0.0,
+                baseline: Some(0.0),
+                vertical_align: VerticalAlign::BASELINE,
+            });
+            let end = builder.text().len();
+            record_last(&mut marker_offsets, fffc_len, end);
+        }
     }
-    let (mut layout, text) = builder.build();
+    let (mut layout, raw_text) = builder.build();
+    let (text, raw_to_clean, padding_clean_positions) =
+        clean_text_and_mapping(&raw_text, &marker_offsets);
     // When the break width is widened by the wrap tolerance, lines still
     // align within the real box width; `align_when_overflowing` keeps end and
     // centre alignment for lines that fit only through the tolerance.
@@ -536,22 +780,37 @@ fn shape_raw(
         }
         _ => layout.break_all_lines(break_width),
     }
-    Ok(BuiltText { layout, text })
+    Ok(BuiltText {
+        layout,
+        text,
+        raw_to_clean,
+        padding_clean_positions,
+        marker_offsets,
+    })
 }
 
 /// Builds the public layout view from an editor's shaped parley layout.
 ///
 /// Unlike span layouts, editor layouts keep every line visible and index the
 /// raw editor buffer, so all lines are exposed and no ellipsis applies.
-pub(crate) fn shaped_from_layout(layout: Layout<Rgba>, fonts: &mut FontStore) -> ShapedLayout {
+pub(crate) fn shaped_from_layout(
+    layout: Layout<Rgba>,
+    text: String,
+    fonts: &mut FontStore,
+) -> ShapedLayout {
     let visible = layout.len();
     ShapedLayout::new(
         BuiltText {
             layout,
-            text: String::new(),
+            text,
+            raw_to_clean: Vec::new(),
+            padding_clean_positions: Vec::new(),
+            marker_offsets: Vec::new(),
         },
         visible,
         fonts,
+        Vec::new(),
+        true,
     )
 }
 
@@ -564,7 +823,20 @@ pub(crate) fn layout(
     max_width: Option<f32>,
     scale: f32,
 ) -> Result<Rc<ShapedLayout>, TextError> {
-    validate_request(spans, paragraph, max_width, scale)?;
+    layout_with_inline_padding(fonts, cache, spans, &[], paragraph, max_width, scale)
+}
+
+/// Shapes and lays out spans with per-span horizontal inline padding.
+pub(crate) fn layout_with_inline_padding(
+    fonts: &mut FontStore,
+    cache: &mut LayoutCache,
+    spans: &[TextSpan],
+    padding: &[InlineSpanPadding],
+    paragraph: &ParagraphStyle,
+    max_width: Option<f32>,
+    scale: f32,
+) -> Result<Rc<ShapedLayout>, TextError> {
+    validate_request(spans, padding, paragraph, max_width, scale)?;
     // The layout engine snaps box edges to device pixels, so the content width
     // a text node is laid out at can end up a fraction of a device pixel below
     // the measured max-content width. Breaking at that exact width would wrap
@@ -585,13 +857,20 @@ pub(crate) fn layout(
         cache.clear();
         cache.generation = generation;
     }
-    let key = LayoutKey::new(spans, paragraph, break_width);
+    let key = LayoutKey::new(spans, padding, paragraph, break_width);
     if let Some(existing) = cache.get(&key) {
         return Ok(existing);
     }
+    let layout_spans: Vec<LayoutSpan> = spans
+        .iter()
+        .enumerate()
+        .map(|(index, span)| {
+            LayoutSpan::from_public(index, span, padding.get(index).copied().unwrap_or_default())
+        })
+        .collect();
     let result = Rc::new(compute_layout(
         fonts,
-        spans,
+        &layout_spans,
         paragraph,
         break_width,
         max_width,
@@ -603,17 +882,17 @@ pub(crate) fn layout(
 /// Computes one layout including whitespace collapse, clipping, and ellipsis.
 fn compute_layout(
     fonts: &mut FontStore,
-    spans: &[TextSpan],
+    spans: &[LayoutSpan],
     paragraph: &ParagraphStyle,
     break_width: Option<f32>,
     align_width: Option<f32>,
 ) -> Result<ShapedLayout, TextError> {
     if spans.iter().all(|span| span.text.is_empty()) || paragraph.max_lines == Some(0) {
-        return Ok(ShapedLayout::empty());
+        return Ok(ShapedLayout::empty_with_span_count(spans.len()));
     }
     let full = shape_raw(fonts, spans, paragraph, break_width, align_width)?;
     if full.text.is_empty() || full.layout.is_empty() {
-        return Ok(ShapedLayout::empty());
+        return Ok(ShapedLayout::empty_with_span_count(spans.len()));
     }
     let clip_limit = paragraph.max_lines.unwrap_or(usize::MAX);
     if paragraph.text_overflow == TextOverflow::Ellipsis && break_width != Some(0.0) {
@@ -623,27 +902,77 @@ fn compute_layout(
         let overflow_width =
             break_width.is_some_and(|width| full.layout.width() > width + WIDTH_EPSILON);
         if overflow_lines || overflow_width {
-            let final_built = ellipsize(fonts, spans, &full, paragraph, break_width, align_width)?;
+            let (final_built, final_spans) =
+                ellipsize(fonts, spans, &full, paragraph, break_width, align_width)?;
+            let final_ranges = span_ranges_for(
+                &final_spans,
+                &final_built.text,
+                paragraph.white_space,
+                spans.len(),
+            );
             let visible = clip_limit.min(final_built.layout.len());
-            return Ok(ShapedLayout::new(final_built, visible, fonts));
+            return Ok(ShapedLayout::new(
+                final_built,
+                visible,
+                fonts,
+                final_ranges,
+                false,
+            ));
         }
     }
+    let span_ranges = span_ranges_for(spans, &full.text, paragraph.white_space, spans.len());
     let visible = clip_limit.min(full.layout.len());
-    Ok(ShapedLayout::new(full, visible, fonts))
+    Ok(ShapedLayout::new(full, visible, fonts, span_ranges, false))
+}
+
+/// Builds one range per original span from a style map.
+fn span_ranges_for(
+    spans: &[LayoutSpan],
+    built_text: &str,
+    white_space: WhiteSpace,
+    span_count: usize,
+) -> Vec<Range<usize>> {
+    let mut ranges = vec![0..0; span_count];
+    let map = build_layout_style_map(spans, built_text, white_space);
+    for (byte_index, ch) in built_text.char_indices() {
+        let Some(span_index) = map.get(byte_index).copied() else {
+            continue;
+        };
+        let Some(span) = spans.get(span_index) else {
+            continue;
+        };
+        let origin = span.origin.min(span_count.saturating_sub(1));
+        let entry = &mut ranges[origin];
+        if entry.start == entry.end && entry.start == 0 {
+            entry.start = byte_index;
+        }
+        // Use the actual start of this character's contribution.
+        if entry.end < byte_index {
+            entry.end = byte_index;
+        }
+        let end = byte_index + ch.len_utf8();
+        if end > entry.end {
+            entry.end = end;
+        }
+        if entry.start > byte_index {
+            entry.start = byte_index;
+        }
+    }
+    ranges
 }
 
 /// Truncates a layout with an ellipsis to fit the line and width limits.
 fn ellipsize(
     fonts: &mut FontStore,
-    spans: &[TextSpan],
+    spans: &[LayoutSpan],
     full: &BuiltText,
     paragraph: &ParagraphStyle,
     break_width: Option<f32>,
     align_width: Option<f32>,
-) -> Result<BuiltText, TextError> {
+) -> Result<(BuiltText, Vec<LayoutSpan>), TextError> {
     let built_text = full.text.as_str();
-    let style_map = build_style_map(spans, built_text, paragraph.white_space);
-    let cluster_ranges = collect_cluster_ranges(&full.layout);
+    let style_map = build_layout_style_map(spans, built_text, paragraph.white_space);
+    let cluster_ranges = collect_cluster_ranges(&full.layout, &full.raw_to_clean);
     let collapse_spaces = !matches!(paragraph.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap);
     let mut cuts = Vec::new();
     cuts.push(0);
@@ -690,13 +1019,14 @@ fn ellipsize(
         }
     }
     let final_spans = spans_from_prefix(built_text, &style_map, spans, best);
-    shape_raw(
+    let final_built = shape_raw(
         fonts,
         &final_spans,
         &candidate_paragraph,
         break_width,
         align_width,
-    )
+    )?;
+    Ok((final_built, final_spans))
 }
 
 /// Returns a copy of a paragraph without truncation behavior.
@@ -724,34 +1054,9 @@ fn candidate_fits(layout: &Layout<Rgba>, target_lines: usize, max_width: Option<
 fn spans_from_prefix(
     built_text: &str,
     style_map: &[usize],
-    spans: &[TextSpan],
+    spans: &[LayoutSpan],
     cut: usize,
-) -> Vec<TextSpan> {
-    let mut result = Vec::new();
-    let mut current_span: Option<usize> = None;
-    let mut current_text = String::new();
-    for (index, ch) in built_text[..cut].char_indices() {
-        let span_index = style_map
-            .get(index)
-            .copied()
-            .unwrap_or(0)
-            .min(spans.len().saturating_sub(1));
-        if current_span != Some(span_index)
-            && let Some(previous) = current_span.replace(span_index)
-        {
-            result.push(TextSpan::new(
-                std::mem::take(&mut current_text),
-                style_with_fallback(spans, previous),
-            ));
-        }
-        current_text.push(ch);
-    }
-    if let Some(previous) = current_span {
-        result.push(TextSpan::new(
-            current_text,
-            style_with_fallback(spans, previous),
-        ));
-    }
+) -> Vec<LayoutSpan> {
     let ellipsis_index = if cut > 0 {
         built_text[..cut]
             .char_indices()
@@ -763,26 +1068,84 @@ fn spans_from_prefix(
             .next()
             .and_then(|(index, _)| style_map.get(index).copied())
     };
-    let ellipsis_style = ellipsis_index
-        .and_then(|index| spans.get(index))
-        .map(|span| span.style.clone())
-        .or_else(|| {
-            spans
-                .iter()
-                .find(|span| !span.text.is_empty())
-                .map(|span| span.style.clone())
-        })
-        .unwrap_or_else(default_text_style);
-    result.push(TextSpan::new("…", ellipsis_style));
-    result
-}
+    let ellipsis_span_index = ellipsis_index
+        .filter(|index| spans.get(*index).is_some())
+        .or_else(|| spans.iter().position(|span| !span.text.is_empty()));
+    let ellipsis_source = ellipsis_span_index.and_then(|index| spans.get(index));
 
-/// Returns the style of a span by index or a default style.
-fn style_with_fallback(spans: &[TextSpan], index: usize) -> TextStyle {
-    spans
-        .get(index)
+    let mut result = Vec::new();
+    let mut current_span: Option<usize> = None;
+    let mut current_text = String::new();
+    let mut cut_source_present = false;
+    let push_current = |result: &mut Vec<LayoutSpan>,
+                        current_text: &mut String,
+                        index: usize,
+                        cut_source_present: &mut bool| {
+        if let Some(source) = spans.get(index) {
+            let is_ellipsis_source = ellipsis_span_index == Some(index);
+            if is_ellipsis_source {
+                *cut_source_present = true;
+            }
+            result.push(LayoutSpan {
+                text: std::mem::take(current_text),
+                style: source.style.clone(),
+                padding_left: source.padding_left,
+                // The ellipsis becomes the new end of the truncated run, so
+                // its right padding belongs after the ellipsis, not between
+                // the truncated text and the ellipsis.
+                padding_right: if is_ellipsis_source {
+                    0.0
+                } else {
+                    source.padding_right
+                },
+                origin: source.origin,
+            });
+        }
+    };
+    for (index, ch) in built_text[..cut].char_indices() {
+        let span_index = style_map
+            .get(index)
+            .copied()
+            .unwrap_or(0)
+            .min(spans.len().saturating_sub(1));
+        if current_span != Some(span_index)
+            && let Some(previous) = current_span.replace(span_index)
+        {
+            push_current(
+                &mut result,
+                &mut current_text,
+                previous,
+                &mut cut_source_present,
+            );
+        }
+        current_text.push(ch);
+    }
+    if let Some(previous) = current_span {
+        push_current(
+            &mut result,
+            &mut current_text,
+            previous,
+            &mut cut_source_present,
+        );
+    }
+    let ellipsis_style = ellipsis_source
         .map(|span| span.style.clone())
-        .unwrap_or_else(default_text_style)
+        .unwrap_or_else(default_text_style);
+    let ellipsis_origin = ellipsis_source.map_or(0, |span| span.origin);
+    let ellipsis_padding_left = if cut_source_present {
+        0.0
+    } else {
+        ellipsis_source.map_or(0.0, |span| span.padding_left)
+    };
+    let ellipsis_padding_right = ellipsis_source.map_or(0.0, |span| span.padding_right);
+    result.push(LayoutSpan {
+        text: String::from("…"),
+        style: ellipsis_style,
+        padding_left: ellipsis_padding_left,
+        padding_right: ellipsis_padding_right,
+        origin: ellipsis_origin,
+    });
+    result
 }
 
 /// Default span style used when no span style is available.
@@ -791,7 +1154,11 @@ fn default_text_style() -> TextStyle {
 }
 
 /// Maps bytes of the built text to source span indexes.
-fn build_style_map(spans: &[TextSpan], built_text: &str, white_space: WhiteSpace) -> Vec<usize> {
+fn build_layout_style_map(
+    spans: &[LayoutSpan],
+    built_text: &str,
+    white_space: WhiteSpace,
+) -> Vec<usize> {
     let mut map = vec![0usize; built_text.len()];
     let mut source: Vec<(char, usize)> = Vec::new();
     for (span_index, span) in spans.iter().enumerate() {
@@ -853,6 +1220,17 @@ fn build_style_map(spans: &[TextSpan], built_text: &str, white_space: WhiteSpace
     map
 }
 
+/// Maps bytes of the built text to source span indexes for plain test spans.
+#[cfg(test)]
+fn build_style_map(spans: &[TextSpan], built_text: &str, white_space: WhiteSpace) -> Vec<usize> {
+    let layout_spans: Vec<LayoutSpan> = spans
+        .iter()
+        .enumerate()
+        .map(|(index, span)| LayoutSpan::from_public(index, span, InlineSpanPadding::ZERO))
+        .collect();
+    build_layout_style_map(&layout_spans, built_text, white_space)
+}
+
 /// Returns whether a character is collapsible whitespace in the given mode.
 fn is_collapsible_space(ch: char, collapse_breaks: bool) -> bool {
     matches!(ch, ' ' | '\t')
@@ -860,14 +1238,19 @@ fn is_collapsible_space(ch: char, collapse_breaks: bool) -> bool {
 }
 
 /// Collects cluster byte ranges of a layout for grapheme-safe truncation.
-fn collect_cluster_ranges(layout: &Layout<Rgba>) -> Vec<Range<usize>> {
+fn collect_cluster_ranges(layout: &Layout<Rgba>, raw_to_clean: &[usize]) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     for line in layout.lines() {
         for run in line.runs() {
             for cluster in run.visual_clusters() {
                 let range = cluster.text_range();
-                if range.start < range.end {
-                    ranges.push(range);
+                let start = raw_to_clean
+                    .get(range.start)
+                    .copied()
+                    .unwrap_or(range.start);
+                let end = raw_to_clean.get(range.end).copied().unwrap_or(range.end);
+                if start < end {
+                    ranges.push(start..end);
                 }
             }
         }
@@ -903,6 +1286,8 @@ fn collect_glyph_runs(
     layout: &Layout<Rgba>,
     fonts: &mut FontStore,
     visible_lines: usize,
+    raw_to_clean: &[usize],
+    marker_offsets: &[usize],
 ) -> Vec<GlyphRun> {
     let mut result = Vec::new();
     for line_index in 0..visible_lines {
@@ -928,40 +1313,56 @@ fn collect_glyph_runs(
             if glyphs.is_empty() {
                 continue;
             }
-            let clusters: Vec<(usize, usize)> = run
+            let is_marker = |raw: usize| marker_offsets.binary_search(&raw).is_ok();
+            let cursor = cluster_cursors.entry(run.index()).or_insert(0);
+            let mut raw_offsets = Vec::with_capacity(glyphs.len());
+            let raw_clusters: Vec<(usize, usize)> = run
                 .visual_clusters()
                 .filter_map(|cluster| {
                     let count = cluster.glyphs().count();
                     (count > 0).then(|| (cluster.text_range().start, count))
                 })
                 .collect();
-            let cursor = cluster_cursors.entry(run.index()).or_insert(0);
-            let mut offsets = Vec::with_capacity(glyphs.len());
             let mut cluster_index = *cursor;
-            while offsets.len() < glyphs.len() {
-                let Some(&(start, count)) = clusters.get(cluster_index) else {
+            while raw_offsets.len() < glyphs.len() {
+                let Some(&(start, count)) = raw_clusters.get(cluster_index) else {
                     break;
                 };
                 for _ in 0..count {
-                    if offsets.len() < glyphs.len() {
-                        offsets.push(start);
+                    if raw_offsets.len() < glyphs.len() {
+                        raw_offsets.push(start);
                     }
                 }
                 cluster_index += 1;
             }
             *cursor = cluster_index;
             let fallback = run.text_range().start;
-            let positioned = glyphs
+            let map_cluster = |raw: usize| {
+                raw_to_clean
+                    .get(raw)
+                    .copied()
+                    .unwrap_or_else(|| raw_to_clean.last().copied().unwrap_or(raw))
+            };
+            let positioned: Vec<_> = glyphs
                 .into_iter()
                 .enumerate()
-                .map(|(index, glyph)| PositionedGlyph {
-                    glyph_id: glyph.id,
-                    x: glyph.x,
-                    y: glyph.y,
-                    advance: glyph.advance,
-                    cluster: offsets.get(index).copied().unwrap_or(fallback),
+                .filter_map(|(index, glyph)| {
+                    let raw = raw_offsets.get(index).copied().unwrap_or(fallback);
+                    if is_marker(raw) {
+                        return None;
+                    }
+                    Some(PositionedGlyph {
+                        glyph_id: glyph.id,
+                        x: glyph.x,
+                        y: glyph.y,
+                        advance: glyph.advance,
+                        cluster: map_cluster(raw),
+                    })
                 })
                 .collect();
+            if positioned.is_empty() {
+                continue;
+            }
             result.push(GlyphRun {
                 font,
                 font_size,
@@ -1038,10 +1439,30 @@ fn push_decoration(
 /// Validates layout arguments before shaping.
 fn validate_request(
     spans: &[TextSpan],
+    padding: &[InlineSpanPadding],
     paragraph: &ParagraphStyle,
     max_width: Option<f32>,
     scale: f32,
 ) -> Result<(), TextError> {
+    if !padding.is_empty() && padding.len() != spans.len() {
+        return Err(TextError::Layout(format!(
+            "padding length {} does not match span count {}",
+            padding.len(),
+            spans.len()
+        )));
+    }
+    for (index, padding) in padding.iter().enumerate() {
+        if !padding.left.is_finite()
+            || padding.left < 0.0
+            || !padding.right.is_finite()
+            || padding.right < 0.0
+        {
+            return Err(TextError::Layout(format!(
+                "span {index} inline padding must be finite and non-negative, got ({}, {})",
+                padding.left, padding.right
+            )));
+        }
+    }
     if !scale.is_finite() || scale <= 0.0 {
         return Err(TextError::Layout(format!(
             "scale must be finite and greater than zero, got {scale}"
@@ -1184,16 +1605,6 @@ fn default_parley_style(line_height: ParleyLineHeight) -> ParleyTextStyle<'stati
         overflow_wrap: OverflowWrap::BreakWord,
         ..ParleyTextStyle::default()
     }
-}
-
-/// Encodes color channels into hashable bits.
-fn color_bits(color: Rgba) -> [u32; 4] {
-    [
-        color.r.to_bits(),
-        color.g.to_bits(),
-        color.b.to_bits(),
-        color.a.to_bits(),
-    ]
 }
 
 /// Encodes font style as a small integer.
@@ -1341,6 +1752,7 @@ mod tests {
         let make_key = |index: usize| {
             Rc::new(LayoutKey::new(
                 &[TextSpan::new(format!("text {index}"), test_style(16.0))],
+                &[],
                 &paragraph,
                 Some(100.0),
             ))

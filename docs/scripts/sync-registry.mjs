@@ -10,6 +10,7 @@ const indexPath = path.join(registryDir, 'index.json')
 
 const componentsOut = path.join(websiteRoot, 'content', '3.components')
 const blocksOut = path.join(websiteRoot, 'content', '4.blocks')
+const fragmentsDir = path.join(__dirname, 'fragments')
 
 fs.mkdirSync(componentsOut, { recursive: true })
 fs.mkdirSync(blocksOut, { recursive: true })
@@ -22,6 +23,19 @@ const GROUP_MAP = {
   label: ['Components', 4],
   separator: ['Components', 5],
   tabs: ['Components', 6],
+  kbd: ['Components', 7],
+  spinner: ['Components', 8],
+  skeleton: ['Components', 9],
+  progress: ['Components', 10],
+  alert: ['Components', 11],
+  avatar: ['Components', 12],
+  empty: ['Components', 13],
+  icon: ['Components', 14],
+  collapsible: ['Components', 15],
+  table: ['Components', 16],
+  'window-controls': ['Components', 17],
+  'code-block': ['Components', 18],
+  markdown: ['Components', 19],
   input: ['Form Controls', 1],
   textarea: ['Form Controls', 2],
   checkbox: ['Form Controls', 3],
@@ -30,6 +44,10 @@ const GROUP_MAP = {
   slider: ['Form Controls', 6],
   select: ['Form Controls', 7],
   combobox: ['Form Controls', 8],
+  toggle: ['Form Controls', 9],
+  'toggle-group': ['Form Controls', 10],
+  field: ['Form Controls', 11],
+  'input-group': ['Form Controls', 12],
   dialog: ['Overlays', 1],
   'alert-dialog': ['Overlays', 2],
   popover: ['Overlays', 3],
@@ -37,7 +55,11 @@ const GROUP_MAP = {
   'context-menu': ['Overlays', 5],
   tooltip: ['Overlays', 6],
   toast: ['Overlays', 7],
+  sheet: ['Overlays', 8],
+  command: ['Overlays', 9],
   'scroll-area': ['Layout', 1],
+  resizable: ['Layout', 2],
+  sidebar: ['Layout', 3],
 }
 
 const BLOCK_ORDER = {
@@ -54,6 +76,14 @@ function toTitle(slug) {
 
 function yamlStr(value) {
   return JSON.stringify(String(value ?? ''))
+}
+
+// Optional hand-written Markdown inserted between Installation and Ownership.
+function readFragment(name) {
+  const fragmentPath = path.join(fragmentsDir, `${name}.md`)
+  return fs.existsSync(fragmentPath)
+    ? fs.readFileSync(fragmentPath, 'utf8').trimEnd()
+    : null
 }
 
 function extractStories(rustSource) {
@@ -134,6 +164,10 @@ for (const entry of index.items) {
     lines.push('::', '')
     lines.push('## Installation', '')
     lines.push(`:cli-command{command="add ${entry.name}"}`, '')
+    const fragment = readFragment(entry.name)
+    if (fragment) {
+      lines.push(fragment, '')
+    }
     lines.push('## Ownership', '')
     lines.push(`Copies the component source to \`${target}\` and wires \`pub mod\` in \`src/ui/mod.rs\`.`)
     if (stories.length) {

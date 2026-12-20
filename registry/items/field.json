@@ -1,0 +1,20 @@
+{
+  "name": "field",
+  "type": "component",
+  "description": "Form field that connects a control with its label, description, and error, with sets, groups, and three layouts",
+  "version": "0.1.0",
+  "crates": [],
+  "registry_dependencies": ["input", "label", "separator"],
+  "files": [{ "path": "field.rs", "target": "src/ui/field.rs" }],
+  "tokens": {
+    "light": {
+      "destructive": "oklch(0.577 0.245 27.325)",
+      "muted-foreground": "oklch(0.552 0.016 285.938)"
+    },
+    "dark": {
+      "destructive": "oklch(0.704 0.191 22.216)",
+      "muted-foreground": "oklch(0.705 0.015 286.067)"
+    }
+  },
+  "categories": ["form"]
+}

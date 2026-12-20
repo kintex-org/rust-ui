@@ -41,7 +41,7 @@ const DOT_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 2
 /// Trailing chevron of submenu triggers.
 const CHEVRON_RIGHT_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m9 18 6-6-6-6\"/></svg>";
 
-const CONTENT_CLASS: Class = tw!("z-50 min-w-[8rem] overflow-hidden rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-md data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 motion-reduce:animate-none");
+const CONTENT_CLASS: Class = tw!("z-50 min-w-[8rem] overflow-x-hidden overflow-y-auto rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-md data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 motion-reduce:animate-none");
 variants! {
     ItemStyle {
         base: "flex cursor-default select-none items-center gap-2 rounded-sm px-2 py-1.5 text-sm outline-none data-[highlighted=true]:bg-accent data-[highlighted=true]:text-accent-foreground data-[disabled=true]:pointer-events-none data-[disabled=true]:opacity-50",
@@ -371,15 +371,33 @@ pub fn DropdownMenuRadioItem(
 
 /// A keyboard shortcut at the trailing edge of an item.
 ///
-/// It only shows the text; the application handles the keys. `class` is
+/// With a `shortcut`, it shows the platform-aware label and exposes the spoken
+/// label to assistive technology; without one it shows `children`. It
+/// registers no shortcut; the application handles the keys. `class` is
 /// reactive.
 #[component]
-pub fn DropdownMenuShortcut(class: Prop<Class>, children: rui::Children) -> impl View {
+pub fn DropdownMenuShortcut(
+    #[prop(default)] shortcut: Option<Shortcut>,
+    class: Prop<Class>,
+    children: rui::Children,
+) -> impl View {
     let merged = {
         let user = class;
         move || SHORTCUT_CLASS.merge(user.get())
     };
-    view! { <span class={merged}>{children}</span> }
+    let mut body = children;
+    let mut spoken = None;
+    if body.is_empty()
+        && let Some(shortcut) = shortcut
+    {
+        spoken = Some(shortcut.spoken_label());
+        body = body.child(rui::text(shortcut.label()));
+    }
+    let mut element = view! { <span class={merged}>{body}</span> };
+    if let Some(spoken) = spoken {
+        element = element.label(spoken);
+    }
+    element
 }
 
 /// A non-interactive section label inside the menu.
@@ -477,6 +495,7 @@ pub fn DropdownMenuSubContent(class: Prop<Class>, children: rui::Children) -> im
 pub fn default() -> impl View {
     let wrap = signal(true);
     let theme = signal(String::from("system"));
+    let profile = Shortcut::parse("CmdOrCtrl+Shift+P").expect("valid shortcut");
     view! {
         <DropdownMenu>
             <DropdownMenuTrigger label="Open menu">"Open menu"</DropdownMenuTrigger>
@@ -485,7 +504,7 @@ pub fn default() -> impl View {
                 <DropdownMenuSeparator />
                 <DropdownMenuItem value="profile" label="Profile">
                     "Profile"
-                    <DropdownMenuShortcut>"⇧⌘P"</DropdownMenuShortcut>
+                    <DropdownMenuShortcut shortcut={profile} />
                 </DropdownMenuItem>
                 <DropdownMenuCheckboxItem
                     value="wrap"

@@ -110,9 +110,9 @@ Start with `cargo run`. For a faster, windowless check see
 
 ## Copying components
 
-The built-in reference registry contains 22 components (among others
+The built-in reference registry contains components (among others
 `button`, `badge`, `card`, `input`, `select`, `combobox`, `dialog`,
-`dropdown-menu`, `toast`) and two blocks (`settings-page`, `app-shell`);
+`dropdown-menu`, `toast`) and blocks (`settings-page`, `app-shell`);
 the full list is in [registry/README.md](https://github.com/kintex-org/rust-ui/blob/main/registry/README.md).
 
 ```bash
@@ -124,7 +124,10 @@ cargo rui add card input
 `add` copies the source files to `src/ui/` (e.g. `src/ui/button.rs`),
 adds missing tokens in `theme.toml` for light and dark and enters
 missing rui workspace crates named in `crates` into the `[dependencies]`
-of `Cargo.toml`; existing entries remain unchanged. The file is
+of `Cargo.toml`; it also enables missing facade features named in `features`
+on the existing `rui` dependency while preserving the rest of the manifest
+(and prints the exact line to add when the dependency form cannot be edited
+safely). The file is
 automatically included in the module: `add` adds the missing
 `pub mod <name>;` line in the `mod.rs` of the target directory (which
 `init` created; you enter self-written components there yourself).

@@ -29,6 +29,7 @@ use rui_core::reactive::{Callback, IntoCallback, IntoProp, Prop, provide_context
 use rui_core::view::{Children, SourceLocation, View, component};
 use rui_style::Class;
 
+use crate::field::{connect_control, inherit_disabled, invalid_attributes};
 use crate::shared::{Control, PartRoot, SpacePress, controllable};
 
 /// Checked state of a [`Root`] checkbox.
@@ -368,6 +369,11 @@ pub fn Root(props: RootProps) -> impl View {
                 children,
             } = props;
             let control = controllable(checked, default_checked, on_change);
+            let disabled = inherit_disabled(disabled);
+            let field = connect_control(Some({
+                let control = control.clone();
+                Prop::closure(move || control.read.get().as_str().to_string())
+            }));
             provide_context(CheckboxContext {
                 control: control.clone(),
                 disabled: disabled.clone(),
@@ -379,6 +385,8 @@ pub fn Root(props: RootProps) -> impl View {
                 .role(Some(AccessRole::Checkbox))
                 .label(label)
                 .test_id(test_id)
+                .attrs(field)
+                .attrs(invalid_attributes())
                 .attr("disabled", {
                     let disabled = disabled.clone();
                     move || disabled.get()

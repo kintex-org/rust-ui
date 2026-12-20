@@ -120,9 +120,9 @@ const EXPLANATIONS: &[(&str, Explanation)] = &[
     (
         codes::DEPENDENCY_REFUSED,
         Explanation {
-            title: "crate dependency refused",
-            description: "A registry item requested a Cargo dependency outside the fixed list of rui workspace crates. Because registry content is untrusted and the crates are unpublished, a `rui-*` prefix alone is not enough — only the known workspace crates are added automatically.",
-            example: "`rui-impostor@0.1` → add the crate to Cargo.toml yourself after reviewing the component source",
+            title: "crate dependency or facade feature refused",
+            description: "A registry item requested a Cargo dependency outside the fixed list of rui workspace crates, or a facade feature outside the allowed list (icons, code, markdown). Because registry content is untrusted and the crates are unpublished, a `rui-*` prefix alone is not enough — only the known workspace crates are added automatically, and only the known facade features can be enabled.",
+            example: "`rui-impostor@0.1` or `features: [\"teleport\"]` → use only the allowed items or edit Cargo.toml yourself after reviewing the component source",
         },
     ),
     (

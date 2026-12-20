@@ -15,7 +15,7 @@ use rui_core::access::{
 };
 use rui_core::events::{
     AccessEvent, Event, FileDropEvent, ImeEvent, InputEvent, Key, KeyEvent, KeyState, Modifiers,
-    NamedKey, PointerEvent, PointerPhase, WindowEvent,
+    MouseButton, NamedKey, PointerEvent, PointerKind, PointerPhase, WindowEvent,
 };
 use rui_core::focus::FocusScope;
 use rui_core::geom::{Affine, Corners, Insets, Point, Rect, Size};
@@ -31,7 +31,7 @@ use rui_core::traits::{
 use rui_core::tree::{BuildCx, ColorScheme, DirtyFlags, NodeId, NodeKind, UiTree};
 use rui_core::view::{
     AnyView, Children, ElementPatch, For, NodeRef, Show, SourceLocation, Switch, View, component,
-    div, text,
+    div, rich_text, text,
 };
 use rui_style::{Class, ComputedStyle, Display, Position, Rgba, Theme, parse_class};
 
@@ -254,6 +254,10 @@ struct FakeText {
     decorations: Vec<TextDecorationLine>,
     layout_widths: Vec<Option<f32>>,
     align_to_width: bool,
+    /// Byte offsets where the stub layout starts a new line.
+    line_breaks: Vec<usize>,
+    /// Byte ranges of spans returned from the last layout.
+    span_ranges: Vec<Range<usize>>,
 }
 
 struct FakeTextLayout {
@@ -261,6 +265,9 @@ struct FakeTextLayout {
     font_size: f32,
     glyph_x: f32,
     decorations: Vec<TextDecorationLine>,
+    text: String,
+    span_ranges: Vec<Range<usize>>,
+    lines: Vec<LineMetrics>,
 }
 
 impl TextLayout for FakeTextLayout {
@@ -291,12 +298,35 @@ impl TextLayout for FakeTextLayout {
         None
     }
 
-    fn selection_rects(&self, _range: Range<usize>) -> Vec<Rect> {
-        Vec::new()
+    fn selection_rects(&self, range: Range<usize>) -> Vec<Rect> {
+        let mut rects = Vec::new();
+        let mut top = 0.0_f32;
+        for line in &self.lines {
+            let start = range.start.max(line.range.start);
+            let end = range.end.min(line.range.end);
+            if start < end {
+                rects.push(Rect::new(
+                    (start.saturating_sub(line.range.start)) as f32 * 8.0,
+                    top,
+                    (end - start) as f32 * 8.0,
+                    line.height,
+                ));
+            }
+            top += line.height;
+        }
+        rects
     }
 
     fn lines(&self) -> &[LineMetrics] {
-        &[]
+        &self.lines
+    }
+
+    fn text(&self) -> &str {
+        &self.text
+    }
+
+    fn span_ranges(&self) -> &[Range<usize>] {
+        &self.span_ranges
     }
 
     fn decorations(&self) -> Vec<TextDecorationLine> {
@@ -330,11 +360,45 @@ impl TextSystem for FakeText {
         } else {
             0.0
         };
+        let mut span_ranges = Vec::with_capacity(spans.len());
+        let mut offset = 0usize;
+        for span in spans {
+            let end = offset + span.text.len();
+            span_ranges.push(offset..end);
+            offset = end;
+        }
+        self.span_ranges = span_ranges.clone();
+        let mut line_ranges = Vec::new();
+        let mut start = 0usize;
+        let mut breaks = self.line_breaks.clone();
+        breaks.sort_unstable();
+        for line_break in breaks {
+            let line_break = line_break.min(content.len());
+            if line_break > start {
+                line_ranges.push(start..line_break);
+                start = line_break;
+            }
+        }
+        if start < content.len() || line_ranges.is_empty() {
+            line_ranges.push(start..content.len());
+        }
+        let lines: Vec<LineMetrics> = line_ranges
+            .iter()
+            .map(|range| LineMetrics {
+                range: range.clone(),
+                baseline: font_size,
+                height: font_size,
+            })
+            .collect();
+        let height = font_size * lines.len() as f32;
         Ok(Rc::new(FakeTextLayout {
-            size: Size::new(width, font_size),
+            size: Size::new(width, height),
             font_size,
             glyph_x,
             decorations: self.decorations.clone(),
+            text: content,
+            span_ranges,
+            lines,
         }))
     }
 
@@ -418,7 +482,11 @@ fn flush_requests(tree: &mut UiTree) {
 }
 
 fn pointer(phase: PointerPhase, x: f32, y: f32) -> InputEvent {
-    InputEvent::Pointer(PointerEvent::new(phase, Point::new(x, y)))
+    let mut event = PointerEvent::new(phase, Point::new(x, y));
+    event.button =
+        matches!(phase, PointerPhase::Down | PointerPhase::Up).then_some(MouseButton::Left);
+    event.buttons.left = matches!(phase, PointerPhase::Down | PointerPhase::Move);
+    InputEvent::Pointer(event)
 }
 
 fn key_event(key: Key, state: KeyState, modifiers: Modifiers) -> InputEvent {
@@ -4262,6 +4330,144 @@ fn cancel_dispatches_release_to_the_capture_or_press_target() {
 }
 
 #[test]
+fn buttonless_move_after_focus_loss_ends_capture_without_click_or_active_style() {
+    let log = Rc::new(RefCell::new(Vec::<String>::new()));
+    let press_log = log.clone();
+    let capture_ref = NodeRef::new();
+    let mut tree = UiTree::new();
+    tree.mount_view(
+        div().class(cls("w-[200px] h-[100px]")).child(
+            abs_box(0.0, 0.0, 50.0, 50.0, "active:opacity-50")
+                .node_ref(capture_ref.clone())
+                .on(Event::Press, move |cx| {
+                    press_log.borrow_mut().push(String::from("press"));
+                    cx.capture_pointer();
+                })
+                .on(Event::Release, push_event(&log, "release"))
+                .on(Event::Click, push_event(&log, "click")),
+        ),
+    );
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    frame(&mut tree, &mut layout, &mut text);
+    let captured = capture_ref.id().unwrap();
+    tree.handle_event(pointer(PointerPhase::Down, 10.0, 10.0));
+    frame(&mut tree, &mut layout, &mut text);
+    assert!(
+        (tree.node(captured).unwrap().computed_style().opacity - 0.5).abs() < 1.0e-4,
+        "the press applies the active style"
+    );
+
+    tree.handle_event(InputEvent::Window(WindowEvent::Focused(false)));
+    tree.handle_event(InputEvent::Window(WindowEvent::Focused(true)));
+    assert_eq!(
+        tree.pointer_capture(),
+        Some(captured),
+        "focus loss keeps the capture while the button may still be held"
+    );
+
+    let mut stale = PointerEvent::new(PointerPhase::Move, Point::new(150.0, 80.0));
+    stale.button = Some(MouseButton::Left);
+    tree.handle_event(InputEvent::Pointer(stale));
+    frame(&mut tree, &mut layout, &mut text);
+    assert_eq!(tree.pointer_capture(), None);
+    assert_eq!(
+        &*log.borrow(),
+        &[String::from("press"), String::from("release")],
+        "the buttonless move ends the press with Release and no Click"
+    );
+    assert_eq!(
+        tree.node(captured).unwrap().computed_style().opacity,
+        1.0,
+        "the buttonless move clears the active style"
+    );
+    tree.handle_event(pointer(PointerPhase::Up, 150.0, 80.0));
+    assert_eq!(
+        &*log.borrow(),
+        &[String::from("press"), String::from("release")],
+        "the following Up does not synthesize a Click"
+    );
+}
+
+#[test]
+fn drag_outside_window_bounds_survives_focus_loss_while_buttons_are_held() {
+    let log = Rc::new(RefCell::new(Vec::<String>::new()));
+    let capture_ref = NodeRef::new();
+    let mut tree = UiTree::new();
+    tree.mount_view(
+        div().class(cls("w-[200px] h-[100px]")).child(
+            abs_box(0.0, 0.0, 50.0, 50.0, "")
+                .node_ref(capture_ref.clone())
+                .on(Event::Press, |cx| cx.capture_pointer())
+                .on(Event::DragStart, push_event(&log, "start"))
+                .on(Event::Drag, push_event(&log, "drag"))
+                .on(Event::DragEnd, push_event(&log, "end"))
+                .on(Event::Click, push_event(&log, "click")),
+        ),
+    );
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    frame_size(&mut tree, &mut layout, &mut text, Size::new(800.0, 600.0));
+    let captured = capture_ref.id().unwrap();
+    tree.handle_event(pointer(PointerPhase::Down, 10.0, 10.0));
+    tree.handle_event(InputEvent::Window(WindowEvent::Focused(false)));
+    tree.handle_event(InputEvent::Window(WindowEvent::Focused(true)));
+    tree.handle_event(pointer(PointerPhase::Move, 900.0, 700.0));
+    assert_eq!(tree.pointer_capture(), Some(captured));
+    tree.handle_event(pointer(PointerPhase::Up, 900.0, 700.0));
+    assert_eq!(tree.pointer_capture(), None);
+    assert_eq!(
+        &*log.borrow(),
+        &[
+            String::from("start"),
+            String::from("drag"),
+            String::from("end")
+        ],
+        "a held-button drag outside the window keeps its capture and ends on Up"
+    );
+}
+
+#[test]
+fn touch_move_without_mouse_buttons_keeps_capture_and_drag() {
+    let moves = Rc::new(RefCell::new(Vec::<Point>::new()));
+    let seen = moves.clone();
+    let capture_ref = NodeRef::new();
+    let mut tree = UiTree::new();
+    tree.mount_view(
+        div().class(cls("w-[200px] h-[100px]")).child(
+            abs_box(0.0, 0.0, 50.0, 50.0, "")
+                .node_ref(capture_ref.clone())
+                .on(Event::Press, |cx| cx.capture_pointer())
+                .on(Event::Move, move |cx| {
+                    if let Some(position) = cx.pointer_position() {
+                        seen.borrow_mut().push(position);
+                    }
+                }),
+        ),
+    );
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    frame(&mut tree, &mut layout, &mut text);
+    let captured = capture_ref.id().unwrap();
+    let touch = |phase, x, y| {
+        let mut event = PointerEvent::new(phase, Point::new(x, y));
+        event.kind = PointerKind::Touch;
+        InputEvent::Pointer(event)
+    };
+    tree.handle_event(touch(PointerPhase::Down, 10.0, 10.0));
+    assert_eq!(tree.pointer_capture(), Some(captured));
+    tree.handle_event(touch(PointerPhase::Move, 150.0, 80.0));
+    assert_eq!(
+        tree.pointer_capture(),
+        Some(captured),
+        "touch moves carry no mouse buttons and must not cancel the capture"
+    );
+    assert_eq!(moves.borrow().last(), Some(&Point::new(150.0, 80.0)));
+    tree.handle_event(touch(PointerPhase::Up, 150.0, 80.0));
+    assert_eq!(tree.pointer_capture(), None);
+}
+
+#[test]
 fn event_ctx_now_matches_the_dispatch_timestamp() {
     let seen = Rc::new(RefCell::new(None));
     let seen_handler = seen.clone();
@@ -5245,4 +5451,409 @@ fn cloned_scenes_stay_independent() {
     assert_eq!(snapshot.layers().len(), 1);
     assert_eq!(snapshot.layers()[0].opacity, 1.0);
     assert_eq!(scene.layers().len(), 2);
+}
+
+#[test]
+fn rich_text_uses_line_fragments_for_bounds_and_hit_testing() {
+    let mut tree = UiTree::new();
+    let link_ref = NodeRef::new();
+    let link = div()
+        .role(AccessRole::Link)
+        .node_ref(link_ref.clone())
+        .child(text("wrapped link words"));
+    let root = tree.mount_view(rich_text().child(text("Read ")).child(link));
+    let mut layout = StubLayout::new();
+    let mut text = FakeText {
+        line_breaks: vec![14],
+        ..FakeText::default()
+    };
+    let output = frame(&mut tree, &mut layout, &mut text);
+    assert!(!text.texts.is_empty());
+    assert!(text.texts.iter().all(|t| t == "Read wrapped link words"));
+    let rich_id = root;
+    let link_id = link_ref.id().expect("link bound");
+    let link_bounds = tree.node(link_id).unwrap().bounds();
+    assert_eq!(tree.node(link_id).unwrap().parent(), Some(rich_id));
+    assert_eq!(link_bounds.origin, Point::new(0.0, 0.0));
+    // Span "wrapped link words" starts at byte 5: line 1 fragment 5..14 has
+    // width 72 at x 40, line 2 fragment 14..23 has width 72 at x 0.
+    assert_eq!(link_bounds.size, Size::new(112.0, 32.0));
+
+    let chain = |hit: Option<NodeId>| {
+        let mut current = hit;
+        let mut found = false;
+        while let Some(id) = current {
+            if id == link_id {
+                found = true;
+                break;
+            }
+            current = tree.node(id).and_then(|node| node.parent());
+        }
+        found
+    };
+    assert!(chain(tree.hit_test(Point::new(50.0, 8.0))), "first line");
+    assert!(chain(tree.hit_test(Point::new(10.0, 24.0))), "second line");
+    assert!(
+        !chain(tree.hit_test(Point::new(10.0, 8.0))),
+        "the union rect gap on the first line must not hit the link"
+    );
+    assert!(
+        !chain(tree.hit_test(Point::new(100.0, 24.0))),
+        "the union rect gap on the second line must not hit the link"
+    );
+
+    // Accessibility exposes one link node with combined text and no duplicate
+    // text child.
+    let mut nodes = HashMap::new();
+    for node in &output.a11y.nodes {
+        nodes.insert(node.id, node.clone());
+    }
+    let link_access = nodes.get(&link_id).expect("link access node");
+    assert_eq!(link_access.role, AccessRole::Link);
+    assert_eq!(link_access.label.as_deref(), Some("wrapped link words"));
+    assert_eq!(link_access.bounds, link_bounds);
+    let link_text = tree.node(link_id).unwrap().children()[0];
+    assert!(!nodes.contains_key(&link_text));
+}
+
+#[test]
+fn rich_text_inline_nodes_keep_tab_order_and_padding_fragments() {
+    let first_ref = NodeRef::new();
+    let second_ref = NodeRef::new();
+    let skipped_ref = NodeRef::new();
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(
+        rich_text()
+            .child(
+                div()
+                    .role(AccessRole::Link)
+                    .node_ref(first_ref.clone())
+                    .child(text("first")),
+            )
+            .child(
+                div()
+                    .role(AccessRole::Link)
+                    .attr("tabindex", "-1")
+                    .node_ref(skipped_ref.clone())
+                    .child(text(" skipped ")),
+            )
+            .child(
+                div()
+                    .role(AccessRole::Link)
+                    .attr("tabindex", "2")
+                    .node_ref(second_ref.clone())
+                    .child(text("second")),
+            ),
+    );
+    let mut layout = StubLayout::new();
+    let mut fake_text = FakeText::default();
+    frame(&mut tree, &mut layout, &mut fake_text);
+    assert_eq!(tree.node(root).unwrap().children().len(), 3);
+    let rich_id = root;
+    let first = first_ref.id().unwrap();
+    let second = second_ref.id().unwrap();
+    let skipped = skipped_ref.id().unwrap();
+    assert_eq!(tree.node(first).unwrap().parent(), Some(rich_id));
+
+    tree.handle_event(key_event(
+        Key::Named(NamedKey::Tab),
+        KeyState::Pressed,
+        Modifiers::NONE,
+    ));
+    assert_eq!(
+        tree.focus().focused(),
+        Some(second),
+        "positive tabindex sorts before 0"
+    );
+    tree.handle_event(key_event(
+        Key::Named(NamedKey::Tab),
+        KeyState::Pressed,
+        Modifiers::NONE,
+    ));
+    assert_eq!(tree.focus().focused(), Some(first));
+    tree.handle_event(key_event(
+        Key::Named(NamedKey::Tab),
+        KeyState::Pressed,
+        Modifiers::NONE,
+    ));
+    assert_eq!(tree.focus().focused(), Some(second));
+    assert_ne!(tree.focus().focused(), Some(skipped));
+
+    // Inline padding extends the element fragment so the padding area is
+    // hittable without making the text child cover it.
+    let padded_ref = NodeRef::new();
+    let mut tree = UiTree::new();
+    tree.mount_view(
+        rich_text().child(text("Hi ")).child(
+            div()
+                .role(AccessRole::Link)
+                .class(cls("px-2"))
+                .node_ref(padded_ref.clone())
+                .child(text("pad")),
+        ),
+    );
+    let mut fake_text = FakeText::default();
+    frame(&mut tree, &mut layout, &mut fake_text);
+    let padded = padded_ref.id().unwrap();
+    let bounds = tree.node(padded).unwrap().bounds();
+    assert_eq!(bounds.size.width, 3.0 * 8.0 + 16.0);
+    assert_eq!(tree.hit_test(Point::new(18.0, 8.0)), Some(padded));
+    assert_eq!(
+        tree.hit_test(Point::new(38.0, 8.0)),
+        Some(tree.node(padded).unwrap().children()[0])
+    );
+}
+
+#[test]
+fn rich_text_color_change_keeps_layout_and_only_repaints() {
+    let color = signal(cls("text-[#ff0000]"));
+    let mut tree = UiTree::new();
+    tree.mount_view(rich_text().child(text("hello").class(color)));
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    let first = frame(&mut tree, &mut layout, &mut text);
+    let layout_calls = text.layout_calls;
+    let compute_calls = layout.compute_calls;
+    let glyphs = glyphs_of(&first.scene.layers()[0].items);
+    assert_eq!(glyphs[0].color.to_u8(), [255, 0, 0, 255]);
+
+    color.set(cls("text-[#0000ff]"));
+    let second = frame(&mut tree, &mut layout, &mut text);
+    assert_eq!(
+        text.layout_calls, layout_calls,
+        "color change must not reshape"
+    );
+    assert_eq!(
+        layout.compute_calls, compute_calls,
+        "color change must not run layout"
+    );
+    let glyphs = glyphs_of(&second.scene.layers()[0].items);
+    assert_eq!(glyphs[0].color.to_u8(), [0, 0, 255, 255]);
+}
+
+#[test]
+fn rich_text_with_reactive_fragments_reflows_on_change() {
+    let items = signal(vec![String::from("alpha")]);
+    let mut tree = UiTree::new();
+    tree.mount_view(rich_text().child(text("start ")).child(For::new(
+        items,
+        |item| item.clone(),
+        |item| text(item.clone()).class(cls("font-bold")),
+    )));
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    frame(&mut tree, &mut layout, &mut text);
+    assert_eq!(text.texts.last().map(String::as_str), Some("start alpha"));
+    items.set(vec![String::from("alpha beta")]);
+    frame(&mut tree, &mut layout, &mut text);
+    assert_eq!(
+        text.texts.last().map(String::as_str),
+        Some("start alpha beta")
+    );
+}
+
+/// Clicks the center of a 100 x 20 row and returns the focused test id.
+fn click_row(tree: &mut UiTree, row: u8) -> Option<String> {
+    let y = f32::from(row) * 20.0 + 10.0;
+    tree.handle_event(pointer(PointerPhase::Down, 10.0, y));
+    tree.handle_event(pointer(PointerPhase::Up, 10.0, y));
+    let focused = tree.focus().focused()?;
+    tree.node(focused)?.test_id().map(String::from)
+}
+
+#[test]
+fn a_label_with_for_activates_its_control() {
+    let clicks = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let record = |name: &'static str| {
+        let clicks = clicks.clone();
+        move |_cx: &mut rui_core::events::EventCtx<'_>| clicks.borrow_mut().push(name)
+    };
+    let row = |index: u8| abs_box(0.0, f32::from(index) * 20.0, 100.0, 20.0, "");
+    let disabled = signal(false);
+    let mut tree = UiTree::new();
+    tree.mount_view(
+        div()
+            .class(cls("relative w-[200px] h-[200px]"))
+            // The click bubbles out of the checkbox into its own label.
+            .child(
+                row(0).attr("for", "box").child(
+                    abs_box(50.0, 0.0, 50.0, 20.0, "")
+                        .role(AccessRole::Checkbox)
+                        .attr("id", "box")
+                        .attr("disabled", move || disabled.get())
+                        .test_id("box")
+                        .on(Event::Click, record("box")),
+                ),
+            )
+            .child(row(1).attr("for", "field"))
+            .child(
+                row(2)
+                    .role(AccessRole::TextInput)
+                    .attr("id", "field")
+                    .test_id("field")
+                    .on(Event::Click, record("field")),
+            )
+            .child(row(3).attr("for", "group"))
+            .child(
+                row(4)
+                    .role(AccessRole::RadioGroup)
+                    .attr("id", "group")
+                    .child(
+                        div()
+                            .role(AccessRole::Radio)
+                            .attr("tabindex", "-1")
+                            .test_id("first"),
+                    )
+                    .child(
+                        div()
+                            .role(AccessRole::Radio)
+                            .attr("tabindex", "0")
+                            .test_id("second")
+                            .on(Event::Click, record("second")),
+                    ),
+            )
+            .child(row(5).attr("for", "missing"))
+            .child(
+                row(6)
+                    .attr("for", "field")
+                    .on_capture(Event::Release, record("release"))
+                    .child(
+                        div()
+                            .class(cls("w-[100px] h-[20px]"))
+                            .role(AccessRole::Button)
+                            .test_id("button")
+                            .on(Event::Click, record("button")),
+                    ),
+            ),
+    );
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    frame_size(&mut tree, &mut layout, &mut text, Size::new(200.0, 200.0));
+    let taken = || std::mem::take(&mut *clicks.borrow_mut());
+
+    // A checkbox gets the focus and one click, from the label or directly.
+    assert_eq!(click_row(&mut tree, 0).as_deref(), Some("box"));
+    assert_eq!(taken(), ["box"]);
+    tree.handle_event(pointer(PointerPhase::Down, 60.0, 10.0));
+    tree.handle_event(pointer(PointerPhase::Up, 60.0, 10.0));
+    assert_eq!(taken(), ["box"]);
+
+    // A text field only gets the focus.
+    assert_eq!(click_row(&mut tree, 1).as_deref(), Some("field"));
+    assert!(taken().is_empty());
+
+    // A radio group passes the focus to its tab stop and selects nothing.
+    assert_eq!(click_row(&mut tree, 3).as_deref(), Some("second"));
+    assert!(taken().is_empty());
+
+    // Other focusable content of a label keeps its own click.
+    assert_eq!(click_row(&mut tree, 6).as_deref(), Some("button"));
+    assert_eq!(taken(), ["release", "button"]);
+
+    // Unknown and disabled controls stay untouched.
+    assert_eq!(click_row(&mut tree, 5), None);
+    disabled.set(true);
+    frame_size(&mut tree, &mut layout, &mut text, Size::new(200.0, 200.0));
+    assert_eq!(click_row(&mut tree, 0), None);
+    assert!(taken().is_empty());
+}
+
+#[test]
+fn a_toggle_button_publishes_its_pressed_state() {
+    let pressed = signal(false);
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(
+        div()
+            .role(AccessRole::Button)
+            .attr("aria-pressed", move || pressed.get().to_string()),
+    );
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    for (state, checked) in [(false, AccessChecked::False), (true, AccessChecked::True)] {
+        pressed.set(state);
+        let output = frame(&mut tree, &mut layout, &mut text);
+        let node = output.a11y.nodes.iter().find(|node| node.id == root);
+        let node = node.expect("button access node");
+        assert_eq!(node.role, AccessRole::Button);
+        assert_eq!(node.checked, Some(checked));
+        assert!(node.actions.contains(&AccessAction::Toggle));
+    }
+}
+
+#[test]
+fn an_empty_label_does_not_hide_the_referenced_one() {
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(
+        div()
+            .child(
+                div()
+                    .role(AccessRole::TextInput)
+                    .label("")
+                    .attr("aria-labelledby", "name"),
+            )
+            .child(div().attr("id", "name").child(text("Email"))),
+    );
+    let field = tree.node(root).expect("root").children()[0];
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    let output = frame(&mut tree, &mut layout, &mut text);
+    let node = output.a11y.nodes.iter().find(|node| node.id == field);
+    assert_eq!(node.expect("field").label.as_deref(), Some("Email"));
+}
+
+#[test]
+fn a_detached_subtree_does_not_keep_frames_pending() {
+    struct MountsDetached;
+    impl View for MountsDetached {
+        fn mount(self, cx: &mut BuildCx<'_>) -> NodeId {
+            let _detached = div().child(text("never attached")).mount(cx);
+            div().child(text("visible")).mount(cx)
+        }
+    }
+
+    let mut tree = UiTree::new();
+    tree.mount_view(MountsDetached);
+    assert!(tree.needs_frame(), "the mounted root needs its first frame");
+    let (mut layout, mut fake) = (StubLayout::new(), FakeText::default());
+    for _ in 0..3 {
+        frame(&mut tree, &mut layout, &mut fake);
+    }
+    assert!(
+        !tree.needs_frame(),
+        "no frame reaches the detached nodes, so they must not request one"
+    );
+}
+
+#[test]
+fn capture_handlers_add_no_tab_stop() {
+    let (mut layout, mut fake) = (StubLayout::new(), FakeText::default());
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(
+        div()
+            .on_capture(Event::KeyDown, |_cx| {})
+            .on_capture(Event::Click, |_cx| {})
+            .child(div().on(Event::Click, |_cx| {})),
+    );
+    frame(&mut tree, &mut layout, &mut fake);
+    let child = tree.node(root).unwrap().children()[0];
+    tree.handle_event(InputEvent::Key(KeyEvent::new(
+        Key::Named(NamedKey::Tab),
+        KeyState::Pressed,
+    )));
+    assert_eq!(tree.focus().focused(), Some(child));
+}
+
+#[test]
+fn color_scheme_override_reaches_the_window_frame() {
+    let mut tree = UiTree::new();
+    tree.set_color_scheme(Some(ColorScheme::Light));
+    tree.set_color_scheme(Some(ColorScheme::Light));
+    tree.set_color_scheme(None);
+    assert_eq!(
+        tree.take_window_commands(),
+        [
+            WindowCommand::SetColorScheme(Some(ColorScheme::Light)),
+            WindowCommand::SetColorScheme(None),
+        ]
+    );
 }

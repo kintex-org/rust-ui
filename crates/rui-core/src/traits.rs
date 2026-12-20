@@ -22,7 +22,7 @@ use crate::events::InputEvent;
 use crate::geom::{Insets, Point, Rect, Size};
 use crate::hash::FastMap;
 use crate::scene::{GlyphRun, Image, Scene};
-use crate::tree::NodeId;
+use crate::tree::{ColorScheme, NodeId};
 
 /// Opaque node identifier owned by a [`LayoutEngine`].
 ///
@@ -526,6 +526,52 @@ impl TextSpan {
     }
 }
 
+/// Horizontal inline padding around one rich-text span.
+///
+/// The padding is reserved at the span boundaries and participates in line
+/// breaking. A span without padding uses [`InlineSpanPadding::ZERO`].
+///
+/// # Example
+///
+/// ```rust
+/// use rui_core::traits::InlineSpanPadding;
+///
+/// let padding = InlineSpanPadding::new(4.0, 6.0);
+/// assert_eq!(padding.left, 4.0);
+/// assert_eq!(padding.right, 6.0);
+/// assert_eq!(InlineSpanPadding::ZERO, InlineSpanPadding::new(0.0, 0.0));
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct InlineSpanPadding {
+    /// Space before the first glyph of the span in logical pixels.
+    pub left: f32,
+    /// Space after the last glyph of the span in logical pixels.
+    pub right: f32,
+}
+
+impl InlineSpanPadding {
+    /// No padding.
+    ///
+    /// ```rust
+    /// use rui_core::traits::InlineSpanPadding;
+    ///
+    /// assert_eq!(InlineSpanPadding::ZERO.left, 0.0);
+    /// ```
+    pub const ZERO: Self = Self::new(0.0, 0.0);
+
+    /// Creates horizontal inline padding.
+    ///
+    /// ```rust
+    /// use rui_core::traits::InlineSpanPadding;
+    ///
+    /// let padding = InlineSpanPadding::new(2.5, 2.5);
+    /// assert_eq!(padding.left, padding.right);
+    /// ```
+    pub const fn new(left: f32, right: f32) -> Self {
+        Self { left, right }
+    }
+}
+
 /// Text system failure.
 ///
 /// ```rust
@@ -764,6 +810,41 @@ pub trait TextSystem {
         scale: f32,
     ) -> Result<Rc<dyn TextLayout>, TextError>;
 
+    /// Shapes and lays out rich-text spans with horizontal inline padding.
+    ///
+    /// `padding` has one entry per span and reserves horizontal space around
+    /// that span during line breaking. Implementations that do not support
+    /// inline padding keep the default implementation, which ignores `padding`
+    /// and delegates to [`TextSystem::layout`].
+    ///
+    /// ```rust
+    /// use rui_core::traits::{InlineSpanPadding, ParagraphStyle, TextSpan, TextStyle, TextSystem};
+    /// use rui_style::Rgba;
+    ///
+    /// fn layout(text: &mut dyn TextSystem) {
+    ///     let spans = [TextSpan::new("hi", TextStyle::new(16.0, Rgba::BLACK))];
+    ///     let padding = [InlineSpanPadding::new(4.0, 4.0)];
+    ///     let _layout = text.layout_with_inline_padding(
+    ///         &spans,
+    ///         &padding,
+    ///         &ParagraphStyle::default(),
+    ///         Some(300.0),
+    ///         1.0,
+    ///     );
+    /// }
+    /// ```
+    fn layout_with_inline_padding(
+        &mut self,
+        spans: &[TextSpan],
+        padding: &[InlineSpanPadding],
+        paragraph: &ParagraphStyle,
+        max_width: Option<f32>,
+        scale: f32,
+    ) -> Result<Rc<dyn TextLayout>, TextError> {
+        let _ = padding;
+        self.layout(spans, paragraph, max_width, scale)
+    }
+
     /// Rasterizes a single glyph.
     ///
     /// ```rust
@@ -913,6 +994,87 @@ pub trait TextLayout {
     /// }
     /// ```
     fn lines(&self) -> &[LineMetrics];
+
+    /// Returns the laid-out text after whitespace processing.
+    ///
+    /// The default returns an empty string so minimal stub layouts compile.
+    ///
+    /// ```rust
+    /// use rui_core::traits::TextLayout;
+    ///
+    /// fn text(layout: &dyn TextLayout) -> &str {
+    ///     layout.text()
+    /// }
+    /// ```
+    fn text(&self) -> &str {
+        ""
+    }
+
+    /// Returns the laid-out byte range of each input span.
+    ///
+    /// Ranges index [`text`](Self::text). Spans dropped by whitespace
+    /// collapsing or truncation yield empty ranges; the ellipsis extends the
+    /// range of the span whose style it uses. The default returns an empty
+    /// slice so minimal stub layouts compile.
+    ///
+    /// ```rust
+    /// use rui_core::traits::TextLayout;
+    ///
+    /// fn ranges(layout: &dyn TextLayout) -> &[std::ops::Range<usize>] {
+    ///     layout.span_ranges()
+    /// }
+    /// ```
+    fn span_ranges(&self) -> &[std::ops::Range<usize>] {
+        &[]
+    }
+
+    /// Returns the byte range of the word at a layout-local point.
+    ///
+    /// The range indexes [`text`](Self::text). A point on whitespace yields the
+    /// run of whitespace. The default splits at changes between whitespace,
+    /// alphanumeric characters and punctuation; text backends override it with
+    /// their Unicode word segmentation.
+    ///
+    /// ```rust
+    /// use rui_core::geom::Point;
+    /// use rui_core::traits::TextLayout;
+    ///
+    /// fn word(layout: &dyn TextLayout, point: Point) -> Option<&str> {
+    ///     layout.text().get(layout.word_range(point)?)
+    /// }
+    /// ```
+    fn word_range(&self, point: Point) -> Option<Range<usize>> {
+        fn class(character: char) -> u8 {
+            if character.is_whitespace() {
+                0
+            } else if character.is_alphanumeric() || character == '_' {
+                1
+            } else {
+                2
+            }
+        }
+        let text = self.text();
+        let byte = text.floor_char_boundary(self.hit_test(point)?.byte_index.min(text.len()));
+        let Some(kind) = text[byte..]
+            .chars()
+            .next()
+            .or_else(|| text.chars().next_back())
+            .map(class)
+        else {
+            return Some(0..0);
+        };
+        let start = text[..byte]
+            .char_indices()
+            .rev()
+            .take_while(|(_, character)| class(*character) == kind)
+            .last()
+            .map_or(byte, |(index, _)| index);
+        let end = text[byte..]
+            .char_indices()
+            .find(|(_, character)| class(*character) != kind)
+            .map_or(text.len(), |(index, _)| byte + index);
+        Some(start..end)
+    }
 
     /// Returns underline and strikethrough strokes for the visible lines.
     ///
@@ -1808,14 +1970,50 @@ pub enum Cursor {
     Help,
 }
 
+/// macOS title bar customization.
+///
+/// These options are honored only on macOS. Every other platform ignores them
+/// and keeps its regular native decorations.
+///
+/// # Example
+///
+/// ```rust
+/// use rui_core::geom::Point;
+/// use rui_core::traits::TitleBarOptions;
+///
+/// let titlebar = TitleBarOptions {
+///     hidden_title: true,
+///     traffic_light_position: Some(Point::new(12.0, 10.0)),
+/// };
+/// assert!(titlebar.hidden_title);
+/// assert_eq!(titlebar.traffic_light_position, Some(Point::new(12.0, 10.0)));
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TitleBarOptions {
+    /// Hides the title and draws window content below a transparent title bar.
+    ///
+    /// Only honored on macOS.
+    pub hidden_title: bool,
+    /// Places the traffic-light buttons at this logical-pixel offset from the
+    /// top-left corner of the window.
+    ///
+    /// The offset is applied after resize, full-screen, and appearance
+    /// changes. Only honored on macOS.
+    pub traffic_light_position: Option<Point>,
+}
+
 /// Options for creating a platform window.
 ///
 /// ```rust
-/// use rui_core::geom::Size;
-/// use rui_core::traits::WindowOptions;
+/// use rui_core::geom::{Point, Size};
+/// use rui_core::traits::{TitleBarOptions, WindowOptions};
 ///
-/// let options = WindowOptions::new("Demo", Size::new(800.0, 600.0));
+/// let mut options = WindowOptions::new("Demo", Size::new(800.0, 600.0));
 /// assert!(options.resizable);
+/// options.titlebar = TitleBarOptions {
+///     hidden_title: true,
+///     traffic_light_position: Some(Point::new(12.0, 10.0)),
+/// };
 /// ```
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowOptions {
@@ -1831,6 +2029,8 @@ pub struct WindowOptions {
     pub decorations: bool,
     /// Whether the window background is transparent.
     pub transparent: bool,
+    /// Title bar behavior. Honored on macOS; ignored on other platforms.
+    pub titlebar: TitleBarOptions,
 }
 
 impl WindowOptions {
@@ -1851,7 +2051,28 @@ impl WindowOptions {
             resizable: true,
             decorations: true,
             transparent: false,
+            titlebar: TitleBarOptions::default(),
         }
+    }
+
+    /// Replaces the title bar options.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::geom::Size;
+    /// use rui_core::traits::{TitleBarOptions, WindowOptions};
+    ///
+    /// let options = WindowOptions::new("Demo", Size::new(400.0, 300.0))
+    ///     .with_titlebar(TitleBarOptions {
+    ///         hidden_title: true,
+    ///         ..TitleBarOptions::default()
+    ///     });
+    /// assert!(options.titlebar.hidden_title);
+    /// ```
+    pub fn with_titlebar(mut self, titlebar: TitleBarOptions) -> Self {
+        self.titlebar = titlebar;
+        self
     }
 }
 
@@ -2050,13 +2271,173 @@ impl Default for SystemSettings {
     }
 }
 
+/// Failure while validating or opening an external URL.
+///
+/// Only `http` and `https` URLs are accepted. Validation rejects leading
+/// whitespace, control characters, embedded whitespace, malformed schemes, and
+/// missing hosts before any platform launcher runs.
+///
+/// # Example
+///
+/// ```rust
+/// use rui_core::traits::UrlError;
+///
+/// assert_eq!(UrlError::LeadingWhitespace.to_string(), "URL must not start with whitespace");
+/// assert_eq!(UrlError::UnsupportedScheme(String::from("file")).to_string(), "unsupported URL scheme `file`: only http and https are allowed");
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UrlError {
+    /// The URL begins with whitespace.
+    LeadingWhitespace,
+    /// The URL contains an ASCII or Unicode control character.
+    ControlCharacter,
+    /// The URL contains whitespace after the first character.
+    Whitespace,
+    /// The URL has no valid scheme, authority, or host.
+    InvalidUrl(String),
+    /// The scheme is valid but not `http` or `https`.
+    UnsupportedScheme(String),
+    /// The platform launcher failed to start or refused the URL.
+    Launch(String),
+}
+
+impl fmt::Display for UrlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LeadingWhitespace => f.write_str("URL must not start with whitespace"),
+            Self::ControlCharacter => f.write_str("URL must not contain control characters"),
+            Self::Whitespace => f.write_str("URL must not contain whitespace"),
+            Self::InvalidUrl(message) => write!(f, "invalid URL: {message}"),
+            Self::UnsupportedScheme(scheme) => write!(
+                f,
+                "unsupported URL scheme `{scheme}`: only http and https are allowed"
+            ),
+            Self::Launch(message) => write!(f, "could not open URL: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for UrlError {}
+
+/// Validates a URL before handing it to the system browser.
+///
+/// Only absolute `http://` and `https://` URLs with a non-empty host are
+/// accepted. Validation runs before any process or shell call and rejects
+/// leading or embedded whitespace, control characters, backslashes, quotes,
+/// angle brackets, backticks, option-like leading `-`, and every scheme other
+/// than `http` and `https`.
+///
+/// # Example
+///
+/// ```rust
+/// use rui_core::traits::{UrlError, validate_open_url};
+///
+/// assert!(validate_open_url("https://example.com/docs?q=1").is_ok());
+/// assert_eq!(validate_open_url(" https://example.com"), Err(UrlError::LeadingWhitespace));
+/// assert_eq!(validate_open_url("file:///etc/passwd"), Err(UrlError::UnsupportedScheme(String::from("file"))));
+/// assert!(matches!(validate_open_url("javascript:alert(1)"), Err(UrlError::UnsupportedScheme(_))));
+/// ```
+pub fn validate_open_url(url: &str) -> Result<(), UrlError> {
+    if url.is_empty() {
+        return Err(UrlError::InvalidUrl(String::from("URL is empty")));
+    }
+    if url.chars().next().is_some_and(char::is_whitespace) {
+        return Err(UrlError::LeadingWhitespace);
+    }
+    if url.chars().any(char::is_control) {
+        return Err(UrlError::ControlCharacter);
+    }
+    if url.chars().any(char::is_whitespace) {
+        return Err(UrlError::Whitespace);
+    }
+    if url.starts_with('-') {
+        return Err(UrlError::InvalidUrl(String::from(
+            "URL must not start with '-'",
+        )));
+    }
+    if url.contains('\\') {
+        return Err(UrlError::InvalidUrl(String::from(
+            "URL must not contain a backslash",
+        )));
+    }
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return Err(UrlError::InvalidUrl(String::from("missing scheme")));
+    };
+    let mut bytes = scheme.bytes();
+    let valid_scheme = bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'));
+    if !valid_scheme {
+        return Err(UrlError::InvalidUrl(String::from(
+            "scheme must start with a letter and contain only letters, digits, '+', '-', or '.'",
+        )));
+    }
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(UrlError::UnsupportedScheme(scheme.to_ascii_lowercase()));
+    }
+    if url.contains(['"', '<', '>', '`']) {
+        return Err(UrlError::InvalidUrl(String::from(
+            "URL contains characters that are not valid in a URL",
+        )));
+    }
+    let Some(authority_and_path) = rest.strip_prefix("//") else {
+        return Err(UrlError::InvalidUrl(String::from(
+            "expected // after the scheme",
+        )));
+    };
+    let authority_end = authority_and_path
+        .find(['/', '?', '#'])
+        .unwrap_or(authority_and_path.len());
+    let authority = &authority_and_path[..authority_end];
+    if authority.is_empty() {
+        return Err(UrlError::InvalidUrl(String::from("missing host")));
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = if let Some(bracket) = host_port.strip_prefix('[') {
+        let Some(end) = bracket.find(']') else {
+            return Err(UrlError::InvalidUrl(String::from("unclosed IPv6 host")));
+        };
+        let after = &bracket[end + 1..];
+        if !after.is_empty() && !after.starts_with(':') {
+            return Err(UrlError::InvalidUrl(String::from(
+                "unexpected characters after IPv6 host",
+            )));
+        }
+        if after.starts_with(':') && !valid_port(&after[1..]) {
+            return Err(UrlError::InvalidUrl(String::from("invalid port")));
+        }
+        &bracket[..end]
+    } else {
+        let (host, port) = host_port
+            .split_once(':')
+            .map_or((host_port, None), |(host, port)| (host, Some(port)));
+        if let Some(port) = port
+            && !valid_port(port)
+        {
+            return Err(UrlError::InvalidUrl(String::from("invalid port")));
+        }
+        host
+    };
+    if host.is_empty() {
+        return Err(UrlError::InvalidUrl(String::from("missing host")));
+    }
+    Ok(())
+}
+
+fn valid_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 /// Platform backend failure.
 ///
 /// ```rust
-/// use rui_core::traits::PlatformError;
+/// use rui_core::traits::{PlatformError, UrlError};
 ///
 /// let error = PlatformError::Unsupported(String::from("tray"));
 /// assert!(error.to_string().contains("tray"));
+/// let url_error = PlatformError::Url(UrlError::LeadingWhitespace);
+/// assert!(url_error.to_string().contains("whitespace"));
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlatformError {
@@ -2070,6 +2451,8 @@ pub enum PlatformError {
     Menu(String),
     /// The platform does not support the operation.
     Unsupported(String),
+    /// A URL was rejected or could not be opened.
+    Url(UrlError),
     /// Other platform error message.
     Other(String),
 }
@@ -2082,6 +2465,7 @@ impl fmt::Display for PlatformError {
             Self::Window(message) => write!(f, "window error: {message}"),
             Self::Menu(message) => write!(f, "menu error: {message}"),
             Self::Unsupported(message) => write!(f, "unsupported platform operation: {message}"),
+            Self::Url(error) => write!(f, "URL error: {error}"),
             Self::Other(message) => write!(f, "platform error: {message}"),
         }
     }
@@ -2409,6 +2793,47 @@ pub trait Platform {
     /// ```
     fn waker(&self) -> Waker;
 
+    /// Opens an `http` or `https` URL in the platform's default browser.
+    ///
+    /// The URL is validated first (see [`validate_open_url`]); every other
+    /// scheme, leading whitespace, control characters, and malformed URLs are
+    /// rejected with [`PlatformError::Url`]. The backend starts the system
+    /// mechanism with the URL as a single argument and never passes it through
+    /// a shell. The default implementation validates the URL and returns
+    /// [`PlatformError::Unsupported`].
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::traits::Platform;
+    ///
+    /// fn open(platform: &mut dyn Platform) {
+    ///     let _ = platform.open_url("https://example.com");
+    /// }
+    /// ```
+    fn open_url(&mut self, url: &str) -> Result<(), PlatformError> {
+        validate_open_url(url).map_err(PlatformError::Url)?;
+        Err(PlatformError::Unsupported(String::from(
+            "opening URLs in a browser",
+        )))
+    }
+
+    /// Returns whether the window is currently maximized.
+    ///
+    /// Backends without a maximized state report `false`.
+    ///
+    /// ```rust
+    /// use rui_core::traits::{Platform, WindowId};
+    ///
+    /// fn maximized(platform: &dyn Platform, window: WindowId) -> bool {
+    ///     platform.window_maximized(window)
+    /// }
+    /// ```
+    fn window_maximized(&self, id: WindowId) -> bool {
+        let _ = id;
+        false
+    }
+
     /// Executes a window management command for the given window.
     ///
     /// ```rust
@@ -2515,13 +2940,74 @@ pub enum WindowCommand {
     Close,
     /// Replaces the window title.
     SetTitle(String),
+    /// Draws the native window frame in the given color scheme, or in the
+    /// scheme of the system for `None`.
+    ///
+    /// [`UiTree::set_color_scheme`](crate::tree::UiTree::set_color_scheme)
+    /// queues it, so the title bar matches the content.
+    SetColorScheme(Option<ColorScheme>),
+    /// Opens a validated `http` or `https` URL in the default browser.
+    ///
+    /// Prefer [`EventCtx::open_url`](crate::events::EventCtx::open_url) or
+    /// [`TreeHandle::open_url`](crate::tree::TreeHandle::open_url), which
+    /// validate the URL at once. Platform backends validate the URL again.
+    OpenUrl(String),
+    /// Performs the platform's title bar double-click action.
+    ///
+    /// On macOS this follows the system setting for double-clicking the title
+    /// bar (maximize, minimize, or nothing); other platforms toggle maximize.
+    TitleBarDoubleClick,
 }
 
-/// Text clipboard access shared by event handlers without a platform reference.
+/// Largest clipboard image in bytes of RGBA8 pixels (128 MiB).
 ///
-/// Covers both the regular clipboard and the primary selection used by X11 and
-/// Wayland middle-click paste. The default implementation used by `UiTree` is
-/// `MemoryClipboard` so tests run without an operating-system clipboard.
+/// The limit leaves room for a full 8K screenshot. Backends drop larger images
+/// instead of handing them to the app.
+///
+/// # Example
+///
+/// ```rust
+/// use rui_core::traits::MAX_CLIPBOARD_IMAGE_BYTES;
+///
+/// assert!(7680 * 4320 * 4 <= MAX_CLIPBOARD_IMAGE_BYTES);
+/// ```
+pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Returns whether an image may pass through the clipboard.
+///
+/// The image needs at least one pixel, a buffer of exactly
+/// `width * height * 4` bytes, and at most [`MAX_CLIPBOARD_IMAGE_BYTES`].
+///
+/// # Example
+///
+/// ```rust
+/// use rui_core::scene::Image;
+/// use rui_core::traits::is_clipboard_image;
+///
+/// assert!(is_clipboard_image(&Image::new(1, 1, vec![0; 4])));
+/// assert!(!is_clipboard_image(&Image::new(2, 2, vec![0; 4])));
+/// assert!(!is_clipboard_image(&Image::new(0, 0, Vec::new())));
+/// ```
+pub fn is_clipboard_image(image: &Image) -> bool {
+    let expected = u64::from(image.width)
+        .checked_mul(u64::from(image.height))
+        .and_then(|pixels| pixels.checked_mul(4));
+    expected.is_some_and(|expected| {
+        expected > 0
+            && expected <= MAX_CLIPBOARD_IMAGE_BYTES as u64
+            && expected == image.data.len() as u64
+    })
+}
+
+/// Clipboard access shared by event handlers without a platform reference.
+///
+/// Covers the regular clipboard with text, images, and copied files, and the
+/// text of the primary selection used by X11 and Wayland middle-click paste.
+/// The default implementation used by `UiTree` is `MemoryClipboard` so tests
+/// run without an operating-system clipboard.
+///
+/// The image and file methods do nothing by default, so a text-only
+/// implementation stays valid.
 ///
 /// # Example
 ///
@@ -2577,6 +3063,55 @@ pub trait Clipboard {
     /// }
     /// ```
     fn write_primary(&self, text: &str);
+
+    /// Reads an image from the clipboard as straight-alpha RGBA8 pixels.
+    ///
+    /// Returns `None` when the clipboard holds no image, when the image is
+    /// malformed or larger than [`MAX_CLIPBOARD_IMAGE_BYTES`], and when the
+    /// implementation does not support images, which is the default.
+    ///
+    /// ```rust
+    /// use rui_core::traits::Clipboard;
+    ///
+    /// fn pasted_size(clipboard: &dyn Clipboard) -> Option<(u32, u32)> {
+    ///     clipboard.read_image().map(|image| (image.width, image.height))
+    /// }
+    /// ```
+    fn read_image(&self) -> Option<Image> {
+        None
+    }
+
+    /// Replaces the clipboard content with an image.
+    ///
+    /// Images rejected by [`is_clipboard_image`] leave the clipboard unchanged.
+    /// The default does nothing.
+    ///
+    /// ```rust
+    /// use rui_core::scene::Image;
+    /// use rui_core::traits::Clipboard;
+    ///
+    /// fn copy_pixel(clipboard: &dyn Clipboard) {
+    ///     clipboard.write_image(&Image::new(1, 1, vec![255, 0, 0, 255]));
+    /// }
+    /// ```
+    fn write_image(&self, _image: &Image) {}
+
+    /// Reads the absolute paths of files copied in a file manager.
+    ///
+    /// Returns an empty list when the clipboard holds no files and when the
+    /// implementation does not support files, which is the default. The paths
+    /// come from another application and may not exist.
+    ///
+    /// ```rust
+    /// use rui_core::traits::Clipboard;
+    ///
+    /// fn pasted_files(clipboard: &dyn Clipboard) -> usize {
+    ///     clipboard.read_files().len()
+    /// }
+    /// ```
+    fn read_files(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
 }
 
 /// In-memory `Clipboard` used as the default for `UiTree`.
@@ -2595,6 +3130,8 @@ pub trait Clipboard {
 #[derive(Default)]
 pub struct MemoryClipboard {
     clipboard: RefCell<Option<String>>,
+    image: RefCell<Option<Image>>,
+    files: RefCell<Vec<PathBuf>>,
     primary: RefCell<Option<String>>,
 }
 
@@ -2610,6 +3147,26 @@ impl MemoryClipboard {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Replaces the clipboard with the content another application could have
+    /// copied, which may offer several formats at once. The primary selection
+    /// is kept.
+    ///
+    /// ```rust
+    /// use rui_core::traits::{Clipboard, MemoryClipboard};
+    /// use std::path::PathBuf;
+    ///
+    /// let clipboard = MemoryClipboard::new();
+    /// let files = vec![PathBuf::from("/tmp/notes.txt")];
+    /// clipboard.set_content(Some(String::from("notes.txt")), None, files.clone());
+    /// assert_eq!(clipboard.read().as_deref(), Some("notes.txt"));
+    /// assert_eq!(clipboard.read_files(), files);
+    /// ```
+    pub fn set_content(&self, text: Option<String>, image: Option<Image>, files: Vec<PathBuf>) {
+        *self.clipboard.borrow_mut() = text;
+        *self.image.borrow_mut() = image.filter(is_clipboard_image);
+        *self.files.borrow_mut() = files;
+    }
 }
 
 impl Clipboard for MemoryClipboard {
@@ -2618,7 +3175,7 @@ impl Clipboard for MemoryClipboard {
     }
 
     fn write(&self, text: &str) {
-        *self.clipboard.borrow_mut() = Some(text.to_string());
+        self.set_content(Some(text.to_string()), None, Vec::new());
     }
 
     fn read_primary(&self) -> Option<String> {
@@ -2627,6 +3184,20 @@ impl Clipboard for MemoryClipboard {
 
     fn write_primary(&self, text: &str) {
         *self.primary.borrow_mut() = Some(text.to_string());
+    }
+
+    fn read_image(&self) -> Option<Image> {
+        self.image.borrow().clone()
+    }
+
+    fn write_image(&self, image: &Image) {
+        if is_clipboard_image(image) {
+            self.set_content(None, Some(image.clone()), Vec::new());
+        }
+    }
+
+    fn read_files(&self) -> Vec<PathBuf> {
+        self.files.borrow().clone()
     }
 }
 

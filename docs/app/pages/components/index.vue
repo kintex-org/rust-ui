@@ -34,7 +34,7 @@ const sections = computed(() => {
     <header class="space-y-2">
       <h1 class="text-3xl font-semibold tracking-tight text-foreground">Components</h1>
       <p class="text-base text-muted-foreground">
-        22 shadcn/ui-styled components copied straight into your project with
+        shadcn/ui-styled components copied straight into your project with
         <code class="rounded bg-muted px-1.5 py-0.5 font-mono text-sm">cargo rui add &lt;name&gt;</code>.
       </p>
     </header>

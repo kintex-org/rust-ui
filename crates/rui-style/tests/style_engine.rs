@@ -1041,6 +1041,20 @@ fn own_foreground_is_told_apart_from_an_equal_inherited_one() {
 }
 
 #[test]
+fn own_user_select_is_distinguished_from_inherited() {
+    let select = parse("select-text");
+    let cx = ResolveCx::default();
+    let parent = resolve(&[&select], &cx, &ComputedStyle::default());
+    assert!(parent.has_own_user_select);
+
+    let inheriting = resolve(&[], &cx, &parent);
+    let own = resolve(&[&select], &cx, &parent);
+    assert_eq!(inheriting.user_select, own.user_select);
+    assert!(!inheriting.has_own_user_select);
+    assert!(own.has_own_user_select);
+}
+
+#[test]
 fn text_overflow_and_line_clamp_are_not_inherited() {
     let parent_class = parse("truncate line-clamp-2 text-center");
     let parent = resolve(

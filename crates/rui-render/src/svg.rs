@@ -238,6 +238,21 @@ pub(crate) fn svg_cache_key(
     hasher.finish()
 }
 
+#[cfg(test)]
+thread_local! {
+    static RASTERIZE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_rasterize_calls() {
+    RASTERIZE_CALLS.with(|calls| calls.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn rasterize_calls() -> usize {
+    RASTERIZE_CALLS.with(|calls| calls.get())
+}
+
 /// Rasterizes an SVG source at the given pixel size with an optional tint.
 ///
 /// When the target exceeds [`MAX_SVG_DIMENSION`], the rasterization size is
@@ -250,6 +265,8 @@ pub(crate) fn rasterize_svg(
     height_px: u32,
     tint: Option<Rgba>,
 ) -> Option<SvgCacheEntry> {
+    #[cfg(test)]
+    RASTERIZE_CALLS.with(|calls| calls.set(calls.get() + 1));
     if width_px == 0 || height_px == 0 {
         return None;
     }
@@ -266,6 +283,15 @@ pub(crate) fn rasterize_svg(
     };
     let raster_w = ((width_px as f32 * scale_down).round() as u32).max(1);
     let raster_h = ((height_px as f32 * scale_down).round() as u32).max(1);
+    if raster_w > MAX_SVG_DIMENSION || raster_h > MAX_SVG_DIMENSION {
+        return None;
+    }
+    let decoded_bytes = u64::from(raster_w)
+        .checked_mul(u64::from(raster_h))
+        .and_then(|pixels| pixels.checked_mul(4))?;
+    if decoded_bytes > crate::image_loader::MAX_DECODED_IMAGE_BYTES {
+        return None;
+    }
 
     let tinted = tint_svg_source(source, tint);
     let opt = secure_svg_options();
@@ -457,8 +483,18 @@ mod tests {
     #[test]
     fn svg_with_data_url_image_is_blocked() {
         let svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'><image href='data:image/png;base64,iVBORw0KGgo=' width='10' height='10'/></svg>";
-        let result = rasterize_svg(svg, 10, 10, None);
-        let _ = result;
+        if let Some(entry) = rasterize_svg(svg, 10, 10, None) {
+            assert!(
+                entry
+                    .image
+                    .data
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|pixel| pixel[3] == 0),
+                "data URL image must not be decoded"
+            );
+        }
     }
 
     #[test]
@@ -508,5 +544,70 @@ mod tests {
             cache.insert(1000 + i as u64, entry, 100);
         }
         assert!(cache.len() <= MAX_SVG_CACHE);
+    }
+
+    #[test]
+    fn svg_image_href_cannot_read_local_png() {
+        let path = std::env::temp_dir().join(format!(
+            "rui_svg_local_ref_{}_{}.png",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let size = tiny_skia::IntSize::from_wh(4, 4).unwrap();
+        let pixmap = tiny_skia::Pixmap::from_vec([255, 0, 0, 255].repeat(16), size).unwrap();
+        std::fs::write(&path, pixmap.encode_png().unwrap()).expect("write PNG");
+        let absolute = path.to_string_lossy().into_owned();
+        for href in [absolute.clone(), format!("file://{absolute}")] {
+            let svg = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'><image href='{href}' width='4' height='4'/></svg>"
+            );
+            if let Some(entry) = rasterize_svg(&svg, 4, 4, None) {
+                assert!(
+                    entry
+                        .image
+                        .data
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|pixel| pixel[3] == 0),
+                    "local PNG pixels must not appear"
+                );
+            }
+        }
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn hostile_svg_raster_stays_within_image_limits() {
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='100000' height='100000'><rect width='100000' height='100000' fill='red'/></svg>";
+        let entry = rasterize_svg(svg, 100_000, 2, None).expect("rasterizes downscaled");
+        assert!(entry.image.width <= MAX_SVG_DIMENSION);
+        assert!(entry.image.height <= MAX_SVG_DIMENSION);
+        assert!(entry.image.data.len() <= crate::image_loader::MAX_DECODED_IMAGE_BYTES as usize);
+    }
+
+    #[test]
+    fn every_icon_rasterizes_in_the_tint_color() {
+        let tint = Some(Rgba::new(1.0, 0.0, 0.0, 1.0));
+        for icon in rui_icons::ALL {
+            let entry = rasterize_svg(icon.svg(), 24, 24, tint)
+                .unwrap_or_else(|| panic!("{} does not parse", icon.name()));
+            let pixels = entry.image.data.as_chunks::<4>().0;
+            assert!(
+                pixels.iter().any(|pixel| pixel[3] > 128),
+                "{} is blank",
+                icon.name()
+            );
+            assert!(
+                pixels
+                    .iter()
+                    .all(|pixel| pixel[3] == 0 || (pixel[1], pixel[2]) == (0, 0)),
+                "{} ignores the tint",
+                icon.name()
+            );
+        }
     }
 }

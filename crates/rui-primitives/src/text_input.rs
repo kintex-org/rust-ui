@@ -17,13 +17,14 @@
 //! [`TextInputProps::builder()`](crate::text_input::TextInputProps::builder)
 //! and calls [`TextInput`](crate::text_input::TextInput) with the built props.
 
+use rui_core::events::EventCtx;
 use rui_core::reactive::{IntoCallback, IntoProp};
 use rui_core::view::{NodeRef, SourceLocation, View, component_def};
 use rui_style::Class;
 
 use crate::text_field::{FieldKind, FieldMount, TextField};
 
-pub use crate::text_field::TextPlatform;
+pub use crate::text_field::{PasteContent, TextFieldHandle, TextPlatform};
 
 /// Props for the [`TextInput`] component.
 ///
@@ -211,6 +212,65 @@ impl TextInputPropsBuilder {
     /// ```
     pub fn on_submit<M>(mut self, callback: impl IntoCallback<(), M>) -> Self {
         self.field = self.field.on_submit(callback);
+        self
+    }
+
+    /// Sets a handler that sees every key press before the field.
+    ///
+    /// Return true when the handler used the key; the field and the default
+    /// action of the key are then skipped. The handler does not run while an
+    /// IME composes text or while the field is disabled.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::events::{InputEvent, Key, NamedKey};
+    /// use rui_primitives::text_input::TextInputProps;
+    ///
+    /// let props = TextInputProps::builder()
+    ///     .on_key(|cx| {
+    ///         matches!(cx.input(), InputEvent::Key(key)
+    ///             if key.key == Key::Named(NamedKey::Escape))
+    ///     })
+    ///     .build();
+    /// ```
+    pub fn on_key(mut self, handler: impl Fn(&mut EventCtx<'_>) -> bool + 'static) -> Self {
+        self.field = self.field.on_key(handler);
+        self
+    }
+
+    /// Sets a handler that sees pasted text, images, and files first.
+    ///
+    /// Return true when the handler used the content; the field then inserts
+    /// nothing. Without a handler, or when it returns false, the field inserts
+    /// the text. The handler does not run in a read-only or disabled field.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_primitives::text_input::{PasteContent, TextInputProps};
+    ///
+    /// let props = TextInputProps::builder()
+    ///     .on_paste(|content: &PasteContent| content.image.is_some())
+    ///     .build();
+    /// ```
+    pub fn on_paste(mut self, handler: impl Fn(&PasteContent) -> bool + 'static) -> Self {
+        self.field = self.field.on_paste(handler);
+        self
+    }
+
+    /// Binds a [`TextFieldHandle`] that reads and edits the mounted field.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_primitives::text_input::{TextInputProps, TextFieldHandle};
+    ///
+    /// let handle = TextFieldHandle::new();
+    /// let props = TextInputProps::builder().handle(handle.clone()).build();
+    /// ```
+    pub fn handle(mut self, handle: TextFieldHandle) -> Self {
+        self.field = self.field.handle(handle);
         self
     }
 

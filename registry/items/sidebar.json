@@ -1,0 +1,49 @@
+{
+  "name": "sidebar",
+  "type": "component",
+  "description": "Collapsible, resizable application sidebar with groups, nested collapsible groups, icon-only mode, and floating or inset frames",
+  "version": "0.1.0",
+  "crates": [],
+  "features": [
+    "icons"
+  ],
+  "registry_dependencies": [
+    "collapsible",
+    "input",
+    "separator",
+    "skeleton",
+    "tooltip"
+  ],
+  "files": [
+    {
+      "path": "sidebar.rs",
+      "target": "src/ui/sidebar.rs"
+    }
+  ],
+  "tokens": {
+    "light": {
+      "sidebar": "oklch(0.985 0 0)",
+      "sidebar-foreground": "oklch(0.141 0.005 285.823)",
+      "sidebar-primary": "oklch(0.21 0.006 285.885)",
+      "sidebar-primary-foreground": "oklch(0.985 0 0)",
+      "sidebar-accent": "oklch(0.967 0.001 286.375)",
+      "sidebar-accent-foreground": "oklch(0.21 0.006 285.885)",
+      "sidebar-border": "oklch(0.92 0.004 286.32)",
+      "sidebar-ring": "oklch(0.705 0.015 286.067)"
+    },
+    "dark": {
+      "sidebar": "oklch(0.21 0.006 285.885)",
+      "sidebar-foreground": "oklch(0.985 0 0)",
+      "sidebar-primary": "oklch(0.488 0.243 264.376)",
+      "sidebar-primary-foreground": "oklch(0.985 0 0)",
+      "sidebar-accent": "oklch(0.274 0.006 286.033)",
+      "sidebar-accent-foreground": "oklch(0.985 0 0)",
+      "sidebar-border": "oklch(1 0 0 / 10%)",
+      "sidebar-ring": "oklch(0.552 0.016 285.938)"
+    }
+  },
+  "categories": [
+    "layout",
+    "navigation"
+  ]
+}

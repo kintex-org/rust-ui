@@ -284,6 +284,12 @@ transition fields are not inherited.
   `cell` or `zoom-in` are missing.
 - `select-*` and `pointer-events-*` cover the `UserSelect` and
   `PointerEvents` variants respectively.
+- Static text is not selectable by default: `select-auto` behaves like
+  `select-none` except that a press on it clears a selection. `select-text`
+  opts a subtree in, and its topmost element bounds the selection, while a
+  browser selects across the whole page. Buttons, menus and other controls
+  inside are only selectable with their own `select-text`. `select-all`
+  selects the whole element on click.
 - `overscroll-auto`, `overscroll-contain`, `overscroll-none`, and the
   axis-specific `overscroll-x-*`/`overscroll-y-*` control scroll chaining
   (mouse wheel, trackpad, and keyboard) to nested scroll containers. Later
@@ -292,6 +298,16 @@ transition fields are not inherited.
   bounce, `overscroll-contain` and `overscroll-none` behave identically
   here: both interrupt the propagation of the rest to the parent
   container.
+- `sticky` uses the nearest scroll-container ancestor per axis (`overflow`
+  other than `visible`) and clamps the shifted box to the parent's content box
+  with its margins. Set insets apply, percentages resolve against the scroll
+  container, `top` wins over `bottom` and `left` over `right`. When a sibling
+  list contains a sticky element, positioned children (`relative`, `absolute`,
+  `fixed`, `sticky`) paint and hit-test after static siblings at the same
+  `z-index` in document order; without sticky siblings the existing order is
+  unchanged, and explicit `z-*` remains the primary stacking order. There is no
+  viewport sticky shift without a scroll-container ancestor, no elastic
+  overscroll, and `VirtualList` sticky elements stay inside their row.
 - Container queries, float, columns, blend modes, `box-sizing` utilities,
   and further filters are not part of the v0.1 scope.
 

@@ -57,6 +57,29 @@ fn first_glyph(layout: &Rc<dyn TextLayout>) -> (FontId, f32, u32) {
 }
 
 #[test]
+fn word_range_follows_unicode_words() {
+    let mut text = system();
+    let content = "It can't über-fly 👩‍👩‍👧";
+    let layout = layout_text(&mut text, content, &ParagraphStyle::default(), None);
+    let y = layout.size().height / 2.0;
+    let word_at = |part: &str| {
+        let start = content.find(part).expect("part");
+        let caret = layout
+            .caret_rect(start, Affinity::Downstream)
+            .expect("caret");
+        let range = layout
+            .word_range(Point::new(caret.left() + 2.0, y))
+            .expect("word");
+        &content[range]
+    };
+    assert_eq!(word_at("It"), "It");
+    assert_eq!(word_at("can't"), "can't");
+    assert_eq!(word_at("ber"), "über");
+    assert_eq!(word_at("👩‍👩‍👧"), "👩‍👩‍👧");
+    assert_eq!(layout.word_range(Point::new(f32::NAN, y)), None);
+}
+
+#[test]
 fn wraps_text_and_reports_lines() {
     let mut text = system();
     let content = "hello world hello world";

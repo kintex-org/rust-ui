@@ -25,10 +25,11 @@ rui (facade, re-exports everything, wires up backends)
 ├── rui-platform ── rui-core, rui-style, winit, accesskit, accesskit_winit,
 │                   arboard, muda, tray-icon, raw-window-handle, objc2,
 │                   objc2-app-kit, objc2-foundation, block2, windows, zbus,
-│                   smithay-client-toolkit
+│                   smithay-client-toolkit, png
 ├── rui-primitives ─ rui-core, rui-style
 ├── rui-inspect ─── rui-core, serde, serde_json, getrandom
-└── rui-test ────── rui-core, rui-layout, rui-text, rui-render, serde
+├── rui-test ────── rui-core, rui-layout, rui-text, rui-render, serde
+└── rui-icons ───── (no dependencies; optional via feature `icons`)
 cargo-rui ───────── rui-style, serde, toml, getrandom
 ```
 
@@ -43,6 +44,11 @@ Rules:
 - `rui` depends on `rui-template` only with the `hot-reload` feature (patch conversion
   for the application side). Without the feature, `rui` does not build `rui-template` as
   a normal dependency; `syn` then comes solely via `rui-macros` (proc macro).
+- `rui` depends on `rui-icons` only with the `icons` feature and re-exports it as
+  `rui::icons`. It is a facade feature because the crates are not on crates.io, so
+  registry items cannot request them as crates. `rui-icons` has no dependencies; the
+  only other crate that knows it is `rui-render`, as a dev-dependency for the test that
+  rasterizes every icon.
 - Every external crate knows exactly one rui crate. Exceptions: `raw-window-handle`,
   `serde`, `toml`, `tiny-skia` (in `rui-render` and `rui-text`), `syn`, `quote`,
   `proc-macro2` (in `rui-macros` and `rui-template`), `getrandom` (in `rui-inspect`
@@ -159,6 +165,7 @@ Further fields and rules:
   foreground, cursor, text selection); `text_overflow` and `line_clamp` are not
   inherited. `has_own_foreground` says whether the element sets its text color itself;
   the value alone does not reveal that, because own and inherited colors can be equal.
+  `has_own_user_select` says the same for `user_select`.
 - `LineHeight` has the variant `Rem(f32)`; `resolve()` converts it with
   `ResolveCx.rem_px` into `Px`. `Prop::LetterSpacingEm(f32)` carries em values and is
   multiplied by the element's final `font_size` after all props;
@@ -276,7 +283,11 @@ pub trait IntoProp<T, Marker> {
 Implementations with their own marker types (they prevent overlap with `From<T>`):
 `ValueTag` for every `'static` value, `SignalTag` for `Signal<T>`, `MemoTag` for
 `Memo<T>`, `PropTag` for `Prop<T>`, `ClosureTag` for `Fn() -> T`, `StrTag` for
-`&'static str` into `String`. For attributes, `AttrValue` (`&'static str`,
+`&'static str` into `String`. `ImageSrcTag` converts `&'static str`, `String`,
+`Arc<str>`, `Image`, `Arc<Image>`, `Arc<[u8]>`, `EncodedImage`, and string
+signals/memos/props into `ImageSrc`; `ImageClosureTag` does the same for closures
+returning a string.
+For attributes, `AttrValue` (`&'static str`,
 `String`, `bool`: `true` → `Some("true")`, `false` → `None`) is added with `AttrTag`,
 `AttrSignalTag`, `AttrMemoTag` and `AttrClosureTag`.
 
@@ -299,13 +310,32 @@ pub trait View: 'static {
   `&'static str`, `Signal<String>`, `Memo<String>`, `Option<V>`, `Vec<V>`,
   `Fn() -> V` (dynamic content in the fragment) as well as `For`, `Show` and
   `ComponentView`. Strings, `Signal<String>` and `Memo<String>` are mounted as text nodes.
-- Builders: `div()`, `text(IntoProp<String>)`, `img(src, alt)`,
-  `svg(IntoProp<String>)` yield an `Element`. Methods: `class(IntoProp<Class>)`,
+- Builders: `div()`, `text(IntoProp<String>)`,
+  `img(IntoProp<ImageSrc>, alt)`, `svg(IntoProp<String>)` yield an `Element`.
+  `ImageSrc` is a path/inline SVG string, decoded RGBA (`Image` or `Arc<Image>`,
+  including clipboard images), or encoded image bytes (`Arc<[u8]>`,
+  `EncodedImage`); `From` conversions and existing string/reactive string callers
+  keep compiling. Content identity is computed
+  once for bytes (content hash) and is pointer-based for RGBA, so repeated
+  frames do not hash pixels. Methods: `class(IntoProp<Class>)`,
   `class_if(IntoProp<bool>, IntoProp<Class>)`, `style` (`InlineStyle` closure),
   `attr(name, IntoProp<Option<String>>)`, `role`, `label(IntoProp<String>)`,
   `test_id`, `on(Event, handler)`, `child`, `children`, `node_ref(NodeRef)`,
   `source_location(SourceLocation)`. `ElementPatch` offers the same reactive
   class, attribute and label bindings.
+- `rich_text()` yields an `Element` backed by `NodeKind::RichText`; `<rich_text>`
+  in `view!` expands to it, and the facade, prelude and `__rt` export it. `<p>`
+  remains a `div` with role `Paragraph`. The children of a rich text node are real
+  nodes in the same tree: text nodes and inline element nodes (`div()`, `<a>`,
+  `<span>`-like elements, including nested elements) with their normal classes,
+  roles, labels, handlers, `node_ref`, `tabindex`, attributes and reactive
+  fragments (`For`/`Show`, `Option`, `Vec`, `Fn() -> V`). Their computed styles,
+  hover/focus/active state and events are resolved by the regular tree and style
+  pipeline, but they do not get layout boxes: the rich text node measures the
+  flattened inline content as one paragraph and paints it as one block. Block-only
+  styles on inline children (width, height, flex/grid, margins, display kinds,
+  vertical padding and transforms) are ignored; `display: none` still hides the
+  child and its subtree, as does `keep_alive_hidden`/`presence_exiting`.
 - `attr` takes `&'static str`/`String`/`bool` directly (`false` removes the
   attribute), also `Option<String>`, signals, memos and closures. `None` removes
   the attribute upon evaluation.
@@ -522,7 +552,16 @@ min and max content differ and text can shrink in flex lines.
   `layout(&[TextSpan], &ParagraphStyle, max_width: Option<f32>, scale: f32) ->
   Result<Rc<dyn TextLayout>, TextError>` (cacheable), `rasterize_glyph(&
   GlyphRasterRequest<'_>) -> Option<GlyphBitmap>` and `create_editor() ->
-  Box<dyn TextEditor>`.
+  Box<dyn TextEditor>`. A default method `layout_with_inline_padding(&[TextSpan],
+  &[InlineSpanPadding], &ParagraphStyle, max_width, scale)` extends the same
+  shaping path with per-span horizontal inline padding (`left`/`right` in logical
+  pixels, `InlineSpanPadding` in `rui_core::traits`); its default ignores the
+  padding and calls `layout`, so existing stubs compile. `rui-text` inserts
+  zero-height inline boxes at the padded span boundaries so the padding takes part
+  in line breaking, and excludes the internal padding markers from `text()` and
+  all byte indices. Layout caches key on the span text, typography, padding,
+  paragraph settings and width, but not on color: a color-only change must reuse
+  the shaped layout and only repaints.
 - `FontId` identifies a font instance from blob, face index, normalized
   axis coordinates and synthesis (slant, artificial bold); the ID remains stable across
   `register_font` and cache hits.
@@ -539,8 +578,16 @@ min and max content differ and text can shrink in flex lines.
   matching blend mode; palette index `0xFFFF` (foreground color) is drawn
   as black times alpha for lack of a color in the contract.
 - `TextLayout`: `size()`, `glyph_runs()`, `hit_test(Point)`, `caret_rect(byte_index,
-  Affinity)`, `selection_rects(Range<usize>)`, `lines() -> &[LineMetrics]` and
-  `decorations() -> Vec<TextDecorationLine>`; `LineMetrics { range, baseline, height }`
+  Affinity)`, `selection_rects(Range<usize>)`, `lines() -> &[LineMetrics]`,
+  `decorations() -> Vec<TextDecorationLine>`, `text() -> &str` and
+  `span_ranges() -> &[Range<usize>]`; `text()` returns the laid-out text after
+  whitespace processing, and `span_ranges()` returns one laid-out byte range per
+  input span (empty ranges for spans dropped by whitespace collapsing or
+  truncation; the ellipsis extends the range of the span whose style it uses;
+  the returned slice has the input span count). Both new methods have defaults
+  (`""` and `&[]`) so that stubs keep compiling. `word_range(Point) ->
+  Option<Range<usize>>` returns the word at a point; the default splits by character
+  class, Parley by Unicode words. `LineMetrics { range, baseline, height }`
   describes a visible line. `TextDecorationLine { rect, color }` describes
   an underline or strikethrough per visible line and run in
   layout-local logical pixels; the thickness is at least 1 px, the backend reports
@@ -551,7 +598,10 @@ min and max content differ and text can shrink in flex lines.
   the fill uses `style.foreground` like the glyphs, not the cached
   `TextDecorationLine.color`. Since `TextDecorationLine` carries no kind, all
   decorations are drawn after the glyphs; underlines therefore cannot be
-  sorted beneath the glyphs.
+  sorted beneath the glyphs. For rich text the paint step resolves every glyph
+  run's color and every decoration's color from the source text node's current
+  foreground at paint time, so multi-color runs share one shaped layout and color
+  changes (including light/dark switches) do not reshape.
 - Byte indices (`hit_test`, `caret_rect`, `selection_rects`, `lines()` and
   `PositionedGlyph.cluster`) refer to the processed text: for `Normal`,
   `NoWrap` and `PreLine` to the text after whitespace collapsing, for `Pre` and
@@ -634,8 +684,9 @@ parent layer (root: window). `clips` lie in the parent layer's space and take ef
 after the transform, so they are not moved by the layer's own transform; `opacity` applies
 to the whole group including child layers. `SceneItem`s are `Quad` (fill as `Brush`:
 color or `Gradient`, `Border`, corners), `Shadow`, `GlyphRun` (with `PositionedGlyph`s),
-`Image` (`ImagePrimitive` with `ImageSource::Rgba`, `ImageSource::Svg` or
-`ImageSource::File`, optional `tint` and `ObjectFit`), `Path` (`PathPrimitive` with
+`Image` (`ImagePrimitive` with `ImageSource::Rgba`, `ImageSource::Svg`,
+`ImageSource::File` or `ImageSource::Encoded`, optional `tint` and `ObjectFit`),
+`Path` (`PathPrimitive` with
 `PathCommand`, `Stroke`, `LineCap`, `LineJoin`), `Blur` (`rect`, `radii`, `radius`,
 `backdrop`), `Surface` (`SurfaceId` for external wgpu textures) and
 `SceneItem::Layer(Layer)` for nested groups. An element with its own
@@ -739,9 +790,47 @@ SVG, canvas and glyphs use the same stage, and a running scaling animation
 within a stage rasterizes nothing anew.
 Paths are rasterized by tiny-skia, SVG by resvg (with
 `currentColor` tint from `ImagePrimitive::tint`, hardened against external references,
-depth limits and size limits), both in bounded caches; `ImageSource::File` loads
-PNG/SVG files via a byte-bounded cache that keeps most recently used entries and
-limits failures separately by count. `Surface` items draw their texture from the
+blocked image href resolvers, depth limits and size limits capped to the image
+limits), both in bounded caches; inline SVG validation reuses the SVG cache.
+`ImageSource::File` and `ImageSource::Encoded` detect the format by content (PNG
+via tiny-skia, JPEG and WebP via the `image` crate with default features off and
+only `jpeg`/`webp` enabled, SVG as text) and decode on a bounded worker pool
+(at most four worker threads, at most 64 submitted jobs); pre-decoded RGBA
+uploads directly. Pending entries beyond the submitted cap wait without dropping
+their jobs, are submitted on later frames when slots free, and jobs whose
+sources are no longer drawn are cancelled before decoding. Dropping the pool
+stops workers after the current job and discards queued work. Files are opened
+only when they are regular files, file reads are capped with `take(limit + 1)`,
+and the intrinsic size probe walks JPEG segments and WebP chunks by seeking
+(reading only the start of dimension chunks and bounded EXIF metadata) with a
+segment limit. Limits are checked before allocation: 16 MiB encoded bytes, 16,384
+pixels per side, 64 MiB decoded per image, 64 MiB total decoded cache, and 64
+cached failures. Corrupt or truncated files return failures and never panic.
+JPEG/WebP EXIF orientation is applied to decoded pixels and swaps the intrinsic
+width/height. While a decode is pending nothing is painted and layout uses the
+header size when known; completion wakes the renderer's installed waker
+(`WgpuRenderer::set_image_waker`) to request a redraw, and changed sources are
+reported through `take_image_layout_changes` so the application invalidates
+matching image nodes for layout and late files measure again. `HeadlessApp`
+selects synchronous decoding (`ImageLoadingMode::Sync`) and preloads scene images
+for deterministic screenshots. Failed files are retried after a 500 ms backoff
+doubling up to 30 s, or immediately when the file's size or modification time
+changes, instead of decoding every frame; only failed files drawn in the latest
+frame schedule a retry wakeup. `ImageLoadState` exposes Loading, Loaded, and
+Failed to views through `image_load_state(&ImageSource) -> ImageLoadState` and
+`set_image_load_state`. `image_load_state` returns the current value and tracks
+the read, so no signal handle leaves the registry: the state is known from the
+first frame that draws the image, a read inside an effect/memo/binding subscribes
+to updates, and an untracked read keeps nothing alive. Registry entries are
+allocated only when asked through `image_load_state`; `set_image_load_state`
+returns `false` before hashing while the registry is empty, and entries with no
+readers are pruned at the end of `UiTree::frame`. File and SVG text source ids
+use content identity (content hash and length), RGBA sources keep allocation
+identity, and encoded bytes use their precomputed content identity. Cache
+eviction runs after the current frame's sources are known, never evicts entries
+or failures drawn in the latest frame, applies the failure limit in
+`finish_frame`, and drops decoded pixels within the existing byte-bounded cache
+rules. `Surface` items draw their texture from the
 `SurfaceRegistry`; a thread-local paint registration in `rui-render` lets the
 renderer paint into its own texture in physical element size before the UI pass (device,
 queue, encoder including target, format and size), again only on new size, changed
@@ -773,7 +862,7 @@ Platform-neutral input types:
   `Drop`) with `EventCtx` (`event`, `input`, `target`, `current_target`, `phase`,
   `modifiers`, `pointer_position`, `stop_propagation`, `prevent_default`,
   `clipboard`, `focus`, `capture_pointer`, `release_pointer`, `window_command`,
-  `now`) and `EventHandler`. `EventCtx::now()` yields the dispatch time from
+  `open_url`, `now`) and `EventHandler`. `EventCtx::now()` yields the dispatch time from
   `handle_event_at` so that handlers can make time-dependent decisions (such as
   undo grouping) without their own clock and tests can control virtual time.
 
@@ -784,7 +873,10 @@ Platform-neutral input types:
   `request_redraw(WindowId)` and `window_command(WindowId, WindowCommand)`.
 - `WindowCommand`: `StartDrag`, `Resize(ResizeEdge)` with the eight directions
   `Top`, `TopRight`, `Right`, `BottomRight`, `Bottom`, `BottomLeft`, `Left`,
-  `TopLeft`, `Minimize`, `ToggleMaximize`, `Close`, `SetTitle(String)`.
+  `TopLeft`, `Minimize`, `ToggleMaximize`, `Close`, `SetTitle(String)`,
+  `SetColorScheme(Option<ColorScheme>)`, `OpenUrl(String)`, `TitleBarDoubleClick`.
+  `UiTree::set_color_scheme` queues `SetColorScheme`, so the native frame matches
+  the content; `None` follows the system again.
   `Close` takes the same path as the native close button: the platform backend
   reports `WindowEvent::CloseRequested` to `AppHandler::event`, and only
   `Platform::close_window` destroys the window. The app can therefore prevent or defer closing.
@@ -826,8 +918,13 @@ Platform-neutral input types:
   screen reader request and receives a complete tree beforehand.
 - Clipboard: `clipboard()` yields the shared handler handle;
   `clipboard_write/read` and `primary_selection_write/read` access directly.
-  The object-safe trait `Clipboard` offers `read`, `write`, `read_primary` and
-  `write_primary`; the default in the tree is `MemoryClipboard`; the native facade
+  The object-safe trait `Clipboard` offers `read`, `write`, `read_primary`,
+  `write_primary`, `read_image() -> Option<Image>`, `write_image(&Image)` and
+  `read_files() -> Vec<PathBuf>`; the last three have defaults that do nothing.
+  Images are the straight RGBA8 `scene::Image`, limited to
+  `MAX_CLIPBOARD_IMAGE_BYTES` (128 MiB decoded); larger, empty or malformed
+  content reads as `None`. Wayland exchanges `image/png` and `text/uri-list`,
+  bounds both transfers and accepts only absolute local paths. The default in the tree is `MemoryClipboard`; the native facade
   uses the same system handle as the platform backend. macOS, Windows and
   X11 use arboard. The actual winit display handle chooses the Wayland path.
   The smithay-client-toolkit worker uses the same `wl_display` connection with
@@ -900,6 +997,71 @@ Platform-neutral input types:
   `WindowEvent::SettingsChanged` to `UiTree::set_reduced_motion`. This
   method is the only write point of the tree state; the platform does not
   control animations directly.
+- Window foundations:
+  - `App::with_font(family, data)` registers OpenType font faces on the text
+    system before mounting the root view. Invalid bytes make `run` return
+    `PlatformError::Other` naming the family before a window is created. The
+    renderer initialization thread starts before the text system is awaited, so
+    both still overlap. Family names resolve through `font-[Family]` classes and
+    theme `font` tokens; families may contain spaces (`font-[Display_Face]` or
+    a theme token) and multiple faces may share one family, with `font-bold`
+    selecting the bold face or variable weight instance.
+    `HeadlessApp::new_with_fonts(size, scale, root, fonts)` accepts the same
+    `(family, bytes)` pairs; invalid data returns `TestError::InvalidArgument`
+    before GPU setup. Tests use the two bundled variable Inter faces plus the
+    two static fixtures; no static bold fixture exists in the repository.
+  - `WindowOptions.titlebar: TitleBarOptions { hidden_title, traffic_light_position }`
+    (`WindowOptions::with_titlebar`) is honored only on macOS. `hidden_title`
+    sets the transparent title bar, hidden title, and full-size content view.
+    `traffic_light_position` places the close/minimize/zoom buttons in logical
+    pixels from the window's top-left corner: the native title bar container
+    (the superview of the button superview) grows to
+    `max(native height, button height + 2 * position.y)`, is moved to
+    `window height - container height`, and the buttons keep their original
+    spacing with their top edge at `position.y`. Existing frames are left
+    untouched on redraw. Other platforms ignore these options. Automated tests
+    cover option mapping and the geometry function; the native placement was
+    not observed in a real window, including resize, full-screen, and
+    appearance changes.
+  - An element marked with `data-rui-drag-region`
+    (`rui_core::DRAG_REGION_ATTRIBUTE`) is a window drag region. Hit testing
+    walks physical parents only, so overlay content opened from a region
+    trigger is not part of the region. A primary press queues
+    `WindowCommand::StartDrag`; a second press within 500 ms at the same point
+    queues `WindowCommand::TitleBarDoubleClick`, which on macOS follows
+    `AppleActionOnDoubleClick` (`Minimize`, `None`, otherwise maximize) and
+    elsewhere toggles maximize; non-resizable windows never change size.
+    Interactive descendants (buttons, inputs, links, editors, focusable roles
+    including tree items, separators and splitters, handlers for press,
+    release, click, double/triple click, key, text input and drag events, and
+    selectable text) keep their own clicks and drags; handlers on the region
+    itself do not disable dragging. A new pointer down clears a stale drag
+    region press before anything else, and an Up of another mouse button does
+    not consume it.
+  - `Platform::window_maximized(id) -> bool` (default `false`) reports the
+    native maximized state. The app runner queries it after window creation and
+    after `Resized`, `ScaleFactorChanged`, and `Focused` window events only
+    (pointer moves and redraws do not query it) and mirrors the value into
+    `UiTree::window_maximized()` / `TreeHandle::window_maximized() -> Signal<bool>`
+    through `UiTree::set_window_maximized(bool)`.
+  - `EventCtx::open_url(url)` and `TreeHandle::open_url(url)` validate with
+    `validate_open_url(url) -> Result<(), UrlError>` and return the error
+    immediately without queueing anything on failure. A valid URL queues
+    `WindowCommand::OpenUrl(String)`; the tree handle queues it in the shared
+    request queue, wakes the runner, and works outside event dispatch. The app
+    runner validates again, flushes the command to `Platform::open_url`
+    (launch failures go to stderr with user info, query, and fragment removed),
+    and requests a redraw. Raw `WindowCommand::OpenUrl` commands are validated
+    by the runner and the platform backend so they cannot bypass validation.
+    `Platform::open_url` validates again and opens only `http` and `https`:
+    `NSWorkspace` on macOS, `xdg-open` with the URL as the single argument on
+    Linux, and `ShellExecuteW` with the URL as the single `lpFile` on Windows.
+    Leading or embedded whitespace, control characters, backslashes, quotes,
+    angle brackets, backticks, malformed schemes, missing hosts, and every
+    non-http(s) scheme are rejected with `PlatformError::Url(UrlError)`. The
+    default `Platform` implementation validates and then returns
+    `PlatformError::Unsupported`. No shell is used. Platform opening was not
+    exercised against a real browser in automated tests.
 - Time and waking: `schedule_wakeup(Instant)` and `waker() -> std::task::Waker`
   (Send + Sync, for async tasks). The platform keeps the earliest
   registered deadline and consumes it when triggered. `AppRunner::wakeup`
@@ -983,14 +1145,24 @@ other modules use safe wrappers.
   disable/enable boundary. Keyboard shortcuts during a running composition
   do not trigger the text field handlers.
 - Pointer: hit test via `hit_test(point)` respects paint order (`z-index`,
-  stable child order), transform inverse, overflow clips including radii,
+  positioned children after static siblings at the same z-index when the
+  sibling list contains a sticky node, stable child order), transform inverse,
+  overflow clips including radii,
   `display: none` and `pointer-events-none` (children are checked before the self test;
-  multiple roots in reverse mount order). The hit test
+  multiple roots in reverse mount order). Inline descendants of a rich text node
+  are hit-tested against their stored line fragments instead of their union
+  `bounds`: a link wrapped over two lines is hittable on both line fragments and
+  not in the vertical gap between them; padding regions belong to the inline
+  element's fragments. Pointer focus finds the nearest focusable element (the
+  inline link), hover chains include rich text ancestors, and the cursor uses the
+  hovered node's inherited cursor style. `Enter` on a focused node with role
+  `Link` dispatches `Click` through the regular event path when `KeyDown` was not
+  prevented. The hit test
   inverse-transforms the pointer point; transformed elements
   receive pointer events at their painted position. **Boundary:** The
   published bounds (`NodeRef::bounds`, `TreeHandle::bounds`,
-  accessibility bounds) remain layout-based plus scroll offsets and
-  do not contain the transformation — pointer targets derived from them
+  accessibility bounds) remain layout-based plus scroll and sticky offsets
+  and do not contain the transformation — pointer targets derived from them
   (test harness queries, inspect clicks) land on the untransformed position
   for transformed elements.
   Primitives like the slider deliberately position
@@ -1002,7 +1174,13 @@ other modules use safe wrappers.
   Pointer capture
   redirects move/release to the capture node and is implicitly released after `Up` and `Cancel`;
   `PointerPhase::Leave` only clears hover and ends neither press
-  nor drag. Click sequences yield `Click`, `DoubleClick` and `TripleClick` with a
+  nor drag. Window focus loss does not end a press or drag because the platform keeps
+  delivering moves and the release while the button is held; instead, a mouse `Move`
+  that reports no pressed buttons ends an active press, capture, or drag before it is
+  dispatched: `Release` goes to the captured or pressed target without a `Click`,
+  pressed/active state is cleared, and the engine's drag, text-selection drag, and
+  window-drag-press states are reset. Touch and pen moves carry no mouse buttons and
+  never trigger this rule. Click sequences yield `Click`, `DoubleClick` and `TripleClick` with a
   window of 500 ms (after that the count starts over; after the third click the
   next begins at 1). `Click` goes to the nearest common ancestor of press
   and release target (fragments are skipped where possible); on press, the
@@ -1030,6 +1208,16 @@ other modules use safe wrappers.
   Focus and blur requests via `TreeHandle`/`NodeRef` run through `set_focus` and
   dispatch `Focus`/`Blur`; the frame pipeline removes focus from nodes that
   become `display: none` or `disabled` or lie under a hidden ancestor.
+- Labels: the attribute `for` names a control by its `id`, as in HTML. After a
+  primary click whose default was not prevented, the nearest ancestor with `for`
+  focuses its control and dispatches a `Click` to it when its role is `Button`,
+  `Checkbox`, `Switch` or `Radio`; other controls only take the focus. Focusable
+  content between the click and the label handles its own click, so a label can
+  contain its control. A control that cannot take the focus itself (`RadioGroup`)
+  passes it to its first tab stop without a click, and a disabled control stays
+  untouched.
+  `for` does not make the label focusable and adds no accessibility action; the
+  name comes from `aria-labelledby`.
 - Color scheme at runtime: the tree's effective dark flag starts from the
   platform messages (`WindowEvent::ThemeChanged`/`SettingsChanged`) and can be overridden per
   tree via `UiTree::set_color_scheme(Some(ColorScheme::Dark))`
@@ -1058,18 +1246,38 @@ other modules use safe wrappers.
      updated and resolved anew before layout.
   3. Layout: `LayoutEngine::compute` runs only when layout is dirty (size/scaling
      changed, layout-relevant style, `CHILDREN`/`LAYOUT` flag or pending
-     removal); the output is built for the whole root tree. Text, image and SVG
-     are `mark_measured`; text layouts are cached per node (color is not a
-     cache key). Images without size specifications measure their intrinsic size via the
-     image sizer set on the `UiTree` (`set_image_sizer`) (PNG IHDR, SVG
-     width/height/viewBox, also for inline SVG); if one side is specified, the
+     removal); the output is built for the whole root tree. Text, rich text, image
+     and SVG are `mark_measured`; text layouts are cached per node (color is not a
+     cache key). A rich text node feeds the flattened text of its inline
+     descendants as ordered `TextSpan`s (one per visible text node, with the
+     inherited/computed style of that text node and the summed horizontal padding
+     of the inline ancestors attached to the first/last span of each inline
+     element) to the text system and reads the paragraph style from the rich text
+     root. Inline descendants are not layout nodes; layout changes in their
+     subtree mark the rich text node dirty, and after layout the pipeline derives
+     per-line fragment rectangles for every inline text/element node from
+     `TextLayout::span_ranges`/`selection_rects` plus element padding. Each
+     inline node's `bounds` is the union of its fragments (for `bounds()`,
+     `scroll_into_view()` and accessibility); fragments are stored relative to the
+     bounds for hit testing. Images without size specifications measure their intrinsic size via the
+     image sizer set on the `UiTree` (`set_image_sizer`) (PNG IHDR, JPEG SOF with
+     EXIF orientation, WebP VP8/VP8L/VP8X with EXIF orientation, SVG
+     width/height/viewBox, encoded bytes, and RGBA). File probing accepts only
+     regular files, seeks through JPEG segments and WebP chunks with a segment
+     limit, and keys file sizes by metadata while encoded sizes key on content
+     id, so changed files re-measure; if one side is specified, the
      other follows the aspect ratio, and a change of `src` triggers layout. After
      `compute`, for text nodes whose width, text or style has changed, the
      text layout is requested anew with the final content width (rect minus padding/border from
      `NodeLayout`) and drawn; alignment uses
      this width. Padding and border come from `NodeLayout` (`content_size`,
      `padding`, `border`). On removal, all `set_children` calls are executed before the
-     `remove_node` calls.
+     `remove_node` calls. After layout and scroll clamping, one top-down pass
+     recomputes the incremental `sticky_offset` of every sticky node relative
+     to its nearest scroll container (per axis) and its parent's content box
+     including margins; the pass is skipped when the tree has no sticky nodes,
+     and scroll-only changes recompute it without layout. Nested sticky nodes
+     include ancestor sticky shifts; `display: none` stores zero.
   4. Paint: produces a `Scene` with `LayerId::ROOT`. Elements with transform,
      opacity or clip become `SceneItem::Layer`; transform/opacity lie in the
      outer layer; `overflow-hidden` yields an inner clip layer on the
@@ -1093,8 +1301,21 @@ other modules use safe wrappers.
      (border plus padding, including scroll offset if applicable) with
      `style.foreground` as fill; the quads lie in the same layer, clip and
      the same opacity as the glyphs. Because of the missing kind, all
-     decorations are drawn after the glyphs. Unchanged subtrees use the
-     paint cache. Without changes to snapshot, dirty flags, removals or
+     decorations are drawn after the glyphs. Child placement includes the
+     child's `sticky_offset` in addition to scroll offsets, and paint culling /
+     cached subtrees use the same shifted position. When a sibling list
+     contains a sticky child, positioned children (`relative`, `absolute`,
+     `fixed`, `sticky`) sort after static siblings within the same `z-index`
+     in stable document order; lists without sticky children keep the
+     z-index-only order. Rich text nodes paint their own box
+     like other elements and, in the content layer, paint inline element
+     backgrounds (solid or gradient, with per-fragment corner radii), glyph runs
+     split by resolved per-span colors, span-colored decorations, and inline
+     borders/rings/outlines per line fragment (focus rings therefore follow
+     wrapped links/fragments). Inline horizontal padding is part of the fragment
+     geometry (first fragment gets left padding, last fragment right padding)
+     and participates in line breaking through the text backend. Unchanged
+     subtrees use the paint cache. Without changes to snapshot, dirty flags, removals or
      frame request, neither layout nor text nor paint is executed; the frame
      yields the cached scene and an empty `AccessUpdate`.
   5. Accessibility: `AccessUpdate` contains only changed or removed nodes as well as
@@ -1148,6 +1369,10 @@ other modules use safe wrappers.
   children, test_id, actions, text_selection, editor_selection, character_lengths, … }`
   and `AccessUpdate { nodes, removed, focus, focus_cleared }` are own,
   platform-neutral types; the platform adapter translates them into AccessKit.
+  The semantic roles include `Table`, `Row`, `Cell`, `ColumnHeader`, `RowHeader`,
+  `Tree`, `TreeItem`, `Separator` and `Splitter` (written in `view!` as
+  `role="table"`, `"row"`, `"cell"`, `"columnheader"`, `"rowheader"`, `"tree"`,
+  `"treeitem"`, `"separator"` and `"splitter"`).
   `focus: None` means unchanged with `focus_cleared == false` and
   cleared with `true`. AccessKit receives the newest focus on every update and the root
   when there is no focus. The cache rebuilds the complete
@@ -1161,8 +1386,18 @@ other modules use safe wrappers.
   synthetic root so that AccessKit discards the old content. Static text
   stands in `value` because AccessKit reads the content of a `Label` from it; an
   explicit `aria-label` remains the accessible name in `label`.
+  An empty label or `aria-label` names nothing, so `aria-labelledby` or the
+  contents follow. `checked` also carries `aria-pressed` of toggle buttons, which
+  keep the role `Button` and offer the `Toggle` action.
   `aria-valuenow`, `-valuemin` and `-valuemax` yield the numeric value range;
-  `aria-orientation`, `aria-live` and `aria-modal` the remaining states. Since ARIA
+  `aria-orientation`, `aria-live` and `aria-modal` the remaining states. A rich
+  text node resolves to role `Paragraph` by default. Its paragraph text is
+  represented once, in document order: plain text nodes stay `StaticText` nodes
+  carrying their own value, while an inline element with role `Link` publishes
+  one `Link` node with the concatenated text of its descendants as its name and
+  its fragment-union bounds; text descendants of such a content-consuming inline
+  element are omitted from the accessibility tree so nothing is announced twice.
+  Nested/other inline elements keep their own roles and bounds. Since ARIA
   knows no step value, `data-a11y-step` and `data-a11y-big-step` read the
   step sizes; `Status` is `polite` by default, `Alert` by default
   `assertive`; explicit `aria-live` values override these defaults.
@@ -1364,6 +1599,138 @@ presence, select popover with VirtualList, anchor clip under `overflow-hidden`,
 quiet text field with caret and `backdrop-blur` on the dialog layer):
 `crates/rui/tests/overlay.rs`.
 
+### Application Shortcuts (`rui_core::shortcut`)
+
+`Shortcut` is a `Copy` value parsed from the native menu accelerator syntax:
+modifiers (`Ctrl`/`Control`, `Alt`/`Option`, `Shift`, `Cmd`/`Command`/`Meta`/
+`Super`, `CmdOrCtrl` and aliases), named keys (`Escape`, `Enter`, `Tab`,
+`Space`, arrows, `F1`–`F12`, navigation and lock keys), code names (`KeyK`,
+`Digit1`) and single ASCII characters. `ShortcutError` names the bad part
+(`Empty`, `EmptyToken { input }`, `UnknownModifier { token }`,
+`UnknownKey { token }`). `Shortcut::parse` uses the target platform;
+`Shortcut::parse_for(input, platform)` takes the shared
+`TextPlatform` (`MacOs`, `Linux`, `Windows`, default target), moved to
+`rui-core` so text fields and shortcuts use one convention type; the text
+field modules re-export it at their existing paths. `CmdOrCtrl` becomes
+Command (Meta) on macOS and Control elsewhere. `Shortcut::menu_shortcut()`
+returns the resolved accelerator string accepted by
+`MenuEntry::Item { shortcut }` and `muda`; tests in `rui-platform` compare
+the parsed `muda::accelerator::Accelerator` with the direct menu string.
+
+Labels are platform-aware: `label()`/`label_for(platform)` produce Apple's
+modifier order with symbols on macOS (`⌃⌥⇧⌘K`, `↩`, `⎋`, `↑`) and `+`-joined
+names elsewhere (`Ctrl+Alt+Shift+K`, `Enter`, `Esc`, `↑`). Meta is `⌘`/
+`Command` on macOS, `Win`/`Windows` on Windows and `Super` on Linux;
+`parts()`/`parts_for(platform)` yield the individual keys for `KbdGroup`;
+`spoken_label()`/`spoken_label_for(platform)` yield accessibility text such
+as `Command K`, `Windows K` or `Super K`. `Display` uses the target-platform
+label. The parser accepts no main-keyboard `Plus` token because the native
+menu parser (`muda`) only names `NumpadPlus`/`NumpadAdd` for the numpad; minus
+is accepted as `-`/`Minus`, and `CmdOrCtrl+=` is the documented zoom-in form.
+
+`use_shortcut(shortcut, handler) -> ShortcutHandle` registers in the
+current reactive `Owner` while a view of a `UiTree` is mounted (the tree
+installs a private `ShortcutHost` context on its owner; the registry lives in
+the tree and is cleared on `reset_tree`). The handler is
+`FnMut(&mut ShortcutCtx<'_>) -> bool`; `true` handles and `false` declines to
+the next older registration. `ShortcutHandle` is cloneable and offers
+`enabled(IntoProp<bool>)` (reactive), `allow_in_modal(bool)`, `repeat(bool)`
+and `remove()`. `on_cleanup` removes the entry when the component's owner is
+disposed, so removed components take their shortcuts with them. The registry
+never borrows itself across a handler call: dispatch snapshots matching
+candidates with an active flag and an `Rc<RefCell<handler>>`, drops the
+borrow, evaluates `enabled` and invokes handlers inside the registration's
+weak owner context. Handlers may therefore register or remove shortcuts,
+including their own, or remove their own component without panicking or
+double-borrowing. The registry is only read on key presses, never per frame;
+a key press scans at most the registered shortcuts from newest to oldest.
+
+`ShortcutCtx` mirrors the target-free part of `EventCtx`: `key_event()`,
+`input()`, `modifiers()`, `now()`, `clipboard()`, `focus(NodeId)`,
+`request_frame()`, `window_command()`, `open_url()`, `schedule_at()` and
+`cancel_timer()`. It shares `EventActions`; after a handling handler returns,
+the tree applies them with the same `apply_event_actions` path as event
+handlers. Shortcuts have no target or bubble path; there is no synthetic
+target node.
+
+`UiTree::handle_key` order for a pressed key: focused `KeyDown` handlers run
+first and `prevent_default` suppresses shortcuts; Escape first calls
+`dismiss_top_overlay`, and only a successful dismissal consumes Escape before
+shortcuts (a non-modal overlay with `dismiss_on_escape(false)` lets the
+app-wide Escape shortcut through, while a modal without Escape dismissal
+still blocks outside shortcuts through the modal rule); then
+`shortcut::handle_key_shortcut` runs, before link activation, static text
+selection, Tab focus, keyboard scrolling and text input. If a shortcut fires,
+it counts as handled and the remaining defaults do not run. Shortcut dispatch
+ignores active IME compositions (`KeyEvent::is_composing` or
+`tree.ime_composition`). AltGr suppression (Ctrl+Alt with non-control produced
+text) applies only to Windows and Linux; macOS has no AltGr, and control
+characters alone do not count as text. Repeats are skipped unless the
+registration sets `repeat(true)`. A focused editable text field
+(`pipeline::is_text_field`) blocks unmodified characters, Space, Enter, Tab,
+Backspace, Delete, arrows, Home/End and PageUp/PageDown; function keys,
+Escape and other named keys still fire, as do Command/Control/Alt shortcuts.
+Text field editing keys are also kept by their `KeyDown` `prevent_default`.
+
+Matching compares Control/Alt/Meta exactly and ignores Caps Lock. Letters and
+named keys keep an explicit Shift rule; digits and symbols match by produced
+character, so Shift needed by a layout (German `/` = Shift+7, `=` = Shift+0;
+French AZERTY digits) does not matter unless the shortcut names Shift. Case is
+case-insensitive, `CmdOrCtrl+Shift+/` also matches `"?"`, and letters keep
+strict Shift. `KeyEvent` carries `key_without_modifiers` (a public field filled
+from winit's `key_without_modifiers`; adding it is breaking for struct
+literals, `KeyEvent::new` leaves it `Unidentified`); when Alt/Option is held,
+matching also tries that key, so macOS Option results such as `@`, `[` or `|`
+and dead keys still match `Alt+L`, `Alt+5`, `Alt+7` or `Alt+N`, and QWERTZ
+`Alt+Z` matches the key labelled Z instead of physical Y. The physical fallback
+remains for non-Latin layouts (Cyrillic `CmdOrCtrl+K` through physical `k`).
+Text input continues to receive the original `key` and `text` unchanged.
+
+**Modal layers:** while `top_modal_index()` is open, dispatch skips
+registrations unless `allow_in_modal` is set or the registration is inside
+the top modal content. The registration records the closest `OverlayContext`
+id at registration time; it is inside when that id is the modal's own layer or
+its placeholder is logically within the modal content (`UiTree::is_within`).
+This reuses the tree's existing modal overlay entries and focus-trap stack
+(no second modal mechanism). Escape dismissal of overlays runs before
+shortcuts; only a dismissed overlay wins over app-wide Escape, while a modal
+that ignores Escape still blocks outside shortcuts through this rule.
+
+**Native menu interaction:** On macOS the operating system normally consumes
+a key event matching a menu accelerator before the window receives it (Windows
+menu accelerators can consume it too). A `MenuEntry::Item` shortcut and a
+`use_shortcut` registration for the same combination can therefore double
+trigger on platforms where the menu does not consume the key; use one source
+or keep the action idempotent. Construct the menu string with
+`Shortcut::menu_shortcut()` so both paths agree. Tests:
+`crates/rui-core/tests/shortcuts.rs` (both platform conventions, ordering,
+text fields, AltGr/IME, repeats, overlays, modal filtering, matching layouts,
+cleanup, dynamic handlers), unit tests in `rui-core::shortcut`, and the
+accelerator agreement test in `rui-platform::menus`.
+
+**Registry wiring:** `Kbd` and `KbdGroup` take an optional `Shortcut` while
+keeping children-based use: `Kbd` shows the whole platform label and
+`KbdGroup` lays out `parts()`, both exposing `spoken_label()` as their
+accessible label. `DropdownMenuShortcut`, `ContextMenuShortcut` and
+`CommandShortcut` take an optional `Shortcut` (label plus spoken label) and
+still accept children; they display only and register nothing. `SidebarProvider`
+registers `CmdOrCtrl+B` through `use_shortcut` and toggles with
+`use_sidebar().toggle()`. `ToastViewport` registers `Alt+T` with
+`allow_in_modal(true)`, focusing a notification-landmark node mounted in a
+notification layer so focus can move there from a trapping modal. `AppShell`
+registers `CmdOrCtrl+B` with `use_shortcut` (focusing the toggle before hiding
+a focused sidebar item and staying blocked by its modal dialog); its old
+key-down path is removed so one press toggles once. The command dialog story
+registers `CmdOrCtrl+K` with `allow_in_modal(true)` to toggle the palette.
+Tests: `registry_app_shell_shortcut_is_app_wide_and_modal_blocked`,
+`registry_sidebar_provider_shortcut_toggles_once_and_cleans_up`,
+`registry_shortcuts_render_platform_labels_and_keep_children`,
+`registry_toast_viewport_focuses_notifications_with_alt_t`,
+`registry_toast_shortcut_works_inside_a_modal_dialog`,
+`registry_command_dialog_story_toggles_with_cmd_k` in
+`apps/registry-fixture/src/lib.rs`, plus the Kbd light/dark showcase
+snapshots.
+
 ### Scroll, Signal Channels and Paint Culling (M1)
 
 - **Metric and size signals:** `TreeHandle::scroll_metrics(node)` yields a
@@ -1404,6 +1771,21 @@ quiet text field with caret and `backdrop-blur` on the dialog layer):
   `data-state="dragging"` from a press on lock). If the thumb loses
   pointer capture or viewport/thumb are removed during a drag, the
   drag ends cleanly without a hanging state and without panic.
+- **Sticky positioning:** `position: sticky` nodes are shifted visually
+  relative to their nearest scroll-container ancestor per axis using their set
+  `top`/`right`/`bottom`/`left` insets (`top` wins over `bottom`, `left` over
+  `right`, percentages resolve against the container padding box), then
+  clamped to the parent's content box with margins. The shift is stored as an
+  incremental `sticky_offset` and applied by published/access bounds, paint,
+  culling, hit testing, window-to-local mapping, scroll_into_view, overlays
+  and text selection. Outer scroll containers move the inner container and its
+  sticky descendants together; nested sticky descendants include ancestor
+  sticky shifts. When a sibling list contains a sticky node, positioned
+  children (`relative`, `absolute`, `fixed`, `sticky`) paint and hit-test after
+  static siblings at the same `z-index` in document order; `z-index` remains
+  primary and lists without sticky nodes keep the existing order. Trees
+  without sticky nodes skip the pass; scroll-only changes update offsets
+  without layout.
 - **Modal scroll lock:** with an open modal, `scroll_allowed_for` applies to
   wheel/trackpad, overscroll chaining and the keyboard ways (arrows, PageUp/Down,
   Home/End, Space/Shift+Space), including the default scroll area resolved without focus;
@@ -1431,6 +1813,60 @@ quiet text field with caret and `backdrop-blur` on the dialog layer):
   subtrees are rebuilt per frame, and scrolling marks the container
   PAINT dirty so that scenes are correct again after scrolling back.
 
+### Text Selection (`rui_core::text_selection`)
+
+- **Scope:** static text is selectable where `select-text` or `select-all` applies.
+  The topmost element of a contiguous selectable subtree is the scope; a selection
+  starts and ends in one scope and covers its text in document order. `select-none`
+  subtrees and controls (buttons, inputs, menu items, tabs, options and similar roles)
+  that do not set `select-*` themselves are left out of highlight and copied text.
+- **State:** the tree holds at most one selection. Each end is a text node plus a byte
+  offset into its laid-out text, with the layout owner as a fallback for replaced
+  inline runs. Appended text therefore leaves the selection in place, a shortened text
+  clamps it, and it is cleared when the node of an end is gone. A static selection
+  collapses the selections of all text fields; a selection in the focused text field
+  clears the static one.
+- **Pointer:** the selection starts on a primary press that no handler prevented and
+  without pointer capture. It extends once the pointer moved more than 3 px, by word
+  after a double press and by paragraph (up to a hard line break) after a triple press.
+  Shift+press moves the free end. A drag that selects suppresses the click, so links
+  only activate without movement. `on:dragstart` handlers and pointer capture win.
+  A press on a control or on `select-none` content keeps the selection; a press on
+  other unselectable content clears it.
+- **Auto-scroll:** while the drag is past the edge of the nearest scroll container that
+  can still scroll that way, every frame scrolls by elapsed time (120 px/s plus 12 px/s
+  per pixel of distance, at most 2400 px/s and 100 ms per step) and reports the next
+  step as `next_wakeup`.
+- **Keys:** after the handlers of the focused path and overlay dismissal, Cmd/Ctrl+C
+  copies, Cmd/Ctrl+A selects the scope around the focus or the current selection
+  unless a text field is focused, and Escape clears. A focused text field without a
+  selection of its own leaves Copy to the static selection. On platforms with a primary
+  selection it is written on release and on Cmd/Ctrl+A.
+- **Copied text:** blocks are joined with one line break and inline runs of a rich text
+  paragraph with none. Soft wraps add nothing. `whitespace-pre` and
+  `whitespace-pre-wrap` are copied verbatim, including empty lines.
+- **Paint:** `sync_selection` runs after layout and before paint, computes the byte ranges
+  per text layout and marks only text with a changed range PAINT dirty. The highlight
+  lies behind the glyphs in the same layer and uses the color of text fields
+  (foreground at 30 %). Without a selection it returns immediately.
+- **Virtualized lists:** `TextRows`, registered with `UiTree::set_text_rows(container, rows)`,
+  supplies row keys and the text of rows that are not mounted. Selection ends then name
+  the row as well. `VirtualList` registers itself; `VirtualList::copy_text` supplies the
+  text of unmounted rows, which are otherwise missing from the copied text.
+- **Access:** `UiTree::selected_text()`, `UiTree::clear_text_selection()`,
+  `TreeHandle::selected_text() -> Signal<Option<String>>` (created lazily, updated after
+  the frame) and `TreeHandle::clear_text_selection()`.
+- **Limits:** truncated text is copied as laid out, including the ellipsis. Every text
+  outside a `rich_text` is a block, also flex siblings on one line. `cursor-default` cannot be told from
+  an unset cursor, so the text cursor replaces both; links keep their own cursor. A scope inside
+  a recycled row is cleared with the row, and in a list nested in a row of another list only
+  mounted rows count. If `copy_text` supplies other text than the row renders, for
+  example Markdown, a partly selected end row uses the rendered text. The selection of
+  static text is not reported to AccessKit.
+
+Tests: `crates/rui/tests/text_selection.rs` (Taffy and Parley without a GPU) and the unit
+tests of the module.
+
 ### Integration Gate M1/M2 (Core and Text Input)
 
 The gate is complete; the points are secured by tests:
@@ -1444,8 +1880,10 @@ The gate is complete; the points are secured by tests:
   update), `rui-primitives/tests/text_field.rs` (prop reaches the
   access node), adapter test in `rui-platform/src/access.rs`.
 - **TextArea submission:** Ctrl+Enter (Linux/Windows) or Cmd+Enter (macOS)
-  triggers `on_submit`; Enter continues to insert a line break. The
-  shortcut resolution lies in `resolve_action` (`rui-primitives/src/text_field.rs`,
+  triggers `on_submit`; Enter inserts a line break. With
+  `submit_on_enter(true)` Enter submits too, and Shift+Enter or Alt+Enter
+  inserts the line break. A key that belongs to a composition never submits,
+  and neither does the key repeat of a held Enter. The shortcut resolution lies in `resolve_action` (`rui-primitives/src/text_field.rs`,
   unit tests there); the integration test is in `rui/tests/text_input.rs`.
 - **Reactive executor in `HeadlessApp`:** `pump`, `advance_time` and
   `wait_for_animations` call `run_ready_tasks` so that `spawn_local`/
@@ -1498,8 +1936,9 @@ The gate is complete; the points are secured by tests:
   `EventCtx`, `InputEvent`, `Modifiers`, `AccessRole`, `Callback`, `signal`, `Signal`,
   `Memo`, `Prop`, `IntoProp`, `IntoCallback`, `AttrValue`, `TreeHandle`,
   `DirtyFlags`, `BuildCx`, `NodeId`, `NodeKind`, `SourceLocation`, `Children`,
-  `Children`-Builder, `div`, `text`, `img`, `svg`, `component`, `ComponentView`,
-  `For`, `Show`, `Switch`, `Element`, `ElementPatch`, `AnyView`, `View`.
+  `Children`-Builder, `div`, `text`, `rich_text`, `img`, `svg`, `component`,
+  `ComponentView`, `For`, `Show`, `Switch`, `Element`, `ElementPatch`, `AnyView`,
+  `View`.
 - `rui` re-exports `__rt` unchanged (`pub use rui_core::__rt;`).
 - Crates without a facade, in particular `rui-primitives`, write at the crate root
   `extern crate rui_core as rui;`. This way `::rui::__rt::…` also resolves there; a test
@@ -1514,9 +1953,10 @@ expansions describe the target picture.
 
 Syntax:
 
-- Intrinsic tags (`div`, `text`, `img`, `svg`) become builders from
+- Intrinsic tags (`div`, `text`, `rich_text`, `img`, `svg`) become builders from
   `::rui::__rt::view::…`. Further HTML-like tags map to `div` with
-  matching attributes/roles for now.
+  matching attributes/roles for now (`<a>` gets role `Link`, `<span>` is a plain
+  `div`, and inside `<rich_text>` both act as inline elements).
 - `class="…"` is parsed at compile time, checked against utility table and theme
   and becomes `Class::from_static(source, &[…])` with static `StyleDecl`s. Unknown
   classes, missing tokens and wrong variants are compile errors with suggestion.
@@ -2162,20 +2602,21 @@ running process.
 | Crate | Functional in M0 | `todo!()` / Stub (Task) |
 | --- | --- | --- |
 | `rui-style` | All types, `const` construction, `resolve` with collision-free variant order, `merge`, `Theme` defaults, diagnostics, split transform/gradient/transition/shadow/grid fields, `parse_class` (all v0.1 utility groups, variants, arbitrary values, tokens), `Theme::from_toml`/`from_toml_file`, `import_css_theme` (incl. `ThemeImport`/`ThemeWarning`), `utility_catalog`, contrast computation | – |
-| `rui-core` | `geom`, `reactive` (incl. `flush_effects`, local `spawn_local`/`resource` executor with waker/`SignalSender`, `IntoProp`, `IntoCallback`), `view`/`tree` (incl. `TreeHandle`, `ComponentView`, `For`/`Show`/`Switch` with reactive rebuild (Switch additionally with keep-alive branches, focus change and live region announcement), `ColorScheme` with override and reactive signal, `Fn() -> V` views with own owner per evaluation, untracked component/child mounts, one `UiTree` per window with multiple document roots, generation-bearing `NodeId`s with slot reuse, `needs_frame`/frame callback, `handle_event_at`, `ElementPatch`, bindings, owner, `hot_patch` with override table, patch application and mount overrides), `events` (incl. `EventCtx` services, capture/bubble, `TripleClick`), `focus` (tab order, `focus-visible`, scopes, focus preservation across window focus loss), `access` (incl. `AccessAction`, incremental `AccessUpdate`, `access_actions`/`access_action`, hiding of hidden subtrees), `scene` types, anim/scene types, `scroll`, `list`, `overlay` (portal layers, positioning with anchor AABB and size limiting, dismiss stack, `OverlayPriority`, focus scope/modal locks, focus merge via `AccessUpdate::focus_cleared`, cleanup of the overlay root in the frame), traits (`LayoutEngine`, `TextSystem`, `TextEditor`, `Renderer`, `Platform`, `AppHandler`, `Clipboard`, `MemoryClipboard`), incremental frame pipeline (`Style`/layout dirty/access update, layout/text/paint caches, layer/transform/clip/opacity, padding box clip, ring/outline geometry, final text layout, editor nodes (measurement, paint, caret blinking via `next_wakeup`, auto scroll, placeholder), hit test, canvas/surface nodes (`NodeKind::Canvas` with command recording and signal-driven redrawing, `NodeKind::Surface` for viewports), intrinsic image sizes via `set_image_sizer`) | – |
+| `rui-core` | `geom`, `reactive` (incl. `flush_effects`, local `spawn_local`/`resource` executor with waker/`SignalSender`, `IntoProp`, `IntoCallback`), `view`/`tree` (incl. `TreeHandle`, `ComponentView`, `For`/`Show`/`Switch` with reactive rebuild (Switch additionally with keep-alive branches, focus change and live region announcement), `ColorScheme` with override and reactive signal, `Fn() -> V` views with own owner per evaluation, untracked component/child mounts, one `UiTree` per window with multiple document roots, generation-bearing `NodeId`s with slot reuse, `needs_frame`/frame callback, `handle_event_at`, `ElementPatch`, bindings, owner, `hot_patch` with override table, patch application and mount overrides), `events` (incl. `EventCtx` services, capture/bubble, `TripleClick`), `shortcut` (`Shortcut` parsing/labels/parts/spoken text/`menu_shortcut`, scoped `use_shortcut`, `ShortcutCtx`, modal filtering, platform `TextPlatform`), `focus` (tab order, `focus-visible`, scopes, focus preservation across window focus loss), `access` (incl. `AccessAction`, incremental `AccessUpdate`, `access_actions`/`access_action`, hiding of hidden subtrees), `scene` types, anim/scene types, `scroll`, `list`, `overlay` (portal layers, positioning with anchor AABB and size limiting, dismiss stack, `OverlayPriority`, focus scope/modal locks, focus merge via `AccessUpdate::focus_cleared`, cleanup of the overlay root in the frame), traits (`LayoutEngine`, `TextSystem`, `TextEditor`, `Renderer`, `Platform`, `AppHandler`, `Clipboard`, `MemoryClipboard`), incremental frame pipeline (`Style`/layout dirty/access update, layout/text/paint caches, layer/transform/clip/opacity, padding box clip, ring/outline geometry, final text layout, editor nodes (measurement, paint, caret blinking via `next_wakeup`, auto scroll, placeholder), hit test, canvas/surface nodes (`NodeKind::Canvas` with command recording and signal-driven redrawing, `NodeKind::Surface` for viewports), intrinsic image sizes via `set_image_sizer`, `ImageSrc` in-memory view sources and image load-state signals) | – |
 | `rui-macros` | `view!`, `tw!`, `variants!`, `#[component]`, `#[story]`, `#[derive(Store)]`, theme checking and template/story registration | – |
 | `rui-template` | Shared `view!` parser, file scan (`scan_file`) and template comparison (`diff_source`) with syn-free patch, rebuild and syntax error types; classes are not checked | – |
 | `rui-layout` | `TaffyLayoutEngine`: style mapping (block, flex, grid, inline approximation), node management, targeted dirty marking, measure callback, content size, pixel rounding, benchmark with 10,000 nodes | – |
 | `rui-text` | `ParleyTextSystem`: embedded fonts (Inter, JetBrains Mono, Twemoji Mozilla), system font switch, shaping with fallback/bidi/ellipsis/line clamp/decorations, hit test, caret/selection, glyph rasterization (outlines, grayscale AA, subpixel, bitmap and COLR emoji), LRU layout cache (4096), `ParleyEditor` (`create_editor`/`editor_factory`) with grapheme cluster deletion, word/line/document navigation, bidi, diff undo with grouping and byte limit, IME preedit and password mode, module files `fonts`, `layout`, `raster`, `editor` | – |
-| `rui-render` | `WgpuRenderer` (`render-core`): `GpuContext` with shared instance/adapter/device, window surface with format choice and Outdated/Lost recovery, headless capture (`RGBA8`, PNG), instancing pipelines for quad/shadow/glyph/image/composite, growing glyph atlas with multiple pages, eviction after 120 frames and bounded negative cache, scissor/SDF clipping with offscreen resolution over eight round clips, nested layers (`SceneItem::Layer`), cropped offscreen layers with release, pixel snapping of pure translations, shadow cutout at the element shape, multi-stage GPU blur for `blur-*`/`backdrop-blur-*` (backdrop copy with mask insertion, intermediate target without `COPY_SRC`), quantized supersampling stages (1/1.5/2/3/4) for scaled layers, tiny-skia paths, resvg SVG with `currentColor` tint, file images (PNG/SVG) with bounded cache, external wgpu textures via `SurfaceRegistry` with thread-local paint registration | – |
+| `rui-render` | `WgpuRenderer` (`render-core`): `GpuContext` with shared instance/adapter/device, window surface with format choice and Outdated/Lost recovery, headless capture (`RGBA8`, PNG), instancing pipelines for quad/shadow/glyph/image/composite, growing glyph atlas with multiple pages, eviction after 120 frames and bounded negative cache, scissor/SDF clipping with offscreen resolution over eight round clips, nested layers (`SceneItem::Layer`), cropped offscreen layers with release, pixel snapping of pure translations, shadow cutout at the element shape, multi-stage GPU blur for `blur-*`/`backdrop-blur-*` (backdrop copy with mask insertion, intermediate target without `COPY_SRC`), quantized supersampling stages (1/1.5/2/3/4) for scaled layers, tiny-skia paths, resvg SVG with `currentColor` tint, file and encoded images (PNG/JPEG/WebP/SVG) decoded on a bounded worker pool with EXIF orientation, retries, load-state signals, and byte-bounded cache, external wgpu textures via `SurfaceRegistry` with thread-local paint registration | – |
 | `rui-platform` | `WinitPlatform` with winit 0.30 event loop, multiple windows, event translation (pointer, scroll with phases, keyboard logical/physical, modifiers, file drop, focus, resize, scaling, system theme, IME), redraw/timer/waker, cursor and window commands including `CreateFailed`; IME activation and candidate window, on-demand AccessKit adapter with targeted actions, numeric values and text selection properties, arboard on macOS/Windows/X11 as well as Wayland clipboard and primary selection on the app connection, asynchronous native dialogs without `rfd`, muda menus including Windows accelerators, tray, settings polling on macOS/Windows and portal worker on Linux | Linux/BSD menu bar without winit handle; Wayland runtime-tested under Sway 1.10 headless, GNOME/Mutter and KDE/KWin open |
-| `rui-primitives` | 24 primitive module files with roles/keyboard/particularities, additionally `roving`, `popper`, `dismissable`, `focus_scope`, `scroll_area` and `virtual_list`; `text_input`/`text_area`/`text_field` as components with cursor/selection via mouse and keyboard, double/triple click, word- and line-wise dragging, platform conventions (`TextPlatform`), undo/redo, clipboard and primary selection, IME (preedit/commit/cancel), `value`/`default_value`, placeholder, disabled/readonly/password/`max_length`, `on_change`/`on_submit`, auto scroll, blinking caret and auto height (TextArea) as well as accessibility (role, value, text selection), `::rui::__rt` alias test | behavior of the remaining primitives (later tasks) |
+| `rui-primitives` | 29 primitive module files with roles/keyboard/particularities, additionally `roving`, `popper`, `dismissable`, `focus_scope`, `scroll_area` and `virtual_list`; `text_input`/`text_area`/`text_field` as components with cursor/selection via mouse and keyboard, double/triple click, word- and line-wise dragging, platform conventions (`TextPlatform`), undo/redo, clipboard and primary selection, IME (preedit/commit/cancel), `value`/`default_value`, placeholder, disabled/readonly/password/`max_length`, `on_change`/`on_submit`/`on_key`/`on_paste`, `submit_on_enter` (TextArea), `TextFieldHandle`, auto scroll, blinking caret and auto height (TextArea) as well as accessibility (role, value, text selection), `::rui::__rt` alias test | behavior of the remaining primitives (later tasks) |
 | `rui-inspect` | `InspectConfig`/`InspectLimits`, `InspectServer` with own HTTP thread, `poll` handover to the UI thread, waker, `InspectBackend` trait, serializable tool types, JSON-RPC 2.0/MCP protocol (`2025-06-18`, streamable HTTP, stateless), tool schemas and dispatch (`tree`, `query`, `click`, `type`, `key`, `scroll`, `drag`, `screenshot`, `state`, `set_class`, `wait_for`, `logs`), token generation and constant-time comparison, host/origin checking, limits, timeouts, `LogBuffer` ring buffer, debug build gate with release stub, error codes RUI9001–RUI9012 | accessibility lints as own pass (LogKind prepared) |
 | `rui-test` | `HeadlessApp` (fixed size/scaling, virtual clock, supplied fonts, real Taffy/Parley/Wgpu path, drives the reactive executor in `pump`/`advance_time`/`wait_for_animations` via `run_ready_tasks`), serializable `Command`/`CommandResult` types with shared execution (basis for the inspect server), `query`/`click`/`hover`/`type_text`/`key`/`scroll`/`drag`/`screenshot`/`wait_for`/`advance_time`, `Tolerance`, `SnapshotDiff`, `compare_images`, `diff_image`, golden files with update mode via `RUI_UPDATE_SNAPSHOTS` and diff artifacts `*.actual.png`/`*.diff.png`/`*.diff.txt`, story reader (`stories`) and `render_story` via an encapsulated linker section module with sentinels, `access_map` accessor and public `parse_key_name` for the inspect bridge in `rui`; queries also see the overlay root | – |
+| `rui-icons` | Lucide icons as one `Icon` constant per icon (`name`, `svg`, `svg_with_stroke_width`), generated by `scripts/generate-icons.py` from a pinned release; `ALL` and `by_name` only with feature `lookup` (facade: `icons-lookup`) | – |
 | `rui` | Facade: re-exports of all crates, `__rt`, macros, `backend` module, modules `app`, `canvas`, `viewport`, `inspect`, `hot_reload` (patch conversion with feature `hot-reload`) as well as `hot_reload::dev` (loopback transport for `cargo rui dev`, feature- and environment-variable-controlled, wired via `DevHook` in `App::run`); `inspect` (feature `inspect`, debug only): `InspectBackend` implementations for `HeadlessApp` (`HeadlessInspect`/`HeadlessInspectServer`) and the window app (start via `RUI_INSPECT`, poll on the UI thread, token file with 0600, panic hook), shared core via `UiTree`/accessibility map, `set_class` via hot patches, screenshot readback with element crop, error codes RUI8800–RUI8801 | `state` enumerates only signals of the tree owner; `set_class` changes all nodes with the same source location and parses against `Theme::default()` |
 | `cargo-rui` | Library plus thin binary: `init`, `add` (recursive dependencies, tokens light/dark, fixed list of workspace crates), `diff`, `update` (three-way merge with conflict markers, refusal on unresolved markers RUI0023), `search`, `registry build`, `theme import`, `explain` (incl. RUI0042), `screenshot` (story detection via generated runner under `<target_directory>/rui-runner/<project-hash>`, component/`--story` filter, `--all`, `--list`, `--size`, `--scale`, `--dark`, `--out`, `--locked`, `--offline`, `--dry-run`, stable `--json` schemas, safe file names, partial error preservation incl. panic/abort/timeout isolation with restart, live progress on stderr, request file protocol, full `rui` dependency specification with workspace inheritance, `[patch]` and `Cargo.lock`, network error RUI0048, library API in `cargo_rui::screenshot`), `bundle` (`[bundle]` in `rui.toml` strictly validated incl. `binary`, icon list and `publisher`; release build in the project folder with `--message-format=json-render-diagnostics` and binary selection via `--bin`/`[bundle] binary`/`default-run`/only binary, `executable` from Cargo JSON; `.app`/DMG with icon choice `.icns`/`.png` (PNG via `sips`), staged `/Applications` link, `codesign` without `--deep`, notarization only with `--sign-identity` and signed DMG; AppImage only with PNG/SVG icon and Hicolor from PNG IHDR; Flatpak manifest/build plus `.flatpak` via `flatpak build-bundle` (host binary must match the runtime's glibc); MSI with architecture from the build target, `RemoveFolder` and `publisher`; `--target-triple` for cross compilation with advance checking of Rust target (RUI0049) and linker (RUI0050); `--locked`/`--offline` pass-through; network error RUI0048; pure metadata generators, warnings in the result for missing icons; tools only per argument list, live progress on stderr in text mode, error tail from stdout and stderr, missing tools RUI0045, host boundaries reported, output directory with marking `.cargo-rui-bundle` and unique target folders, `--force` only in marked directory, relative roots are made absolute, `--json`, `--dry-run`, `--force`), `--json` with stable schema, `--dry-run`, `--force`; registries embedded (`registry/`), per `@namespace` in `rui.toml`, URL (only https/localhost, redirects checked per hop) and local path; state in `.rui/lock.json` plus originals in `.rui/original/`; target paths symlink-checked (RUI0042), size limits, atomic write accesses with rollback, `dev` (hot reload stage 1: package resolution via `cargo metadata`, build with `--features rui/hot-reload`, baseline snapshot of `src/**/*.rs`, polling with fixed period, loopback transport with session token from `getrandom`, automatic rebuild on `RebuildRequired` except `--no-rebuild`, live progress on stderr, `--json` event protocol, error codes RUI0032–RUI0036) | – |
 | `apps/*` | Workspace members per glob: `hello` (card with text, button, counter, hover and dark mode plus snapshot/interaction tests), `cube` (rotating 3D cube with depth test in a `Viewport`, shared device via `App::with_gpu_context`, own texture with reallocation on `on:resize`, rotation via pointer drag), `agent-desktop` (reference app in the style of a coding agent: project and thread sidebar with virtualized list, chat with composer, command palette, settings), `editor-shell` (editor prototype with native menu bar, dockable panels, wgpu `Viewport` with shared scene and inspector) and `perf` (measuring app for the acceptance budgets: virtualized 10,000-line list, scroll and idle measurement as JSON line) | – |
-| `registry/` | Reference registry with 10 components and 2 blocks (`items/`, `index.json`, schema), outside the workspace (`exclude`); the CLI embeds a copy; `apps/registry-fixture` compiles the sources verbatim | – |
+| `registry/` | Reference registry with components and blocks (`items/`, `index.json`, schema), outside the workspace (`exclude`); the CLI embeds a copy generated from the index; `apps/registry-fixture` compiles the sources verbatim | – |
 
 ## Deviations and Decisions
 
@@ -2193,7 +2634,7 @@ running process.
 - `Prop` declarations cover all fields of `ComputedStyle`; comfort classes like
   `p-4` are later expanded by the parser into these declarations.
 - `into_prop` is solved via marker types (`ValueTag`, `SignalTag`, `MemoTag`,
-  `PropTag`, `ClosureTag`, `StrTag`, `Attr*`) so that the blanket implementation for
+  `PropTag`, `ClosureTag`, `StrTag`, `ImageSrcTag`, `ImageClosureTag`, `Attr*`) so that the blanket implementation for
   values does not collide with `Signal`/`Memo`/`Prop`/closure. `attr` accepts besides
   the required forms additionally signals/memos/closures (with `AttrValue` values);
   with reactive `class: Prop<Class>`, `class_if` takes condition and class via
@@ -2222,7 +2663,8 @@ running process.
   open or pending window remains, `run` ends with `PlatformError::Window`. An app without
   ever requested window keeps waiting as before.
 - `Platform` keeps the direct `clipboard_*` methods; the handler side uses the
-  object-safe `Clipboard` trait (`read`/`write`/`read_primary`/`write_primary`
+  object-safe `Clipboard` trait (`read`/`write`/`read_primary`/`write_primary`/
+  `read_image`/`write_image`/`read_files`
   without error return; platform errors become `None`). The default in the `UiTree` is
   `MemoryClipboard`.
 - `OpenDialogCallback`/`SaveDialogCallback` are own box callbacks; the dialogs
@@ -2368,6 +2810,21 @@ running process.
   after a pause of 500 ms (`UNDO_GROUP_PAUSE`, time via `EventCtx::now()` from
   `handle_event_at`, never `Instant::now()` in the logic) and before every insertion from
   clipboard or primary selection (`TextEditor::close_undo_group`).
+- `on_key` runs before the commands of the field; `true` calls
+  `prevent_default`, so neither the field nor the default of the tree (Tab,
+  overlay Escape, text input) sees the key. `on_paste` gets a `PasteContent`
+  with text, image and files; without a handler, or when it returns `false`,
+  the text is pasted.
+- `TextFieldHandle` is a cloneable handle bound while the field is mounted.
+  Offsets are UTF-8 bytes of the value, also for password fields; offsets
+  inside a character move down to its start. `insert_at_caret` and
+  `replace_range` take the path of typed text (own undo group, `max_length`,
+  `on_change`, controlled value) and return `false` when nothing changed, the
+  field is unbound, disabled, read-only or composing. Reads are tracked by the
+  reactive runtime through `revision()`. `caret_rect()` combines the current
+  editor layout with the transform of the last painted frame; when the field
+  moves or grows, `revision()` changes again in the following frame. Scrolling
+  an ancestor alone does not change it.
 - Known boundaries of the M2 state: caret affinity is a heuristic (downstream,
   fallback upstream) because the trait does not pass through parley's affinity; the
   visual line end with bidi can be a non-len byte offset; word dragging
@@ -2465,8 +2922,10 @@ body size (`max_body_bytes`, HTTP 413), concurrent connections
 `wait_for` timeout (`max_wait_timeout_ms`); `request_timeout_ms` limits the
 waiting time on the UI thread. Rejected connections beyond `max_connections`
 receive a 503 answer for at most 250 ms (bounded number of parallel
-rejections; beyond that they are closed immediately); `shutdown()` also closes
-these sockets and interrupts their waiting time. Failing `accept` calls
+rejections; beyond that they are closed immediately). After the answer the
+worker closes its sending side and reads on for at most 100 ms, so a client
+that is still sending receives the answer instead of a reset; `shutdown()` also
+closes these sockets and interrupts their waiting time. Failing `accept` calls
 (e.g. `EMFILE`) wait with a short backoff interruptible by shutdown
 (10 ms to 250 ms) instead of spinning fully. `shutdown()` and `Drop` set the
 shutdown signal, wake the accept loop via loopback connection, close active and

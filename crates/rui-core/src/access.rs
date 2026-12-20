@@ -51,6 +51,20 @@ pub enum AccessRole {
     List,
     /// List item.
     ListItem,
+    /// Table grid.
+    Table,
+    /// Row inside a table, tree grid, or tree.
+    Row,
+    /// Cell inside a table row.
+    Cell,
+    /// Column header cell.
+    ColumnHeader,
+    /// Row header cell.
+    RowHeader,
+    /// Tree view.
+    Tree,
+    /// Item inside a tree view.
+    TreeItem,
     /// Menu container.
     Menu,
     /// Menu bar.
@@ -85,6 +99,8 @@ pub enum AccessRole {
     ScrollBar,
     /// Separator line.
     Separator,
+    /// Resizable splitter between two panes.
+    Splitter,
     /// Group of related controls.
     Group,
     /// Named landmark region.
@@ -309,7 +325,8 @@ pub struct AccessNode {
     /// keyboard focus on the container while pointing at an inner item, such
     /// as a combobox input pointing at the highlighted option.
     pub active_descendant: Option<NodeId>,
-    /// Checked state for checkable controls.
+    /// Checked state of checkable controls (ARIA `aria-checked`) and pressed
+    /// state of toggle buttons (ARIA `aria-pressed`).
     pub checked: Option<AccessChecked>,
     /// Orientation of the control (ARIA `aria-orientation`).
     pub orientation: Option<AccessOrientation>,

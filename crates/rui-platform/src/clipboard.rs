@@ -1,15 +1,26 @@
 //! Clipboard and primary selection access.
 //!
-//! Text clipboard access goes through `arboard` on macOS, Windows, and X11.
+//! Text, images, and file lists go through `arboard` on macOS, Windows, and X11.
 //! Linux primary selection uses arboard's X11 selection extension. Wayland uses
-//! the application's display connection with independent protocol state.
+//! the application's display connection with independent protocol state and
+//! transfers images as `image/png` and files as `text/uri-list`.
+//!
+//! Images beyond [`MAX_CLIPBOARD_IMAGE_BYTES`](rui_core::traits::MAX_CLIPBOARD_IMAGE_BYTES)
+//! and lists beyond `MAX_FILES` paths are cut off. arboard decodes an image
+//! before the size is known here; its decoder has an allocation limit of its own.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 #[cfg(target_os = "linux")]
 use std::time::Duration;
 
-use rui_core::traits::{Clipboard, PlatformError};
+use rui_core::scene::Image;
+use rui_core::traits::{Clipboard, PlatformError, is_clipboard_image};
+
+/// Largest number of files read from the clipboard.
+const MAX_FILES: usize = 4096;
 
 #[cfg(target_os = "linux")]
 const WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -141,6 +152,52 @@ impl SystemClipboard {
         }
     }
 
+    /// Reads an image, returning `None` when the clipboard holds no usable one.
+    pub(crate) fn read_image(&mut self) -> Result<Option<Image>, PlatformError> {
+        #[cfg(target_os = "linux")]
+        if self.use_wayland() {
+            return self.wayland_clipboard()?.read_image();
+        }
+        match self.clipboard()?.get_image() {
+            Ok(image) => Ok(core_image(image)),
+            Err(arboard::Error::ContentNotAvailable) => Ok(None),
+            Err(error) => Err(PlatformError::Clipboard(error.to_string())),
+        }
+    }
+
+    /// Replaces the clipboard content with an image.
+    pub(crate) fn write_image(&mut self, image: &Image) -> Result<(), PlatformError> {
+        if !is_clipboard_image(image) {
+            return Err(PlatformError::Clipboard(String::from(
+                "the image is malformed or too large for the clipboard",
+            )));
+        }
+        #[cfg(target_os = "linux")]
+        if self.use_wayland() {
+            return self.wayland_clipboard()?.write_image(image);
+        }
+        self.clipboard()?
+            .set_image(arboard::ImageData {
+                width: image.width as usize,
+                height: image.height as usize,
+                bytes: Cow::Borrowed(&image.data),
+            })
+            .map_err(|error| PlatformError::Clipboard(error.to_string()))
+    }
+
+    /// Reads the paths of copied files; empty when the clipboard holds none.
+    pub(crate) fn read_files(&mut self) -> Result<Vec<PathBuf>, PlatformError> {
+        #[cfg(target_os = "linux")]
+        if self.use_wayland() {
+            return self.wayland_clipboard()?.read_files().map(usable_files);
+        }
+        match self.clipboard()?.get().file_list() {
+            Ok(files) => Ok(usable_files(files)),
+            Err(arboard::Error::ContentNotAvailable) => Ok(Vec::new()),
+            Err(error) => Err(PlatformError::Clipboard(error.to_string())),
+        }
+    }
+
     /// Writes text to the X11 primary selection.
     #[cfg(target_os = "linux")]
     pub(crate) fn write_primary(&mut self, text: &str) -> Result<(), PlatformError> {
@@ -189,6 +246,20 @@ impl SystemClipboard {
             "primary selection is only available on Linux",
         )))
     }
+}
+
+/// Converts an arboard image, dropping malformed and oversized ones.
+fn core_image(image: arboard::ImageData<'_>) -> Option<Image> {
+    let width = u32::try_from(image.width).ok()?;
+    let height = u32::try_from(image.height).ok()?;
+    Some(Image::new(width, height, image.bytes.into_owned())).filter(is_clipboard_image)
+}
+
+/// Keeps absolute paths up to the file limit.
+fn usable_files(mut files: Vec<PathBuf>) -> Vec<PathBuf> {
+    files.retain(|path| path.is_absolute());
+    files.truncate(MAX_FILES);
+    files
 }
 
 #[cfg(target_os = "linux")]
@@ -277,6 +348,49 @@ impl Clipboard for SharedClipboard {
 
     fn write_primary(&self, text: &str) {
         let _ = self.write_primary_system(text);
+    }
+
+    fn read_image(&self) -> Option<Image> {
+        self.inner.borrow_mut().read_image().ok().flatten()
+    }
+
+    fn write_image(&self, image: &Image) {
+        let _ = self.inner.borrow_mut().write_image(image);
+    }
+
+    fn read_files(&self) -> Vec<PathBuf> {
+        self.inner.borrow_mut().read_files().unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_images_are_dropped() {
+        let image = |width, height, len| arboard::ImageData {
+            width,
+            height,
+            bytes: Cow::Owned(vec![7; len]),
+        };
+        assert_eq!(
+            core_image(image(1, 2, 8)),
+            Some(Image::new(1, 2, vec![7; 8]))
+        );
+        assert_eq!(core_image(image(2, 2, 8)), None);
+        assert_eq!(core_image(image(0, 0, 0)), None);
+        assert_eq!(core_image(image(usize::MAX, 1, 4)), None);
+    }
+
+    #[test]
+    fn file_lists_are_absolute_and_bounded() {
+        let root = std::env::temp_dir();
+        assert!(usable_files(vec![PathBuf::from("host/share")]).is_empty());
+        assert_eq!(
+            usable_files(vec![root.clone(); MAX_FILES + 1]).len(),
+            MAX_FILES
+        );
     }
 }
 

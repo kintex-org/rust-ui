@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rui_style::{
-    Class, ComputedStyle, CursorStyle, Display, GradientDirection, Length, LineHeight, ResolveCx,
-    Rgba, States, TextAlign, TextOverflow, WhiteSpace,
+    Class, ComputedStyle, CursorStyle, Display, GradientDirection, Length, LineHeight, Position,
+    ResolveCx, Rgba, States, TextAlign, TextOverflow, WhiteSpace,
 };
 
 use crate::access::{
@@ -27,15 +27,16 @@ use crate::scene::{
     Blur, Border, Brush, Clip, GlyphRun, Gradient, GradientStop, ImagePrimitive, ImageSource,
     Layer, LayerId, PathCommand, PathPrimitive, Quad, Scene, SceneItem, Shadow, Surface,
 };
+use crate::text_selection::{selection_highlight, sync_selection};
 use crate::traits::{
-    Affinity, AvailableSpace, Cursor, EditorHandle, LayoutEngine, LayoutId, LayoutOutput,
-    MeasureInput, NodeLayout, ParagraphStyle, TextLayout, TextSelection, TextSpan, TextStyle,
-    TextSystem,
+    Affinity, AvailableSpace, Cursor, EditorHandle, InlineSpanPadding, LayoutEngine, LayoutId,
+    LayoutOutput, MeasureInput, NodeLayout, ParagraphStyle, TextLayout, TextSelection, TextSpan,
+    TextStyle, TextSystem,
 };
 use crate::tree::{
-    DirtyFlags, Node, NodeId, NodeKind, PresenceExit, PresenceLifecycle, UiTree, shrink_corners,
-    style_clip_corners, style_has_clip, style_transform, transform_is_identity,
-    transform_to_affine,
+    DirtyFlags, Node, NodeId, NodeKind, PresenceExit, PresenceLifecycle, UiTree, VisualAccum,
+    child_visual_offset, root_visual_offset, shrink_corners, sort_paint_order, style_clip_corners,
+    style_has_clip, style_transform, transform_is_identity, transform_to_affine,
 };
 
 /// Backend services borrowed during [`UiTree::frame`].
@@ -171,6 +172,24 @@ impl PipelineState {
 }
 
 impl RootState {
+    /// Returns the laid-out text of a node and, for rich text, the source node
+    /// of each span.
+    pub(crate) fn text_layout(&self, id: NodeId) -> Option<(&Rc<dyn TextLayout>, &[NodeId])> {
+        let cached = self.text_layouts.get(&id)?;
+        Some((cached.layout.as_ref()?, &cached.span_nodes))
+    }
+
+    /// Returns the selection rectangles of a text layout owner.
+    fn highlight_rects(&self, id: NodeId, layout: &dyn TextLayout, origin: Point) -> Vec<Rect> {
+        self.highlights
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .flat_map(|range| layout.selection_rects(range.clone()))
+            .map(|rect| rect.translate(origin))
+            .collect()
+    }
+
     /// Returns whether removed layout or accessibility nodes still need to be
     /// reported in a frame output.
     pub(crate) fn has_cleanup_work(&self) -> bool {
@@ -187,6 +206,7 @@ impl RootState {
                 self.pending_layout_removals.push(layout_id);
             }
             self.text_layouts.remove(id);
+            self.highlights.remove(id);
             self.canvas.remove(id);
             self.resize_notified.remove(id);
             self.animations.remove(id);
@@ -248,6 +268,8 @@ pub(crate) struct RootState {
     pub(crate) pending_frame: bool,
     /// Scroll revision last published into the shared bounds snapshot.
     published_scroll_revision: u64,
+    /// Selected byte ranges per text layout owner.
+    pub(crate) highlights: FastMap<NodeId, Vec<std::ops::Range<usize>>>,
 }
 
 struct LayoutNodeState {
@@ -261,6 +283,9 @@ struct CachedText {
     key: TextLayoutKey,
     size: Size,
     layout: Option<Rc<dyn TextLayout>>,
+    /// Source text node of each span, in document order (empty for non-rich
+    /// text nodes and editor placeholders).
+    span_nodes: Vec<NodeId>,
 }
 
 /// Cached canvas draw output for one node.
@@ -329,10 +354,17 @@ fn caret_next_toggle(epoch: Instant, now: Instant) -> Instant {
     now + Duration::from_millis(remaining as u64)
 }
 
-#[derive(PartialEq)]
-struct TextLayoutKey {
+#[derive(Clone, PartialEq)]
+struct SpanLayoutKey {
     text: String,
     style: TextStyle,
+    padding_left: f32,
+    padding_right: f32,
+}
+
+#[derive(Clone, PartialEq)]
+struct TextLayoutKey {
+    spans: Vec<SpanLayoutKey>,
     paragraph: ParagraphStyle,
     max_width: Option<f32>,
     scale: f32,
@@ -435,6 +467,7 @@ pub(crate) fn run_frame_root(
     tree.begin_frame();
     tree.run_due_timers(now);
     tree.apply_requests();
+    let scroll_wakeup = tree.step_selection_scroll(now);
     if root.is_none() && tree.overlay_has_work() {
         let initial_force = tree.force_frame;
         let main = frame_single_root(tree, services, size, scale, now, None);
@@ -455,7 +488,12 @@ pub(crate) fn run_frame_root(
         tree.force_frame = main_force || overlay_force;
         tree.end_frame();
         let mut output = merge_frame_outputs(main, overlay);
-        output.next_wakeup = match (output.next_wakeup, tree.next_timer_wakeup()) {
+        let timer_wakeup = tree
+            .next_timer_wakeup()
+            .into_iter()
+            .chain(scroll_wakeup)
+            .min();
+        output.next_wakeup = match (output.next_wakeup, timer_wakeup) {
             (Some(left), Some(right)) => Some(left.min(right)),
             (left, right) => left.or(right),
         };
@@ -463,7 +501,12 @@ pub(crate) fn run_frame_root(
     }
     let mut output = frame_single_root(tree, services, size, scale, now, root);
     tree.end_frame();
-    output.next_wakeup = match (output.next_wakeup, tree.next_timer_wakeup()) {
+    let timer_wakeup = tree
+        .next_timer_wakeup()
+        .into_iter()
+        .chain(scroll_wakeup)
+        .min();
+    output.next_wakeup = match (output.next_wakeup, timer_wakeup) {
         (Some(left), Some(right)) => Some(left.min(right)),
         (left, right) => left.or(right),
     };
@@ -733,6 +776,7 @@ fn frame_root_inner(
     let mut pass = 0;
     let mut work_remaining = true;
     let mut structure_changed = false;
+    let mut layout_ran = false;
     while pass < MAX_LAYOUT_PASSES && work_remaining {
         pass += 1;
         work_remaining = false;
@@ -775,6 +819,7 @@ fn frame_root_inner(
                 })
             });
 
+        layout_ran |= layout_dirty;
         if layout_dirty {
             let mut orphans = std::mem::take(&mut tree.pipeline.orphan_layout_removals);
             let root_is_fragment = tree.node(root).is_some_and(|node| node.is_fragment());
@@ -975,6 +1020,10 @@ fn frame_root_inner(
             tree.clamp_all_scroll_offsets();
         }
 
+        // Sticky offsets depend on the latest layout and clamped scroll
+        // offsets, and are recomputed even when only scrolling changed.
+        tree.update_sticky_offsets(root);
+
         if tree.overlay_root == Some(root)
             && tree.resolve_overlay_positions(size, &state.animations)
         {
@@ -1093,6 +1142,8 @@ fn frame_root_inner(
         tree.force_frame = true;
     }
 
+    sync_selection(tree, state, root, layout_ran);
+
     // Re-run canvas draw closures whose content size or tracked signals
     // changed and rebuild their scene items before the paint phase.
     let mut paint_bounds = PaintBounds::default();
@@ -1132,11 +1183,7 @@ fn frame_root_inner(
                 .into_iter()
                 .filter(|child| tree.node(*child).is_some())
                 .collect();
-            children.sort_by_key(|child| {
-                tree.node(*child)
-                    .map(|node| node.computed_style.z_index)
-                    .unwrap_or(0)
-            });
+            sort_paint_order(tree, &mut children);
             let root_foreground = tree
                 .node(root)
                 .map(|node| node.computed_style.foreground)
@@ -1144,7 +1191,7 @@ fn frame_root_inner(
             for child in children {
                 let offset = tree
                     .node(child)
-                    .map(|node| node.bounds.origin)
+                    .map(root_visual_offset)
                     .unwrap_or(Point::ZERO);
                 paint_node(
                     tree,
@@ -1164,7 +1211,7 @@ fn frame_root_inner(
         } else {
             let (offset, root_foreground) = tree
                 .node(root)
-                .map(|node| (node.bounds.origin, node.computed_style.foreground))
+                .map(|node| (root_visual_offset(node), node.computed_style.foreground))
                 .unwrap_or((Point::ZERO, Rgba::BLACK));
             paint_node(
                 tree,
@@ -1220,6 +1267,11 @@ fn frame_root_inner(
         .filter(|node| node.computed_style.display != Display::None)
         .map(|node| map_cursor(node.computed_style.cursor))
         .unwrap_or(Cursor::Default);
+    let cursor = if cursor == Cursor::Default && tree.shows_text_cursor(snapshot.hovered) {
+        Cursor::Text
+    } else {
+        cursor
+    };
     let ime_area = snapshot.focused.and_then(|id| {
         // Prefer the editor's caret-following IME area; fall back to
         // visual_bounds for text inputs without an editor.
@@ -1393,7 +1445,10 @@ fn step_animations(
         }
         if foreground_before != foreground_after {
             // Descendants without their own color inherit the animated
-            // foreground; their cached paint must be refreshed too.
+            // foreground; their cached paint must be refreshed too. Mark the
+            // ancestors as well so a enclosing rich-text container repaints
+            // even if the animation change was reported separately.
+            tree.mark_node_dirty(id, DirtyFlags::PAINT);
             mark_subtree_paint_dirty(tree, id);
         }
 
@@ -1665,12 +1720,13 @@ fn update_access(
 ) -> AccessUpdate {
     let mut update = AccessUpdate::new();
     let hidden = hidden_access_nodes(tree, root);
+    let suppressed = suppressed_access_nodes(tree, root, &hidden);
     let stale = stale_access_nodes(tree, state, subtree_ids, &hidden, focused);
     let mut run_owners = FastSet::default();
-    // Ancestors of the current node with the scroll offset accumulated for
+    // Ancestors of the current node with the visual offsets accumulated for
     // their children. `subtree_ids` is in document order, so the parent of
     // every node is still on the stack when the node is reached.
-    let mut scrolled: Vec<(NodeId, Point)> = Vec::new();
+    let mut scrolled: Vec<(NodeId, VisualAccum)> = Vec::new();
     for id in subtree_ids {
         let Some(node) = tree.node(*id) else {
             continue;
@@ -1681,17 +1737,19 @@ fn update_access(
         {
             scrolled.pop();
         }
-        let offset = scrolled.last().map_or(Point::ZERO, |(_, offset)| *offset);
+        let offsets = scrolled
+            .last()
+            .map_or(VisualAccum::default(), |(_, offsets)| *offsets);
         if !node.children.is_empty() {
-            scrolled.push((*id, offset + node.scroll_offset));
+            scrolled.push((*id, offsets.descend(node)));
         }
-        if hidden.contains(id) {
+        if hidden.contains(id) || suppressed.contains(id) {
             if state.access_nodes.remove(id).is_some() {
                 state.access_removed.push(*id);
             }
             continue;
         }
-        let bounds = Rect::from_origin_size(node.bounds.origin - offset, node.bounds.size);
+        let bounds = offsets.rect(node);
         if !stale.contains(id)
             && let Some(cached) = state.access_nodes.get_mut(id)
         {
@@ -1704,7 +1762,7 @@ fn update_access(
             continue;
         }
         let dirty = node.dirty.intersects(DirtyFlags::ACCESS);
-        let candidate = build_access_node(tree, *id, node, bounds, &hidden);
+        let candidate = build_access_node(tree, *id, node, bounds, &hidden, &suppressed);
         let differs = state.access_nodes.get(id) != Some(&candidate);
         let mut changed_run = None;
         if node.editor.is_some() {
@@ -1877,6 +1935,11 @@ fn resolve_style_tree(
         if new_style != *node.computed_style {
             let old_style = Rc::clone(&node.computed_style);
             let layout_changed = layout_styles_differ(&old_style, &new_style);
+            let was_sticky = old_style.position == Position::Sticky;
+            let is_sticky = new_style.position == Position::Sticky;
+            if was_sticky != is_sticky {
+                tree.track_sticky_transition(was_sticky, is_sticky);
+            }
             // C20: reset scroll offset on axes that become overflow:visible.
             let reset_x = old_style.overflow_x != rui_style::Overflow::Visible
                 && new_style.overflow_x == rui_style::Overflow::Visible;
@@ -1885,6 +1948,9 @@ fn resolve_style_tree(
             child_trigger = inheritable_changed(&old_style, &new_style);
             if let Some(node_mut) = tree.node_mut(id) {
                 node_mut.computed_style = Rc::new(new_style);
+                if was_sticky && !is_sticky {
+                    node_mut.sticky_offset = Point::ZERO;
+                }
                 if reset_x {
                     node_mut.scroll_offset.x = 0.0;
                 }
@@ -1897,6 +1963,9 @@ fn resolve_style_tree(
                     node_mut.layout_style_dirty = true;
                 }
                 node_mut.dirty = node_mut.dirty.union(flags);
+            }
+            if layout_changed {
+                tree.mark_rich_text_ancestor_layout_dirty(id);
             }
             tree.mark_paint_ancestors(id);
         }
@@ -2009,6 +2078,7 @@ fn layout_style_key(style: &ComputedStyle) -> ComputedStyle {
     key.cursor = CursorStyle::default();
     key.pointer_events = Default::default();
     key.user_select = Default::default();
+    key.has_own_user_select = false;
     key.foreground = Rgba::BLACK;
     key.has_own_foreground = false;
     key.overscroll_x = Default::default();
@@ -2040,7 +2110,10 @@ impl LayoutSync<'_> {
             }
             let measured = matches!(
                 node.kind,
-                NodeKind::Text { .. } | NodeKind::Image { .. } | NodeKind::Svg { .. }
+                NodeKind::Text { .. }
+                    | NodeKind::RichText
+                    | NodeKind::Image { .. }
+                    | NodeKind::Svg { .. }
             ) || node.editor.is_some();
             let replaced = matches!(node.kind, NodeKind::Image { .. } | NodeKind::Svg { .. });
             (
@@ -2096,6 +2169,14 @@ impl LayoutSync<'_> {
             }
             created
         };
+        if self
+            .tree
+            .node(id)
+            .is_some_and(|node| matches!(node.kind, NodeKind::RichText))
+        {
+            self.set_children_if_changed(layout_id, &[]);
+            return Some(layout_id);
+        }
         let child_ids = self.tree.effective_children(id);
         let mut desired = Vec::new();
         for child in child_ids {
@@ -2171,6 +2252,12 @@ fn text_style_request(node: &Node) -> (TextStyle, ParagraphStyle) {
     (text_style, paragraph)
 }
 
+fn text_style_key(style: &TextStyle) -> TextStyle {
+    let mut key_style = style.clone();
+    key_style.color = Rgba::BLACK;
+    key_style
+}
+
 fn text_layout_key(
     content: &str,
     style: &TextStyle,
@@ -2178,35 +2265,421 @@ fn text_layout_key(
     max_width: Option<f32>,
     scale: f32,
 ) -> TextLayoutKey {
-    let mut key_style = style.clone();
-    key_style.color = Rgba::BLACK;
     TextLayoutKey {
-        text: content.to_string(),
-        style: key_style,
+        spans: vec![SpanLayoutKey {
+            text: content.to_string(),
+            style: text_style_key(style),
+            padding_left: 0.0,
+            padding_right: 0.0,
+        }],
         paragraph: paragraph.clone(),
         max_width,
         scale,
     }
 }
 
+fn rich_text_layout_key(
+    spans: &[TextSpan],
+    padding: &[InlineSpanPadding],
+    paragraph: &ParagraphStyle,
+    max_width: Option<f32>,
+    scale: f32,
+) -> TextLayoutKey {
+    TextLayoutKey {
+        spans: spans
+            .iter()
+            .enumerate()
+            .map(|(index, span)| {
+                let pad = padding.get(index).copied().unwrap_or_default();
+                SpanLayoutKey {
+                    text: span.text.clone(),
+                    style: text_style_key(&span.style),
+                    padding_left: pad.left,
+                    padding_right: pad.right,
+                }
+            })
+            .collect(),
+        paragraph: paragraph.clone(),
+        max_width,
+        scale,
+    }
+}
+
+/// Shapes text spans, using the padding-aware path only when needed.
+fn shape_text_spans(
+    text: &mut dyn TextSystem,
+    spans: &[TextSpan],
+    padding: &[InlineSpanPadding],
+    paragraph: &ParagraphStyle,
+    max_width: Option<f32>,
+    scale: f32,
+) -> (Size, Option<Rc<dyn TextLayout>>) {
+    let result = if padding.iter().any(|pad| pad.left > 0.0 || pad.right > 0.0) {
+        text.layout_with_inline_padding(spans, padding, paragraph, max_width, scale)
+    } else {
+        text.layout(spans, paragraph, max_width, scale)
+    };
+    match result {
+        Ok(layout) => {
+            let size = layout.size();
+            (size, Some(layout))
+        }
+        Err(_) => (Size::ZERO, None),
+    }
+}
+
+struct RichTextRequest {
+    spans: Vec<TextSpan>,
+    padding: Vec<InlineSpanPadding>,
+    span_nodes: Vec<NodeId>,
+    paragraph: ParagraphStyle,
+}
+
+fn resolve_inline_padding_length(length: Length) -> f32 {
+    match length {
+        Length::Px(value) => value.max(0.0),
+        Length::Rem(value) => (value * 16.0).max(0.0),
+        _ => 0.0,
+    }
+}
+
+fn inline_horizontal_padding(style: &ComputedStyle) -> (f32, f32) {
+    (
+        resolve_inline_padding_length(style.padding_left),
+        resolve_inline_padding_length(style.padding_right),
+    )
+}
+
+fn rich_node_hidden(node: &Node) -> bool {
+    node.computed_style.display == Display::None || node.keep_alive_hidden || node.presence_exiting
+}
+
+fn collect_rich_node(
+    tree: &UiTree,
+    id: NodeId,
+    spans: &mut Vec<TextSpan>,
+    padding: &mut Vec<InlineSpanPadding>,
+    span_nodes: &mut Vec<NodeId>,
+) -> Option<(usize, usize)> {
+    let node = tree.node(id)?;
+    if rich_node_hidden(node) {
+        return None;
+    }
+    match &node.kind {
+        NodeKind::Text { content } => {
+            let content = untrack(|| content.get());
+            let (style, _) = text_style_request(node);
+            let index = spans.len();
+            spans.push(TextSpan::new(content, style));
+            padding.push(InlineSpanPadding::ZERO);
+            span_nodes.push(id);
+            Some((index, index))
+        }
+        NodeKind::Fragment => {
+            let mut range: Option<(usize, usize)> = None;
+            for child in node.children.iter().copied() {
+                if let Some((first, last)) =
+                    collect_rich_node(tree, child, spans, padding, span_nodes)
+                {
+                    range = Some(match range {
+                        Some((start, _)) => (start, last),
+                        None => (first, last),
+                    });
+                }
+            }
+            range
+        }
+        _ => {
+            let mut range: Option<(usize, usize)> = None;
+            for child in node.children.iter().copied() {
+                if let Some((first, last)) =
+                    collect_rich_node(tree, child, spans, padding, span_nodes)
+                {
+                    range = Some(match range {
+                        Some((start, _)) => (start, last),
+                        None => (first, last),
+                    });
+                }
+            }
+            if let Some((first, last)) = range {
+                let (left, right) = inline_horizontal_padding(&node.computed_style);
+                padding[first].left += left;
+                padding[last].right += right;
+            }
+            range
+        }
+    }
+}
+
+fn collect_rich_text_request(tree: &UiTree, node: &Node) -> RichTextRequest {
+    let (_, paragraph) = text_style_request(node);
+    let mut spans = Vec::new();
+    let mut padding = Vec::new();
+    let mut span_nodes = Vec::new();
+    for child in node.children.iter().copied() {
+        let _ = collect_rich_node(tree, child, &mut spans, &mut padding, &mut span_nodes);
+    }
+    RichTextRequest {
+        spans,
+        padding,
+        span_nodes,
+        paragraph,
+    }
+}
+
+/// One line fragment of an inline node in rich-text layout coordinates.
+#[derive(Clone, Copy)]
+struct LineFragment {
+    top: f32,
+    height: f32,
+    left: f32,
+    right: f32,
+}
+
+fn fragments_on_same_line(a: LineFragment, b: LineFragment) -> bool {
+    if (a.top - b.top).abs() < 0.5 {
+        return true;
+    }
+    let a_bottom = a.top + a.height;
+    let b_bottom = b.top + b.height;
+    a.height > 0.0 && b.height > 0.0 && a.top < b_bottom && b.top < a_bottom
+}
+
+fn merge_line_fragments(target: &mut Vec<LineFragment>, source: &[LineFragment]) {
+    for fragment in source {
+        if let Some(existing) = target
+            .iter_mut()
+            .find(|existing| fragments_on_same_line(**existing, *fragment))
+        {
+            existing.left = existing.left.min(fragment.left);
+            existing.right = existing.right.max(fragment.right);
+        } else {
+            target.push(*fragment);
+        }
+    }
+    target.sort_by(|a, b| a.top.total_cmp(&b.top));
+}
+
+fn line_boxes(layout: &dyn TextLayout) -> Vec<(f32, f32)> {
+    let mut boxes = Vec::new();
+    let mut top = 0.0_f32;
+    for line in layout.lines() {
+        boxes.push((top, line.height));
+        top += line.height;
+    }
+    boxes
+}
+
+fn line_index_for_y(boxes: &[(f32, f32)], y: f32) -> usize {
+    if boxes.is_empty() {
+        return 0;
+    }
+    for (index, (top, height)) in boxes.iter().enumerate() {
+        if y < top + height {
+            return index;
+        }
+    }
+    boxes.len() - 1
+}
+
+fn span_line_fragments(
+    layout: &dyn TextLayout,
+    range: std::ops::Range<usize>,
+    boxes: &[(f32, f32)],
+) -> Vec<LineFragment> {
+    if range.start >= range.end {
+        return Vec::new();
+    }
+    let mut fragments = Vec::new();
+    for rect in layout.selection_rects(range) {
+        if rect.size.width <= 0.0 || rect.size.height <= 0.0 {
+            continue;
+        }
+        let (top, height) = if boxes.is_empty() {
+            (rect.top(), rect.size.height)
+        } else {
+            let line = line_index_for_y(boxes, rect.top() + rect.size.height * 0.5);
+            boxes[line]
+        };
+        merge_line_fragments(
+            &mut fragments,
+            &[LineFragment {
+                top,
+                height,
+                left: rect.left(),
+                right: rect.right(),
+            }],
+        );
+    }
+    fragments
+}
+
+fn collect_inline_fragments(
+    tree: &UiTree,
+    parent: NodeId,
+    layout: &dyn TextLayout,
+    boxes: &[(f32, f32)],
+    span_ranges: &[std::ops::Range<usize>],
+    span_index_by_node: &FastMap<NodeId, usize>,
+    fragments_by_node: &mut FastMap<NodeId, Vec<LineFragment>>,
+) -> Vec<LineFragment> {
+    let mut result = Vec::new();
+    let Some(node) = tree.node(parent) else {
+        return result;
+    };
+    for child_id in node.children.iter().copied() {
+        let Some(child) = tree.node(child_id) else {
+            continue;
+        };
+        if rich_node_hidden(child) {
+            continue;
+        }
+        match &child.kind {
+            NodeKind::Fragment => {
+                let fragments = collect_inline_fragments(
+                    tree,
+                    child_id,
+                    layout,
+                    boxes,
+                    span_ranges,
+                    span_index_by_node,
+                    fragments_by_node,
+                );
+                merge_line_fragments(&mut result, &fragments);
+            }
+            NodeKind::Text { .. } => {
+                let fragments = span_index_by_node
+                    .get(&child_id)
+                    .and_then(|index| span_ranges.get(*index).cloned())
+                    .map(|range| span_line_fragments(layout, range, boxes))
+                    .unwrap_or_default();
+                fragments_by_node.insert(child_id, fragments.clone());
+                merge_line_fragments(&mut result, &fragments);
+            }
+            _ => {
+                let mut fragments = collect_inline_fragments(
+                    tree,
+                    child_id,
+                    layout,
+                    boxes,
+                    span_ranges,
+                    span_index_by_node,
+                    fragments_by_node,
+                );
+                if !fragments.is_empty() {
+                    let (left, right) = inline_horizontal_padding(&child.computed_style);
+                    fragments.sort_by(|a, b| a.top.total_cmp(&b.top));
+                    if let Some(first) = fragments.first_mut() {
+                        first.left -= left;
+                    }
+                    if let Some(last) = fragments.last_mut() {
+                        last.right += right;
+                    }
+                }
+                fragments_by_node.insert(child_id, fragments.clone());
+                merge_line_fragments(&mut result, &fragments);
+            }
+        }
+    }
+    result
+}
+
+fn rect_union_opt(rects: &[Rect]) -> Rect {
+    let mut iter = rects.iter().copied();
+    let Some(first) = iter.next() else {
+        return Rect::ZERO;
+    };
+    iter.fold(first, rect_union)
+}
+
+fn compute_rich_text_geometry(
+    tree: &UiTree,
+    rich_id: NodeId,
+    layout: &dyn TextLayout,
+    span_nodes: &[NodeId],
+) -> Vec<(NodeId, Rect, Vec<Rect>)> {
+    let Some(rich) = tree.node(rich_id) else {
+        return Vec::new();
+    };
+    let content_origin = Point::new(
+        rich.bounds.origin.x + rich.layout_border.left + rich.layout_padding.left,
+        rich.bounds.origin.y + rich.layout_border.top + rich.layout_padding.top,
+    );
+    let boxes = line_boxes(layout);
+    let span_ranges = layout.span_ranges();
+    let mut span_index_by_node = FastMap::default();
+    for (index, node) in span_nodes.iter().enumerate() {
+        span_index_by_node.insert(*node, index);
+    }
+    let mut fragments_by_node = FastMap::default();
+    let _ = collect_inline_fragments(
+        tree,
+        rich_id,
+        layout,
+        &boxes,
+        span_ranges,
+        &span_index_by_node,
+        &mut fragments_by_node,
+    );
+    let mut descendants = Vec::new();
+    for child in rich.children.iter().copied() {
+        tree.collect_subtree(child, &mut descendants);
+    }
+    let mut updates = Vec::new();
+    for id in descendants {
+        let Some(node) = tree.node(id) else {
+            continue;
+        };
+        if node.is_fragment() {
+            continue;
+        }
+        let fragments = fragments_by_node.get(&id).map(Vec::as_slice).unwrap_or(&[]);
+        let absolute: Vec<Rect> = fragments
+            .iter()
+            .filter_map(|fragment| {
+                let width = (fragment.right - fragment.left).max(0.0);
+                if width <= 0.0 || fragment.height <= 0.0 {
+                    return None;
+                }
+                Some(Rect::new(
+                    content_origin.x + fragment.left,
+                    content_origin.y + fragment.top,
+                    width,
+                    fragment.height,
+                ))
+            })
+            .collect();
+        let bounds = rect_union_opt(&absolute);
+        let local: Vec<Rect> = absolute
+            .iter()
+            .map(|rect| {
+                Rect::new(
+                    rect.left() - bounds.left(),
+                    rect.top() - bounds.top(),
+                    rect.size.width,
+                    rect.size.height,
+                )
+            })
+            .collect();
+        updates.push((id, bounds, local));
+    }
+    updates
+}
+
 /// Measures a replaced element (image or SVG) from its intrinsic size.
 ///
 /// Returns `None` for nodes that are not replaced elements. The source mapping
-/// mirrors the paint pass: markup starting with `<svg` is an inline SVG,
-/// any other non-empty image source is a file. The intrinsic size comes from
+/// mirrors the paint pass through [`ImageSource::from`]. The intrinsic size comes from
 /// the tree's image sizer service; without one, or when the source has no
 /// readable size, the node measures zero like before.
 fn measure_replaced(tree: &UiTree, node: &Node, input: &MeasureInput) -> Option<Size> {
     let source = match &node.kind {
         NodeKind::Image { src, .. } => {
             let src = untrack(|| src.get());
-            if src.trim_start().starts_with("<svg") {
-                ImageSource::Svg(Arc::from(src.as_str()))
-            } else if src.is_empty() {
+            if src.is_empty() {
                 return Some(Size::ZERO);
-            } else {
-                ImageSource::File(Arc::from(src.as_str()))
             }
+            ImageSource::from(src)
         }
         NodeKind::Svg { markup } => {
             let markup = untrack(|| markup.get());
@@ -2276,6 +2749,44 @@ fn measure_node(
     if let Some(editor) = node.editor() {
         return measure_editor(&editor, node, input.available_width);
     }
+    if matches!(node.kind, NodeKind::RichText) {
+        let mut request = collect_rich_text_request(tree, node);
+        if input.available_width == AvailableSpace::MinContent {
+            request.paragraph.text_overflow = TextOverflow::Clip;
+        }
+        let max_width = input.available_width.resolve();
+        let key = rich_text_layout_key(
+            &request.spans,
+            &request.padding,
+            &request.paragraph,
+            max_width,
+            scale,
+        );
+        if let Some(cached) = text_layouts.get_mut(&node_id)
+            && cached.key == key
+        {
+            cached.span_nodes = request.span_nodes;
+            return cached.size;
+        }
+        let (size, layout) = shape_text_spans(
+            text,
+            &request.spans,
+            &request.padding,
+            &request.paragraph,
+            max_width,
+            scale,
+        );
+        text_layouts.insert(
+            node_id,
+            CachedText {
+                key,
+                size,
+                layout,
+                span_nodes: request.span_nodes,
+            },
+        );
+        return size;
+    }
     let Some((content, text_style, mut paragraph)) = text_layout_request(node) else {
         return Size::ZERO;
     };
@@ -2297,7 +2808,15 @@ fn measure_node(
         }
         Err(_) => (Size::ZERO, None),
     };
-    text_layouts.insert(node_id, CachedText { key, size, layout });
+    text_layouts.insert(
+        node_id,
+        CachedText {
+            key,
+            size,
+            layout,
+            span_nodes: Vec::new(),
+        },
+    );
     size
 }
 
@@ -2330,7 +2849,7 @@ fn measure_editor(editor: &EditorHandle, node: &Node, available: AvailableSpace)
 }
 
 fn refresh_text_layouts(
-    tree: &UiTree,
+    tree: &mut UiTree,
     state: &mut RootState,
     text: &mut dyn TextSystem,
     boxes: &FastMap<LayoutId, AbsoluteLayout>,
@@ -2342,6 +2861,7 @@ fn refresh_text_layouts(
             targets.push((*node_id, *layout));
         }
     }
+    let mut geometry_updates: Vec<(NodeId, Rect, Vec<Rect>)> = Vec::new();
     for (node_id, layout) in targets {
         let Some(node) = tree.node(node_id) else {
             continue;
@@ -2349,13 +2869,65 @@ fn refresh_text_layouts(
         if node.computed_style.display == Display::None {
             continue;
         }
-        let Some((content, text_style, paragraph)) = text_layout_request(node) else {
-            continue;
-        };
         let content_width =
             (layout.rect.size.width - layout.padding.horizontal() - layout.border.horizontal())
                 .max(0.0);
         let max_width = Some(content_width);
+        if matches!(node.kind, NodeKind::RichText) {
+            let request = collect_rich_text_request(tree, node);
+            let key = rich_text_layout_key(
+                &request.spans,
+                &request.padding,
+                &request.paragraph,
+                max_width,
+                scale,
+            );
+            let cached = state
+                .text_layouts
+                .get(&node_id)
+                .is_some_and(|cached| cached.key == key && cached.layout.is_some());
+            if cached {
+                if let Some(cached) = state.text_layouts.get_mut(&node_id) {
+                    cached.span_nodes = request.span_nodes.clone();
+                }
+            } else {
+                let (size, layout) = shape_text_spans(
+                    text,
+                    &request.spans,
+                    &request.padding,
+                    &request.paragraph,
+                    max_width,
+                    scale,
+                );
+                state.text_layouts.insert(
+                    node_id,
+                    CachedText {
+                        key,
+                        size,
+                        layout,
+                        span_nodes: request.span_nodes.clone(),
+                    },
+                );
+            }
+            let extracted = state.text_layouts.get(&node_id).and_then(|cached| {
+                cached
+                    .layout
+                    .as_ref()
+                    .map(|layout| (Rc::clone(layout), cached.span_nodes.clone()))
+            });
+            if let Some((layout, span_nodes)) = extracted {
+                geometry_updates.extend(compute_rich_text_geometry(
+                    tree,
+                    node_id,
+                    layout.as_ref(),
+                    &span_nodes,
+                ));
+            }
+            continue;
+        }
+        let Some((content, text_style, paragraph)) = text_layout_request(node) else {
+            continue;
+        };
         let key = text_layout_key(&content, &text_style, &paragraph, max_width, scale);
         if state
             .text_layouts
@@ -2372,9 +2944,29 @@ fn refresh_text_layouts(
             }
             Err(_) => (Size::ZERO, None),
         };
-        state
-            .text_layouts
-            .insert(node_id, CachedText { key, size, layout });
+        state.text_layouts.insert(
+            node_id,
+            CachedText {
+                key,
+                size,
+                layout,
+                span_nodes: Vec::new(),
+            },
+        );
+    }
+    let mut changed = Vec::new();
+    for (id, bounds, fragments) in geometry_updates {
+        let Some(node) = tree.node_mut(id) else {
+            continue;
+        };
+        if node.bounds != bounds || node.inline_fragments != fragments {
+            node.bounds = bounds;
+            node.inline_fragments = fragments;
+            changed.push(id);
+        }
+    }
+    for id in changed {
+        tree.mark_node_dirty(id, DirtyFlags::PAINT | DirtyFlags::ACCESS);
     }
 }
 
@@ -2543,7 +3135,7 @@ fn build_canvas_items(
 
 /// Synchronizes an editor node with its computed style and content width,
 /// scrolls the editor's own content minimally so the caret stays visible,
-/// centers a single line vertically in a taller field, and returns whether the
+/// centers a single line vertically in the field, and returns whether the
 /// field is empty plus the editor scroll offset.
 fn sync_editor_parts(node: &Node, editor_handle: &EditorHandle) -> (bool, Point) {
     let single_line = is_single_line(node);
@@ -2595,12 +3187,14 @@ fn sync_editor_parts(node: &Node, editor_handle: &EditorHandle) -> (bool, Point)
         let max_y = (layout.size().height - content_height).max(0.0);
         offset.x = offset.x.clamp(min_x, max_x);
         offset.y = offset.y.clamp(0.0, max_y);
-        // A single line sits in the vertical middle of a taller field, like a
-        // native input. The negative offset moves text, placeholder, caret,
-        // selection, IME area and pointer mapping together; whole pixels keep
-        // the glyphs on the pixel grid.
+        // A single line sits in the vertical middle of the field, like a native
+        // input. The offset is negative in a taller field and positive when
+        // the padding leaves less than a line, so the caret never shifts the
+        // text off center. It moves text, placeholder, caret, selection, IME
+        // area and pointer mapping together; whole pixels keep the glyphs on
+        // the pixel grid.
         let slack = content_height - layout.size().height;
-        if single_line && slack > 0.0 {
+        if single_line {
             offset.y = -(slack / 2.0).round();
         }
     } else {
@@ -2752,9 +3346,15 @@ fn prepare_editors(
             paragraph.align = TextAlign::Left;
             (size, layout) = shape(&paragraph);
         }
-        state
-            .text_layouts
-            .insert(*id, CachedText { key, size, layout });
+        state.text_layouts.insert(
+            *id,
+            CachedText {
+                key,
+                size,
+                layout,
+                span_nodes: Vec::new(),
+            },
+        );
     }
 }
 
@@ -2812,7 +3412,7 @@ fn rect_union(a: Rect, b: Rect) -> Rect {
     )
 }
 
-fn rect_intersection(a: Rect, b: Rect) -> Option<Rect> {
+pub(crate) fn rect_intersection(a: Rect, b: Rect) -> Option<Rect> {
     let min_x = a.left().max(b.left());
     let min_y = a.top().max(b.top());
     let max_x = a.right().min(b.right());
@@ -2860,7 +3460,7 @@ fn expand_rect(rect: Rect, amount: f32) -> Rect {
     )
 }
 
-fn transform_rect_affine(rect: Rect, map: Affine) -> Rect {
+pub(crate) fn transform_rect_affine(rect: Rect, map: Affine) -> Rect {
     let corners = [
         Point::new(rect.left(), rect.top()),
         Point::new(rect.right(), rect.top()),
@@ -3040,7 +3640,7 @@ fn canvas_item_paint_bounds(item: &SceneItem, origin: Point) -> Option<Rect> {
 }
 
 /// Returns the rectangular clip/border-inset box of a node.
-fn node_clip_rect(size: Size, border: Insets) -> Rect {
+pub(crate) fn node_clip_rect(size: Size, border: Insets) -> Rect {
     Rect::new(
         border.left,
         border.top,
@@ -3200,6 +3800,53 @@ fn compute_paint_local_bounds(
                     && let Some(rect) = text_layout_paint_bounds(layout.as_ref(), content_origin)
                 {
                     include(rect);
+                    for rect in state.highlight_rects(id, layout.as_ref(), content_origin) {
+                        include(rect);
+                    }
+                }
+            }
+            NodeKind::RichText => {
+                let rich_origin = Point::new(
+                    content_origin.x - node.scroll_offset.x,
+                    content_origin.y - node.scroll_offset.y,
+                );
+                if let Some(cached) = state.text_layouts.get(&id) {
+                    if let Some(layout) = &cached.layout
+                        && let Some(rect) = text_layout_paint_bounds(layout.as_ref(), rich_origin)
+                    {
+                        include(rect);
+                        for rect in state.highlight_rects(id, layout.as_ref(), rich_origin) {
+                            include(rect);
+                        }
+                    }
+                    let mut inline_ids = Vec::new();
+                    collect_rich_inline_elements(tree, id, &mut inline_ids);
+                    for inline_id in inline_ids {
+                        let Some(inline) = tree.node(inline_id) else {
+                            continue;
+                        };
+                        if inline.inline_fragments.is_empty() {
+                            continue;
+                        }
+                        let style = &inline.computed_style;
+                        let ring_grow = if style.ring_width > 0.0 && style.ring_color.a > 0.0 {
+                            style.ring_offset + style.ring_width
+                        } else {
+                            0.0
+                        };
+                        let outline_grow =
+                            if style.outline_width > 0.0 && style.outline_color.a > 0.0 {
+                                style.outline_offset + style.outline_width
+                            } else {
+                                0.0
+                            };
+                        let grow = ring_grow.max(outline_grow);
+                        for fragment in &inline.inline_fragments {
+                            let rect =
+                                inline_fragment_rect(inline, node, node.scroll_offset, *fragment);
+                            include(expand_rect(rect, grow));
+                        }
+                    }
                 }
             }
             NodeKind::Canvas(_) => {
@@ -3222,7 +3869,12 @@ fn compute_paint_local_bounds(
     if let Some(rect) = content_bounds {
         bounds = rect_union(bounds, rect);
     }
-    for child in tree.effective_children(id) {
+    let is_rich_text = matches!(node.kind, NodeKind::RichText);
+    for child in if is_rich_text {
+        Vec::new()
+    } else {
+        tree.effective_children(id)
+    } {
         let Some(child_node) = tree.node(child) else {
             continue;
         };
@@ -3232,7 +3884,7 @@ fn compute_paint_local_bounds(
         let child_size = child_node.bounds.size;
         let transform =
             effective_node_transform(state, child, &child_node.computed_style, child_size);
-        let offset = child_node.bounds.origin - node.bounds.origin - node.scroll_offset;
+        let offset = child_visual_offset(node, child_node);
         let map =
             transform_to_affine(&transform, child_size).then(Affine::translate(offset.x, offset.y));
         let child_bounds = transform_rect_affine(child_bounds, map);
@@ -3326,7 +3978,7 @@ fn node_incoming_clip(tree: &UiTree, state: &RootState, id: NodeId) -> Option<Op
             return None;
         }
         let child_node = tree.node(next)?;
-        let offset = child_node.bounds.origin - node.bounds.origin - node.scroll_offset;
+        let offset = child_visual_offset(node, child_node);
         let child_size = child_node.bounds.size;
         let transform =
             effective_node_transform(state, next, &child_node.computed_style, child_size);
@@ -3360,10 +4012,436 @@ fn node_is_culled(
     }
 }
 
+fn span_index_for_byte(ranges: &[std::ops::Range<usize>], byte: usize) -> Option<usize> {
+    ranges
+        .iter()
+        .position(|range| range.start <= byte && byte < range.end)
+        .or_else(|| {
+            ranges
+                .iter()
+                .rposition(|range| range.end == byte && range.start < range.end)
+        })
+}
+
+fn collect_rich_inline_elements(tree: &UiTree, parent: NodeId, out: &mut Vec<NodeId>) {
+    let Some(node) = tree.node(parent) else {
+        return;
+    };
+    for child_id in node.children.iter().copied() {
+        let Some(child) = tree.node(child_id) else {
+            continue;
+        };
+        if rich_node_hidden(child) {
+            continue;
+        }
+        match &child.kind {
+            NodeKind::Fragment => collect_rich_inline_elements(tree, child_id, out),
+            NodeKind::Text { .. } => {}
+            _ => {
+                out.push(child_id);
+                collect_rich_inline_elements(tree, child_id, out);
+            }
+        }
+    }
+}
+
+fn rich_decoration_color(
+    span_fragments: &[Vec<Rect>],
+    span_colors: &[Rgba],
+    fallback: Rgba,
+    rect: Rect,
+) -> Rgba {
+    let center_x = rect.left() + rect.size.width * 0.5;
+    let center_y = rect.top() + rect.size.height * 0.5;
+    for (index, fragments) in span_fragments.iter().enumerate() {
+        for fragment in fragments {
+            let vertical_slack = fragment.size.height * 0.5 + 1.0;
+            if center_x >= fragment.left() - 0.5
+                && center_x <= fragment.right() + 0.5
+                && center_y >= fragment.top() - vertical_slack
+                && center_y <= fragment.bottom() + vertical_slack
+            {
+                return span_colors.get(index).copied().unwrap_or(fallback);
+            }
+        }
+    }
+    fallback
+}
+
+/// Resolved foreground and animated style of one rich-text inline node.
+struct RichNodePaint {
+    color: Rgba,
+    style: Option<ComputedStyle>,
+}
+
+fn resolve_rich_node_paint(
+    tree: &UiTree,
+    state: &RootState,
+    id: NodeId,
+    foreground: PaintForeground,
+    resolved: &mut FastMap<NodeId, RichNodePaint>,
+) {
+    let Some(node) = tree.node(id) else {
+        return;
+    };
+    if rich_node_hidden(node) {
+        return;
+    }
+    if node.is_fragment() {
+        for child in node.children.iter().copied() {
+            resolve_rich_node_paint(tree, state, child, foreground, resolved);
+        }
+        return;
+    }
+    let base_style = &node.computed_style;
+    let anims = state.animations.get(&id);
+    let resolved_foreground =
+        resolve_paint_foreground(base_style, anims, node.bounds.size, foreground);
+    resolved.insert(
+        id,
+        RichNodePaint {
+            color: resolved_foreground.effective,
+            style: resolved_foreground.style,
+        },
+    );
+    let child_foreground = PaintForeground {
+        inherited: resolved_foreground
+            .animated
+            .then_some(resolved_foreground.effective),
+        parent: base_style.foreground,
+    };
+    for child in node.children.iter().copied() {
+        resolve_rich_node_paint(tree, state, child, child_foreground, resolved);
+    }
+}
+
+fn inline_fragment_rect(node: &Node, rich: &Node, scroll_offset: Point, fragment: Rect) -> Rect {
+    let base = Point::new(
+        node.bounds.origin.x - rich.bounds.origin.x - scroll_offset.x + node.sticky_offset.x,
+        node.bounds.origin.y - rich.bounds.origin.y - scroll_offset.y + node.sticky_offset.y,
+    );
+    fragment.translate(base)
+}
+
+/// Paints selection rectangles behind text.
+fn push_highlights(
+    rects: impl IntoIterator<Item = Rect>,
+    style: &ComputedStyle,
+    items: &mut Vec<SceneItem>,
+) {
+    let fill = Brush::Solid(selection_highlight(style));
+    items.extend(rects.into_iter().map(|rect| {
+        SceneItem::Quad(Quad {
+            rect,
+            radii: Corners::ZERO,
+            fill: fill.clone(),
+            border: None,
+        })
+    }));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_rich_text_content(
+    tree: &UiTree,
+    state: &RootState,
+    rich_id: NodeId,
+    node: &Node,
+    style: &ComputedStyle,
+    foreground: PaintForeground,
+    content_origin: Point,
+    content_items: &mut Vec<SceneItem>,
+) {
+    let Some(cached) = state.text_layouts.get(&rich_id) else {
+        return;
+    };
+    let Some(layout) = cached.layout.as_ref() else {
+        return;
+    };
+    let scroll_offset = node.scroll_offset;
+    let origin = Point::new(
+        content_origin.x - scroll_offset.x,
+        content_origin.y - scroll_offset.y,
+    );
+    let span_nodes = &cached.span_nodes;
+    let span_ranges = layout.span_ranges();
+    let mut resolved_paint: FastMap<NodeId, RichNodePaint> = FastMap::default();
+    for child in node.children.iter().copied() {
+        resolve_rich_node_paint(tree, state, child, foreground, &mut resolved_paint);
+    }
+    let span_colors: Vec<Rgba> = (0..span_nodes.len())
+        .map(|index| {
+            span_nodes
+                .get(index)
+                .and_then(|node_id| resolved_paint.get(node_id))
+                .map(|resolved| resolved.color)
+                .or_else(|| {
+                    span_nodes
+                        .get(index)
+                        .and_then(|node_id| tree.node(*node_id))
+                        .map(|node| node.computed_style.foreground)
+                })
+                .unwrap_or(style.foreground)
+        })
+        .collect();
+    let mut inline_ids = Vec::new();
+    collect_rich_inline_elements(tree, rich_id, &mut inline_ids);
+
+    // Inline element backgrounds and borders paint below the text, outer
+    // before inner.
+    for inline_id in &inline_ids {
+        let Some(inline) = tree.node(*inline_id) else {
+            continue;
+        };
+        if inline.inline_fragments.is_empty() {
+            continue;
+        }
+        let inline_style = resolved_paint
+            .get(inline_id)
+            .and_then(|resolved| resolved.style.as_ref())
+            .unwrap_or(&inline.computed_style);
+        let border_widths = Insets::new(
+            inline_style.border_top_width,
+            inline_style.border_right_width,
+            inline_style.border_bottom_width,
+            inline_style.border_left_width,
+        );
+        let has_border = border_widths.horizontal() > 0.0 || border_widths.vertical() > 0.0;
+        let border = (has_border && inline_style.border_color.a > 0.0).then_some(Border {
+            widths: border_widths,
+            color: inline_style.border_color,
+        });
+        for fragment in &inline.inline_fragments {
+            let rect = inline_fragment_rect(inline, node, scroll_offset, *fragment);
+            if rect.size.width <= 0.0 || rect.size.height <= 0.0 {
+                continue;
+            }
+            let radii = style_clip_corners(inline_style, rect.size);
+            let fill = if let Some(gradient) = inline_style.background_gradient() {
+                Some(Brush::LinearGradient(gradient_brush(&gradient, rect.size)))
+            } else if inline_style.background_color.a > 0.0 {
+                Some(Brush::Solid(inline_style.background_color))
+            } else {
+                None
+            };
+            if fill.is_some() || border.is_some() {
+                content_items.push(SceneItem::Quad(Quad {
+                    rect,
+                    radii,
+                    fill: fill.unwrap_or(Brush::Solid(Rgba::TRANSPARENT)),
+                    border,
+                }));
+            }
+        }
+    }
+
+    push_highlights(
+        state.highlight_rects(rich_id, layout.as_ref(), origin),
+        style,
+        content_items,
+    );
+
+    // Glyph runs, splitting at span color boundaries so one shaped layout can
+    // paint multiple colors without reshaping.
+    for run in layout.glyph_runs() {
+        let mut current_color: Option<Rgba> = None;
+        let mut glyphs = Vec::new();
+        for mut glyph in run.glyphs {
+            let span = span_index_for_byte(span_ranges, glyph.cluster);
+            let color = span
+                .and_then(|index| span_colors.get(index).copied())
+                .unwrap_or(style.foreground);
+            if current_color != Some(color) && !glyphs.is_empty() {
+                content_items.push(SceneItem::GlyphRun(GlyphRun {
+                    font: run.font,
+                    font_size: run.font_size,
+                    color: current_color.unwrap_or(color),
+                    glyphs: std::mem::take(&mut glyphs),
+                }));
+            }
+            current_color = Some(color);
+            glyph.x += origin.x;
+            glyph.y += origin.y;
+            glyphs.push(glyph);
+        }
+        if !glyphs.is_empty() {
+            content_items.push(SceneItem::GlyphRun(GlyphRun {
+                font: run.font,
+                font_size: run.font_size,
+                color: current_color.unwrap_or(style.foreground),
+                glyphs,
+            }));
+        }
+    }
+
+    // Decorations use the color of the span they underline or strike through.
+    // The span fragments are computed once per paint, not once per decoration.
+    let decorations = layout.decorations();
+    let span_fragments: Vec<Vec<Rect>> = if decorations.is_empty() {
+        Vec::new()
+    } else {
+        span_ranges
+            .iter()
+            .map(|range| {
+                if range.start < range.end {
+                    layout.selection_rects(range.clone())
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect()
+    };
+    for decoration in decorations {
+        let color = rich_decoration_color(
+            &span_fragments,
+            &span_colors,
+            style.foreground,
+            decoration.rect,
+        );
+        content_items.push(SceneItem::Quad(Quad {
+            rect: decoration.rect.translate(origin),
+            radii: Corners::ZERO,
+            fill: Brush::Solid(color),
+            border: None,
+        }));
+    }
+
+    // Inline rings and outlines paint above the text and follow each line
+    // fragment of the element (focus rings on wrapped links).
+    for inline_id in &inline_ids {
+        let Some(inline) = tree.node(*inline_id) else {
+            continue;
+        };
+        if inline.inline_fragments.is_empty() {
+            continue;
+        }
+        let inline_style = resolved_paint
+            .get(inline_id)
+            .and_then(|resolved| resolved.style.as_ref())
+            .unwrap_or(&inline.computed_style);
+        if inline_style.ring_width <= 0.0 && inline_style.outline_width <= 0.0 {
+            continue;
+        }
+        for fragment in &inline.inline_fragments {
+            let rect = inline_fragment_rect(inline, node, scroll_offset, *fragment);
+            if rect.size.width <= 0.0 || rect.size.height <= 0.0 {
+                continue;
+            }
+            let radii = style_clip_corners(inline_style, rect.size);
+            if inline_style.ring_width > 0.0 && inline_style.ring_color.a > 0.0 {
+                let grow = inline_style.ring_offset + inline_style.ring_width;
+                content_items.push(SceneItem::Quad(Quad {
+                    rect: Rect::new(
+                        rect.left() - grow,
+                        rect.top() - grow,
+                        rect.size.width + 2.0 * grow,
+                        rect.size.height + 2.0 * grow,
+                    ),
+                    radii: expand_corners(radii, grow),
+                    fill: Brush::Solid(Rgba::TRANSPARENT),
+                    border: Some(Border {
+                        widths: Insets::all(inline_style.ring_width),
+                        color: inline_style.ring_color,
+                    }),
+                }));
+            }
+            if inline_style.outline_width > 0.0 && inline_style.outline_color.a > 0.0 {
+                let grow = inline_style.outline_offset + inline_style.outline_width;
+                content_items.push(SceneItem::Quad(Quad {
+                    rect: Rect::new(
+                        rect.left() - grow,
+                        rect.top() - grow,
+                        rect.size.width + 2.0 * grow,
+                        rect.size.height + 2.0 * grow,
+                    ),
+                    radii: expand_corners(radii, grow),
+                    fill: Brush::Solid(Rgba::TRANSPARENT),
+                    border: Some(Border {
+                        widths: Insets::all(inline_style.outline_width),
+                        color: inline_style.outline_color,
+                    }),
+                }));
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct PaintForeground {
     inherited: Option<Rgba>,
     parent: Rgba,
+}
+
+/// Effective foreground and computed paint style after applying sampled
+/// animations and inherited/currentColor foreground rules.
+struct ResolvedPaintForeground {
+    effective: Rgba,
+    animated: bool,
+    style: Option<ComputedStyle>,
+}
+
+fn resolve_paint_foreground(
+    base_style: &ComputedStyle,
+    anims: Option<&NodeAnimations>,
+    size: Size,
+    foreground: PaintForeground,
+) -> ResolvedPaintForeground {
+    let inherited_foreground = foreground.inherited;
+    let parent_foreground = foreground.parent;
+    // Resolve the effective foreground. Children without their own color
+    // follow an ancestor's animated foreground instead of their computed
+    // value, so inherited text color animates with the parent and never runs
+    // a second, delayed transition. Colors defaulting to `currentColor`
+    // (border, outline, ring) follow the effective foreground as well.
+    let own_foreground = anims
+        .and_then(|a| a.sampled(AnimProperty::Foreground))
+        .and_then(|value| match value {
+            AnimValue::Color(color) => Some(color),
+            _ => None,
+        });
+    let own_border_sample = anims.is_some_and(|a| a.sampled(AnimProperty::BorderColor).is_some());
+    let own_outline_sample = anims.is_some_and(|a| a.sampled(AnimProperty::OutlineColor).is_some());
+    let own_ring_sample = anims.is_some_and(|a| a.sampled(AnimProperty::RingColor).is_some());
+    let inherits_foreground =
+        !base_style.has_own_foreground && base_style.foreground == parent_foreground;
+    let (effective, animated) = match (inherits_foreground, inherited_foreground, own_foreground) {
+        (true, Some(inherited), _) => (inherited, true),
+        (_, _, Some(own)) => (own, true),
+        _ => (base_style.foreground, false),
+    };
+    let border_follows =
+        animated && !own_border_sample && base_style.border_color == base_style.foreground;
+    let outline_follows =
+        animated && !own_outline_sample && base_style.outline_color == base_style.foreground;
+    let ring_follows =
+        animated && !own_ring_sample && base_style.ring_color == base_style.foreground;
+    let foreground_override_needed = effective != base_style.foreground
+        || (border_follows && effective != base_style.border_color)
+        || (outline_follows && effective != base_style.outline_color)
+        || (ring_follows && effective != base_style.ring_color);
+    let style = if anims.is_some() || foreground_override_needed {
+        let mut style = ComputedStyle::clone(base_style);
+        if let Some(a) = anims {
+            a.apply_to_style(&mut style, size);
+        }
+        style.foreground = effective;
+        if border_follows {
+            style.border_color = effective;
+        }
+        if outline_follows {
+            style.outline_color = effective;
+        }
+        if ring_follows {
+            style.ring_color = effective;
+        }
+        Some(style)
+    } else {
+        None
+    };
+    ResolvedPaintForeground {
+        effective,
+        animated,
+        style,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3381,67 +4459,13 @@ fn paint_node(
     let Some(node) = tree.node(id) else {
         return;
     };
-    let inherited_foreground = foreground.inherited;
-    let parent_foreground = foreground.parent;
     let base_style = &node.computed_style;
     let size = node.bounds.size;
     let anims = state.animations.get(&id);
-
-    // Resolve the effective foreground. Children without their own color
-    // follow an ancestor's animated foreground instead of their computed
-    // value, so inherited text color animates with the parent and never runs
-    // a second, delayed transition. Colors defaulting to `currentColor`
-    // (border, outline, ring) follow the effective foreground as well.
-    let own_foreground = anims
-        .and_then(|a| a.sampled(AnimProperty::Foreground))
-        .and_then(|value| match value {
-            AnimValue::Color(color) => Some(color),
-            _ => None,
-        });
-    let own_border_sample = anims.is_some_and(|a| a.sampled(AnimProperty::BorderColor).is_some());
-    let own_outline_sample = anims.is_some_and(|a| a.sampled(AnimProperty::OutlineColor).is_some());
-    let own_ring_sample = anims.is_some_and(|a| a.sampled(AnimProperty::RingColor).is_some());
-    let inherits_foreground =
-        !base_style.has_own_foreground && base_style.foreground == parent_foreground;
-    let (effective_foreground, foreground_animated) =
-        match (inherits_foreground, inherited_foreground, own_foreground) {
-            (true, Some(inherited), _) => (inherited, true),
-            (_, _, Some(own)) => (own, true),
-            _ => (base_style.foreground, false),
-        };
-    let border_follows = foreground_animated
-        && !own_border_sample
-        && base_style.border_color == base_style.foreground;
-    let outline_follows = foreground_animated
-        && !own_outline_sample
-        && base_style.outline_color == base_style.foreground;
-    let ring_follows =
-        foreground_animated && !own_ring_sample && base_style.ring_color == base_style.foreground;
-    let foreground_override_needed = effective_foreground != base_style.foreground
-        || (border_follows && effective_foreground != base_style.border_color)
-        || (outline_follows && effective_foreground != base_style.outline_color)
-        || (ring_follows && effective_foreground != base_style.ring_color);
-
-    let mut animated_style;
-    let style: &ComputedStyle = if anims.is_some() || foreground_override_needed {
-        animated_style = ComputedStyle::clone(base_style);
-        if let Some(a) = anims {
-            a.apply_to_style(&mut animated_style, size);
-        }
-        animated_style.foreground = effective_foreground;
-        if border_follows {
-            animated_style.border_color = effective_foreground;
-        }
-        if outline_follows {
-            animated_style.outline_color = effective_foreground;
-        }
-        if ring_follows {
-            animated_style.ring_color = effective_foreground;
-        }
-        &animated_style
-    } else {
-        base_style
-    };
+    let resolved_foreground = resolve_paint_foreground(base_style, anims, size, foreground);
+    let effective_foreground = resolved_foreground.effective;
+    let foreground_animated = resolved_foreground.animated;
+    let style: &ComputedStyle = resolved_foreground.style.as_ref().unwrap_or(base_style);
     if style.display == Display::None {
         cache.remove(&id);
         return;
@@ -3476,7 +4500,6 @@ fn paint_node(
         return;
     }
     paint_bounds.painted_nodes = paint_bounds.painted_nodes.wrapping_add(1);
-    let node_bounds = node.bounds;
     let radii = style_clip_corners(style, size);
     let border_widths = node.layout_border;
     let needs_clip = style_has_clip(style);
@@ -3582,6 +4605,11 @@ fn paint_node(
                 if let Some(cached) = state.text_layouts.get(&id)
                     && let Some(layout) = &cached.layout
                 {
+                    push_highlights(
+                        state.highlight_rects(id, layout.as_ref(), content_origin),
+                        style,
+                        &mut content_items,
+                    );
                     for mut run in layout.glyph_runs() {
                         run.color = style.foreground;
                         for glyph in &mut run.glyphs {
@@ -3600,6 +4628,22 @@ fn paint_node(
                     }
                 }
             }
+            NodeKind::RichText => {
+                let child_foreground = PaintForeground {
+                    inherited: foreground_animated.then_some(effective_foreground),
+                    parent: base_style.foreground,
+                };
+                paint_rich_text_content(
+                    tree,
+                    state,
+                    id,
+                    node,
+                    style,
+                    child_foreground,
+                    content_origin,
+                    &mut content_items,
+                );
+            }
             NodeKind::Svg { markup } => {
                 let markup = untrack(|| markup.get());
                 if !markup.is_empty() {
@@ -3613,22 +4657,12 @@ fn paint_node(
                 }
             }
             NodeKind::Image { src, .. } => {
-                let source = untrack(|| src.get());
-                let trimmed = source.trim_start();
-                if trimmed.starts_with("<svg") {
+                let src = untrack(|| src.get());
+                if !src.is_empty() {
                     content_items.push(SceneItem::Image(ImagePrimitive {
                         rect: Rect::new(0.0, 0.0, size.width, size.height),
                         radii,
-                        source: ImageSource::Svg(Arc::from(source.as_str())),
-                        fit: style.object_fit,
-                        tint: Some(style.foreground),
-                    }));
-                } else if !source.is_empty() {
-                    // File path: the renderer loads and caches the decoded image.
-                    content_items.push(SceneItem::Image(ImagePrimitive {
-                        rect: Rect::new(0.0, 0.0, size.width, size.height),
-                        radii,
-                        source: ImageSource::File(Arc::from(source.as_str())),
+                        source: ImageSource::from(src),
                         fit: style.object_fit,
                         tint: Some(style.foreground),
                     }));
@@ -3671,17 +4705,15 @@ fn paint_node(
             _ => {}
         }
     }
-    let mut children: Vec<NodeId> = tree
-        .effective_children(id)
-        .into_iter()
-        .filter(|child| tree.node(*child).is_some())
-        .collect();
-    children.sort_by_key(|child| {
-        tree.node(*child)
-            .map(|node| node.computed_style.z_index)
-            .unwrap_or(0)
-    });
-    let scroll_offset = node.scroll_offset;
+    let mut children: Vec<NodeId> = if matches!(node.kind, NodeKind::RichText) {
+        Vec::new()
+    } else {
+        tree.effective_children(id)
+            .into_iter()
+            .filter(|child| tree.node(*child).is_some())
+            .collect()
+    };
+    sort_paint_order(tree, &mut children);
     let child_inherited = if foreground_animated {
         Some(effective_foreground)
     } else {
@@ -3713,7 +4745,7 @@ fn paint_node(
             let Some(child_node) = tree.node(child) else {
                 continue;
             };
-            let offset = child_node.bounds.origin - node_bounds.origin - scroll_offset;
+            let offset = child_visual_offset(node, child_node);
             let child_clip = children_clip.and_then(|parent_clip| {
                 let child_size = child_node.bounds.size;
                 let transform =
@@ -3883,20 +4915,12 @@ fn paint_editor_content(
         }
     } else {
         if !selection.is_collapsed() {
-            let highlight = Rgba::new(
-                style.foreground.r,
-                style.foreground.g,
-                style.foreground.b,
-                0.30,
+            let rects = content.layout.selection_rects(selection.normalized());
+            push_highlights(
+                rects.into_iter().map(|rect| rect.translate(origin)),
+                style,
+                content_items,
             );
-            for rect in content.layout.selection_rects(selection.normalized()) {
-                content_items.push(SceneItem::Quad(Quad {
-                    rect: rect.translate(origin),
-                    radii: Corners::ZERO,
-                    fill: Brush::Solid(highlight),
-                    border: None,
-                }));
-            }
         }
         for mut run in content.layout.glyph_runs() {
             run.color = style.foreground;
@@ -4091,6 +5115,7 @@ fn build_access_node(
     node: &Node,
     bounds: Rect,
     hidden: &FastSet<NodeId>,
+    suppressed: &FastSet<NodeId>,
 ) -> AccessNode {
     let role = node.resolved_role();
     let mut access = AccessNode::new(id, role);
@@ -4115,7 +5140,12 @@ fn build_access_node(
     };
     let contents = kind_label.or_else(|| attr("alt")).or_else(|| {
         if role_uses_contents(role) {
-            let text = collect_text(tree, id, hidden);
+            let text = if inside_rich_text(tree, id) && !matches!(node.kind, NodeKind::Text { .. })
+            {
+                collect_rich_text(tree, id, hidden)
+            } else {
+                collect_text(tree, id, hidden)
+            };
             if text.is_empty() { None } else { Some(text) }
         } else {
             None
@@ -4124,7 +5154,11 @@ fn build_access_node(
     // Static text carries its content in `value`, not `label`: AccessKit reads
     // the text of a `Role::Label` node from `Node::value`. An explicit label
     // (prop or `aria-label`) remains the accessible name.
-    let explicit_label = node.label().or_else(|| attr("aria-label"));
+    // An empty one names nothing, as in ARIA.
+    let explicit_label = node
+        .label()
+        .filter(|label| !label.is_empty())
+        .or_else(|| attr("aria-label").filter(|label| !label.is_empty()));
     let referenced_label =
         attr("aria-labelledby").and_then(|ids| referenced_text(tree, &ids, hidden));
     let referenced_description =
@@ -4204,7 +5238,7 @@ fn build_access_node(
         .children
         .iter()
         .copied()
-        .filter(|child| !hidden.contains(child))
+        .filter(|child| !hidden.contains(child) && !suppressed.contains(child))
         .collect();
     // AccessKit resolves text selections only against nodes with the text-run
     // role, so every editable field publishes a synthetic run child. The field
@@ -4230,7 +5264,7 @@ fn build_access_node(
     access
 }
 
-fn resolve_dom_id(tree: &UiTree, dom_id: &str) -> Option<NodeId> {
+pub(crate) fn resolve_dom_id(tree: &UiTree, dom_id: &str) -> Option<NodeId> {
     if dom_id.is_empty() {
         return None;
     }
@@ -4438,8 +5472,95 @@ fn role_uses_contents(role: AccessRole) -> bool {
             | AccessRole::MenuItemRadio
             | AccessRole::Option
             | AccessRole::ListItem
+            | AccessRole::Cell
+            | AccessRole::ColumnHeader
+            | AccessRole::RowHeader
+            | AccessRole::TreeItem
             | AccessRole::StaticText
     )
+}
+
+fn inside_rich_text(tree: &UiTree, id: NodeId) -> bool {
+    let mut current = tree.node(id).and_then(|node| node.parent);
+    let mut guard = 0_usize;
+    while let Some(ancestor) = current {
+        guard += 1;
+        if guard > tree.nodes.len() + 1 {
+            break;
+        }
+        let Some(node) = tree.node(ancestor) else {
+            break;
+        };
+        if matches!(node.kind, NodeKind::RichText) {
+            return true;
+        }
+        current = node.parent;
+    }
+    false
+}
+
+fn collect_rich_text(tree: &UiTree, id: NodeId, hidden: &FastSet<NodeId>) -> String {
+    fn walk(tree: &UiTree, id: NodeId, hidden: &FastSet<NodeId>, out: &mut String) {
+        if hidden.contains(&id) {
+            return;
+        }
+        let Some(node) = tree.node(id) else {
+            return;
+        };
+        if let NodeKind::Text { content } = &node.kind {
+            let text = untrack(|| content.get());
+            out.push_str(&text);
+        }
+        for child in &node.children {
+            walk(tree, *child, hidden, out);
+        }
+    }
+    let mut out = String::new();
+    walk(tree, id, hidden, &mut out);
+    out
+}
+
+/// Inline descendants of a rich-text element whose role consumes its contents
+/// (links, buttons, headings) are represented by that element's own accessible
+/// node, so their text is not emitted a second time.
+fn suppressed_access_nodes(
+    tree: &UiTree,
+    root: NodeId,
+    hidden: &FastSet<NodeId>,
+) -> FastSet<NodeId> {
+    fn walk(
+        tree: &UiTree,
+        id: NodeId,
+        hidden: &FastSet<NodeId>,
+        suppressed: &mut FastSet<NodeId>,
+        in_rich: bool,
+        consuming: bool,
+    ) {
+        let Some(node) = tree.node(id) else {
+            return;
+        };
+        if hidden.contains(&id) {
+            return;
+        }
+        if consuming {
+            suppressed.insert(id);
+        }
+        let is_rich = matches!(node.kind, NodeKind::RichText);
+        let in_rich = in_rich || is_rich;
+        let role = node.resolved_role();
+        let consumes = in_rich
+            && !is_rich
+            && !node.is_fragment()
+            && role_uses_contents(role)
+            && role != AccessRole::StaticText;
+        let child_consuming = consuming || consumes;
+        for child in &node.children {
+            walk(tree, *child, hidden, suppressed, in_rich, child_consuming);
+        }
+    }
+    let mut suppressed = FastSet::default();
+    walk(tree, root, hidden, &mut suppressed, false, false);
+    suppressed
 }
 
 fn collect_text(tree: &UiTree, id: NodeId, hidden: &FastSet<NodeId>) -> String {
@@ -4505,7 +5626,7 @@ fn checked_state(
 ) -> Option<AccessChecked> {
     for (name, value) in attrs.iter().rev() {
         let name = name.as_ref();
-        if name == "aria-checked" || name == "checked" {
+        if matches!(name, "aria-checked" | "aria-pressed" | "checked") {
             let value = value.as_ref().trim().to_ascii_lowercase();
             let checked = match value.as_str() {
                 "mixed" => AccessChecked::Mixed,
@@ -4577,7 +5698,7 @@ fn editor_ime_area(tree: &UiTree, id: NodeId) -> Option<Rect> {
         return None;
     }
     let Some(editor_handle) = node.editor() else {
-        return Some(node.bounds);
+        return tree.visual_bounds(id);
     };
     let caret = {
         let editor = editor_handle.borrow();

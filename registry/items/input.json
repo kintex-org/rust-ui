@@ -1,7 +1,7 @@
 {
   "name": "input",
   "type": "component",
-  "description": "Text input with placeholder, bound value, disabled and invalid states",
+  "description": "Text input with placeholder, bound value, password, length limit, read-only, disabled, and invalid states",
   "version": "0.1.0",
   "crates": [],
   "registry_dependencies": [],

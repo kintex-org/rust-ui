@@ -44,7 +44,7 @@
     {
       "name": "input",
       "type": "component",
-      "description": "Text input with placeholder, bound value, disabled and invalid states",
+      "description": "Text input with placeholder, bound value, password, length limit, read-only, disabled, and invalid states",
       "version": "0.1.0",
       "categories": ["form"],
       "item": "items/input.json"
@@ -52,7 +52,7 @@
     {
       "name": "textarea",
       "type": "component",
-      "description": "Multi-line text area with shadcn styling, placeholder, disabled, and invalid states",
+      "description": "Multi-line text area with placeholder, length limit, Enter to submit, read-only, disabled, and invalid states",
       "version": "0.1.0",
       "categories": ["form"],
       "item": "items/textarea.json"
@@ -116,7 +116,7 @@
     {
       "name": "dialog",
       "type": "component",
-      "description": "Modal dialog with overlay, content, title, description, and close button",
+      "description": "Modal dialog with overlay, content, title, description, scrolling body, and close button",
       "version": "0.1.0",
       "categories": ["overlay"],
       "item": "items/dialog.json"
@@ -180,7 +180,7 @@
     {
       "name": "toast",
       "type": "component",
-      "description": "Queued toast notifications with provider, viewport, info and error icons, and a close button",
+      "description": "Queued toast notifications with info, success, warning, error, and loading kinds, action buttons, and replacing by id",
       "version": "0.1.0",
       "categories": ["overlay", "feedback"],
       "item": "items/toast.json"
@@ -192,6 +192,174 @@
       "version": "0.1.0",
       "categories": ["layout", "navigation"],
       "item": "items/app-shell.json"
+    },
+    {
+      "name": "kbd",
+      "type": "component",
+      "description": "Keyboard key label with a group for key combinations",
+      "version": "0.1.0",
+      "categories": ["display"],
+      "item": "items/kbd.json"
+    },
+    {
+      "name": "spinner",
+      "type": "component",
+      "description": "Rotating loading indicator with an accessible status label",
+      "version": "0.1.0",
+      "categories": ["feedback"],
+      "item": "items/spinner.json"
+    },
+    {
+      "name": "skeleton",
+      "type": "component",
+      "description": "Pulsing placeholder for loading content",
+      "version": "0.1.0",
+      "categories": ["feedback"],
+      "item": "items/skeleton.json"
+    },
+    {
+      "name": "progress",
+      "type": "component",
+      "description": "Progress bar with a reactive value and an indeterminate state",
+      "version": "0.1.0",
+      "categories": ["feedback"],
+      "item": "items/progress.json"
+    },
+    {
+      "name": "alert",
+      "type": "component",
+      "description": "Alert message with default and destructive variants, icon, title, and description",
+      "version": "0.1.0",
+      "categories": ["feedback"],
+      "item": "items/alert.json"
+    },
+    {
+      "name": "avatar",
+      "type": "component",
+      "description": "User picture with fallback, three sizes, status badge, and overlapping group",
+      "version": "0.1.0",
+      "categories": ["display"],
+      "item": "items/avatar.json"
+    },
+    {
+      "name": "empty",
+      "type": "component",
+      "description": "Placeholder for views without content with media, title, description, and actions",
+      "version": "0.1.0",
+      "categories": ["feedback", "layout"],
+      "item": "items/empty.json"
+    },
+    {
+      "name": "icon",
+      "type": "component",
+      "description": "Lucide icon in the current text color with size, stroke width, and optional label",
+      "version": "0.1.0",
+      "categories": ["display"],
+      "item": "items/icon.json"
+    },
+    {
+      "name": "collapsible",
+      "type": "component",
+      "description": "Section that a trigger shows and hides, with its expanded state for assistive technology",
+      "version": "0.1.0",
+      "categories": ["layout"],
+      "item": "items/collapsible.json"
+    },
+    {
+      "name": "toggle",
+      "type": "component",
+      "description": "Button with a pressed state in two variants and three sizes",
+      "version": "0.1.0",
+      "categories": ["form", "action"],
+      "item": "items/toggle.json"
+    },
+    {
+      "name": "toggle-group",
+      "type": "component",
+      "description": "Set of toggles with single or multiple selection, arrow keys, and joined or spaced items",
+      "version": "0.1.0",
+      "categories": ["form", "action"],
+      "item": "items/toggle-group.json"
+    },
+    {
+      "name": "field",
+      "type": "component",
+      "description": "Form field that connects a control with its label, description, and error, with sets, groups, and three layouts",
+      "version": "0.1.0",
+      "categories": ["form"],
+      "item": "items/field.json"
+    },
+    {
+      "name": "input-group",
+      "type": "component",
+      "description": "Input or textarea with text, icons, and buttons inside one frame that shows the focus ring",
+      "version": "0.1.0",
+      "categories": ["form"],
+      "item": "items/input-group.json"
+    },
+    {
+      "name": "table",
+      "type": "component",
+      "description": "Table with shared grid columns, header, body, footer, caption, selected rows, hover, horizontal scrolling, and truncating cells",
+      "version": "0.1.0",
+      "categories": ["display", "layout"],
+      "item": "items/table.json"
+    },
+    {
+      "name": "resizable",
+      "type": "component",
+      "description": "Resizable panel group with panels and draggable handles, controlled sizes, constraints, collapsible panels, and keyboard resizing",
+      "version": "0.1.0",
+      "categories": ["layout"],
+      "item": "items/resizable.json"
+    },
+    {
+      "name": "sheet",
+      "type": "component",
+      "description": "Side sheet sliding from any of four edges with overlay, header, scrolling body, footer, and close button",
+      "version": "0.1.0",
+      "categories": ["overlay"],
+      "item": "items/sheet.json"
+    },
+    {
+      "name": "sidebar",
+      "type": "component",
+      "description": "Collapsible, resizable application sidebar with groups, nested collapsible groups, icon-only mode, and floating or inset frames",
+      "version": "0.1.0",
+      "categories": ["layout", "navigation"],
+      "item": "items/sidebar.json"
+    },
+    {
+      "name": "command",
+      "type": "component",
+      "description": "Command palette with search field, filtered groups, empty and loading messages, shortcuts, and a dialog variant",
+      "version": "0.1.0",
+      "categories": ["navigation", "overlay"],
+      "item": "items/command.json"
+    },
+    {
+      "name": "window-controls",
+      "type": "component",
+      "description": "Minimize, maximize or restore, and close buttons for frameless windows",
+      "version": "0.1.0",
+      "categories": ["action"],
+      "item": "items/window-controls.json"
+    },
+    {
+      "name": "code-block",
+      "type": "component",
+      "description": "Syntax-highlighted code block with language label, copy button, line numbers, wrapping, diff rows, and off-thread highlighting for large or streaming sources",
+      "version": "0.1.0",
+      "categories": ["display"],
+      "item": "items/code-block.json"
+    },
+    {
+      "name": "markdown",
+      "type": "component",
+      "description": "Markdown renderer with CommonMark blocks and inline spans, tables, task lists, streaming updates, link and task callbacks, and restylable parts",
+      "version": "0.1.0",
+      "categories": ["display"],
+      "item": "items/markdown.json"
     }
   ]
 }

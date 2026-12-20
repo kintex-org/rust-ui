@@ -15,6 +15,28 @@ workspace = true
 default = []
 inspect = ["dep:rui-inspect"]
 hot-reload = ["dep:rui-template"]
+icons = ["dep:rui-icons"]
+# Icon lookup at run time; using it links every icon into the binary.
+icons-lookup = ["icons", "rui-icons/lookup"]
+code = ["dep:rui-code"]
+code-all = ["code", "rui-code/default"]
+code-rust = ["code", "rui-code/rust"]
+code-typescript = ["code", "rui-code/typescript"]
+code-javascript = ["code", "rui-code/javascript"]
+code-python = ["code", "rui-code/python"]
+code-json = ["code", "rui-code/json"]
+code-toml = ["code", "rui-code/toml"]
+code-yaml = ["code", "rui-code/yaml"]
+code-html = ["code", "rui-code/html"]
+code-css = ["code", "rui-code/css"]
+code-bash = ["code", "rui-code/bash"]
+code-sql = ["code", "rui-code/sql"]
+code-go = ["code", "rui-code/go"]
+code-c = ["code", "rui-code/c"]
+code-cpp = ["code", "rui-code/cpp"]
+code-markdown = ["code", "rui-code/markdown"]
+code-diff = ["code", "rui-code/diff"]
+markdown = ["dep:rui-markdown"]
 
 [dependencies]
 rui-core.workspace = true
@@ -28,9 +50,13 @@ rui-primitives.workspace = true
 rui-inspect = { workspace = true, optional = true }
 rui-template = { workspace = true, optional = true, features = ["source-scan"] }
 rui-test.workspace = true
+rui-icons = { workspace = true, optional = true }
+rui-code = { workspace = true, optional = true }
+rui-markdown = { workspace = true, optional = true }
 
-[dev-dependencies]
-# Enables `hot-reload` and `inspect` for the integration tests so that
-# `cargo test --workspace` runs them; regular builds stay without the
-# features.
-rui = { path = ".", features = ["hot-reload", "inspect"] }
+# Enables `hot-reload`, `inspect`, `icons`, `code`/`code-all` and `markdown`
+# for the integration and doc tests so that `cargo test --workspace` runs them;
+# regular builds stay without the features.
+[dev-dependencies.rui]
+path = "."
+features = ["hot-reload", "inspect", "icons", "code", "code-all", "markdown"]
