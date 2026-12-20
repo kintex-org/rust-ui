@@ -49,14 +49,21 @@ Links have the `link` role, are tabbable and activate with a click or Enter;
 `href` attribute for inspection. Task checkboxes are controlled by the parsed
 model and call `on_task_toggle` with `(index, checked)`, where `index` is the
 zero-based task index in document order and `checked` is the requested new
-state. The application updates its source to reflect the change.
+state. The application updates its source to reflect the change. The mapping
+from a task marker to its current document index is rebuilt on every parse; a
+stale checkbox node whose marker is no longer in the current model is a safe
+no-op and never reports another task's index.
 
 Images never load on their own: an inline image shows its alt text (or target
 if the alt is empty) as muted placeholder text and never creates an image
 request. An application can optionally supply a path or inline SVG per image
 target through the reactive `images` map; only those supplied sources are drawn
-with the existing image view. `MarkdownImage` is the public image part that
-implements the supplied-source-or-alt fallback behavior.
+with the existing image view. In paragraphs and list items, supplied images
+inside strong, emphasis, strikethrough or link spans are rendered as block
+image segments, splitting the surrounding text into its own rich-text
+paragraph; images in headings and table cells remain alt text because those
+parts are single rich-text containers. `MarkdownImage` is the public image part
+that implements the supplied-source-or-alt fallback behavior.
 
 ## Parts
 

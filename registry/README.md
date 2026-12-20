@@ -357,10 +357,16 @@ against it and produces a hostable registry directory with inline contents.
     anything; `MarkdownLink` has the `link` role, is tabbable, activates by
     click or Enter and calls `on_link` with the target exactly as written.
     Task checkboxes are controlled by the model and call
-    `on_task_toggle((index, checked))` without changing state. Images never
-    load on their own: inline images show alt text (or target) unless the
-    reactive `images` map supplies a path or inline SVG per target, in which
-    case `MarkdownImage` draws it with the image view. Public parts
+    `on_task_toggle((index, checked))` without changing state; the marker to
+    current document index map is rebuilt on each parse and a stale checkbox
+    node whose marker is gone is a safe no-op instead of reporting task 0.
+    Images never load on their own: inline images show alt text (or target)
+    unless the reactive `images` map supplies a path or inline SVG per target,
+    in which case `MarkdownImage` draws it with the image view. Supplied images
+    in paragraphs/list items, including inside strong, emphasis, strikethrough
+    or link spans, render as block image segments; headings and table cells
+    stay alt text because they are single rich-text containers. Nested lists
+    receive the indentation class through recursive list rendering. Public parts
     `MarkdownHeading`, `MarkdownParagraph`, `MarkdownList`, `MarkdownQuote`,
     `MarkdownTable`, `MarkdownCodeBlock`, `MarkdownRule`, `MarkdownLink` and
     `MarkdownImage` each take a reactive `class`; headings carry the heading

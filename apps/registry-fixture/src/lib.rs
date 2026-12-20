@@ -9090,4 +9090,181 @@ mod tests {
             "hard break adds a line: soft {soft_height}, hard {hard_height}"
         );
     }
+
+    #[test]
+    fn registry_markdown_nested_lists_indent_through_recursion() {
+        let source = "- outer\n  - inner\n    - deep\n\n1. ordered\n   - nested ordered";
+        let Some(mut app) = headless_app(view! {
+            <div class="w-full max-w-xl bg-background p-6 text-foreground">
+                <markdown::Markdown source={source} />
+            </div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("settle");
+        let lists: Vec<NodeId> = app
+            .access_map()
+            .values()
+            .filter(|node| node.role == AccessRole::List)
+            .map(|node| node.id)
+            .collect();
+        assert_eq!(lists.len(), 5, "two outer lists and three nested lists");
+        let nested: Vec<NodeId> = lists
+            .iter()
+            .copied()
+            .filter(|id| {
+                app.tree()
+                    .node(*id)
+                    .expect("list node")
+                    .classes()
+                    .iter()
+                    .any(|class| class.source().contains("pl-4"))
+            })
+            .collect();
+        assert_eq!(nested.len(), 3, "every nested list receives pl-4");
+        assert_eq!(lists.len() - nested.len(), 2, "two outer lists");
+        let outer = lists
+            .iter()
+            .copied()
+            .find(|id| !nested.contains(id))
+            .expect("outer list");
+        let outer_left = app.tree().node(outer).expect("outer").bounds().left();
+        for id in &nested {
+            let left = app.tree().node(*id).expect("nested").bounds().left();
+            assert!(
+                left > outer_left,
+                "nested list {id:?} at {left} must indent beyond outer {outer_left}"
+            );
+        }
+    }
+
+    #[test]
+    fn registry_markdown_nested_supplied_images_follow_the_images_map() {
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 20 10\"><rect width=\"20\" height=\"10\" fill=\"#2255aa\"/></svg>";
+        let images = signal(std::collections::HashMap::<String, String>::new());
+        let links = Rc::new(RefCell::new(Vec::<String>::new()));
+        let link_target = Rc::clone(&links);
+        let source = "**bold ![Bold alt](a.svg) tail** and *![Em alt](b.svg)* and ~~![Strike alt](c.svg)~~ and [![Linked alt](d.svg)](https://example.test/nested)";
+        let Some(mut app) = headless_app(view! {
+            <div class="w-full max-w-2xl bg-background p-6 text-foreground">
+                <markdown::Markdown
+                    source={source}
+                    images={images}
+                    on_link={move |url: String| link_target.borrow_mut().push(url)}
+                />
+            </div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("settle");
+        let image_nodes = |app: &HeadlessApp| -> usize {
+            app.tree()
+                .nodes()
+                .filter(|node| matches!(node.kind(), rui::tree::NodeKind::Image { .. }))
+                .count()
+        };
+        assert_eq!(
+            image_nodes(&app),
+            0,
+            "empty map keeps alt text placeholders"
+        );
+        let texts = text_contents(&app);
+        assert!(texts.iter().any(|text| text.contains("Bold alt")));
+        assert!(texts.iter().any(|text| text.contains("Linked alt")));
+
+        let mut all = std::collections::HashMap::new();
+        for target in ["a.svg", "b.svg", "c.svg", "d.svg"] {
+            all.insert(String::from(target), String::from(svg));
+        }
+        images.set(all);
+        app.advance_time(Duration::ZERO).expect("map update");
+        assert_eq!(
+            image_nodes(&app),
+            4,
+            "supplied images inside strong, emphasis, strikethrough and link render"
+        );
+        let texts = text_contents(&app);
+        assert!(texts.iter().all(|text| !text.contains("Bold alt")));
+        let link = app
+            .query_one(&Query::by_role(AccessRole::Link))
+            .expect("link wrapping the supplied image");
+        app.click(Query::by_role(AccessRole::Link))
+            .expect("click nested image link");
+        assert_eq!(
+            links.borrow().as_slice(),
+            &[String::from("https://example.test/nested")]
+        );
+        assert_eq!(link.role, AccessRole::Link);
+
+        let mut only_first = std::collections::HashMap::new();
+        only_first.insert(String::from("a.svg"), String::from(svg));
+        images.set(only_first);
+        app.advance_time(Duration::ZERO).expect("narrow map update");
+        assert_eq!(image_nodes(&app), 1);
+        let texts = text_contents(&app);
+        assert!(texts.iter().all(|text| !text.contains("Bold alt")));
+        assert!(texts.iter().any(|text| text.contains("Em alt")));
+        assert!(texts.iter().any(|text| text.contains("Linked alt")));
+
+        images.set(std::collections::HashMap::new());
+        app.advance_time(Duration::ZERO).expect("clear map");
+        assert_eq!(image_nodes(&app), 0);
+        assert!(
+            text_contents(&app)
+                .iter()
+                .any(|text| text.contains("Bold alt"))
+        );
+    }
+
+    #[test]
+    fn registry_markdown_stale_task_node_is_a_safe_noop() {
+        let toggles = Rc::new(RefCell::new(Vec::<(usize, bool)>::new()));
+        let target = Rc::clone(&toggles);
+        let source = signal(String::from("- [ ] First\n- [x] Second"));
+        let Some(mut app) = headless_app(view! {
+            <div class="w-full max-w-xl bg-background p-6 text-foreground">
+                <markdown::Markdown
+                    source={source}
+                    on_task_toggle={move |(index, checked): (usize, bool)| {
+                        target.borrow_mut().push((index, checked));
+                    }}
+                />
+            </div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("settle");
+        let first = app
+            .query_one(&Query::by_role(AccessRole::Checkbox).name("First"))
+            .expect("first checkbox");
+        let center = first.bounds.center();
+        // Update the source so the task disappears from the model and its
+        // marker mapping, but the frame that removes the old node has not run.
+        source.set(String::from("plain paragraph"));
+        rui::reactive::flush_effects();
+        let now = app.now();
+        let move_event = pointer_with_button(PointerPhase::Move, center, false);
+        let down_event = pointer_with_button(PointerPhase::Down, center, true);
+        let up_event = pointer_with_button(PointerPhase::Up, center, false);
+        app.tree_mut().handle_event_at(move_event, now);
+        app.tree_mut().handle_event_at(down_event, now);
+        app.tree_mut().handle_event_at(up_event, now);
+        assert!(
+            toggles.borrow().is_empty(),
+            "a stale task checkbox must not report task 0: {:?}",
+            toggles.borrow()
+        );
+        app.advance_time(Duration::ZERO).expect("remove old task");
+        assert!(
+            app.query(&Query::by_role(AccessRole::Checkbox))
+                .expect("query")
+                .is_empty()
+        );
+
+        source.set(String::from("- [ ] Replacement"));
+        app.advance_time(Duration::ZERO).expect("new task");
+        app.click(Query::by_role(AccessRole::Checkbox).name("Replacement"))
+            .expect("toggle replacement");
+        assert_eq!(toggles.borrow().as_slice(), &[(0, true)]);
+    }
 }

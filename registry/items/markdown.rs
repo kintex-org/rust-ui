@@ -45,8 +45,12 @@
 // image shows its alt text (or target if alt is empty) as a muted placeholder.
 // The application may supply an image source per target through the reactive
 // `images` map (path or inline SVG); an image supplied there is drawn with the
-// existing image view. `MarkdownImage` is the reusable part that draws a
-// supplied source or falls back to alt text.
+// existing image view. Supplied images inside paragraphs and list items,
+// including inside strong, emphasis, strikethrough and link spans, are split
+// into block image segments with surrounding text in its own rich-text
+// paragraph. Images in headings and table cells stay alt text because those
+// parts are single rich-text containers. `MarkdownImage` is the reusable part
+// that draws a supplied source or falls back to alt text.
 //
 // Classes follow the existing shadcn-styled items: semantic tokens only, fine
 // borders, muted secondary text, a visible focus ring on links, and the same
@@ -77,6 +81,7 @@ const ROOT_CLASS: Class = tw!(
 );
 const BLOCK_CLASS: Class = tw!("min-w-0");
 const PARAGRAPH_CLASS: Class = tw!("min-w-0 whitespace-pre-line leading-relaxed");
+const INLINE_FLOW_CLASS: Class = tw!("flex min-w-0 flex-col gap-2");
 const LIST_CLASS: Class = tw!("flex min-w-0 flex-col gap-1");
 const LIST_NESTED_CLASS: Class = tw!("mt-1 pl-4");
 const LIST_ITEM_CLASS: Class = tw!("flex min-w-0 items-start gap-2");
@@ -515,15 +520,20 @@ pub fn MarkdownImage(
 /// turn repair off; a source that is not a prefix of the previous source resets
 /// the stream with `set_source`. `images` maps an image target to an
 /// application-supplied source (a file path or inline SVG); other image
-/// targets show their alt text and nothing is fetched or opened. `class` is
-/// reactive and merges over the root style.
+/// targets show their alt text and nothing is fetched or opened. Supplied
+/// images in paragraphs and list items, including nested inside strong,
+/// emphasis, strikethrough or link spans, render as block image segments;
+/// images in headings and table cells remain alt text. `class` is reactive
+/// and merges over the root style.
 ///
 /// `on_link` receives link targets exactly as written when clicked or
 /// activated with Enter. `on_task_toggle` receives `(index, checked)` with the
 /// zero-based index of the task item in document order and the requested state
-/// when a task checkbox is toggled. Both callbacks belong to the application:
-/// the component never opens a URL, fetches an image, or changes task state
-/// on its own.
+/// when a task checkbox is toggled. The marker-to-index map is rebuilt on
+/// every parse; a stale checkbox whose marker is no longer in the model is a
+/// safe no-op and does not report another task. Both callbacks belong to the
+/// application: the component never opens a URL, fetches an image, or changes
+/// task state on its own.
 ///
 /// # Example
 ///
@@ -850,12 +860,113 @@ fn supplied_image(images: &HashMap<String, String>, target: &str) -> Option<Stri
         .cloned()
 }
 
+fn inline_has_supplied_image(inlines: &[Inline], images: &HashMap<String, String>) -> bool {
+    inlines.iter().any(|inline| match inline {
+        Inline::Image { target, .. } => supplied_image(images, target).is_some(),
+        Inline::Strong(inner) | Inline::Emphasis(inner) | Inline::Strikethrough(inner) => {
+            inline_has_supplied_image(inner, images)
+        }
+        Inline::Link { text, .. } => inline_has_supplied_image(text, images),
+        _ => false,
+    })
+}
+
+fn flush_inline_pending(
+    pending: &mut Vec<Inline>,
+    ctx: &RenderContext,
+    stack: &mut rui::Children,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let segment = std::mem::take(pending);
+    stack.push(MarkdownParagraph(
+        MarkdownParagraphProps::builder()
+            .children(inline_children(&segment, ctx))
+            .build(),
+    ));
+}
+
+fn supplied_image_view(alt: &str, target: &str, source: String) -> AnyView {
+    AnyView::new(MarkdownImage(
+        MarkdownImageProps::builder()
+            .alt(Prop::Value(alt.to_string()))
+            .target(Prop::Value(target.to_string()))
+            .src(Prop::Value(source))
+            .build(),
+    ))
+}
+
+fn flow_inline_segments(
+    inlines: &[Inline],
+    ctx: &RenderContext,
+    images: &HashMap<String, String>,
+    stack: &mut rui::Children,
+) {
+    let mut pending = Vec::<Inline>::new();
+    for inline in inlines {
+        match inline {
+            Inline::Image { alt, target, .. }
+                if supplied_image(images, target).is_some() =>
+            {
+                flush_inline_pending(&mut pending, ctx, stack);
+                let source = supplied_image(images, target).unwrap_or_default();
+                stack.push(supplied_image_view(alt, target, source));
+            }
+            Inline::Strong(inner) if inline_has_supplied_image(inner, images) => {
+                flush_inline_pending(&mut pending, ctx, stack);
+                let mut children = rui::Children::new();
+                flow_inline_segments(inner, ctx, images, &mut children);
+                stack.push(
+                    div()
+                        .class(STRONG_CLASS.merge(INLINE_FLOW_CLASS))
+                        .child(children),
+                );
+            }
+            Inline::Emphasis(inner) if inline_has_supplied_image(inner, images) => {
+                flush_inline_pending(&mut pending, ctx, stack);
+                let mut children = rui::Children::new();
+                flow_inline_segments(inner, ctx, images, &mut children);
+                stack.push(
+                    div()
+                        .class(EMPHASIS_CLASS.merge(INLINE_FLOW_CLASS))
+                        .child(children),
+                );
+            }
+            Inline::Strikethrough(inner) if inline_has_supplied_image(inner, images) => {
+                flush_inline_pending(&mut pending, ctx, stack);
+                let mut children = rui::Children::new();
+                flow_inline_segments(inner, ctx, images, &mut children);
+                stack.push(
+                    div()
+                        .class(STRIKETHROUGH_CLASS.merge(INLINE_FLOW_CLASS))
+                        .child(children),
+                );
+            }
+            Inline::Link { text, target, .. }
+                if inline_has_supplied_image(text, images) =>
+            {
+                flush_inline_pending(&mut pending, ctx, stack);
+                let mut children = rui::Children::new();
+                flow_inline_segments(text, ctx, images, &mut children);
+                stack.push(MarkdownLink(
+                    MarkdownLinkProps::builder()
+                        .target(Prop::Value(target.clone()))
+                        .class(Prop::Value(INLINE_FLOW_CLASS))
+                        .on_link(ctx.on_link.clone())
+                        .children(children)
+                        .build(),
+                ));
+            }
+            _ => pending.push(inline.clone()),
+        }
+    }
+    flush_inline_pending(&mut pending, ctx, stack);
+}
+
 fn paragraph_view(inlines: &[Inline], ctx: &RenderContext) -> AnyView {
     let images = ctx.images.with_untracked(Clone::clone);
-    let has_supplied_image = inlines.iter().any(|inline| {
-        matches!(inline, Inline::Image { target, .. } if supplied_image(&images, target).is_some())
-    });
-    if !has_supplied_image {
+    if !inline_has_supplied_image(inlines, &images) {
         return AnyView::new(MarkdownParagraph(
             MarkdownParagraphProps::builder()
                 .children(inline_children(inlines, ctx))
@@ -863,38 +974,8 @@ fn paragraph_view(inlines: &[Inline], ctx: &RenderContext) -> AnyView {
         ));
     }
     let mut stack = rui::Children::new();
-    let mut pending = Vec::<Inline>::new();
-    for inline in inlines {
-        match inline {
-            Inline::Image { alt, target, .. } if supplied_image(&images, target).is_some() => {
-                if !pending.is_empty() {
-                    let segment = std::mem::take(&mut pending);
-                    stack = stack.child(MarkdownParagraph(
-                        MarkdownParagraphProps::builder()
-                            .children(inline_children(&segment, ctx))
-                            .build(),
-                    ));
-                }
-                let source = supplied_image(&images, target).unwrap_or_default();
-                stack = stack.child(MarkdownImage(
-                    MarkdownImageProps::builder()
-                        .alt(Prop::Value(alt.clone()))
-                        .target(Prop::Value(target.clone()))
-                        .src(Prop::Value(source))
-                        .build(),
-                ));
-            }
-            _ => pending.push(inline.clone()),
-        }
-    }
-    if !pending.is_empty() {
-        stack = stack.child(MarkdownParagraph(
-            MarkdownParagraphProps::builder()
-                .children(inline_children(&pending, ctx))
-                .build(),
-        ));
-    }
-    AnyView::new(div().class(tw!("flex min-w-0 flex-col gap-2")).child(stack))
+    flow_inline_segments(inlines, ctx, &images, &mut stack);
+    AnyView::new(div().class(INLINE_FLOW_CLASS).child(stack))
 }
 
 fn checkbox_view(task_checked: bool, label: String, marker_start: usize, ctx: &RenderContext) -> AnyView {
@@ -919,8 +1000,9 @@ fn checkbox_view(task_checked: bool, label: String, marker_start: usize, ctx: &R
             .label(label)
             .class(TASK_CHECKBOX_CLASS)
             .on_change(move |next: CheckState| {
-                let index = indices.borrow().get(&marker_start).copied().unwrap_or(0);
-                on_task_toggle.call((index, next == CheckState::Checked));
+                if let Some(index) = indices.borrow().get(&marker_start).copied() {
+                    on_task_toggle.call((index, next == CheckState::Checked));
+                }
             })
             .children(rui::Children::new().child(indicator))
             .build(),
@@ -959,7 +1041,7 @@ fn render_list(list: &List, ctx: &RenderContext, nested: bool) -> AnyView {
         let mut content = div().class(content_class);
         let mut child_views = rui::Children::new();
         for block in &item.blocks {
-            child_views = child_views.child(render_block(block, ctx));
+            child_views = child_views.child(render_block_at(block, ctx, true));
         }
         content = content.child(child_views);
         let row = AnyView::new(
@@ -1055,6 +1137,10 @@ fn render_table(table: &Table, ctx: &RenderContext) -> AnyView {
 }
 
 fn render_block(block: &Block, ctx: &RenderContext) -> AnyView {
+    render_block_at(block, ctx, false)
+}
+
+fn render_block_at(block: &Block, ctx: &RenderContext, nested_list: bool) -> AnyView {
     match block {
         Block::Heading { level, inlines } => AnyView::new(MarkdownHeading(
             MarkdownHeadingProps::builder()
@@ -1063,11 +1149,11 @@ fn render_block(block: &Block, ctx: &RenderContext) -> AnyView {
                 .build(),
         )),
         Block::Paragraph { inlines } => paragraph_view(inlines, ctx),
-        Block::List(list) => render_list(list, ctx, false),
+        Block::List(list) => render_list(list, ctx, nested_list),
         Block::Quote { blocks } => {
             let mut children = rui::Children::new();
             for child in blocks {
-                children = children.child(render_block(child, ctx));
+                children = children.child(render_block_at(child, ctx, nested_list));
             }
             AnyView::new(MarkdownQuote(
                 MarkdownQuoteProps::builder().children(children).build(),
