@@ -4395,6 +4395,82 @@ mod tests {
     }
 
     #[test]
+    fn registry_resizable_enter_restores_collapsed_panel_without_default_size() {
+        let last = signal(vec![50.0, 50.0]);
+        let Some(mut app) = headless_app(view! {
+            <div class="h-40 w-[640px] bg-background text-foreground">
+                <resizable::ResizablePanelGroup
+                    label="No defaults"
+                    on_sizes_change={move |next: Vec<f64>| last.set(next)}
+                >
+                    <resizable::ResizablePanel min_size=0.0 collapsible=true>
+                        <div class="h-full">"Left"</div>
+                    </resizable::ResizablePanel>
+                    <resizable::ResizableHandle label="Resize no defaults" />
+                    <resizable::ResizablePanel min_size=0.0>
+                        <div class="h-full">"Right"</div>
+                    </resizable::ResizablePanel>
+                </resizable::ResizablePanelGroup>
+            </div>
+        }) else {
+            return;
+        };
+        let query = Query::by_role(AccessRole::Separator).name("Resize no defaults");
+        let handle = app.query_one(&query).expect("separator").node_id();
+        let center = app.tree().node(handle).expect("handle").bounds().center();
+        app.drag(center, Point::new(center.x - 320.0, center.y))
+            .expect("drag collapse");
+        settle(&mut app);
+        assert!(last.get()[0] < 0.5, "dragged collapsed: {:?}", last.get());
+        app.click(query.clone()).expect("focus separator");
+        app.key("Enter").expect("restore after drag");
+        settle(&mut app);
+        assert!(
+            last.get()[0] > 10.0,
+            "Enter expands to a visible size after drag collapse: {:?}",
+            last.get()
+        );
+
+        // Arrow keys also remember the last expanded size before collapsing.
+        let Some(mut app) = headless_app(view! {
+            <div class="h-40 w-[640px] bg-background text-foreground">
+                <resizable::ResizablePanelGroup
+                    label="Arrow memory"
+                    on_sizes_change={move |next: Vec<f64>| last.set(next)}
+                >
+                    <resizable::ResizablePanel min_size=0.0 collapsible=true>
+                        <div class="h-full">"Left"</div>
+                    </resizable::ResizablePanel>
+                    <resizable::ResizableHandle label="Resize arrow memory" />
+                    <resizable::ResizablePanel min_size=0.0>
+                        <div class="h-full">"Right"</div>
+                    </resizable::ResizablePanel>
+                </resizable::ResizablePanelGroup>
+            </div>
+        }) else {
+            return;
+        };
+        let query = Query::by_role(AccessRole::Separator).name("Resize arrow memory");
+        app.click(query.clone()).expect("focus separator");
+        for _ in 0..5 {
+            app.key("ArrowLeft").expect("arrow left");
+            settle(&mut app);
+        }
+        let expanded = last.get()[0];
+        assert!((expanded - 45.0).abs() < 1.0, "{:?}", last.get());
+        app.key("Home").expect("home collapse");
+        settle(&mut app);
+        assert!(last.get()[0] < 0.5, "Home collapses: {:?}", last.get());
+        app.key("Enter").expect("restore after arrow collapse");
+        settle(&mut app);
+        assert!(
+            (last.get()[0] - expanded).abs() < 1.0,
+            "Enter restores the last arrow-expanded size {expanded}: {:?}",
+            last.get()
+        );
+    }
+
+    #[test]
     fn registry_resizable_limits_and_separator_accessibility() {
         let sizes = signal(vec![50.0, 50.0]);
         let Some(mut app) = headless_app(view! {

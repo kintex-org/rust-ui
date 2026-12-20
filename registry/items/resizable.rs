@@ -279,8 +279,22 @@ fn same_sizes(left: &[f64], right: &[f64]) -> bool {
 fn write_sizes(context: &GroupContext, next: Vec<f64>) {
     let panels = sorted_panels(context);
     let next = project(next, &panels);
-    if same_sizes(&current_sizes(context), &next) {
+    let current = current_sizes(context);
+    if same_sizes(&current, &next) {
         return;
+    }
+    for (index, panel) in panels.iter().enumerate() {
+        if !panel.collapsible {
+            continue;
+        }
+        let collapsed = sanitize(panel.collapsed_size);
+        let before = current.get(index).copied().unwrap_or(0.0);
+        let after = next.get(index).copied().unwrap_or(0.0);
+        if after > collapsed + 0.005 {
+            remember_restore(context, panel.slot, after);
+        } else if before > collapsed + 0.005 {
+            remember_restore(context, panel.slot, before);
+        }
     }
     context.on_change.call(next.clone());
     if context.controlled.is_none() {
@@ -378,6 +392,25 @@ fn restore_value(context: &GroupContext, slot: u64) -> Option<f64> {
         .into_iter()
         .find(|(entry_slot, _)| *entry_slot == slot)
         .map(|(_, value)| value)
+}
+
+/// Size to restore a collapsed panel to, falling back to a visible share of
+/// the pair when neither a remembered nor a default size is usable.
+fn restore_size(context: &GroupContext, panel: &PanelEntry, pair_total: f64) -> f64 {
+    let collapsed = sanitize(panel.collapsed_size);
+    let remembered = restore_value(context, panel.slot)
+        .or_else(|| panel.default_size.map(sanitize));
+    if let Some(value) = remembered
+        && value > collapsed + 0.005
+    {
+        return value;
+    }
+    let visible = sanitize(panel.min_size).max(pair_total * 0.5);
+    if visible > collapsed + 0.005 {
+        visible
+    } else {
+        collapsed + 1.0
+    }
 }
 
 /// Total extent of the panels along the group axis, in logical pixels.
@@ -749,27 +782,17 @@ pub fn ResizableHandle(
                         let next = if left_panel.collapsible {
                             let collapsed = sanitize(left_panel.collapsed_size);
                             if sizes[left_index] <= collapsed + 0.005 {
-                                let restore = restore_value(&context, left_panel.slot)
-                                    .or_else(|| left_panel.default_size.map(sanitize))
-                                    .unwrap_or_else(|| {
-                                        sanitize(left_panel.min_size).max(collapsed)
-                                    });
+                                let restore = restore_size(&context, left_panel, total);
                                 Some(resize_pair(&sizes, &panels, left_index, restore))
                             } else {
-                                remember_restore(&context, left_panel.slot, sizes[left_index]);
                                 Some(resize_pair(&sizes, &panels, left_index, collapsed))
                             }
                         } else if right_panel.collapsible {
                             let collapsed = sanitize(right_panel.collapsed_size);
                             if sizes[left_index + 1] <= collapsed + 0.005 {
-                                let restore = restore_value(&context, right_panel.slot)
-                                    .or_else(|| right_panel.default_size.map(sanitize))
-                                    .unwrap_or_else(|| {
-                                        sanitize(right_panel.min_size).max(collapsed)
-                                    });
+                                let restore = restore_size(&context, right_panel, total);
                                 Some(resize_pair(&sizes, &panels, left_index, total - restore))
                             } else {
-                                remember_restore(&context, right_panel.slot, sizes[left_index + 1]);
                                 Some(resize_pair(&sizes, &panels, left_index, total - collapsed))
                             }
                         } else {
