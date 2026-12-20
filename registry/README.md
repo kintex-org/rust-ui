@@ -143,6 +143,8 @@ against it and produces a hostable registry directory with inline contents.
     `SelectTrigger` needs `class="w-full"`, and in a horizontal one text fields
     need a width. Descriptions have no `text-balance` and no smaller distance
     as the next-to-last child.
+  - In an Input Group a click on an addon also focuses a text area. A `Kbd` in
+    an addon needs its radius and margin as a class.
   - AlertDialog lacks the small size and the media area, Tabs the line
     variant and the vertical orientation, Combobox chips, groups and the
     remove button.
@@ -202,6 +204,10 @@ against it and produces a hostable registry directory with inline contents.
     Combobox, Checkbox, Switch and RadioGroup with their label, description and
     error without ids and passes `invalid` and `disabled` on. It validates
     nothing. A `FieldLabel` around a `Field` is a selectable card.
+  - Input Group (`InputGroupInput` or `InputGroupTextarea` with
+    `InputGroupAddon` in four positions, `InputGroupButton` in the sizes `xs`,
+    `sm`, `icon_xs` and `icon_sm`, `InputGroupText`). The frame shows the focus
+    ring and the invalid state, and a click on an addon focuses the field.
 - Overlay components: Dialog (Root, Trigger, Overlay, Content, Header, Title,
   Description, Body, Footer, Close; Body scrolls between a fixed header and
   footer; close cross in the corner, can be disabled via

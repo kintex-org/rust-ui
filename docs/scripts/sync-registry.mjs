@@ -42,6 +42,7 @@ const GROUP_MAP = {
   toggle: ['Form Controls', 9],
   'toggle-group': ['Form Controls', 10],
   field: ['Form Controls', 11],
+  'input-group': ['Form Controls', 12],
   dialog: ['Overlays', 1],
   'alert-dialog': ['Overlays', 2],
   popover: ['Overlays', 3],

@@ -47,6 +47,7 @@ registry_item!(collapsible, "collapsible.rs");
 registry_item!(toggle, "toggle.rs");
 registry_item!(toggle_group, "toggle-group.rs");
 registry_item!(field, "field.rs");
+registry_item!(input_group, "input-group.rs");
 
 use rui::prelude::*;
 

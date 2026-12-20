@@ -33,6 +33,7 @@ use rui_core::view::{Element, NodeRef, View, div, text};
 use rui_style::Class;
 
 use crate::field::{Attributes, connect_control, inherit_disabled, inherit_invalid};
+use crate::input_group::{InputGroupContext, connect_field};
 
 /// Platform conventions for text editing shortcuts.
 ///
@@ -837,7 +838,7 @@ impl TextField {
     /// leaking into whatever owner happened to be active at the call site.
     pub(crate) fn mount(self, cx: &mut BuildCx<'_>, kind: FieldKind) -> NodeId {
         let mut props = self.props;
-        let connection = connect(&mut props);
+        let connection = connect(&mut props, kind);
         let role = match kind {
             FieldKind::SingleLine => AccessRole::TextInput,
             FieldKind::MultiLine => AccessRole::MultilineTextInput,
@@ -993,18 +994,24 @@ impl TextField {
     }
 }
 
-/// Links of a text field to the field around it.
+/// Links of a text field to the field and the input group around it.
 struct Connection {
     attributes: Attributes,
+    group: Option<InputGroupContext>,
 }
 
 /// Registers the text field with its surroundings and merges their state.
-fn connect(props: &mut TextFieldProps) -> Connection {
+fn connect(props: &mut TextFieldProps, kind: FieldKind) -> Connection {
     props.disabled = inherit_disabled(props.disabled.clone());
     props.invalid = inherit_invalid(props.invalid.clone());
-    Connection {
-        attributes: connect_control(None),
-    }
+    let mut attributes = connect_control(None);
+    let group = connect_field(
+        &mut attributes,
+        matches!(kind, FieldKind::MultiLine),
+        props.disabled.clone(),
+        props.invalid.clone(),
+    );
+    Connection { attributes, group }
 }
 
 impl Connection {
@@ -1012,7 +1019,12 @@ impl Connection {
         for (name, value) in self.attributes {
             element = element.attr(name, value);
         }
-        element
+        match self.group {
+            Some(group) => element
+                .on(Event::Focus, move |_cx| group.focused.set(true))
+                .on(Event::Blur, move |_cx| group.focused.set(false)),
+            None => element,
+        }
     }
 }
 

@@ -288,6 +288,14 @@
       "version": "0.1.0",
       "categories": ["form"],
       "item": "items/field.json"
+    },
+    {
+      "name": "input-group",
+      "type": "component",
+      "description": "Input or textarea with text, icons, and buttons inside one frame that shows the focus ring",
+      "version": "0.1.0",
+      "categories": ["form"],
+      "item": "items/input-group.json"
     }
   ]
 }

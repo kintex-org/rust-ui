@@ -59,6 +59,7 @@ registry_item!(collapsible, "collapsible.rs");
 registry_item!(toggle, "toggle.rs");
 registry_item!(toggle_group, "toggle-group.rs");
 registry_item!(field, "field.rs");
+registry_item!(input_group, "input-group.rs");
 
 #[cfg(test)]
 mod tests {
@@ -77,9 +78,9 @@ mod tests {
 
     use super::{
         alert, alert_dialog, app_shell, avatar, badge, button, card, checkbox, collapsible,
-        combobox, context_menu, dialog, dropdown_menu, empty, field, icon, input, kbd, label,
-        popover, progress, radio_group, scroll_area, select, separator, settings_page, skeleton,
-        slider, spinner, switch, tabs, textarea, toast, toggle, toggle_group, tooltip,
+        combobox, context_menu, dialog, dropdown_menu, empty, field, icon, input, input_group, kbd,
+        label, popover, progress, radio_group, scroll_area, select, separator, settings_page,
+        skeleton, slider, spinner, switch, tabs, textarea, toast, toggle, toggle_group, tooltip,
     };
 
     fn headless_app(root: impl View) -> Option<HeadlessApp> {
@@ -3312,6 +3313,10 @@ mod tests {
                         <avatar::AvatarBadge>"Badge"</avatar::AvatarBadge>
                     </avatar::Avatar>
                     <avatar::AvatarGroupCount>"Count"</avatar::AvatarGroupCount>
+                    <input_group::InputGroup>
+                        <input_group::InputGroupInput />
+                        <input_group::InputGroupAddon>"Addon text"</input_group::InputGroupAddon>
+                    </input_group::InputGroup>
                     <field::FieldSet>
                         <field::FieldLegend>"Legend"</field::FieldLegend>
                         <field::FieldGroup>
@@ -3347,6 +3352,7 @@ mod tests {
                 ("Empty title", "background"),
                 ("Empty description", "background"),
                 ("Empty content", "background"),
+                ("Addon text", "background"),
                 ("Legend", "background"),
                 ("Invalid label", "background"),
                 ("Field description", "background"),
@@ -3885,6 +3891,79 @@ mod tests {
             settle(&mut app);
             let input = Query::by_role(AccessRole::TextInput).name("City");
             assert!(app.query_one(&input).expect("input").disabled);
+        }
+    }
+
+    #[test]
+    fn registry_input_group_frames_its_field_and_addons() {
+        use input_group::*;
+        let presses = Rc::new(Cell::new(0_u32));
+        let count = presses.clone();
+        let on_press = Callback::new(move |()| count.set(count.get() + 1));
+        for multiline in [false, true] {
+            presses.set(0);
+            let (invalid, disabled) = (signal(false), signal(false));
+            let role = if multiline {
+                AccessRole::MultilineTextInput
+            } else {
+                AccessRole::TextInput
+            };
+            let on_press = on_press.clone();
+            let Some(mut app) = headless_app(view! {
+                <field::Field invalid={invalid} disabled={disabled}>
+                    <field::FieldLabel>"Address"</field::FieldLabel>
+                    <InputGroup label="Address group">
+                        <Show when={multiline}><InputGroupTextarea /></Show>
+                        <Show when={!multiline}><InputGroupInput /></Show>
+                        <InputGroupAddon><InputGroupText>"https://"</InputGroupText></InputGroupAddon>
+                        <InputGroupAddon align={Align::InlineEnd}>
+                            <InputGroupButton label="Copy" on_press={on_press.clone()}>"C"</InputGroupButton>
+                        </InputGroupAddon>
+                    </InputGroup>
+                </field::Field>
+            }) else {
+                return;
+            };
+            let field = Query::by_role(role).name("Address");
+            let group = Query::by_role(AccessRole::Group).name("Address group");
+            let frame = app.query_one(&group).expect("group");
+            if !multiline {
+                assert_eq!(frame.bounds.size.height, 36.0);
+            }
+            let border = |app: &HeadlessApp| {
+                let node = app.tree().node(frame.node_id()).expect("group");
+                node.computed_style().border_color.to_u8()
+            };
+
+            app.click(Query::by_role(AccessRole::Button).name("Copy"))
+                .expect("button");
+            assert_eq!(presses.get(), 1);
+            assert!(!app.query_one(&field).expect("field").focused);
+            settle(&mut app);
+            assert_eq!(border(&app), token_rgba("input", false));
+
+            // The addon sits left of the field although it follows in the tree.
+            let addon = app.query_one(&Query::by_text("https://")).expect("addon");
+            let bounds = app.query_one(&field).expect("field").bounds;
+            assert!(addon.bounds.origin.x < bounds.origin.x);
+            for part in ["https://", "Address"] {
+                app.click(Query::by_text(part)).expect(part);
+                settle(&mut app);
+                assert!(app.query_one(&field).expect("field").focused, "{part}");
+                assert_eq!(border(&app), token_rgba("ring", false));
+            }
+            app.type_text("example.com").expect("type");
+            assert_eq!(
+                access(&mut app, &field).value.as_deref(),
+                Some("example.com")
+            );
+
+            invalid.set(true);
+            settle(&mut app);
+            assert_eq!(border(&app), token_rgba("destructive", false));
+            disabled.set(true);
+            settle(&mut app);
+            assert!(app.query_one(&field).expect("field").disabled);
         }
     }
 }

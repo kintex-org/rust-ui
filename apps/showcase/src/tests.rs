@@ -360,6 +360,9 @@ fn display_and_feedback_snapshots() {
         ("field-responsive-narrow", Size::new(400., 440.), || {
             AnyView::new(items::responsive_fields(340.))
         }),
+        ("input-group", Size::new(400., 420.), || {
+            AnyView::new(items::input_group::variants())
+        }),
     ];
     for (name, size, build) in stories {
         let Some(mut app) = app(
@@ -371,4 +374,16 @@ fn display_and_feedback_snapshots() {
         // Endless animations run on the virtual clock, so their phase is fixed.
         assert_themes(&mut app, name);
     }
+}
+
+#[test]
+fn focused_input_group_snapshots() {
+    let Some(mut app) = app(
+        Size::new(400., 100.),
+        view! { <div class="flex h-full w-full items-center justify-center bg-background p-6 text-foreground">{items::input_group::default()}</div> },
+    ) else {
+        return;
+    };
+    app.click(Query::by_text("12 results")).unwrap();
+    assert_themes(&mut app, "input-group-focused");
 }

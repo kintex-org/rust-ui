@@ -119,7 +119,7 @@ rui              facade; wires all implementations (+ rui-template optional with
   `view`, `events`, `focus`, `pipeline`, `anim`, `scroll`, `list`, `overlay`,
   `access`, `scene`, `traits`, `hot_patch`, `hash`. `lib.rs` re-exports the core
   types and holds `__rt`.
-- `crates/rui-primitives/src/` has one file per primitive (24 files). New
+- `crates/rui-primitives/src/` has one file per primitive (29 files). New
   primitives need their own file and a `pub mod` line in `lib.rs`; do not split
   existing files.
 - `lib.rs` files and `mod` lines are kept complete so parallel tasks can work

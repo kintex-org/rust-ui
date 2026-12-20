@@ -8,8 +8,8 @@ order: 3
 This document defines the pattern that all headless primitives in
 `rui-primitives` follow. It describes the M3 primitives `pressable`,
 `checkbox`, `switch`, `radio_group`, `slider`, `tabs`, the later
-`collapsible`, `toggle`, `toggle_group`, and `field`, and the shared navigation in `roving`. Radix UI
-and Base UI are the role models: primitives
+`collapsible`, `toggle`, `toggle_group`, `field`, and `input_group`, and the
+shared navigation in `roving`. Radix UI and Base UI are the role models: primitives
 provide behavior, state, and accessibility, but no pixel styling. The copied
 components in the project (registry) depend on this crate and bring the
 styling with them.
@@ -101,9 +101,11 @@ components can style without knowing the primitives:
 | `data-state` | `open` / `closed` | Collapsible |
 | `data-state` | `on` / `off` | Toggle, ToggleGroup item |
 | `data-first`, `data-last` | `true` at the ends of the group | ToggleGroup item |
-| `data-invalid` | `true` when invalid | Field, its control, text fields |
+| `data-invalid` | `true` when invalid | Field, its control, text fields, InputGroup |
 | `data-field`, `data-state` | `true` around a Field, with the state of its control | Field label |
 | `data-in-label` | `true` inside a label | Field |
+| `data-focused`, `data-multiline` | `true` for the field inside | InputGroup (root), `data-multiline` also on addons |
+| `data-inline-start`, `data-inline-end`, `data-block-start`, `data-block-end` | `true` when an addon sits there | InputGroup (root) and its field |
 | `data-pressed` | present while pressed | Pressable |
 | `data-disabled` | present when disabled | all interactive parts |
 | `data-orientation` | `horizontal` / `vertical` | RadioGroup, Slider, Tabs, ToggleGroup |
@@ -159,6 +161,7 @@ Roles and keyboard models follow the WAI-ARIA Authoring Practices (APG):
 | Toggle | `button` with `aria-pressed` | Enter and space toggle |
 | ToggleGroup | `group` with `radio` (single) or `button` items with `aria-pressed` (`multiple`) | arrows per orientation and Home/End only move the focus, Enter and space toggle |
 | Field | `group` (field and set), `alert` (error) | none of its own |
+| InputGroup | `group` (root and addons) | none of its own |
 
 Pressable activates exactly once per press: Enter on key-down, space on
 key-up. Auto-repeat is ignored; if the element loses focus between down
@@ -243,6 +246,15 @@ connect.
 A `Label` around a whole `Root` makes the field a card: the click area is the
 label, and its `data-state` follows the control. `field::Set` with `Legend`
 groups several fields, is named by the legend, and can disable all of them.
+
+## InputGroup
+
+`input_group::Root` frames one `text_input` or `text_area` and its `Addon`
+parts. The text field registers itself, and the root publishes its focus,
+invalid, and disabled state, so the frame can draw the focus ring. Root and
+field also know on which sides addons sit, for their padding. A click on an
+addon focuses the field through the `for` attribute; focusable content such as a
+button keeps its own click.
 
 ## Slider geometry
 
