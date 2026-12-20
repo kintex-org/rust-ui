@@ -59,6 +59,7 @@ accesskit = "0.25"
 accesskit_winit = "0.34"
 arboard = "3.7"
 png = "0.18"
+image = { version = "0.25", default-features = false, features = ["jpeg", "webp"] }
 muda = { version = "0.22", default-features = false }
 tray-icon = { version = "0.28", default-features = false }
 objc2 = "0.6.5"

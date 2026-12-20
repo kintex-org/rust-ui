@@ -74,9 +74,10 @@ pub use reactive::{
     resource, signal, spawn_local, untrack, use_context,
 };
 pub use scene::{
-    Blur, Border, Brush, Clip, GlyphRun, Gradient, GradientStop, Image, ImagePrimitive,
-    ImageSource, Layer, LayerId, LineCap, LineJoin, ObjectFit, PathCommand, PathPrimitive,
-    PositionedGlyph, Quad, Scene, SceneItem, Shadow, Stroke, Surface, SurfaceId,
+    Blur, Border, Brush, Clip, EncodedImage, GlyphRun, Gradient, GradientStop, Image, ImageId,
+    ImageLoadState, ImagePrimitive, ImageSource, ImageSrc, Layer, LayerId, LineCap, LineJoin,
+    ObjectFit, PathCommand, PathPrimitive, PositionedGlyph, Quad, Scene, SceneItem, Shadow, Stroke,
+    Surface, SurfaceId, image_load_state, set_image_load_state,
 };
 pub use scroll::{
     ScrollApply, ScrollAxis, ScrollMetrics, ScrollState, apply_scroll_delta, scroll_into_view_delta,
