@@ -165,6 +165,7 @@ Further fields and rules:
   foreground, cursor, text selection); `text_overflow` and `line_clamp` are not
   inherited. `has_own_foreground` says whether the element sets its text color itself;
   the value alone does not reveal that, because own and inherited colors can be equal.
+  `has_own_user_select` says the same for `user_select`.
 - `LineHeight` has the variant `Rem(f32)`; `resolve()` converts it with
   `ResolveCx.rem_px` into `Px`. `Prop::LetterSpacingEm(f32)` carries em values and is
   multiplied by the element's final `font_size` after all props;
@@ -574,7 +575,9 @@ min and max content differ and text can shrink in flex lines.
   input span (empty ranges for spans dropped by whitespace collapsing or
   truncation; the ellipsis extends the range of the span whose style it uses;
   the returned slice has the input span count). Both new methods have defaults
-  (`""` and `&[]`) so that stubs keep compiling. `LineMetrics { range, baseline, height }`
+  (`""` and `&[]`) so that stubs keep compiling. `word_range(Point) ->
+  Option<Range<usize>>` returns the word at a point; the default splits by character
+  class, Parley by Unicode words. `LineMetrics { range, baseline, height }`
   describes a visible line. `TextDecorationLine { rect, color }` describes
   an underline or strikethrough per visible line and run in
   layout-local logical pixels; the thickness is at least 1 px, the backend reports
@@ -1505,6 +1508,60 @@ quiet text field with caret and `backdrop-blur` on the dialog layer):
   Only unclipped nodes read and write the paint cache; clipped
   subtrees are rebuilt per frame, and scrolling marks the container
   PAINT dirty so that scenes are correct again after scrolling back.
+
+### Text Selection (`rui_core::text_selection`)
+
+- **Scope:** static text is selectable where `select-text` or `select-all` applies.
+  The topmost element of a contiguous selectable subtree is the scope; a selection
+  starts and ends in one scope and covers its text in document order. `select-none`
+  subtrees and controls (buttons, inputs, menu items, tabs, options and similar roles)
+  that do not set `select-*` themselves are left out of highlight and copied text.
+- **State:** the tree holds at most one selection. Each end is a text node plus a byte
+  offset into its laid-out text, with the layout owner as a fallback for replaced
+  inline runs. Appended text therefore leaves the selection in place, a shortened text
+  clamps it, and it is cleared when the node of an end is gone. A static selection
+  collapses the selections of all text fields; a selection in the focused text field
+  clears the static one.
+- **Pointer:** the selection starts on a primary press that no handler prevented and
+  without pointer capture. It extends once the pointer moved more than 3 px, by word
+  after a double press and by paragraph (up to a hard line break) after a triple press.
+  Shift+press moves the free end. A drag that selects suppresses the click, so links
+  only activate without movement. `on:dragstart` handlers and pointer capture win.
+  A press on a control or on `select-none` content keeps the selection; a press on
+  other unselectable content clears it.
+- **Auto-scroll:** while the drag is past the edge of the nearest scroll container that
+  can still scroll that way, every frame scrolls by elapsed time (120 px/s plus 12 px/s
+  per pixel of distance, at most 2400 px/s and 100 ms per step) and reports the next
+  step as `next_wakeup`.
+- **Keys:** after the handlers of the focused path and overlay dismissal, Cmd/Ctrl+C
+  copies, Cmd/Ctrl+A selects the scope around the focus or the current selection
+  unless a text field is focused, and Escape clears. A focused text field without a
+  selection of its own leaves Copy to the static selection. On platforms with a primary
+  selection it is written on release and on Cmd/Ctrl+A.
+- **Copied text:** blocks are joined with one line break and inline runs of a rich text
+  paragraph with none. Soft wraps add nothing. `whitespace-pre` and
+  `whitespace-pre-wrap` are copied verbatim, including empty lines.
+- **Paint:** `sync_selection` runs after layout and before paint, computes the byte ranges
+  per text layout and marks only text with a changed range PAINT dirty. The highlight
+  lies behind the glyphs in the same layer and uses the color of text fields
+  (foreground at 30 %). Without a selection it returns immediately.
+- **Virtualized lists:** `TextRows`, registered with `UiTree::set_text_rows(container, rows)`,
+  supplies row keys and the text of rows that are not mounted. Selection ends then name
+  the row as well. `VirtualList` registers itself; `VirtualList::copy_text` supplies the
+  text of unmounted rows, which are otherwise missing from the copied text.
+- **Access:** `UiTree::selected_text()`, `UiTree::clear_text_selection()`,
+  `TreeHandle::selected_text() -> Signal<Option<String>>` (created lazily, updated after
+  the frame) and `TreeHandle::clear_text_selection()`.
+- **Limits:** truncated text is copied as laid out, including the ellipsis. Every text
+  outside a `rich_text` is a block, also flex siblings on one line. `cursor-default` cannot be told from
+  an unset cursor, so the text cursor replaces both; links keep their own cursor. A scope inside
+  a recycled row is cleared with the row, and in a list nested in a row of another list only
+  mounted rows count. If `copy_text` supplies other text than the row renders, for
+  example Markdown, a partly selected end row uses the rendered text. The selection of
+  static text is not reported to AccessKit.
+
+Tests: `crates/rui/tests/text_selection.rs` (Taffy and Parley without a GPU) and the unit
+tests of the module.
 
 ### Integration Gate M1/M2 (Core and Text Input)
 

@@ -27,6 +27,7 @@ use crate::scene::{
     Blur, Border, Brush, Clip, GlyphRun, Gradient, GradientStop, ImagePrimitive, ImageSource,
     Layer, LayerId, PathCommand, PathPrimitive, Quad, Scene, SceneItem, Shadow, Surface,
 };
+use crate::text_selection::{selection_highlight, sync_selection};
 use crate::traits::{
     Affinity, AvailableSpace, Cursor, EditorHandle, InlineSpanPadding, LayoutEngine, LayoutId,
     LayoutOutput, MeasureInput, NodeLayout, ParagraphStyle, TextLayout, TextSelection, TextSpan,
@@ -171,6 +172,24 @@ impl PipelineState {
 }
 
 impl RootState {
+    /// Returns the laid-out text of a node and, for rich text, the source node
+    /// of each span.
+    pub(crate) fn text_layout(&self, id: NodeId) -> Option<(&Rc<dyn TextLayout>, &[NodeId])> {
+        let cached = self.text_layouts.get(&id)?;
+        Some((cached.layout.as_ref()?, &cached.span_nodes))
+    }
+
+    /// Returns the selection rectangles of a text layout owner.
+    fn highlight_rects(&self, id: NodeId, layout: &dyn TextLayout, origin: Point) -> Vec<Rect> {
+        self.highlights
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .flat_map(|range| layout.selection_rects(range.clone()))
+            .map(|rect| rect.translate(origin))
+            .collect()
+    }
+
     /// Returns whether removed layout or accessibility nodes still need to be
     /// reported in a frame output.
     pub(crate) fn has_cleanup_work(&self) -> bool {
@@ -187,6 +206,7 @@ impl RootState {
                 self.pending_layout_removals.push(layout_id);
             }
             self.text_layouts.remove(id);
+            self.highlights.remove(id);
             self.canvas.remove(id);
             self.resize_notified.remove(id);
             self.animations.remove(id);
@@ -248,6 +268,8 @@ pub(crate) struct RootState {
     pub(crate) pending_frame: bool,
     /// Scroll revision last published into the shared bounds snapshot.
     published_scroll_revision: u64,
+    /// Selected byte ranges per text layout owner.
+    pub(crate) highlights: FastMap<NodeId, Vec<std::ops::Range<usize>>>,
 }
 
 struct LayoutNodeState {
@@ -445,6 +467,7 @@ pub(crate) fn run_frame_root(
     tree.begin_frame();
     tree.run_due_timers(now);
     tree.apply_requests();
+    let scroll_wakeup = tree.step_selection_scroll(now);
     if root.is_none() && tree.overlay_has_work() {
         let initial_force = tree.force_frame;
         let main = frame_single_root(tree, services, size, scale, now, None);
@@ -465,7 +488,12 @@ pub(crate) fn run_frame_root(
         tree.force_frame = main_force || overlay_force;
         tree.end_frame();
         let mut output = merge_frame_outputs(main, overlay);
-        output.next_wakeup = match (output.next_wakeup, tree.next_timer_wakeup()) {
+        let timer_wakeup = tree
+            .next_timer_wakeup()
+            .into_iter()
+            .chain(scroll_wakeup)
+            .min();
+        output.next_wakeup = match (output.next_wakeup, timer_wakeup) {
             (Some(left), Some(right)) => Some(left.min(right)),
             (left, right) => left.or(right),
         };
@@ -473,7 +501,12 @@ pub(crate) fn run_frame_root(
     }
     let mut output = frame_single_root(tree, services, size, scale, now, root);
     tree.end_frame();
-    output.next_wakeup = match (output.next_wakeup, tree.next_timer_wakeup()) {
+    let timer_wakeup = tree
+        .next_timer_wakeup()
+        .into_iter()
+        .chain(scroll_wakeup)
+        .min();
+    output.next_wakeup = match (output.next_wakeup, timer_wakeup) {
         (Some(left), Some(right)) => Some(left.min(right)),
         (left, right) => left.or(right),
     };
@@ -743,6 +776,7 @@ fn frame_root_inner(
     let mut pass = 0;
     let mut work_remaining = true;
     let mut structure_changed = false;
+    let mut layout_ran = false;
     while pass < MAX_LAYOUT_PASSES && work_remaining {
         pass += 1;
         work_remaining = false;
@@ -785,6 +819,7 @@ fn frame_root_inner(
                 })
             });
 
+        layout_ran |= layout_dirty;
         if layout_dirty {
             let mut orphans = std::mem::take(&mut tree.pipeline.orphan_layout_removals);
             let root_is_fragment = tree.node(root).is_some_and(|node| node.is_fragment());
@@ -1103,6 +1138,8 @@ fn frame_root_inner(
         tree.force_frame = true;
     }
 
+    sync_selection(tree, state, root, layout_ran);
+
     // Re-run canvas draw closures whose content size or tracked signals
     // changed and rebuild their scene items before the paint phase.
     let mut paint_bounds = PaintBounds::default();
@@ -1230,6 +1267,11 @@ fn frame_root_inner(
         .filter(|node| node.computed_style.display != Display::None)
         .map(|node| map_cursor(node.computed_style.cursor))
         .unwrap_or(Cursor::Default);
+    let cursor = if cursor == Cursor::Default && tree.shows_text_cursor(snapshot.hovered) {
+        Cursor::Text
+    } else {
+        cursor
+    };
     let ime_area = snapshot.focused.and_then(|id| {
         // Prefer the editor's caret-following IME area; fall back to
         // visual_bounds for text inputs without an editor.
@@ -2026,6 +2068,7 @@ fn layout_style_key(style: &ComputedStyle) -> ComputedStyle {
     key.cursor = CursorStyle::default();
     key.pointer_events = Default::default();
     key.user_select = Default::default();
+    key.has_own_user_select = false;
     key.foreground = Rgba::BLACK;
     key.has_own_foreground = false;
     key.overscroll_x = Default::default();
@@ -3361,7 +3404,7 @@ fn rect_union(a: Rect, b: Rect) -> Rect {
     )
 }
 
-fn rect_intersection(a: Rect, b: Rect) -> Option<Rect> {
+pub(crate) fn rect_intersection(a: Rect, b: Rect) -> Option<Rect> {
     let min_x = a.left().max(b.left());
     let min_y = a.top().max(b.top());
     let max_x = a.right().min(b.right());
@@ -3409,7 +3452,7 @@ fn expand_rect(rect: Rect, amount: f32) -> Rect {
     )
 }
 
-fn transform_rect_affine(rect: Rect, map: Affine) -> Rect {
+pub(crate) fn transform_rect_affine(rect: Rect, map: Affine) -> Rect {
     let corners = [
         Point::new(rect.left(), rect.top()),
         Point::new(rect.right(), rect.top()),
@@ -3589,7 +3632,7 @@ fn canvas_item_paint_bounds(item: &SceneItem, origin: Point) -> Option<Rect> {
 }
 
 /// Returns the rectangular clip/border-inset box of a node.
-fn node_clip_rect(size: Size, border: Insets) -> Rect {
+pub(crate) fn node_clip_rect(size: Size, border: Insets) -> Rect {
     Rect::new(
         border.left,
         border.top,
@@ -3749,6 +3792,9 @@ fn compute_paint_local_bounds(
                     && let Some(rect) = text_layout_paint_bounds(layout.as_ref(), content_origin)
                 {
                     include(rect);
+                    for rect in state.highlight_rects(id, layout.as_ref(), content_origin) {
+                        include(rect);
+                    }
                 }
             }
             NodeKind::RichText => {
@@ -3761,6 +3807,9 @@ fn compute_paint_local_bounds(
                         && let Some(rect) = text_layout_paint_bounds(layout.as_ref(), rich_origin)
                     {
                         include(rect);
+                        for rect in state.highlight_rects(id, layout.as_ref(), rich_origin) {
+                            include(rect);
+                        }
                     }
                     let mut inline_ids = Vec::new();
                     collect_rich_inline_elements(tree, id, &mut inline_ids);
@@ -4066,6 +4115,23 @@ fn inline_fragment_rect(node: &Node, rich: &Node, scroll_offset: Point, fragment
     fragment.translate(base)
 }
 
+/// Paints selection rectangles behind text.
+fn push_highlights(
+    rects: impl IntoIterator<Item = Rect>,
+    style: &ComputedStyle,
+    items: &mut Vec<SceneItem>,
+) {
+    let fill = Brush::Solid(selection_highlight(style));
+    items.extend(rects.into_iter().map(|rect| {
+        SceneItem::Quad(Quad {
+            rect,
+            radii: Corners::ZERO,
+            fill: fill.clone(),
+            border: None,
+        })
+    }));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_rich_text_content(
     tree: &UiTree,
@@ -4159,6 +4225,12 @@ fn paint_rich_text_content(
             }
         }
     }
+
+    push_highlights(
+        state.highlight_rects(rich_id, layout.as_ref(), origin),
+        style,
+        content_items,
+    );
 
     // Glyph runs, splitting at span color boundaries so one shaped layout can
     // paint multiple colors without reshaping.
@@ -4526,6 +4598,11 @@ fn paint_node(
                 if let Some(cached) = state.text_layouts.get(&id)
                     && let Some(layout) = &cached.layout
                 {
+                    push_highlights(
+                        state.highlight_rects(id, layout.as_ref(), content_origin),
+                        style,
+                        &mut content_items,
+                    );
                     for mut run in layout.glyph_runs() {
                         run.color = style.foreground;
                         for glyph in &mut run.glyphs {
@@ -4846,20 +4923,12 @@ fn paint_editor_content(
         }
     } else {
         if !selection.is_collapsed() {
-            let highlight = Rgba::new(
-                style.foreground.r,
-                style.foreground.g,
-                style.foreground.b,
-                0.30,
+            let rects = content.layout.selection_rects(selection.normalized());
+            push_highlights(
+                rects.into_iter().map(|rect| rect.translate(origin)),
+                style,
+                content_items,
             );
-            for rect in content.layout.selection_rects(selection.normalized()) {
-                content_items.push(SceneItem::Quad(Quad {
-                    rect: rect.translate(origin),
-                    radii: Corners::ZERO,
-                    fill: Brush::Solid(highlight),
-                    border: None,
-                }));
-            }
         }
         for mut run in content.layout.glyph_runs() {
             run.color = style.foreground;

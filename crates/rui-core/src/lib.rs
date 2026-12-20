@@ -34,6 +34,7 @@ pub mod pipeline;
 pub mod reactive;
 pub mod scene;
 pub mod scroll;
+pub mod text_selection;
 pub mod traits;
 pub mod tree;
 pub mod view;
@@ -80,6 +81,7 @@ pub use scene::{
 pub use scroll::{
     ScrollApply, ScrollAxis, ScrollMetrics, ScrollState, apply_scroll_delta, scroll_into_view_delta,
 };
+pub use text_selection::TextRows;
 pub use traits::{
     Affinity, AppHandler, AvailableSpace, Clipboard, Cursor, CursorMovement, DeleteGranularity,
     FileFilter, FontId, GlyphBitmap, GlyphFormat, GlyphRasterRequest, InlineSpanPadding,

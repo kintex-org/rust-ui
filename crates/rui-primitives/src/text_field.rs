@@ -1582,16 +1582,18 @@ impl FieldCx {
                 event.prevent_default();
             }
             FieldAction::Copy => {
-                // Obscured (password) fields never copy their text.
-                if !self.editor.borrow().is_obscured() {
-                    let selected = self.editor.borrow().selected_text();
-                    if !selected.is_empty() {
+                let selected = self.editor.borrow().selected_text();
+                // Without a selection of its own the field leaves the shortcut
+                // to selected static text.
+                if !selected.is_empty() {
+                    // Obscured (password) fields never copy their text.
+                    if !self.editor.borrow().is_obscured() {
                         let clipboard = event.clipboard();
                         clipboard.write(&selected);
                         self.sync_primary(&clipboard);
                     }
+                    event.prevent_default();
                 }
-                event.prevent_default();
             }
             FieldAction::Cut => {
                 // Obscured (password) fields never cut their text.

@@ -70,3 +70,35 @@ happens across run boundaries, so `"Hello "` followed by `"world"` renders with
 one space. Color changes — including `dark:` variants and hover/focus colors —
 do not reshape the text; only paint changes. Right-to-left and combining text
 follow the text backend's shaping and bidi handling.
+
+## Selecting and copying
+
+Static text is not selectable by default. `select-text` on an element makes all
+text below it selectable, across paragraphs, code blocks and links:
+
+```rust
+use rui::prelude::*;
+
+fn main() {
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(view! {
+        <div class="select-text flex flex-col gap-2">
+            <rich_text>"Run this " <span class="font-medium">"first"</span> ":"</rich_text>
+            <div class="whitespace-pre font-mono">"cargo build\ncargo test"</div>
+            <span class="select-none text-xs">"12:30"</span>
+        </div>
+    });
+    assert!(tree.node(root).is_some());
+    assert_eq!(tree.selected_text(), None);
+}
+```
+
+Users drag, double-click a word, triple-click a paragraph, extend with
+Shift+click, copy with Cmd/Ctrl+C, select the whole area with Cmd/Ctrl+A and clear
+with Escape. Blocks are copied on separate lines, wrapped lines are joined and
+`whitespace-pre` is kept verbatim. `select-none` and buttons inside are left out;
+`select-all` selects its element with one click. A click on a link still
+activates it, a drag that starts on it selects.
+
+`TreeHandle::selected_text()` is a signal of the selected text, and
+`TreeHandle::clear_text_selection()` clears it, for example for a copy button.

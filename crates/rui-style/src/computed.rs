@@ -274,6 +274,11 @@ pub struct ComputedStyle {
     pub pointer_events: PointerEvents,
     /// Text selection behavior.
     pub user_select: UserSelect,
+    /// Whether the element sets `user_select` itself instead of inheriting it.
+    ///
+    /// Controls inside selectable text are not selectable unless they opt in
+    /// themselves, which the inherited value alone cannot tell. Not inherited.
+    pub has_own_user_select: bool,
     /// Foreground (text) color.
     pub foreground: Rgba,
     /// Whether the element sets `foreground` itself instead of inheriting it.
@@ -288,8 +293,8 @@ impl ComputedStyle {
     ///
     /// Only inheritable properties are copied (typography, foreground color, cursor,
     /// and text selection); all other properties, including non-inherited
-    /// `text_overflow`, `line_clamp` and `has_own_foreground`, reset to their
-    /// initial values.
+    /// `text_overflow`, `line_clamp`, `has_own_foreground` and
+    /// `has_own_user_select`, reset to their initial values.
     ///
     /// ```rust
     /// use rui_style::{ComputedStyle, Rgba};
@@ -451,6 +456,7 @@ impl Default for ComputedStyle {
             cursor: CursorStyle::Default,
             pointer_events: PointerEvents::Auto,
             user_select: UserSelect::Auto,
+            has_own_user_select: false,
             foreground: Rgba::BLACK,
             has_own_foreground: false,
         }
