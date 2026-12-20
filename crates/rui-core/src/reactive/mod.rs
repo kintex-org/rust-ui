@@ -57,6 +57,6 @@ pub(crate) use graph::{replace_observer_deps, run_observed_versions};
 pub use owner::{Owner, on_cleanup, provide_context, use_context};
 pub use props::{
     AttrClosureTag, AttrMemoTag, AttrSignalTag, AttrTag, AttrValue, Callback, CallbackTag,
-    ClosureTag, FnArgTag, FnZeroTag, IntoCallback, IntoProp, MemoTag, Prop, PropTag, SignalTag,
-    StrTag, ValueTag,
+    ClosureTag, FnArgTag, FnZeroTag, ImageClosureTag, ImageSrcTag, IntoCallback, IntoProp, MemoTag,
+    Prop, PropTag, SignalTag, StrTag, ValueTag,
 };

@@ -283,7 +283,10 @@ pub trait IntoProp<T, Marker> {
 Implementations with their own marker types (they prevent overlap with `From<T>`):
 `ValueTag` for every `'static` value, `SignalTag` for `Signal<T>`, `MemoTag` for
 `Memo<T>`, `PropTag` for `Prop<T>`, `ClosureTag` for `Fn() -> T`, `StrTag` for
-`&'static str` into `String`. For attributes, `AttrValue` (`&'static str`,
+`&'static str` into `String`. `ImageSrcTag` converts `&'static str`, `String`,
+`Arc<str>`, `Arc<Image>`, `Arc<[u8]>`, `EncodedImage`, and string signals/memos/props
+into `ImageSrc`; `ImageClosureTag` does the same for closures returning a string.
+For attributes, `AttrValue` (`&'static str`,
 `String`, `bool`: `true` → `Some("true")`, `false` → `None`) is added with `AttrTag`,
 `AttrSignalTag`, `AttrMemoTag` and `AttrClosureTag`.
 
@@ -306,8 +309,13 @@ pub trait View: 'static {
   `&'static str`, `Signal<String>`, `Memo<String>`, `Option<V>`, `Vec<V>`,
   `Fn() -> V` (dynamic content in the fragment) as well as `For`, `Show` and
   `ComponentView`. Strings, `Signal<String>` and `Memo<String>` are mounted as text nodes.
-- Builders: `div()`, `text(IntoProp<String>)`, `img(src, alt)`,
-  `svg(IntoProp<String>)` yield an `Element`. Methods: `class(IntoProp<Class>)`,
+- Builders: `div()`, `text(IntoProp<String>)`,
+  `img(IntoProp<ImageSrc>, alt)`, `svg(IntoProp<String>)` yield an `Element`.
+  `ImageSrc` is a path/inline SVG string, decoded RGBA (`Arc<Image>`), or encoded
+  image bytes (`Arc<[u8]>`, `EncodedImage`); `From` conversions and existing
+  string/reactive string callers keep compiling. Content identity is computed
+  once for bytes (content hash) and is pointer-based for RGBA, so repeated
+  frames do not hash pixels. Methods: `class(IntoProp<Class>)`,
   `class_if(IntoProp<bool>, IntoProp<Class>)`, `style` (`InlineStyle` closure),
   `attr(name, IntoProp<Option<String>>)`, `role`, `label(IntoProp<String>)`,
   `test_id`, `on(Event, handler)`, `child`, `children`, `node_ref(NodeRef)`,
@@ -674,8 +682,9 @@ parent layer (root: window). `clips` lie in the parent layer's space and take ef
 after the transform, so they are not moved by the layer's own transform; `opacity` applies
 to the whole group including child layers. `SceneItem`s are `Quad` (fill as `Brush`:
 color or `Gradient`, `Border`, corners), `Shadow`, `GlyphRun` (with `PositionedGlyph`s),
-`Image` (`ImagePrimitive` with `ImageSource::Rgba`, `ImageSource::Svg` or
-`ImageSource::File`, optional `tint` and `ObjectFit`), `Path` (`PathPrimitive` with
+`Image` (`ImagePrimitive` with `ImageSource::Rgba`, `ImageSource::Svg`,
+`ImageSource::File` or `ImageSource::Encoded`, optional `tint` and `ObjectFit`),
+`Path` (`PathPrimitive` with
 `PathCommand`, `Stroke`, `LineCap`, `LineJoin`), `Blur` (`rect`, `radii`, `radius`,
 `backdrop`), `Surface` (`SurfaceId` for external wgpu textures) and
 `SceneItem::Layer(Layer)` for nested groups. An element with its own
@@ -779,9 +788,25 @@ SVG, canvas and glyphs use the same stage, and a running scaling animation
 within a stage rasterizes nothing anew.
 Paths are rasterized by tiny-skia, SVG by resvg (with
 `currentColor` tint from `ImagePrimitive::tint`, hardened against external references,
-depth limits and size limits), both in bounded caches; `ImageSource::File` loads
-PNG/SVG files via a byte-bounded cache that keeps most recently used entries and
-limits failures separately by count. `Surface` items draw their texture from the
+depth limits and size limits), both in bounded caches. `ImageSource::File` and
+`ImageSource::Encoded` detect the format by content (PNG via tiny-skia, JPEG and
+WebP via the `image` crate with default features off and only `jpeg`/`webp`
+enabled, SVG as text) and decode on a bounded worker pool (at most four worker
+threads, at most 64 pending jobs); pre-decoded RGBA uploads directly. Limits are
+checked before allocation: 16 MiB encoded bytes, 16,384 pixels per side, 64 MiB
+decoded per image, 64 MiB total decoded cache, and 64 cached failures. Corrupt or
+truncated files return failures and never panic. JPEG EXIF orientation is applied
+to decoded pixels and swaps the intrinsic width/height. While a decode is pending
+nothing is painted and layout uses the header size when known; completion wakes
+the renderer's installed waker (`WgpuRenderer::set_image_waker`) to request a
+redraw. `HeadlessApp` selects synchronous decoding (`ImageLoadingMode::Sync`) and
+preloads scene images for deterministic screenshots. Failed files are retried
+after a 500 ms backoff doubling up to 30 s, or immediately when the file's size
+or modification time changes, instead of decoding every frame. `ImageLoadState`
+signals (`image_load_state`/`set_image_load_state`) expose Loading, Loaded, and
+Failed to views; the registry Avatar follows them to show or hide its fallback.
+Evicted cache entries drop their decoded pixels within the existing byte-bounded
+cache rules. `Surface` items draw their texture from the
 `SurfaceRegistry`; a thread-local paint registration in `rui-render` lets the
 renderer paint into its own texture in physical element size before the UI pass (device,
 queue, encoder including target, format and size), again only on new size, changed
@@ -1125,8 +1150,10 @@ other modules use safe wrappers.
      inline node's `bounds` is the union of its fragments (for `bounds()`,
      `scroll_into_view()` and accessibility); fragments are stored relative to the
      bounds for hit testing. Images without size specifications measure their intrinsic size via the
-     image sizer set on the `UiTree` (`set_image_sizer`) (PNG IHDR, SVG
-     width/height/viewBox, also for inline SVG); if one side is specified, the
+     image sizer set on the `UiTree` (`set_image_sizer`) (PNG IHDR, JPEG SOF with
+     EXIF orientation, WebP VP8/VP8L/VP8X with EXIF orientation, SVG
+     width/height/viewBox, encoded bytes, and RGBA); file sizes are keyed by
+     metadata and encoded sizes by content id, so changed files re-measure; if one side is specified, the
      other follows the aspect ratio, and a change of `src` triggers layout. After
      `compute`, for text nodes whose width, text or style has changed, the
      text layout is requested anew with the final content width (rect minus padding/border from
@@ -2298,12 +2325,12 @@ running process.
 | Crate | Functional in M0 | `todo!()` / Stub (Task) |
 | --- | --- | --- |
 | `rui-style` | All types, `const` construction, `resolve` with collision-free variant order, `merge`, `Theme` defaults, diagnostics, split transform/gradient/transition/shadow/grid fields, `parse_class` (all v0.1 utility groups, variants, arbitrary values, tokens), `Theme::from_toml`/`from_toml_file`, `import_css_theme` (incl. `ThemeImport`/`ThemeWarning`), `utility_catalog`, contrast computation | – |
-| `rui-core` | `geom`, `reactive` (incl. `flush_effects`, local `spawn_local`/`resource` executor with waker/`SignalSender`, `IntoProp`, `IntoCallback`), `view`/`tree` (incl. `TreeHandle`, `ComponentView`, `For`/`Show`/`Switch` with reactive rebuild (Switch additionally with keep-alive branches, focus change and live region announcement), `ColorScheme` with override and reactive signal, `Fn() -> V` views with own owner per evaluation, untracked component/child mounts, one `UiTree` per window with multiple document roots, generation-bearing `NodeId`s with slot reuse, `needs_frame`/frame callback, `handle_event_at`, `ElementPatch`, bindings, owner, `hot_patch` with override table, patch application and mount overrides), `events` (incl. `EventCtx` services, capture/bubble, `TripleClick`), `focus` (tab order, `focus-visible`, scopes, focus preservation across window focus loss), `access` (incl. `AccessAction`, incremental `AccessUpdate`, `access_actions`/`access_action`, hiding of hidden subtrees), `scene` types, anim/scene types, `scroll`, `list`, `overlay` (portal layers, positioning with anchor AABB and size limiting, dismiss stack, `OverlayPriority`, focus scope/modal locks, focus merge via `AccessUpdate::focus_cleared`, cleanup of the overlay root in the frame), traits (`LayoutEngine`, `TextSystem`, `TextEditor`, `Renderer`, `Platform`, `AppHandler`, `Clipboard`, `MemoryClipboard`), incremental frame pipeline (`Style`/layout dirty/access update, layout/text/paint caches, layer/transform/clip/opacity, padding box clip, ring/outline geometry, final text layout, editor nodes (measurement, paint, caret blinking via `next_wakeup`, auto scroll, placeholder), hit test, canvas/surface nodes (`NodeKind::Canvas` with command recording and signal-driven redrawing, `NodeKind::Surface` for viewports), intrinsic image sizes via `set_image_sizer`) | – |
+| `rui-core` | `geom`, `reactive` (incl. `flush_effects`, local `spawn_local`/`resource` executor with waker/`SignalSender`, `IntoProp`, `IntoCallback`), `view`/`tree` (incl. `TreeHandle`, `ComponentView`, `For`/`Show`/`Switch` with reactive rebuild (Switch additionally with keep-alive branches, focus change and live region announcement), `ColorScheme` with override and reactive signal, `Fn() -> V` views with own owner per evaluation, untracked component/child mounts, one `UiTree` per window with multiple document roots, generation-bearing `NodeId`s with slot reuse, `needs_frame`/frame callback, `handle_event_at`, `ElementPatch`, bindings, owner, `hot_patch` with override table, patch application and mount overrides), `events` (incl. `EventCtx` services, capture/bubble, `TripleClick`), `focus` (tab order, `focus-visible`, scopes, focus preservation across window focus loss), `access` (incl. `AccessAction`, incremental `AccessUpdate`, `access_actions`/`access_action`, hiding of hidden subtrees), `scene` types, anim/scene types, `scroll`, `list`, `overlay` (portal layers, positioning with anchor AABB and size limiting, dismiss stack, `OverlayPriority`, focus scope/modal locks, focus merge via `AccessUpdate::focus_cleared`, cleanup of the overlay root in the frame), traits (`LayoutEngine`, `TextSystem`, `TextEditor`, `Renderer`, `Platform`, `AppHandler`, `Clipboard`, `MemoryClipboard`), incremental frame pipeline (`Style`/layout dirty/access update, layout/text/paint caches, layer/transform/clip/opacity, padding box clip, ring/outline geometry, final text layout, editor nodes (measurement, paint, caret blinking via `next_wakeup`, auto scroll, placeholder), hit test, canvas/surface nodes (`NodeKind::Canvas` with command recording and signal-driven redrawing, `NodeKind::Surface` for viewports), intrinsic image sizes via `set_image_sizer`, `ImageSrc` in-memory view sources and image load-state signals) | – |
 | `rui-macros` | `view!`, `tw!`, `variants!`, `#[component]`, `#[story]`, `#[derive(Store)]`, theme checking and template/story registration | – |
 | `rui-template` | Shared `view!` parser, file scan (`scan_file`) and template comparison (`diff_source`) with syn-free patch, rebuild and syntax error types; classes are not checked | – |
 | `rui-layout` | `TaffyLayoutEngine`: style mapping (block, flex, grid, inline approximation), node management, targeted dirty marking, measure callback, content size, pixel rounding, benchmark with 10,000 nodes | – |
 | `rui-text` | `ParleyTextSystem`: embedded fonts (Inter, JetBrains Mono, Twemoji Mozilla), system font switch, shaping with fallback/bidi/ellipsis/line clamp/decorations, hit test, caret/selection, glyph rasterization (outlines, grayscale AA, subpixel, bitmap and COLR emoji), LRU layout cache (4096), `ParleyEditor` (`create_editor`/`editor_factory`) with grapheme cluster deletion, word/line/document navigation, bidi, diff undo with grouping and byte limit, IME preedit and password mode, module files `fonts`, `layout`, `raster`, `editor` | – |
-| `rui-render` | `WgpuRenderer` (`render-core`): `GpuContext` with shared instance/adapter/device, window surface with format choice and Outdated/Lost recovery, headless capture (`RGBA8`, PNG), instancing pipelines for quad/shadow/glyph/image/composite, growing glyph atlas with multiple pages, eviction after 120 frames and bounded negative cache, scissor/SDF clipping with offscreen resolution over eight round clips, nested layers (`SceneItem::Layer`), cropped offscreen layers with release, pixel snapping of pure translations, shadow cutout at the element shape, multi-stage GPU blur for `blur-*`/`backdrop-blur-*` (backdrop copy with mask insertion, intermediate target without `COPY_SRC`), quantized supersampling stages (1/1.5/2/3/4) for scaled layers, tiny-skia paths, resvg SVG with `currentColor` tint, file images (PNG/SVG) with bounded cache, external wgpu textures via `SurfaceRegistry` with thread-local paint registration | – |
+| `rui-render` | `WgpuRenderer` (`render-core`): `GpuContext` with shared instance/adapter/device, window surface with format choice and Outdated/Lost recovery, headless capture (`RGBA8`, PNG), instancing pipelines for quad/shadow/glyph/image/composite, growing glyph atlas with multiple pages, eviction after 120 frames and bounded negative cache, scissor/SDF clipping with offscreen resolution over eight round clips, nested layers (`SceneItem::Layer`), cropped offscreen layers with release, pixel snapping of pure translations, shadow cutout at the element shape, multi-stage GPU blur for `blur-*`/`backdrop-blur-*` (backdrop copy with mask insertion, intermediate target without `COPY_SRC`), quantized supersampling stages (1/1.5/2/3/4) for scaled layers, tiny-skia paths, resvg SVG with `currentColor` tint, file and encoded images (PNG/JPEG/WebP/SVG) decoded on a bounded worker pool with EXIF orientation, retries, load-state signals, and byte-bounded cache, external wgpu textures via `SurfaceRegistry` with thread-local paint registration | – |
 | `rui-platform` | `WinitPlatform` with winit 0.30 event loop, multiple windows, event translation (pointer, scroll with phases, keyboard logical/physical, modifiers, file drop, focus, resize, scaling, system theme, IME), redraw/timer/waker, cursor and window commands including `CreateFailed`; IME activation and candidate window, on-demand AccessKit adapter with targeted actions, numeric values and text selection properties, arboard on macOS/Windows/X11 as well as Wayland clipboard and primary selection on the app connection, asynchronous native dialogs without `rfd`, muda menus including Windows accelerators, tray, settings polling on macOS/Windows and portal worker on Linux | Linux/BSD menu bar without winit handle; Wayland runtime-tested under Sway 1.10 headless, GNOME/Mutter and KDE/KWin open |
 | `rui-primitives` | 24 primitive module files with roles/keyboard/particularities, additionally `roving`, `popper`, `dismissable`, `focus_scope`, `scroll_area` and `virtual_list`; `text_input`/`text_area`/`text_field` as components with cursor/selection via mouse and keyboard, double/triple click, word- and line-wise dragging, platform conventions (`TextPlatform`), undo/redo, clipboard and primary selection, IME (preedit/commit/cancel), `value`/`default_value`, placeholder, disabled/readonly/password/`max_length`, `on_change`/`on_submit`/`on_key`/`on_paste`, `submit_on_enter` (TextArea), `TextFieldHandle`, auto scroll, blinking caret and auto height (TextArea) as well as accessibility (role, value, text selection), `::rui::__rt` alias test | behavior of the remaining primitives (later tasks) |
 | `rui-inspect` | `InspectConfig`/`InspectLimits`, `InspectServer` with own HTTP thread, `poll` handover to the UI thread, waker, `InspectBackend` trait, serializable tool types, JSON-RPC 2.0/MCP protocol (`2025-06-18`, streamable HTTP, stateless), tool schemas and dispatch (`tree`, `query`, `click`, `type`, `key`, `scroll`, `drag`, `screenshot`, `state`, `set_class`, `wait_for`, `logs`), token generation and constant-time comparison, host/origin checking, limits, timeouts, `LogBuffer` ring buffer, debug build gate with release stub, error codes RUI9001–RUI9012 | accessibility lints as own pass (LogKind prepared) |
@@ -2330,7 +2357,7 @@ running process.
 - `Prop` declarations cover all fields of `ComputedStyle`; comfort classes like
   `p-4` are later expanded by the parser into these declarations.
 - `into_prop` is solved via marker types (`ValueTag`, `SignalTag`, `MemoTag`,
-  `PropTag`, `ClosureTag`, `StrTag`, `Attr*`) so that the blanket implementation for
+  `PropTag`, `ClosureTag`, `StrTag`, `ImageSrcTag`, `ImageClosureTag`, `Attr*`) so that the blanket implementation for
   values does not collide with `Signal`/`Memo`/`Prop`/closure. `attr` accepts besides
   the required forms additionally signals/memos/closures (with `AttrValue` values);
   with reactive `class: Prop<Class>`, `class_if` takes condition and class via

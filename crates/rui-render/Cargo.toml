@@ -18,6 +18,7 @@ wgpu.workspace = true
 tiny-skia.workspace = true
 resvg.workspace = true
 kurbo.workspace = true
+image.workspace = true
 raw-window-handle.workspace = true
 
 [dev-dependencies]

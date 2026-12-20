@@ -17,11 +17,11 @@ stories: ["default"]
 // belongs to the project. Classes follow the shadcn/ui avatar, and `class` is
 // reactive and merges over each part's base style. Differences from
 // shadcn/ui:
-// - Images are PNG or SVG files, or inline SVG markup. There is no load-state
-//   API, so `AvatarImage` reads the file header when `src` changes and keeps
-//   the fallback for an empty, missing, or unsupported source. A file that is
-//   damaged after its header shows neither, and a file that appears later
-//   under the same path is not noticed.
+// - Images are files, inline SVG markup, decoded RGBA, or encoded bytes
+//   through `ImageSrc`. `AvatarImage` reads the header for layout and follows
+//   the renderer's load state: the fallback shows for empty, unusable, loading,
+//   and failed sources, and hides once the image is loaded. A failed file is
+//   retried by the renderer when it changes or after a backoff.
 // - The avatar does not clip its content, because that would cut off the
 //   badge. The image rounds its own corners instead.
 // - Parts read the size from the surrounding `Avatar`; `AvatarGroupCount` has
@@ -32,7 +32,7 @@ stories: ["default"]
 use rui::prelude::*;
 use rui::reactive::on_cleanup;
 use rui::render::image_size::image_sizer;
-use rui::scene::ImageSource;
+use rui::scene::{ImageLoadState, ImageSource, ImageSrc, image_load_state};
 
 variants! {
     AvatarStyle {
@@ -66,17 +66,9 @@ struct AvatarContext {
 #[derive(Clone, Copy)]
 struct AvatarGroupContext;
 
-/// Returns whether `src` is inline SVG or a file with a PNG or SVG header.
-fn is_usable(src: &str) -> bool {
-    if src.is_empty() {
-        return false;
-    }
-    let source = if src.trim_start().starts_with("<svg") {
-        ImageSource::Svg(src.into())
-    } else {
-        ImageSource::File(src.into())
-    };
-    image_sizer()(&source).is_some()
+/// Returns whether `source` has a readable image header.
+fn is_usable(source: &ImageSource) -> bool {
+    image_sizer()(source).is_some()
 }
 
 /// A round user picture with `AvatarImage`, `AvatarFallback`, and `AvatarBadge`.
@@ -108,27 +100,40 @@ pub fn Avatar(
 
 /// The picture of an avatar; place it inside [`Avatar`].
 ///
-/// `src` is the path of a PNG or SVG file, or SVG markup. `alt` describes the
-/// picture for assistive technology.
+/// `src` accepts a path or inline SVG string, decoded RGBA, or encoded image
+/// bytes through `ImageSrc`. `alt` describes the picture for assistive
+/// technology.
 #[component]
 pub fn AvatarImage(
-    #[prop(default)] src: Prop<String>,
+    #[prop(default)] src: Prop<ImageSrc>,
     #[prop(default)] alt: Prop<String>,
     class: Prop<Class>,
 ) -> impl View {
     let context = use_context::<AvatarContext>().expect("AvatarImage must be placed inside Avatar");
-    let usable = {
+    let source = {
         let src = src.clone();
-        memo(move || is_usable(&src.get()))
+        memo(move || ImageSource::from(src.get()))
     };
-    effect(move || context.has_image.set(usable.get()));
+    let state = {
+        memo(move || {
+            let source = source.get();
+            if !is_usable(&source) {
+                return ImageLoadState::Failed;
+            }
+            image_load_state(&source).get()
+        })
+    };
+    let show = {
+        memo(move || state.get() != ImageLoadState::Failed)
+    };
+    effect(move || context.has_image.set(state.get() == ImageLoadState::Loaded));
     on_cleanup(move || context.has_image.set(false));
     let merged = {
         let user = class;
         move || IMAGE_CLASS.merge(user.get())
     };
     view! {
-        <Show when={usable}>
+        <Show when={show}>
             <img src={src.clone()} alt={alt.clone()} class={merged.clone()} />
         </Show>
     }

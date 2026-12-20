@@ -30,7 +30,7 @@ use crate::overlay::{
 };
 use crate::pipeline::{FrameOutput, FrameServices, PipelineState};
 use crate::reactive::{Effect, Owner, Prop, Signal, batch, effect, flush_effects, untrack};
-use crate::scene::{ImageSource, SurfaceId};
+use crate::scene::{ImageSource, ImageSrc, SurfaceId};
 use crate::scroll::{ScrollAxis, apply_scroll_delta, scroll_into_view_delta};
 use crate::text_selection::TextSelectionState;
 use crate::traits::{Clipboard, EditorFactory, EditorHandle, MemoryClipboard, WindowCommand};
@@ -103,8 +103,8 @@ pub enum NodeKind {
     RichText,
     /// Image element.
     Image {
-        /// Image source URL or data URI.
-        src: Prop<String>,
+        /// Image source: a path or inline SVG string, decoded RGBA, or encoded bytes.
+        src: Prop<ImageSrc>,
         /// Alternative text.
         alt: Prop<String>,
     },
@@ -7392,7 +7392,7 @@ fn merge_inline_style(base: &InlineStyle, patch: &InlineStyle) -> InlineStyle {
 struct BindingSnapshot {
     text: Option<String>,
     markup: Option<String>,
-    src: Option<String>,
+    src: Option<ImageSrc>,
     alt: Option<String>,
     surface: Option<SurfaceId>,
     classes: Vec<Class>,

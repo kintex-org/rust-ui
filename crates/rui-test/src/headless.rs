@@ -20,7 +20,7 @@ use rui_core::traits::{PlatformError, Renderer};
 use rui_core::tree::{NodeId, NodeKind, UiTree};
 use rui_core::view::View;
 use rui_layout::TaffyLayoutEngine;
-use rui_render::{GpuContext, WgpuRenderer, image_to_png, png_to_image};
+use rui_render::{GpuContext, ImageLoadingMode, WgpuRenderer, image_to_png, png_to_image};
 use rui_text::ParleyTextSystem;
 
 use crate::command::{
@@ -213,7 +213,9 @@ impl HeadlessApp {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let context = shared_gpu_context()?;
-            WgpuRenderer::with_context(context)
+            let mut renderer = WgpuRenderer::with_context(context);
+            renderer.set_image_loading_mode(ImageLoadingMode::Sync);
+            renderer
         };
         // Activate the dialog queue before mounting so view constructors and
         // event handlers can queue file dialog requests; the guard fails
@@ -1194,22 +1196,36 @@ impl HeadlessApp {
         if self.initialized && !self.tree.needs_frame() {
             return;
         }
-        let now = self.now();
-        let size = self.size;
-        let scale = self.scale;
-        let mut services = FrameServices::new(&mut self.layout, &mut self.text);
-        let output = self.tree.frame(&mut services, size, scale, now);
-        for node in &output.a11y.nodes {
-            self.access.insert(node.id, node.clone());
+        let mut attempts = 0;
+        loop {
+            if self.initialized && !self.tree.needs_frame() {
+                break;
+            }
+            if attempts >= 4 {
+                break;
+            }
+            let now = self.now();
+            let size = self.size;
+            let scale = self.scale;
+            let mut services = FrameServices::new(&mut self.layout, &mut self.text);
+            let output = self.tree.frame(&mut services, size, scale, now);
+            for node in &output.a11y.nodes {
+                self.access.insert(node.id, node.clone());
+            }
+            for id in &output.a11y.removed {
+                self.access.remove(id);
+            }
+            self.scene = output.scene;
+            self.next_wakeup = output.next_wakeup;
+            self.ime_area = output.ime_area;
+            self.frames += 1;
+            self.initialized = true;
+            attempts += 1;
+            let changed = self.renderer.preload_scene_images(&self.scene, self.now());
+            if !changed {
+                break;
+            }
         }
-        for id in &output.a11y.removed {
-            self.access.remove(id);
-        }
-        self.scene = output.scene;
-        self.next_wakeup = output.next_wakeup;
-        self.ime_area = output.ime_area;
-        self.frames += 1;
-        self.initialized = true;
     }
 
     /// Moves requests from the thread-local core queue into the parked list.

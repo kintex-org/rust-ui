@@ -3174,6 +3174,7 @@ mod tests {
             (file("portrait.svg", PORTRAIT.as_bytes()), true),
             (file("photo.jpg", &[0xff, 0xd8, 0xff, 0xe0]), false),
             (file("photo.png", &png), true),
+            (file("broken.png", &png[..png.len() / 2]), false),
             (String::from("https://example.com/photo.png"), false),
         ];
         let src = signal(String::new());

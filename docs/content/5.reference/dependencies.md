@@ -37,7 +37,8 @@ that large projects build on. Small one-person crates are replaced by in-house c
 - **Budget and assignment:** `python3 scripts/check-dependencies.py` reads
   `cargo metadata --locked` and checks:
   - at most **460** external transitive packages (as of December 2026: **423**,
-    including multiple versions),
+    including multiple versions; the `image` crate was already in the graph via
+    `arboard` and `resvg`, so enabling its JPEG/WebP decoders adds no packages),
   - every externally and directly used crate is assigned to exactly the allowed rui crates
     (`raw-window-handle`, `serde`, `serde_json`, `getrandom`, `tiny-skia`, `toml`,
     `syn`, `quote`, `proc-macro2` as documented exceptions),
@@ -61,6 +62,7 @@ As of December 2026.
 | `tiny-skia` | `rui-render`, `rui-text` (exception) | Linebender | Medium | Fork; `cargo vendor` |
 | `resvg` | `rui-render` | Linebender | Medium | Fork; `cargo vendor` |
 | `kurbo` | `rui-render` | Linebender | Medium | Fork; `cargo vendor` |
+| `image` | `rui-render` (JPEG/WebP only) | image-rs organization (`github.com/image-rs/image`); authors "The image-rs Developers"; two maintainers listed in the crate README (`@197g`, `@fintelia`); release 0.25.10 in the registry cache/lockfile; already transitive via `arboard` and `resvg` | Low | Fork; `cargo vendor` |
 | `accesskit` | `rui-platform` | AccessKit project, funding Google/NLnet | Medium | Fork; adapter code remains manageable; `cargo vendor` |
 | `accesskit_winit` | `rui-platform` | AccessKit project | Medium | Fork; `cargo vendor` |
 | `arboard` | `rui-platform` | Repo at 1Password, not an official product | Medium | In-house clipboard via OS bindings; `cargo vendor` |
