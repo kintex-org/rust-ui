@@ -23,7 +23,8 @@
 //! Implemented: `pressable`, `checkbox`, `switch`, `radio_group`, `slider`,
 //! `tabs`, `menu`, `context_menu`, `select`, `combobox`, the overlay primitives
 //! `dialog`, `alert_dialog`, `popover`, `tooltip`, and `toast`, and the shared
-//! `roving` navigation (M3). The remaining modules are placeholders for later
+//! `roving` navigation (M3), plus `collapsible`, `toggle`, `toggle_group`,
+//! `field`, and `input_group`. The remaining modules are placeholders for later
 //! milestones.
 
 #[allow(unused_extern_crates)]
@@ -81,6 +82,21 @@ pub mod scroll_area;
 
 /// Toast: roles `status` and `alert`, queue with automatic dismissal.
 pub mod toast;
+
+/// Collapsible: role `button` on the trigger, shows and hides a section.
+pub mod collapsible;
+
+/// Toggle: role `button` with a pressed state, Enter and Space toggle.
+pub mod toggle;
+
+/// ToggleGroup: role `group`, arrow keys move, single or multiple selection.
+pub mod toggle_group;
+
+/// Field: connects a control with its label, description, and error.
+pub mod field;
+
+/// InputGroup: role `group`, a text field with addons that focus it.
+pub mod input_group;
 
 /// TextInput: single-line text field with cursor, selection, undo, and IME.
 pub mod text_input;

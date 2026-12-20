@@ -55,6 +55,11 @@ registry_item!(alert, "alert.rs");
 registry_item!(avatar, "avatar.rs");
 registry_item!(empty, "empty.rs");
 registry_item!(icon, "icon.rs");
+registry_item!(collapsible, "collapsible.rs");
+registry_item!(toggle, "toggle.rs");
+registry_item!(toggle_group, "toggle-group.rs");
+registry_item!(field, "field.rs");
+registry_item!(input_group, "input-group.rs");
 
 #[cfg(test)]
 mod tests {
@@ -72,10 +77,10 @@ mod tests {
     use rui::{AccessRole, Callback};
 
     use super::{
-        alert, alert_dialog, app_shell, avatar, badge, button, card, checkbox, combobox,
-        context_menu, dialog, dropdown_menu, empty, icon, input, kbd, label, popover, progress,
-        radio_group, scroll_area, select, separator, settings_page, skeleton, slider, spinner,
-        switch, tabs, textarea, toast, tooltip,
+        alert, alert_dialog, app_shell, avatar, badge, button, card, checkbox, collapsible,
+        combobox, context_menu, dialog, dropdown_menu, empty, field, icon, input, input_group, kbd,
+        label, popover, progress, radio_group, scroll_area, select, separator, settings_page,
+        skeleton, slider, spinner, switch, tabs, textarea, toast, toggle, toggle_group, tooltip,
     };
 
     fn headless_app(root: impl View) -> Option<HeadlessApp> {
@@ -3308,6 +3313,21 @@ mod tests {
                         <avatar::AvatarBadge>"Badge"</avatar::AvatarBadge>
                     </avatar::Avatar>
                     <avatar::AvatarGroupCount>"Count"</avatar::AvatarGroupCount>
+                    <input_group::InputGroup>
+                        <input_group::InputGroupInput />
+                        <input_group::InputGroupAddon>"Addon text"</input_group::InputGroupAddon>
+                    </input_group::InputGroup>
+                    <field::FieldSet>
+                        <field::FieldLegend>"Legend"</field::FieldLegend>
+                        <field::FieldGroup>
+                            <field::Field invalid=true>
+                                <field::FieldLabel>"Invalid label"</field::FieldLabel>
+                                <field::FieldDescription>"Field description"</field::FieldDescription>
+                                <field::FieldError>"Field error"</field::FieldError>
+                            </field::Field>
+                            <field::FieldSeparator>"Separator text"</field::FieldSeparator>
+                        </field::FieldGroup>
+                    </field::FieldSet>
                     <empty::Empty>
                         <empty::EmptyMedia variant={empty::Variant::Icon}>"Media"</empty::EmptyMedia>
                         <empty::EmptyTitle>"Empty title"</empty::EmptyTitle>
@@ -3332,6 +3352,12 @@ mod tests {
                 ("Empty title", "background"),
                 ("Empty description", "background"),
                 ("Empty content", "background"),
+                ("Addon text", "background"),
+                ("Legend", "background"),
+                ("Invalid label", "background"),
+                ("Field description", "background"),
+                ("Field error", "background"),
+                ("Separator text", "background"),
             ] {
                 let node = app.query_one(&Query::by_text(text)).expect(text).node_id();
                 let style = app.tree().node(node).expect("node").computed_style();
@@ -3422,5 +3448,522 @@ mod tests {
         current.set(PLUS);
         app.advance_time(Duration::ZERO).expect("other icon");
         assert!(count(&mut app).0 > thick);
+    }
+
+    #[test]
+    fn registry_collapsible_shows_hidden_content_from_every_trigger() {
+        for as_child in [false, true] {
+            let Some(mut app) = headless_app(view! {
+                <collapsible::Collapsible class="flex flex-col gap-2">
+                    <Show when={as_child}>
+                        <collapsible::CollapsibleTrigger as_child=true>
+                            <button::Button variant={button::Variant::Ghost}>"Details"</button::Button>
+                        </collapsible::CollapsibleTrigger>
+                    </Show>
+                    <Show when={!as_child}>
+                        <collapsible::CollapsibleTrigger label="Details">"+"</collapsible::CollapsibleTrigger>
+                    </Show>
+                    <collapsible::CollapsibleContent class="flex">
+                        <button::Button>"Inside"</button::Button>
+                    </collapsible::CollapsibleContent>
+                </collapsible::Collapsible>
+            }) else {
+                return;
+            };
+            let trigger = Query::by_role(AccessRole::Button).name("Details");
+            let inside = Query::by_role(AccessRole::Button).name("Inside");
+            for open in [false, true, false] {
+                let node = app.query_one(&trigger).expect("trigger").node_id();
+                assert_eq!(app.access_map()[&node].expanded, Some(open));
+                assert_eq!(app.query(&inside).expect("query").len(), usize::from(open));
+                app.click(trigger.clone()).expect("toggle");
+                settle(&mut app);
+            }
+            // One focus stop for the trigger, then the content.
+            for name in ["Inside", "Details", "Inside"] {
+                app.key("Tab").expect("tab");
+                let name = Some(String::from(name));
+                assert_eq!(focused(&mut app).expect("focus").name, name);
+            }
+        }
+    }
+
+    #[test]
+    fn registry_collapsible_follows_its_owner_and_disabled() {
+        let open = signal(false);
+        let disabled = signal(false);
+        let Some(mut app) = headless_app(view! {
+            <collapsible::Collapsible
+                open={open}
+                disabled={disabled}
+                on_open_change={move |next: bool| open.set(next)}
+            >
+                <collapsible::CollapsibleTrigger>"More"</collapsible::CollapsibleTrigger>
+                <collapsible::CollapsibleContent>"Hidden text"</collapsible::CollapsibleContent>
+            </collapsible::Collapsible>
+        }) else {
+            return;
+        };
+        let trigger = Query::by_role(AccessRole::Button).name("More");
+        app.click(trigger.clone()).expect("open");
+        assert!(open.get());
+        settle(&mut app);
+        app.query_one(&Query::by_text("Hidden text")).expect("open");
+        disabled.set(true);
+        settle(&mut app);
+        assert!(app.query_one(&trigger).expect("trigger").disabled);
+        app.click(trigger).expect("click");
+        assert!(open.get());
+    }
+
+    #[test]
+    fn registry_toggle_reports_its_pressed_state_in_every_size() {
+        for (size, height) in [
+            (toggle::Size::Md, 36.0),
+            (toggle::Size::Sm, 32.0),
+            (toggle::Size::Lg, 40.0),
+        ] {
+            let pressed = signal(false);
+            let Some(mut app) = headless_app(view! {
+                <div class="flex">
+                    <toggle::Toggle
+                        label="Bold"
+                        variant={toggle::Variant::Outline}
+                        size={size}
+                        pressed={pressed}
+                        on:change={move |next: bool| pressed.set(next)}
+                    >
+                        "B"
+                    </toggle::Toggle>
+                </div>
+            }) else {
+                return;
+            };
+            let bold = Query::by_role(AccessRole::Button).name("Bold");
+            let node = app.query_one(&bold).expect("toggle").node_id();
+            let bounds = app.tree().node(node).expect("node").bounds();
+            assert_eq!((bounds.size.width, bounds.size.height), (height, height));
+            for (action, on, token) in [("click", true, "accent"), ("Space", false, "")] {
+                match action {
+                    "click" => app.click(bold.clone()).expect("click"),
+                    key => app.key(key).expect("key"),
+                }
+                move_to(&mut app, Point::new(600.0, 400.0));
+                settle(&mut app);
+                assert_eq!(pressed.get(), on);
+                let checked = app.access_map()[&node].checked;
+                assert_eq!(checked == Some(rui::core::access::AccessChecked::True), on);
+                if on {
+                    assert_eq!(background(&app, node).to_u8(), token_rgba(token, false));
+                } else {
+                    assert_eq!(background(&app, node).a, 0.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn registry_toggle_starts_pressed_and_stays_while_disabled() {
+        let Some(mut app) = headless_app(view! {
+            <toggle::Toggle pressed=true disabled=true>"Bold"</toggle::Toggle>
+        }) else {
+            return;
+        };
+        let bold = Query::by_role(AccessRole::Button).name("Bold");
+        assert!(app.query_one(&bold).expect("toggle").disabled);
+        app.click(bold.clone()).expect("click");
+        let node = app.query_one(&bold).expect("toggle").node_id();
+        assert_eq!(attr(&app, node, "data-state").as_deref(), Some("on"));
+    }
+
+    fn days(props: toggle_group::ToggleGroupProps) -> impl View {
+        view! { <div class="flex">{toggle_group::ToggleGroup(props)}</div> }
+    }
+
+    fn day_items() -> rui::Children {
+        ["Day", "Week", "Month"]
+            .into_iter()
+            .fold(rui::Children::new(), |items, day| {
+                items.child(view! {
+                    <toggle_group::ToggleGroupItem value={day}>{day}</toggle_group::ToggleGroupItem>
+                })
+            })
+    }
+
+    #[test]
+    fn registry_toggle_group_selects_one_or_several_with_the_keyboard() {
+        for (multiple, role, expected) in [
+            (false, AccessRole::Radio, vec!["Month"]),
+            (true, AccessRole::Button, vec!["Day", "Month"]),
+        ] {
+            let value = signal(vec![String::from("Day")]);
+            let Some(mut app) = headless_app(days(
+                toggle_group::ToggleGroupProps::builder()
+                    .label("Range")
+                    .multiple(multiple)
+                    .value(value)
+                    .on_change(Callback::new(move |next: Vec<String>| value.set(next)))
+                    .children(day_items())
+                    .build(),
+            )) else {
+                return;
+            };
+            app.query_one(&Query::by_role(AccessRole::Group).name("Range"))
+                .expect("named group");
+            for (key, name) in [("Tab", "Day"), ("ArrowRight", "Week"), ("End", "Month")] {
+                app.key(key).expect(key);
+                let element = focused(&mut app).expect("focus");
+                assert_eq!((element.role, element.name.as_deref()), (role, Some(name)));
+            }
+            app.key("Space").expect("press");
+            assert_eq!(value.get(), expected);
+        }
+    }
+
+    #[test]
+    fn registry_toggle_group_joins_or_spaces_its_items() {
+        use toggle_group::Orientation::{Horizontal, Vertical};
+        for (orientation, spacing, gap) in [
+            (Horizontal, 0, 0.0),
+            (Horizontal, 2, 8.0),
+            (Vertical, 0, 0.0),
+        ] {
+            let Some(mut app) = headless_app(days(
+                toggle_group::ToggleGroupProps::builder()
+                    .variant(toggle::Variant::Outline)
+                    .orientation(orientation)
+                    .spacing(spacing)
+                    .children(day_items())
+                    .build(),
+            )) else {
+                return;
+            };
+            let [day, week, month] = ["Day", "Week", "Month"].map(|name| {
+                let item = app
+                    .query_one(&Query::by_role(AccessRole::Radio).name(name))
+                    .expect(name);
+                let node = app.tree().node(item.node_id()).expect("node");
+                (item.bounds, node.computed_style().clone())
+            });
+            let distance = match orientation {
+                Horizontal => week.0.origin.x - day.0.origin.x - day.0.size.width,
+                Vertical => week.0.origin.y - day.0.origin.y - day.0.size.height,
+            };
+            // Corners at the start and the end of the group's axis.
+            let radii = [&day, &week, &month].map(|(_, style)| {
+                let start = style.border_top_left_radius;
+                match orientation {
+                    Horizontal => (start, style.border_top_right_radius),
+                    Vertical => (start, style.border_bottom_left_radius),
+                }
+            });
+            assert!((distance - gap).abs() < 0.01, "{distance}");
+            let round = radii[0].0;
+            let none = rui::Length::Px(0.0);
+            assert_ne!(round, none);
+            if spacing == 0 {
+                assert_eq!(radii, [(round, none), (none, none), (none, round)]);
+            } else {
+                assert_eq!(radii, [(round, round); 3]);
+            }
+        }
+    }
+
+    fn access(app: &mut HeadlessApp, query: &Query) -> rui::core::access::AccessNode {
+        let node = app.query_one(query).expect("one match").node_id();
+        app.access_map()[&node].clone()
+    }
+
+    /// A field around the control of the given kind.
+    fn field_with(kind: &str, invalid: Signal<bool>, disabled: Signal<bool>) -> impl View {
+        use field::*;
+        let control = match kind {
+            "input" => rui::AnyView::new(view! { <input::Input /> }),
+            "textarea" => rui::AnyView::new(view! { <textarea::Textarea /> }),
+            "checkbox" => rui::AnyView::new(view! { <checkbox::Checkbox /> }),
+            "switch" => rui::AnyView::new(view! { <switch::Switch /> }),
+            "combobox" => rui::AnyView::new(view! {
+                <combobox::Combobox><combobox::ComboboxInput /></combobox::Combobox>
+            }),
+            "radio-group" => rui::AnyView::new(view! {
+                <radio_group::RadioGroup>
+                    <radio_group::RadioGroupItem value="a" label="A" />
+                    <radio_group::RadioGroupItem value="b" label="B" />
+                </radio_group::RadioGroup>
+            }),
+            _ => rui::AnyView::new(view! {
+                <select::Select>
+                    <select::SelectTrigger><select::SelectValue /></select::SelectTrigger>
+                </select::Select>
+            }),
+        };
+        view! {
+            <Field invalid={invalid} disabled={disabled}>
+                <FieldLabel>"Caption"</FieldLabel>
+                {control}
+                <FieldDescription>"Help."</FieldDescription>
+                <Show when={invalid}>
+                    <FieldError>"Wrong."</FieldError>
+                </Show>
+            </Field>
+        }
+    }
+
+    #[test]
+    fn registry_field_connects_every_control() {
+        for (kind, role, focused_name) in [
+            ("input", AccessRole::TextInput, "Caption"),
+            ("textarea", AccessRole::MultilineTextInput, "Caption"),
+            ("select", AccessRole::ComboBox, "Caption"),
+            ("combobox", AccessRole::ComboBox, "Caption"),
+            ("checkbox", AccessRole::Checkbox, "Caption"),
+            ("switch", AccessRole::Switch, "Caption"),
+            ("radio-group", AccessRole::RadioGroup, "A"),
+        ] {
+            let (invalid, disabled) = (signal(false), signal(false));
+            let Some(mut app) = headless_app(field_with(kind, invalid, disabled)) else {
+                return;
+            };
+            let control = Query::by_role(role).name("Caption");
+            let node = access(&mut app, &control);
+            assert_eq!(node.description.as_deref(), Some("Help."), "{kind}");
+            assert_eq!(node.invalid, None, "{kind}");
+
+            app.click(Query::by_text("Caption")).expect("label");
+            let name = focused(&mut app).expect(kind).name;
+            assert_eq!(name.as_deref(), Some(focused_name), "{kind}");
+            if kind == "checkbox" {
+                // The checked border wins over the invalid one.
+                app.click(Query::by_text("Caption")).expect("uncheck");
+            }
+
+            invalid.set(true);
+            settle(&mut app);
+            let node = access(&mut app, &control);
+            assert_eq!(node.description.as_deref(), Some("Help. Wrong."), "{kind}");
+            assert!(node.invalid.is_some(), "{kind}");
+            app.query_one(&Query::by_role(AccessRole::Alert))
+                .expect("error");
+            if !matches!(kind, "switch" | "radio-group" | "combobox") {
+                let id = app.query_one(&control).expect("control").node_id();
+                let style = app.tree().node(id).expect("node").computed_style();
+                let border = style.border_color.to_u8();
+                assert_eq!(border, token_rgba("destructive", false), "{kind}");
+            }
+
+            disabled.set(true);
+            settle(&mut app);
+            app.click(Query::by_text("Caption")).expect("label");
+            assert!(focused(&mut app).is_none(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn registry_field_label_around_a_field_is_a_card() {
+        use field::*;
+        let Some(mut app) = headless_app(view! {
+            <radio_group::RadioGroup class="w-full">
+                <For each={|| vec!["Monthly", "Yearly"]} key={|name: &&str| *name}>
+                    <FieldLabel>
+                        <Field orientation={Orientation::Horizontal}>
+                            <FieldContent>
+                                <FieldTitle>{*item}</FieldTitle>
+                                <FieldDescription>"Cancel anytime."</FieldDescription>
+                            </FieldContent>
+                            <radio_group::RadioGroupItem value={item.to_string()} />
+                        </Field>
+                    </FieldLabel>
+                </For>
+            </radio_group::RadioGroup>
+        }) else {
+            return;
+        };
+        app.click(Query::by_text("Yearly")).expect("card");
+        settle(&mut app);
+        let yearly = access(&mut app, &Query::by_role(AccessRole::Radio).name("Yearly"));
+        assert_eq!(yearly.checked, Some(rui::core::access::AccessChecked::True));
+        assert_eq!(yearly.description.as_deref(), Some("Cancel anytime."));
+        let cards: Vec<_> = app
+            .tree()
+            .nodes()
+            .filter(|node| attr(&app, node.id(), "data-field").as_deref() == Some("true"))
+            .map(|node| (node.bounds().size.width, node.computed_style().border_color))
+            .collect();
+        // Both cards fill the group, and only the checked one is highlighted.
+        assert_eq!(
+            cards.iter().map(|card| card.0).collect::<Vec<_>>(),
+            [640.0; 2]
+        );
+        assert_eq!(
+            cards.iter().map(|card| card.1.to_u8()).collect::<Vec<_>>(),
+            [token_rgba("border", false), token_rgba("primary", false)]
+        );
+    }
+
+    #[test]
+    fn registry_field_follows_the_width_of_its_group() {
+        use field::*;
+        let wide = signal(false);
+        let width = move || {
+            if wide.get() {
+                tw!("w-[448px]")
+            } else {
+                tw!("w-[447px]")
+            }
+        };
+        let Some(mut app) = headless_app(view! {
+            <div class={width}>
+                <FieldGroup>
+                    <Field orientation={Orientation::Responsive}>
+                        <FieldLabel>"Name"</FieldLabel>
+                        <input::Input class="max-w-60" />
+                    </Field>
+                </FieldGroup>
+            </div>
+        }) else {
+            return;
+        };
+        for is_row in [false, true, false] {
+            wide.set(is_row);
+            settle(&mut app);
+            settle(&mut app);
+            let label = app
+                .query_one(&Query::by_text("Name"))
+                .expect("label")
+                .bounds;
+            let input = named_bounds(&mut app, AccessRole::TextInput, "Name");
+            assert_eq!(input.origin.x > label.origin.x, is_row);
+            assert_eq!(input.origin.y > label.origin.y, !is_row);
+        }
+    }
+
+    #[test]
+    fn registry_field_error_lists_each_text_once() {
+        let errors = signal(Vec::<String>::new());
+        let Some(mut app) = headless_app(view! {
+            <field::Field>
+                <input::Input label="Name" />
+                <field::FieldError errors={errors} />
+            </field::Field>
+        }) else {
+            return;
+        };
+        let alert = Query::by_role(AccessRole::Alert);
+        for (texts, expected) in [
+            (vec![], None),
+            (vec!["Too short."], Some("Too short.")),
+            (
+                vec!["Too short.", "No digits.", "Too short."],
+                Some("Too short. No digits."),
+            ),
+            (vec![""], None),
+        ] {
+            errors.set(texts.into_iter().map(String::from).collect());
+            settle(&mut app);
+            let shown = usize::from(expected.is_some());
+            assert_eq!(app.query(&alert).expect("query").len(), shown);
+            let input = access(&mut app, &Query::by_role(AccessRole::TextInput));
+            assert_eq!(input.description.as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn registry_field_set_is_a_named_group_and_keeps_the_legend_close() {
+        use field::*;
+        for compact in [false, true] {
+            let disabled = signal(false);
+            let Some(mut app) = headless_app(view! {
+                <FieldSet compact={compact} disabled={disabled}>
+                    <FieldLegend variant={Variant::Label}>"Address"</FieldLegend>
+                    <Field><FieldLabel>"City"</FieldLabel><input::Input /></Field>
+                </FieldSet>
+            }) else {
+                return;
+            };
+            app.query_one(&Query::by_role(AccessRole::Group).name("Address"))
+                .expect("named by the legend");
+            let legend = app.query_one(&Query::by_text("Address")).expect("legend");
+            let city = node_with_class(&app, "data-[in-label=true]");
+            let city = app.tree().node(city).expect("field").bounds();
+            let bottom = legend.bounds.origin.y + legend.bounds.size.height;
+            assert!((city.origin.y - bottom - 12.0).abs() < 0.01);
+            disabled.set(true);
+            settle(&mut app);
+            let input = Query::by_role(AccessRole::TextInput).name("City");
+            assert!(app.query_one(&input).expect("input").disabled);
+        }
+    }
+
+    #[test]
+    fn registry_input_group_frames_its_field_and_addons() {
+        use input_group::*;
+        let presses = Rc::new(Cell::new(0_u32));
+        let count = presses.clone();
+        let on_press = Callback::new(move |()| count.set(count.get() + 1));
+        for multiline in [false, true] {
+            presses.set(0);
+            let (invalid, disabled) = (signal(false), signal(false));
+            let role = if multiline {
+                AccessRole::MultilineTextInput
+            } else {
+                AccessRole::TextInput
+            };
+            let on_press = on_press.clone();
+            let Some(mut app) = headless_app(view! {
+                <field::Field invalid={invalid} disabled={disabled}>
+                    <field::FieldLabel>"Address"</field::FieldLabel>
+                    <InputGroup label="Address group">
+                        <Show when={multiline}><InputGroupTextarea /></Show>
+                        <Show when={!multiline}><InputGroupInput /></Show>
+                        <InputGroupAddon><InputGroupText>"https://"</InputGroupText></InputGroupAddon>
+                        <InputGroupAddon align={Align::InlineEnd}>
+                            <InputGroupButton label="Copy" on_press={on_press.clone()}>"C"</InputGroupButton>
+                        </InputGroupAddon>
+                    </InputGroup>
+                </field::Field>
+            }) else {
+                return;
+            };
+            let field = Query::by_role(role).name("Address");
+            let group = Query::by_role(AccessRole::Group).name("Address group");
+            let frame = app.query_one(&group).expect("group");
+            if !multiline {
+                assert_eq!(frame.bounds.size.height, 36.0);
+            }
+            let border = |app: &HeadlessApp| {
+                let node = app.tree().node(frame.node_id()).expect("group");
+                node.computed_style().border_color.to_u8()
+            };
+
+            app.click(Query::by_role(AccessRole::Button).name("Copy"))
+                .expect("button");
+            assert_eq!(presses.get(), 1);
+            assert!(!app.query_one(&field).expect("field").focused);
+            settle(&mut app);
+            assert_eq!(border(&app), token_rgba("input", false));
+
+            // The addon sits left of the field although it follows in the tree.
+            let addon = app.query_one(&Query::by_text("https://")).expect("addon");
+            let bounds = app.query_one(&field).expect("field").bounds;
+            assert!(addon.bounds.origin.x < bounds.origin.x);
+            for part in ["https://", "Address"] {
+                app.click(Query::by_text(part)).expect(part);
+                settle(&mut app);
+                assert!(app.query_one(&field).expect("field").focused, "{part}");
+                assert_eq!(border(&app), token_rgba("ring", false));
+            }
+            app.type_text("example.com").expect("type");
+            assert_eq!(
+                access(&mut app, &field).value.as_deref(),
+                Some("example.com")
+            );
+
+            invalid.set(true);
+            settle(&mut app);
+            assert_eq!(border(&app), token_rgba("destructive", false));
+            disabled.set(true);
+            settle(&mut app);
+            assert!(app.query_one(&field).expect("field").disabled);
+        }
     }
 }

@@ -1,0 +1,21 @@
+{
+  "name": "input-group",
+  "type": "component",
+  "description": "Input or textarea with text, icons, and buttons inside one frame that shows the focus ring",
+  "version": "0.1.0",
+  "crates": [],
+  "features": ["icons"],
+  "registry_dependencies": ["button", "input", "textarea"],
+  "files": [{ "path": "input-group.rs", "target": "src/ui/input_group.rs" }],
+  "tokens": {
+    "light": {
+      "destructive": "oklch(0.577 0.245 27.325)",
+      "muted-foreground": "oklch(0.552 0.016 285.938)"
+    },
+    "dark": {
+      "destructive": "oklch(0.704 0.191 22.216)",
+      "muted-foreground": "oklch(0.705 0.015 286.067)"
+    }
+  },
+  "categories": ["form"]
+}

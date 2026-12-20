@@ -132,6 +132,19 @@ against it and produces a hostable registry directory with inline contents.
     `AvatarGroupCount` has its own `size`.
   - Empty draws a solid line for `class="border"` instead of a dashed one and
     has no `text-balance`.
+  - Collapsible opens and closes without a height animation, because the
+    engine cannot animate the height, and its trigger has the focus ring of
+    the other components.
+  - Toggle has no invalid state.
+  - Toggle Group takes `multiple` instead of `type`, always uses a list as
+    value, and also joins the items of a vertical group.
+  - Field sets the smaller gap around checkbox and radio groups through
+    `compact`, because it cannot select its children. In a vertical field
+    `SelectTrigger` needs `class="w-full"`, and in a horizontal one text fields
+    need a width. Descriptions have no `text-balance` and no smaller distance
+    as the next-to-last child.
+  - In an Input Group a click on an addon also focuses a text area. A `Kbd` in
+    an addon needs its radius and margin as a class.
   - AlertDialog lacks the small size and the media area, Tabs the line
     variant and the vertical orientation, Combobox chips, groups and the
     remove button.
@@ -177,6 +190,24 @@ against it and produces a hostable registry directory with inline contents.
   - Icon (a constant of `rui::icons` with reactive `size`, `stroke_width` and
     `label`). It needs the facade feature `icons`. Without a label it is
     hidden from accessibility, with one it has the role `image`.
+  - Collapsible (`CollapsibleTrigger`, `CollapsibleContent`; `open`,
+    `on_open_change` and `disabled`). Closed content stays mounted but takes no
+    focus.
+  - Toggle (variants `default` and `outline`, sizes `md` as default, `sm` and
+    `lg`, reactive `pressed` and `disabled`).
+  - Toggle Group (`ToggleGroupItem`; `multiple`, `orientation`, `spacing` in
+    steps of 4 px, and `variant` and `size` of Toggle for all items).
+  - Field (`FieldLabel`, `FieldTitle`, `FieldDescription`, `FieldError`,
+    `FieldContent`, `FieldGroup`, `FieldSet`, `FieldLegend`, `FieldSeparator`;
+    layouts `Vertical`, `Horizontal` and `Responsive`, which is a row from a
+    `FieldGroup` width of 448 px). It connects Input, Textarea, Select,
+    Combobox, Checkbox, Switch and RadioGroup with their label, description and
+    error without ids and passes `invalid` and `disabled` on. It validates
+    nothing. A `FieldLabel` around a `Field` is a selectable card.
+  - Input Group (`InputGroupInput` or `InputGroupTextarea` with
+    `InputGroupAddon` in four positions, `InputGroupButton` in the sizes `xs`,
+    `sm`, `icon_xs` and `icon_sm`, `InputGroupText`). The frame shows the focus
+    ring and the invalid state, and a click on an addon focuses the field.
 - Overlay components: Dialog (Root, Trigger, Overlay, Content, Header, Title,
   Description, Body, Footer, Close; Body scrolls between a fixed header and
   footer; close cross in the corner, can be disabled via

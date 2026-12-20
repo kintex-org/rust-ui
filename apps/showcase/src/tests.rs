@@ -333,6 +333,36 @@ fn display_and_feedback_snapshots() {
         ("icon", Size::new(360., 240.), || {
             AnyView::new(items::icon::default())
         }),
+        ("collapsible", Size::new(400., 240.), || {
+            AnyView::new(items::collapsible::default())
+        }),
+        ("collapsible-open", Size::new(400., 240.), || {
+            AnyView::new(items::collapsible::open())
+        }),
+        ("toggle", Size::new(400., 180.), || {
+            AnyView::new(items::toggle::variants())
+        }),
+        ("toggle-group", Size::new(560., 220.), || {
+            AnyView::new(items::toggle_group::variants())
+        }),
+        ("toggle-group-icons", Size::new(240., 100.), || {
+            AnyView::new(items::toggle_group::default())
+        }),
+        ("field", Size::new(420., 440.), || {
+            AnyView::new(items::field::default())
+        }),
+        ("field-controls", Size::new(520., 960.), || {
+            AnyView::new(items::field_demo())
+        }),
+        ("field-responsive-wide", Size::new(560., 300.), || {
+            AnyView::new(items::responsive_fields(500.))
+        }),
+        ("field-responsive-narrow", Size::new(400., 440.), || {
+            AnyView::new(items::responsive_fields(340.))
+        }),
+        ("input-group", Size::new(400., 420.), || {
+            AnyView::new(items::input_group::variants())
+        }),
     ];
     for (name, size, build) in stories {
         let Some(mut app) = app(
@@ -344,4 +374,16 @@ fn display_and_feedback_snapshots() {
         // Endless animations run on the virtual clock, so their phase is fixed.
         assert_themes(&mut app, name);
     }
+}
+
+#[test]
+fn focused_input_group_snapshots() {
+    let Some(mut app) = app(
+        Size::new(400., 100.),
+        view! { <div class="flex h-full w-full items-center justify-center bg-background p-6 text-foreground">{items::input_group::default()}</div> },
+    ) else {
+        return;
+    };
+    app.click(Query::by_text("12 results")).unwrap();
+    assert_themes(&mut app, "input-group-focused");
 }

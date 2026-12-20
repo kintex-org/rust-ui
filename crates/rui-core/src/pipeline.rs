@@ -5148,7 +5148,11 @@ fn build_access_node(
     // Static text carries its content in `value`, not `label`: AccessKit reads
     // the text of a `Role::Label` node from `Node::value`. An explicit label
     // (prop or `aria-label`) remains the accessible name.
-    let explicit_label = node.label().or_else(|| attr("aria-label"));
+    // An empty one names nothing, as in ARIA.
+    let explicit_label = node
+        .label()
+        .filter(|label| !label.is_empty())
+        .or_else(|| attr("aria-label").filter(|label| !label.is_empty()));
     let referenced_label =
         attr("aria-labelledby").and_then(|ids| referenced_text(tree, &ids, hidden));
     let referenced_description =
@@ -5254,7 +5258,7 @@ fn build_access_node(
     access
 }
 
-fn resolve_dom_id(tree: &UiTree, dom_id: &str) -> Option<NodeId> {
+pub(crate) fn resolve_dom_id(tree: &UiTree, dom_id: &str) -> Option<NodeId> {
     if dom_id.is_empty() {
         return None;
     }
@@ -5612,7 +5616,7 @@ fn checked_state(
 ) -> Option<AccessChecked> {
     for (name, value) in attrs.iter().rev() {
         let name = name.as_ref();
-        if name == "aria-checked" || name == "checked" {
+        if matches!(name, "aria-checked" | "aria-pressed" | "checked") {
             let value = value.as_ref().trim().to_ascii_lowercase();
             let checked = match value.as_str() {
                 "mixed" => AccessChecked::Mixed,
