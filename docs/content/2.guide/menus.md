@@ -330,6 +330,56 @@ fn main() {
 }
 ```
 
+## Shortcuts and key labels
+
+`Shortcut` is the single shortcut type for native menu accelerators, app-wide
+`use_shortcut` registrations and visible labels. Parse the same accelerator
+string as `MenuEntry::Item`, pass `menu_shortcut()` to the native menu, show
+`label()` at the trailing edge of a menu item, and use `parts()` and
+`spoken_label()` for `Kbd`/`KbdGroup` and accessible descriptions. The
+registry's `DropdownMenuShortcut`, `ContextMenuShortcut` and
+`CommandShortcut` accept an optional `shortcut` prop and keep their
+children-based use, while `Kbd` shows `label()` and `KbdGroup` lays out
+`parts()`. Avoid giving one action both a native menu accelerator and a
+`use_shortcut` registration where the platform does not consume the menu
+accelerator; either share one action or make it idempotent.
+
+```rust
+use rui::prelude::*;
+use rui::primitives::menu;
+
+fn main() {
+    let shortcut = Shortcut::parse("CmdOrCtrl+Shift+P").expect("valid shortcut");
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(view! {
+        <menu::Root>
+            <menu::Trigger label="Profile">"Profile"</menu::Trigger>
+            <menu::Content class="flex w-64 flex-col gap-1 rounded-md border border-border bg-background p-2">
+                <menu::Item
+                    value="profile"
+                    label="Profile"
+                    class="flex rounded px-2 py-1 text-sm"
+                >
+                    "Profile"
+                    <span class="ml-auto text-xs text-muted-foreground">{shortcut.label()}</span>
+                </menu::Item>
+            </menu::Content>
+        </menu::Root>
+    });
+    assert!(tree.node(root).is_some());
+    assert!(!shortcut.parts().is_empty());
+    assert!(!shortcut.spoken_label().is_empty());
+    let entry = rui::MenuEntry::Item {
+        id: String::from("profile"),
+        label: String::from("Profile"),
+        enabled: true,
+        checked: false,
+        shortcut: Some(shortcut.menu_shortcut()),
+    };
+    assert!(matches!(entry, rui::MenuEntry::Item { shortcut: Some(_), .. }));
+}
+```
+
 ## Tests
 
 The examples above only mount; you check behavior (navigation, typeahead,

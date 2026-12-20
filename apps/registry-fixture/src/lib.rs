@@ -107,6 +107,21 @@ mod tests {
         }
     }
 
+    fn command_modifiers() -> rui::events::Modifiers {
+        rui::events::Modifiers {
+            meta: cfg!(target_os = "macos"),
+            control: !cfg!(target_os = "macos"),
+            ..Default::default()
+        }
+    }
+
+    fn alt_modifiers() -> rui::events::Modifiers {
+        rui::events::Modifiers {
+            alt: true,
+            ..Default::default()
+        }
+    }
+
     fn theme() -> rui::style::Theme {
         rui::style::Theme::from_toml(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -2158,11 +2173,7 @@ mod tests {
         }) else {
             return;
         };
-        let shortcut = rui::events::Modifiers {
-            meta: cfg!(target_os = "macos"),
-            control: !cfg!(target_os = "macos"),
-            ..Default::default()
-        };
+        let shortcut = command_modifiers();
         let toggle = Query::by_role(AccessRole::Button).name("Toggle sidebar");
         let brand = Query::by_text("Acme Inc");
         let workspace = Query::by_role(AccessRole::ComboBox).name("Workspace");
@@ -2204,6 +2215,129 @@ mod tests {
         expect(&mut app, true, "shortcut shows the sidebar again");
         app.key("b").expect("plain key");
         expect(&mut app, true, "a plain b does nothing");
+    }
+
+    #[test]
+    fn registry_app_shell_shortcut_is_app_wide_and_modal_blocked() {
+        let Some(mut app) = headless_app(view! {
+            <div class="w-full">
+                <app_shell::AppShell />
+            </div>
+        }) else {
+            return;
+        };
+        let shortcut = command_modifiers();
+        let sidebar_mounted = |app: &HeadlessApp| {
+            app.tree().nodes().any(|node| {
+                node.classes()
+                    .iter()
+                    .any(|class| class.source().contains("w-60"))
+            })
+        };
+        let shown = |app: &mut HeadlessApp| {
+            app.advance_time(Duration::ZERO).expect("frame");
+            sidebar_mounted(app)
+        };
+        assert!(shown(&mut app), "sidebar starts open");
+        assert!(focused(&mut app).is_none(), "nothing is focused");
+
+        // The shortcut is app-wide, not limited to focus inside the shell.
+        app.key_with("b", shortcut).expect("shortcut");
+        assert!(!shown(&mut app), "the shortcut hides without focus");
+        assert_eq!(
+            focused(&mut app).and_then(|element| element.name),
+            Some(String::from("Toggle sidebar")),
+            "hiding moves focus to the toggle"
+        );
+        app.key_with("b", shortcut).expect("shortcut");
+        assert!(shown(&mut app), "the shortcut shows the sidebar again");
+
+        // The modal new-project dialog blocks the app-wide shortcut.
+        app.click(Query::by_role(AccessRole::Button).name("New project"))
+            .expect("open dialog");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        app.query_one(&Query::by_role(AccessRole::Dialog))
+            .expect("dialog open");
+        app.key_with("b", shortcut).expect("blocked shortcut");
+        assert!(shown(&mut app), "the modal keeps the sidebar open");
+        app.query_one(&Query::by_role(AccessRole::Dialog))
+            .expect("dialog stays open");
+
+        app.click(Query::by_role(AccessRole::Button).name("Cancel"))
+            .expect("close dialog");
+        app.advance_time(Duration::from_millis(500))
+            .expect("close frame");
+        app.key_with("b", shortcut).expect("shortcut after dialog");
+        assert!(!shown(&mut app), "shortcut works after the dialog closes");
+    }
+
+    #[test]
+    fn registry_toast_viewport_focuses_notifications_with_alt_t() {
+        let queue = toast::Queue::new();
+        queue.push(toast::ToastData::info("Saved"));
+        let Some(mut app) = headless_app(view! {
+            <div class="h-full w-full bg-background text-foreground">
+                <toast::ToastProvider queue={queue}>
+                    <button class="h-8 rounded-md border border-border px-3 text-sm">"Notify"</button>
+                    <toast::ToastViewport />
+                </toast::ToastProvider>
+            </div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("frame");
+        app.query_one(&Query::by_role(AccessRole::Region).name("Notifications"))
+            .expect("notification region");
+        app.key_with("t", alt_modifiers()).expect("alt+t");
+        app.advance_time(Duration::ZERO).expect("focus frame");
+        let focused = focused(&mut app).expect("focused element");
+        assert_eq!(
+            focused.name.as_deref(),
+            Some("Notifications"),
+            "Alt+T focuses the notification region"
+        );
+    }
+
+    #[test]
+    fn registry_toast_shortcut_works_inside_a_modal_dialog() {
+        let queue = toast::Queue::new();
+        queue.push(toast::ToastData::info("Uploaded"));
+        let dialog_open = signal(true);
+        let Some(mut app) = headless_app(view! {
+            <div class="h-full w-full bg-background text-foreground">
+                <toast::ToastProvider queue={queue}>
+                    <dialog::Dialog open={dialog_open}>
+                        <dialog::DialogOverlay />
+                        <dialog::DialogContent content={move || view! {
+                            <>
+                                <dialog::DialogHeader>
+                                    <dialog::DialogTitle>"Modal"</dialog::DialogTitle>
+                                    <dialog::DialogDescription>"A modal dialog."</dialog::DialogDescription>
+                                </dialog::DialogHeader>
+                                <button class="h-8 rounded-md border border-border px-3 text-sm">
+                                    "Dialog action"
+                                </button>
+                            </>
+                        }} />
+                    </dialog::Dialog>
+                    <toast::ToastViewport />
+                </toast::ToastProvider>
+            </div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("open frame");
+        app.query_one(&Query::by_role(AccessRole::Dialog))
+            .expect("modal open");
+        app.key_with("t", alt_modifiers()).expect("alt+t");
+        app.advance_time(Duration::ZERO).expect("focus frame");
+        assert_eq!(
+            focused(&mut app).and_then(|element| element.name),
+            Some(String::from("Notifications")),
+            "Alt+T focuses notifications even while a modal is open"
+        );
+        app.query_one(&Query::by_role(AccessRole::Dialog))
+            .expect("the modal stays open");
     }
 
     #[test]
@@ -3033,6 +3167,55 @@ mod tests {
             .map(|node| node.bounds().size.height)
             .collect();
         assert_eq!(heights, [20.0, 32.0]);
+    }
+
+    #[test]
+    fn registry_shortcuts_render_platform_labels_and_keep_children() {
+        let shortcut = Shortcut::parse("CmdOrCtrl+Shift+P").expect("valid shortcut");
+        let label = shortcut.label();
+        let spoken = shortcut.spoken_label();
+        let parts = shortcut.parts();
+        let Some(mut app) = headless_app(view! {
+            <div class="flex flex-col gap-2">
+                <kbd::Kbd shortcut={shortcut} />
+                <kbd::KbdGroup shortcut={shortcut} />
+                <kbd::Kbd>"Esc"</kbd::Kbd>
+                <dropdown_menu::DropdownMenuShortcut shortcut={shortcut} />
+                <context_menu::ContextMenuShortcut shortcut={shortcut} />
+                <command::CommandShortcut shortcut={shortcut} />
+                <dropdown_menu::DropdownMenuShortcut>"Ctrl+Q"</dropdown_menu::DropdownMenuShortcut>
+                <context_menu::ContextMenuShortcut>"Ctrl+["</context_menu::ContextMenuShortcut>
+                <command::CommandShortcut>"Ctrl+O"</command::CommandShortcut>
+            </div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("frame");
+        let labels = app
+            .query(&Query::by_text(&label))
+            .expect("shortcut labels")
+            .len();
+        assert_eq!(
+            labels, 4,
+            "Kbd and the three menu shortcut parts show {label}"
+        );
+        for part in &parts {
+            app.query_one(&Query::by_text(part))
+                .unwrap_or_else(|error| panic!("missing shortcut part {part:?}: {error}"));
+        }
+        for child in ["Esc", "Ctrl+Q", "Ctrl+[", "Ctrl+O"] {
+            app.query_one(&Query::by_text(child))
+                .unwrap_or_else(|error| panic!("missing child key {child:?}: {error}"));
+        }
+        let spoken_count = app
+            .tree()
+            .nodes()
+            .filter(|node| node.label().as_deref() == Some(spoken.as_str()))
+            .count();
+        assert_eq!(
+            spoken_count, 5,
+            "Kbd, KbdGroup and the three menu shortcuts expose the spoken label {spoken:?}"
+        );
     }
 
     #[test]
@@ -5144,6 +5327,83 @@ mod tests {
     }
 
     #[test]
+    fn registry_sidebar_provider_shortcut_toggles_once_and_cleans_up() {
+        let visible = signal(true);
+        let open = signal(true);
+        let changes = Rc::new(RefCell::new(Vec::<bool>::new()));
+        let recorded = changes.clone();
+        let Some(mut app) = headless_app(view! {
+            <div class="flex h-full w-full bg-background text-foreground">
+                <Show when={visible}>
+                    <sidebar::SidebarProvider
+                        open={open}
+                        class="h-full"
+                        on_open_change={{
+                            let recorded = recorded.clone();
+                            move |next: bool| {
+                                recorded.borrow_mut().push(next);
+                                open.set(next);
+                            }
+                        }}
+                    >
+                        <sidebar::Sidebar>
+                            <sidebar::SidebarContent>
+                                <span>"Sidebar shortcut content"</span>
+                            </sidebar::SidebarContent>
+                        </sidebar::Sidebar>
+                    </sidebar::SidebarProvider>
+                </Show>
+            </div>
+        }) else {
+            return;
+        };
+        let content = Query::by_text("Sidebar shortcut content");
+        let state = |app: &HeadlessApp| {
+            app.tree()
+                .nodes()
+                .find(|node| attr(app, node.id(), "data-slot").as_deref() == Some("sidebar"))
+                .and_then(|node| attr(app, node.id(), "data-state"))
+        };
+        let shortcut = command_modifiers();
+        settle(&mut app);
+        assert_eq!(state(&app).as_deref(), Some("expanded"));
+
+        // One press toggles once, even without focus inside the sidebar.
+        app.key_with("b", shortcut).expect("shortcut");
+        settle(&mut app);
+        assert_eq!(changes.borrow().as_slice(), [false]);
+        assert_eq!(state(&app).as_deref(), Some("collapsed"));
+        assert!(app.query(&content).expect("query").is_empty());
+
+        app.key_with("b", shortcut).expect("shortcut");
+        settle(&mut app);
+        assert_eq!(changes.borrow().as_slice(), [false, true]);
+        assert_eq!(state(&app).as_deref(), Some("expanded"));
+        app.query_one(&content).expect("content visible again");
+
+        app.key("b").expect("plain key");
+        settle(&mut app);
+        assert_eq!(changes.borrow().as_slice(), [false, true]);
+
+        // Disposing the provider removes its shortcut.
+        visible.set(false);
+        settle(&mut app);
+        app.key_with("b", shortcut).expect("unmounted shortcut");
+        settle(&mut app);
+        assert_eq!(
+            changes.borrow().as_slice(),
+            [false, true],
+            "the unmounted provider no longer reacts"
+        );
+
+        visible.set(true);
+        settle(&mut app);
+        app.key_with("b", shortcut).expect("remounted shortcut");
+        settle(&mut app);
+        assert_eq!(changes.borrow().as_slice(), [false, true, false]);
+    }
+
+    #[test]
     fn registry_sidebar_offcanvas_content_is_inert_and_focusable_when_open() {
         let open = signal(true);
         let Some(mut app) = headless_app(view! {
@@ -6860,6 +7120,53 @@ mod tests {
                 />
             </div>
         }
+    }
+
+    #[test]
+    fn registry_command_dialog_story_toggles_with_cmd_k() {
+        let Some(mut app) = headless_app(view! {
+            <div class="h-full w-full bg-background p-6 text-foreground">
+                {command::dialog()}
+            </div>
+        }) else {
+            return;
+        };
+        let shortcut = command_modifiers();
+        let dialog = Query::by_role(AccessRole::Dialog).name("Command Palette");
+        assert!(app.query(&dialog).expect("query").is_empty());
+
+        app.key_with("k", shortcut).expect("shortcut");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        app.query_one(&dialog)
+            .expect("CmdOrCtrl+K opens the command palette");
+        assert!(
+            focused(&mut app)
+                .is_some_and(|element| element.name.as_deref() != Some("Open command palette")),
+            "focus moves into the palette"
+        );
+
+        // The palette toggle stays available from its modal search field.
+        app.key_with("k", shortcut).expect("shortcut in the modal");
+        app.advance_time(Duration::from_millis(500))
+            .expect("close frame");
+        assert!(
+            app.query(&dialog).expect("query").is_empty(),
+            "CmdOrCtrl+K closes the palette while its dialog is open"
+        );
+
+        app.click(Query::by_role(AccessRole::Button).name("Open command palette"))
+            .expect("button still opens");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        app.query_one(&dialog)
+            .expect("palette open from the button");
+        app.key("Escape").expect("escape closes");
+        app.advance_time(Duration::from_millis(500))
+            .expect("close frame");
+        app.query(&dialog).expect("closed");
+        app.key_with("k", shortcut).expect("shortcut after unmount");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        app.query_one(&dialog)
+            .expect("the shortcut stays registered while the story is mounted");
     }
 
     #[test]

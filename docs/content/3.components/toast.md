@@ -21,12 +21,15 @@ stories: ["default","destructive","kinds","actions","progress"]
 // Sonner toaster: every kind has the `popover` surface and its own icon, a
 // loading toast spins, and new toasts slide in from the bottom edge.
 // `class`, `item_class`, `close_class`, `action_class`, and `cancel_class`
-// are reactive.
+// are reactive. Alt+T focuses the notification region even while a modal is
+// open.
 
 use std::time::Duration;
 
+use rui::overlay::OverlayPriority;
 use rui::prelude::*;
 use rui::primitives::toast::{Provider, ProviderProps, Viewport, ViewportProps};
+use rui::view::NodeRef;
 
 pub use rui::primitives::toast::{Queue, ToastData, ToastKind};
 
@@ -54,6 +57,7 @@ const DESCRIPTION_CLASS: Class = tw!("leading-[1.4]");
 const ACTION_CLASS: Class = tw!("flex h-6 shrink-0 cursor-pointer select-none items-center whitespace-nowrap rounded-[4px] bg-popover-foreground px-2 text-xs font-medium text-popover outline-none transition-shadow duration-200 focus-visible:ring-[3px] focus-visible:ring-ring/50 motion-reduce:transition-none");
 const CANCEL_CLASS: Class = tw!("flex h-6 shrink-0 cursor-pointer select-none items-center whitespace-nowrap rounded-[4px] bg-black/8 px-2 text-xs font-medium text-popover-foreground outline-none transition-shadow duration-200 focus-visible:ring-[3px] focus-visible:ring-ring/50 motion-reduce:transition-none dark:bg-white/30");
 const CLOSE_CLASS: Class = tw!("absolute right-2 top-2 inline-flex size-6 items-center justify-center rounded-md text-sm text-muted-foreground transition-all hover:bg-accent hover:text-accent-foreground outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 motion-reduce:transition-none");
+const REGION_CLASS: Class = tw!("pointer-events-none absolute h-px w-px overflow-hidden opacity-0");
 
 /// The toast provider holding the queue and the defaults.
 ///
@@ -79,10 +83,11 @@ pub fn ToastProvider(
 
 /// The notification layer rendering the queued toasts.
 ///
-/// Place it inside a [`ToastProvider`]. `class` merges over the viewport
-/// style, `item_class` over every toast element, and `close_class`,
-/// `action_class`, and `cancel_class` over the buttons of every toast; all of
-/// them are reactive.
+/// Place it inside a [`ToastProvider`]. Alt+T focuses the notification region,
+/// even while a modal dialog is open. `class` merges over the viewport style,
+/// `item_class` over every toast element, and `close_class`, `action_class`,
+/// and `cancel_class` over the buttons of every toast; all of them are
+/// reactive.
 #[component]
 pub fn ToastViewport(
     class: Prop<Class>,
@@ -111,7 +116,33 @@ pub fn ToastViewport(
         let user = cancel_class;
         move || CANCEL_CLASS.merge(user.get())
     };
-    Viewport(
+    let region = NodeRef::new();
+    let shortcut_region = region.clone();
+    use_shortcut(
+        Shortcut::parse("Alt+T").expect("valid shortcut"),
+        move |cx| {
+            if let Some(node) = shortcut_region.id() {
+                cx.focus(node);
+            }
+            true
+        },
+    )
+    .allow_in_modal(true);
+    let region = rui::Portal::new()
+        .priority(OverlayPriority::Notification)
+        .modal(false)
+        .dismiss_on_escape(false)
+        .dismiss_on_outside_pointer(false)
+        .dismiss_on_focus_outside(false)
+        .child(
+            div()
+                .node_ref(region)
+                .class(REGION_CLASS)
+                .role(AccessRole::Region)
+                .label("Notifications")
+                .attr("tabindex", "-1"),
+        );
+    let viewport = Viewport(
         ViewportProps::builder()
             .class(merged)
             .item_class(item)
@@ -135,7 +166,8 @@ pub fn ToastViewport(
                 view! { <span class={ICON_CLASS}><svg src={icon} class={class} /></span> }
             })
             .build(),
-    )
+    );
+    view! { <>{region}{viewport}</> }
 }
 
 /// A toast story pushing an info toast on click.

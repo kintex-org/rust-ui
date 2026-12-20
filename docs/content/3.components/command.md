@@ -40,7 +40,8 @@ stories: ["default","empty","async_loading","dialog"]
 //   style engine and are omitted, and `border-b` gets the explicit
 //   `border-border` color. `CommandLoading` has no shadcn/ui counterpart and
 //   follows `CommandEmpty` (`py-6 text-center text-sm`).
-// - `CommandShortcut` only shows its text; it registers no shortcut.
+// - `CommandShortcut` shows an optional `Shortcut` or its children; it
+//   registers no shortcut.
 // `class` is reactive on every part.
 
 use rui::prelude::*;
@@ -646,15 +647,33 @@ pub fn CommandSeparator(class: Prop<Class>) -> impl View {
 
 /// A keyboard shortcut shown at the trailing edge of a command entry.
 ///
-/// It only shows the text; the application handles the keys. `class` is
-/// reactive and merges over the shortcut style.
+/// With a `shortcut`, it shows the platform-aware label and exposes the spoken
+/// label to assistive technology; without one it shows `children`. It
+/// registers no shortcut; the application handles the keys. `class` is reactive
+/// and merges over the shortcut style.
 #[component]
-pub fn CommandShortcut(class: Prop<Class>, children: rui::Children) -> impl View {
+pub fn CommandShortcut(
+    #[prop(default)] shortcut: Option<Shortcut>,
+    class: Prop<Class>,
+    children: rui::Children,
+) -> impl View {
     let merged = {
         let user = class;
         move || SHORTCUT_CLASS.merge(user.get())
     };
-    view! { <span class={merged}>{children}</span> }
+    let mut body = children;
+    let mut spoken = None;
+    if body.is_empty()
+        && let Some(shortcut) = shortcut
+    {
+        spoken = Some(shortcut.spoken_label());
+        body = body.child(rui::text(shortcut.label()));
+    }
+    let mut element = view! { <span class={merged}>{body}</span> };
+    if let Some(spoken) = spoken {
+        element = element.label(spoken);
+    }
+    element
 }
 
 /// A command palette story with groups, icons, shortcuts, a disabled entry,
@@ -662,6 +681,9 @@ pub fn CommandShortcut(class: Prop<Class>, children: rui::Children) -> impl View
 #[story]
 pub fn default() -> impl View {
     use rui::icons::{CALENDAR, COPY, FOLDER, MOON, SETTINGS, TRASH_2};
+    let calendar = Shortcut::parse("CmdOrCtrl+K").expect("valid shortcut");
+    let copy = Shortcut::parse("CmdOrCtrl+C").expect("valid shortcut");
+    let settings = Shortcut::parse("CmdOrCtrl+,").expect("valid shortcut");
     view! {
         <div class="h-[340px] w-[440px] rounded-md border border-border shadow-md">
             <Command>
@@ -671,11 +693,11 @@ pub fn default() -> impl View {
                     <CommandGroup heading="Suggestions">
                         <CommandItem value="calendar" icon={CALENDAR}>
                             "Open calendar"
-                            <CommandShortcut>"⌘K"</CommandShortcut>
+                            <CommandShortcut shortcut={calendar} />
                         </CommandItem>
                         <CommandItem value="copy" icon={COPY}>
                             "Copy link"
-                            <CommandShortcut>"⌘C"</CommandShortcut>
+                            <CommandShortcut shortcut={copy} />
                         </CommandItem>
                         <CommandItem value="delete" icon={TRASH_2} disabled=true>
                             "Delete project"
@@ -688,7 +710,7 @@ pub fn default() -> impl View {
                     <CommandGroup heading="Settings">
                         <CommandItem value="settings" icon={SETTINGS}>
                             "Settings"
-                            <CommandShortcut>"⌘,"</CommandShortcut>
+                            <CommandShortcut shortcut={settings} />
                         </CommandItem>
                         <CommandItem value="theme" icon={MOON}>
                             "Toggle theme"
@@ -754,78 +776,95 @@ pub fn async_loading() -> impl View {
     }
 }
 
-/// A command palette dialog story opened by a button.
+/// A command palette dialog story opened by a button or CmdOrCtrl+K.
 #[story]
 pub fn dialog() -> impl View {
-    use rui::icons::{CALENDAR, COPY, MOON, SETTINGS, TRASH_2};
-    use rui::primitives::pressable::{Pressable, PressableProps};
-    let open = signal(false);
-    view! {
-        <div class="flex flex-col items-start gap-4">
-            <Pressable
-                label="Open command palette"
-                class={TRIGGER_CLASS}
-                on:press={move || open.set(true)}
-            >
-                "Open command palette"
-            </Pressable>
-            <CommandDialog
-                open={open}
-                on_open_change={move |next: bool| open.set(next)}
-                content={move || view! {
-                    <>
-                        <CommandInput label="Search commands" placeholder="Type a command or search..." />
-                        <CommandList label="Commands">
-                            <CommandEmpty>"No commands found."</CommandEmpty>
-                            <CommandGroup heading="Suggestions">
-                                <CommandItem
-                                    value="calendar"
-                                    icon={CALENDAR}
-                                    on_select={move |_: String| open.set(false)}
-                                >
-                                    "Open calendar"
-                                    <CommandShortcut>"⌘K"</CommandShortcut>
-                                </CommandItem>
-                                <CommandItem
-                                    value="copy"
-                                    icon={COPY}
-                                    on_select={move |_: String| open.set(false)}
-                                >
-                                    "Copy link"
-                                    <CommandShortcut>"⌘C"</CommandShortcut>
-                                </CommandItem>
-                                <CommandItem
-                                    value="delete"
-                                    icon={TRASH_2}
-                                    disabled=true
-                                >
-                                    "Delete project"
-                                </CommandItem>
-                            </CommandGroup>
-                            <CommandSeparator />
-                            <CommandGroup heading="Settings">
-                                <CommandItem
-                                    value="settings"
-                                    icon={SETTINGS}
-                                    on_select={move |_: String| open.set(false)}
-                                >
-                                    "Settings"
-                                    <CommandShortcut>"⌘,"</CommandShortcut>
-                                </CommandItem>
-                                <CommandItem
-                                    value="theme"
-                                    icon={MOON}
-                                    on_select={move |_: String| open.set(false)}
-                                >
-                                    "Toggle theme"
-                                </CommandItem>
-                            </CommandGroup>
-                        </CommandList>
-                    </>
-                }}
-            />
-        </div>
-    }
+    rui::view::component(
+        "CommandPaletteStory",
+        rui::view::SourceLocation::new(file!(), line!(), column!()),
+        || {
+            use rui::icons::{CALENDAR, COPY, MOON, SETTINGS, TRASH_2};
+            use rui::primitives::pressable::{Pressable, PressableProps};
+            let open = signal(false);
+            let calendar = Shortcut::parse("CmdOrCtrl+K").expect("valid shortcut");
+            let copy = Shortcut::parse("CmdOrCtrl+C").expect("valid shortcut");
+            let settings = Shortcut::parse("CmdOrCtrl+,").expect("valid shortcut");
+            use_shortcut(
+                Shortcut::parse("CmdOrCtrl+K").expect("valid shortcut"),
+                move |_cx| {
+                    open.update(|value| *value = !*value);
+                    true
+                },
+            )
+            .allow_in_modal(true);
+            view! {
+                <div class="flex flex-col items-start gap-4">
+                    <Pressable
+                        label="Open command palette"
+                        class={TRIGGER_CLASS}
+                        on:press={move || open.set(true)}
+                    >
+                        "Open command palette"
+                    </Pressable>
+                    <CommandDialog
+                        open={open}
+                        on_open_change={move |next: bool| open.set(next)}
+                        content={move || view! {
+                            <>
+                                <CommandInput label="Search commands" placeholder="Type a command or search..." />
+                                <CommandList label="Commands">
+                                    <CommandEmpty>"No commands found."</CommandEmpty>
+                                    <CommandGroup heading="Suggestions">
+                                        <CommandItem
+                                            value="calendar"
+                                            icon={CALENDAR}
+                                            on_select={move |_: String| open.set(false)}
+                                        >
+                                            "Open calendar"
+                                            <CommandShortcut shortcut={calendar} />
+                                        </CommandItem>
+                                        <CommandItem
+                                            value="copy"
+                                            icon={COPY}
+                                            on_select={move |_: String| open.set(false)}
+                                        >
+                                            "Copy link"
+                                            <CommandShortcut shortcut={copy} />
+                                        </CommandItem>
+                                        <CommandItem
+                                            value="delete"
+                                            icon={TRASH_2}
+                                            disabled=true
+                                        >
+                                            "Delete project"
+                                        </CommandItem>
+                                    </CommandGroup>
+                                    <CommandSeparator />
+                                    <CommandGroup heading="Settings">
+                                        <CommandItem
+                                            value="settings"
+                                            icon={SETTINGS}
+                                            on_select={move |_: String| open.set(false)}
+                                        >
+                                            "Settings"
+                                            <CommandShortcut shortcut={settings} />
+                                        </CommandItem>
+                                        <CommandItem
+                                            value="theme"
+                                            icon={MOON}
+                                            on_select={move |_: String| open.set(false)}
+                                        >
+                                            "Toggle theme"
+                                        </CommandItem>
+                                    </CommandGroup>
+                                </CommandList>
+                            </>
+                        }}
+                    />
+                </div>
+            }
+        },
+    )
 }
 ```
 ::

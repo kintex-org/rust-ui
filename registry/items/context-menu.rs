@@ -133,15 +133,33 @@ pub fn ContextMenuItem(
 
 /// A keyboard shortcut at the trailing edge of an item.
 ///
-/// It only shows the text; the application handles the keys. `class` is
+/// With a `shortcut`, it shows the platform-aware label and exposes the spoken
+/// label to assistive technology; without one it shows `children`. It
+/// registers no shortcut; the application handles the keys. `class` is
 /// reactive.
 #[component]
-pub fn ContextMenuShortcut(class: Prop<Class>, children: rui::Children) -> impl View {
+pub fn ContextMenuShortcut(
+    #[prop(default)] shortcut: Option<Shortcut>,
+    class: Prop<Class>,
+    children: rui::Children,
+) -> impl View {
     let merged = {
         let user = class;
         move || SHORTCUT_CLASS.merge(user.get())
     };
-    view! { <span class={merged}>{children}</span> }
+    let mut body = children;
+    let mut spoken = None;
+    if body.is_empty()
+        && let Some(shortcut) = shortcut
+    {
+        spoken = Some(shortcut.spoken_label());
+        body = body.child(rui::text(shortcut.label()));
+    }
+    let mut element = view! { <span class={merged}>{body}</span> };
+    if let Some(spoken) = spoken {
+        element = element.label(spoken);
+    }
+    element
 }
 
 /// A non-interactive section heading inside the context menu.
@@ -173,6 +191,7 @@ pub fn ContextMenuSeparator(class: Prop<Class>) -> impl View {
 #[story]
 pub fn default() -> impl View {
     let last = signal(String::from("Right-click here"));
+    let reload = Shortcut::parse("CmdOrCtrl+R").expect("valid shortcut");
     view! {
         <ContextMenu>
             <ContextMenuTrigger label="Context canvas">
@@ -190,7 +209,10 @@ pub fn default() -> impl View {
                     value="reload"
                     label="Reload"
                     on_select={move |_: String| last.set(String::from("Selected: Reload"))}
-                />
+                >
+                    "Reload"
+                    <ContextMenuShortcut shortcut={reload} />
+                </ContextMenuItem>
                 <ContextMenuSeparator />
                 <ContextMenuItem
                     value="inspect"
