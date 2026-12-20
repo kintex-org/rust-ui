@@ -30,6 +30,8 @@ objc2-app-kit = { workspace = true, features = [
     "NSAccessibility",
     "NSAppearance",
     "NSApplication",
+    "NSButton",
+    "NSControl",
     "NSOpenPanel",
     "NSPanel",
     "NSResponder",

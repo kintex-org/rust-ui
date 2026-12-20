@@ -303,7 +303,9 @@ impl PlatformState {
                         pending_window.redraw_requested,
                         access,
                         pending_window.options.transparent,
+                        pending_window.options.titlebar,
                     );
+                    entry.apply_titlebar();
                     if pending_window.redraw_requested {
                         entry.window.request_redraw();
                     }
@@ -320,6 +322,9 @@ impl PlatformState {
     /// Translates one winit window event using the state of its window.
     fn translate_event(&mut self, id: WindowId, event: WinitWindowEvent) -> Option<InputEvent> {
         if let WinitWindowEvent::ThemeChanged(theme) = &event {
+            if let Some(entry) = self.windows.get_mut(&id) {
+                entry.apply_titlebar();
+            }
             return Some(self.theme_changed(id, theme_is_dark(*theme)));
         }
         let entry = self.windows.get_mut(&id)?;
@@ -348,11 +353,13 @@ impl PlatformState {
             WinitWindowEvent::Ime(ime) => Some(entry.translator.ime(&ime)),
             WinitWindowEvent::Focused(focused) => {
                 entry.set_focused(focused);
+                entry.apply_titlebar();
                 Some(focus_changed(focused))
             }
             WinitWindowEvent::Resized(physical) => {
                 let logical = logical_size(physical, entry.scale);
                 entry.size = logical;
+                entry.apply_titlebar();
                 Some(InputEvent::Window(InputWindowEvent::Resized(logical)))
             }
             WinitWindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -366,6 +373,7 @@ impl PlatformState {
                 entry.size = logical_size(entry.window.inner_size(), entry.scale);
                 entry.access.scale_changed(entry.scale);
                 entry.sync_ime();
+                entry.apply_titlebar();
                 Some(InputEvent::Window(InputWindowEvent::ScaleFactorChanged(
                     entry.scale,
                 )))
@@ -835,7 +843,8 @@ impl<A: AppHandler> ApplicationHandler<UserEvent> for Runner<A> {
         }
         match event {
             WinitWindowEvent::RedrawRequested => {
-                if let Some(entry) = self.state.windows.get(&rui_id) {
+                if let Some(entry) = self.state.windows.get_mut(&rui_id) {
+                    entry.apply_titlebar();
                     let handle: Arc<dyn WindowHandle> = entry.window.clone();
                     let target = WindowTarget::new(
                         rui_id,

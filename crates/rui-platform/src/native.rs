@@ -26,6 +26,61 @@ pub(crate) fn app_kit_window(
     }
 }
 
+/// Applies the macOS title bar traffic-light position.
+#[cfg(target_os = "macos")]
+pub(crate) fn apply_titlebar(
+    window: &winit::window::Window,
+    titlebar: rui_core::traits::TitleBarOptions,
+) {
+    use objc2_app_kit::{NSWindowButton, NSWindowStyleMask};
+    use objc2_foundation::NSPoint;
+
+    let Some(position) = titlebar.traffic_light_position else {
+        return;
+    };
+    let Some(ns_window) = app_kit_window(window) else {
+        return;
+    };
+    if ns_window
+        .styleMask()
+        .contains(NSWindowStyleMask::FullScreen)
+    {
+        return;
+    }
+    let (Some(close), Some(minimize), Some(zoom)) = (
+        ns_window.standardWindowButton(NSWindowButton::CloseButton),
+        ns_window.standardWindowButton(NSWindowButton::MiniaturizeButton),
+        ns_window.standardWindowButton(NSWindowButton::ZoomButton),
+    ) else {
+        return;
+    };
+    // SAFETY: the close button belongs to a live NSWindow retained above, and
+    // its superview is the live title bar view for this call.
+    let Some(titlebar_view) = (unsafe { close.superview() }) else {
+        return;
+    };
+    let bounds = titlebar_view.bounds();
+    let close_frame = close.frame();
+    let minimize_frame = minimize.frame();
+    let mut gap = minimize_frame.origin.x - (close_frame.origin.x + close_frame.size.width);
+    if !gap.is_finite() || gap < 0.0 {
+        gap = 6.0;
+    }
+    let origins = crate::window::traffic_light_origins(
+        bounds.size.height as f32,
+        close_frame.size.width as f32,
+        close_frame.size.height as f32,
+        gap as f32,
+        position,
+    );
+    for (button, (x, y)) in [&close, &minimize, &zoom].into_iter().zip(origins) {
+        button.setFrameOrigin(NSPoint {
+            x: f64::from(x),
+            y: f64::from(y),
+        });
+    }
+}
+
 /// Wraps the display owned by winit in a guest Wayland connection.
 #[cfg(target_os = "linux")]
 pub(crate) fn wayland_connection(

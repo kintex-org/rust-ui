@@ -1970,14 +1970,50 @@ pub enum Cursor {
     Help,
 }
 
+/// macOS title bar customization.
+///
+/// These options are honored only on macOS. Every other platform ignores them
+/// and keeps its regular native decorations.
+///
+/// # Example
+///
+/// ```rust
+/// use rui_core::geom::Point;
+/// use rui_core::traits::TitleBarOptions;
+///
+/// let titlebar = TitleBarOptions {
+///     hidden_title: true,
+///     traffic_light_position: Some(Point::new(12.0, 10.0)),
+/// };
+/// assert!(titlebar.hidden_title);
+/// assert_eq!(titlebar.traffic_light_position, Some(Point::new(12.0, 10.0)));
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TitleBarOptions {
+    /// Hides the title and draws window content below a transparent title bar.
+    ///
+    /// Only honored on macOS.
+    pub hidden_title: bool,
+    /// Places the traffic-light buttons at this logical-pixel offset from the
+    /// top-left corner of the window.
+    ///
+    /// The offset is applied after resize, full-screen, and appearance
+    /// changes. Only honored on macOS.
+    pub traffic_light_position: Option<Point>,
+}
+
 /// Options for creating a platform window.
 ///
 /// ```rust
-/// use rui_core::geom::Size;
-/// use rui_core::traits::WindowOptions;
+/// use rui_core::geom::{Point, Size};
+/// use rui_core::traits::{TitleBarOptions, WindowOptions};
 ///
-/// let options = WindowOptions::new("Demo", Size::new(800.0, 600.0));
+/// let mut options = WindowOptions::new("Demo", Size::new(800.0, 600.0));
 /// assert!(options.resizable);
+/// options.titlebar = TitleBarOptions {
+///     hidden_title: true,
+///     traffic_light_position: Some(Point::new(12.0, 10.0)),
+/// };
 /// ```
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowOptions {
@@ -1993,6 +2029,8 @@ pub struct WindowOptions {
     pub decorations: bool,
     /// Whether the window background is transparent.
     pub transparent: bool,
+    /// Title bar behavior. Honored on macOS; ignored on other platforms.
+    pub titlebar: TitleBarOptions,
 }
 
 impl WindowOptions {
@@ -2013,7 +2051,28 @@ impl WindowOptions {
             resizable: true,
             decorations: true,
             transparent: false,
+            titlebar: TitleBarOptions::default(),
         }
+    }
+
+    /// Replaces the title bar options.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::geom::Size;
+    /// use rui_core::traits::{TitleBarOptions, WindowOptions};
+    ///
+    /// let options = WindowOptions::new("Demo", Size::new(400.0, 300.0))
+    ///     .with_titlebar(TitleBarOptions {
+    ///         hidden_title: true,
+    ///         ..TitleBarOptions::default()
+    ///     });
+    /// assert!(options.titlebar.hidden_title);
+    /// ```
+    pub fn with_titlebar(mut self, titlebar: TitleBarOptions) -> Self {
+        self.titlebar = titlebar;
+        self
     }
 }
 
