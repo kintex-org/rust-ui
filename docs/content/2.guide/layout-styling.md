@@ -63,9 +63,11 @@ the window. `sticky` stays in normal flow and shifts its visual (and
 hit-test) position by its set `top`/`right`/`bottom`/`left` insets relative to
 the nearest scroll container ancestor (per axis), clamped to its parent's
 content box. `top` wins over `bottom` and `left` over `right`; nested sticky
-elements take ancestor sticky shifts into account. Sticky elements paint
-above non-positioned siblings with the same `z-index`, while an explicit
-`z-*` still orders stacking. See
+elements take ancestor sticky shifts into account. When siblings include a
+sticky element, positioned children (`relative`, `absolute`, `fixed`,
+`sticky`) paint and hit-test after static siblings at the same `z-index` in
+document order; without sticky siblings the existing order is unchanged, and
+an explicit `z-*` still orders stacking. See
 [Lists and scrolling](/guide/lists-scrolling#sticky-positioning) for the
 scroll-container and `VirtualList` details.
 

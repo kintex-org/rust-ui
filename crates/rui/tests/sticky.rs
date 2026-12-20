@@ -688,6 +688,11 @@ fn sticky_paints_above_non_positioned_sibling() {
         body_color,
         "non-overlapped body remains visible"
     );
+    assert_eq!(
+        app.tree().hit_test(Point::new(100.0, 34.0)),
+        Some(header),
+        "the sticky header receives the hit above the static sibling"
+    );
 }
 
 #[test]
@@ -815,4 +820,183 @@ fn percent_insets_resolve_against_scroll_container() {
     set_scroll(&mut app, scroll, Point::new(0.0, 30.0));
     // 10% of the container padding-box height (100) is 10.
     assert_eq!(published(&app, header).origin.y, 10.0);
+}
+
+#[test]
+fn sticky_margins_limit_containing_block_travel() {
+    let view = div()
+        .class(cls("w-[200px] h-[100px] overflow-y-auto"))
+        .test_id("scroll")
+        .child(
+            div()
+                .class(cls("flex flex-col w-[200px] h-[250px]"))
+                .child(div().class(cls("h-[40px] w-[200px] shrink-0 bg-green-500")))
+                .child(
+                    div()
+                        .class(cls(
+                            "sticky top-0 h-[20px] w-[200px] shrink-0 mt-[10px] mb-[20px] bg-red-500",
+                        ))
+                        .test_id("header"),
+                )
+                .child(div().class(cls("h-[160px] w-[200px] shrink-0 bg-blue-500"))),
+        )
+        .child(div().class(cls("h-[200px] w-[200px] bg-green-500")));
+    let Some(mut app) = app(Size::new(200.0, 160.0), view) else {
+        return;
+    };
+    let scroll = find(&app, "scroll");
+    let header = find(&app, "header");
+    // margin-top 10 puts the flow top at 40 + 10 = 50.
+    assert_eq!(published(&app, header).origin.y, 50.0);
+    set_scroll(&mut app, scroll, Point::new(0.0, 60.0));
+    assert_eq!(published(&app, header).origin.y, 0.0);
+    // The 20px bottom margin reduces the available travel: the wrapper bottom
+    // is at 250 - 211 = 39, so the header's margin box stops at 39.
+    set_scroll(&mut app, scroll, Point::new(0.0, 211.0));
+    assert_eq!(published(&app, header).origin.y, -1.0);
+    set_scroll(&mut app, scroll, Point::new(0.0, 220.0));
+    assert_eq!(published(&app, header).origin.y, -10.0);
+}
+
+#[test]
+fn later_absolute_sibling_paints_above_sticky_and_receives_click() {
+    let sticky_clicks = Rc::new(Cell::new(0_u32));
+    let absolute_clicks = Rc::new(Cell::new(0_u32));
+    let sticky_counter = Rc::clone(&sticky_clicks);
+    let absolute_counter = Rc::clone(&absolute_clicks);
+    let view = div()
+        .class(cls("w-[200px] h-[100px] overflow-y-auto"))
+        .child(
+            div()
+                .class(cls("relative w-[200px] h-[200px]"))
+                .child(
+                    div()
+                        .class(cls("sticky top-0 h-[20px] w-[200px] bg-red-500"))
+                        .test_id("sticky")
+                        .on(Event::Click, move |_cx| {
+                            sticky_counter.set(sticky_counter.get() + 1);
+                        }),
+                )
+                .child(
+                    div()
+                        .class(cls("absolute top-0 left-0 h-[20px] w-[200px] bg-blue-500"))
+                        .test_id("absolute")
+                        .on(Event::Click, move |_cx| {
+                            absolute_counter.set(absolute_counter.get() + 1);
+                        }),
+                ),
+        );
+    let Some(mut app) = app(Size::new(200.0, 160.0), view) else {
+        return;
+    };
+    let sticky = find(&app, "sticky");
+    let absolute = find(&app, "absolute");
+    let sticky_color = app
+        .tree()
+        .node(sticky)
+        .unwrap()
+        .computed_style()
+        .background_color
+        .to_u8();
+    let absolute_color = app
+        .tree()
+        .node(absolute)
+        .unwrap()
+        .computed_style()
+        .background_color
+        .to_u8();
+    assert_ne!(sticky_color, absolute_color);
+    let image = app.screenshot().expect("screenshot");
+    assert_eq!(
+        pixel(&image, 100, 10),
+        absolute_color,
+        "the later absolute sibling paints above the sticky node"
+    );
+    let point = Point::new(100.0, 10.0);
+    assert_eq!(app.tree().hit_test(point), Some(absolute));
+    app.click(point).expect("click overlapping point");
+    assert_eq!(absolute_clicks.get(), 1);
+    assert_eq!(sticky_clicks.get(), 0);
+}
+
+#[test]
+fn earlier_absolute_sibling_paints_below_sticky() {
+    let view = div()
+        .class(cls("w-[200px] h-[100px] overflow-y-auto"))
+        .child(
+            div()
+                .class(cls("relative w-[200px] h-[200px]"))
+                .child(
+                    div()
+                        .class(cls("absolute top-0 left-0 h-[20px] w-[200px] bg-blue-500"))
+                        .test_id("absolute"),
+                )
+                .child(
+                    div()
+                        .class(cls("sticky top-0 h-[20px] w-[200px] bg-red-500"))
+                        .test_id("sticky"),
+                ),
+        );
+    let Some(mut app) = app(Size::new(200.0, 160.0), view) else {
+        return;
+    };
+    let sticky = find(&app, "sticky");
+    let absolute = find(&app, "absolute");
+    let sticky_color = app
+        .tree()
+        .node(sticky)
+        .unwrap()
+        .computed_style()
+        .background_color
+        .to_u8();
+    let image = app.screenshot().expect("screenshot");
+    assert_eq!(
+        pixel(&image, 100, 10),
+        sticky_color,
+        "the later sticky node paints above the earlier absolute sibling"
+    );
+    let point = Point::new(100.0, 10.0);
+    assert_eq!(app.tree().hit_test(point), Some(sticky));
+    assert_ne!(app.tree().hit_test(point), Some(absolute));
+}
+
+#[test]
+fn paint_order_without_sticky_siblings_is_unchanged() {
+    let view = div()
+        .class(cls("w-[200px] h-[100px] overflow-y-auto"))
+        .child(
+            div()
+                .class(cls("relative w-[200px] h-[200px]"))
+                .child(
+                    div()
+                        .class(cls("absolute top-0 left-0 h-[20px] w-[200px] bg-blue-500"))
+                        .test_id("absolute"),
+                )
+                .child(
+                    div()
+                        .class(cls("h-[20px] w-[200px] bg-red-500"))
+                        .test_id("static"),
+                ),
+        );
+    let Some(mut app) = app(Size::new(200.0, 160.0), view) else {
+        return;
+    };
+    let absolute = find(&app, "absolute");
+    let static_node = find(&app, "static");
+    let static_color = app
+        .tree()
+        .node(static_node)
+        .unwrap()
+        .computed_style()
+        .background_color
+        .to_u8();
+    let image = app.screenshot().expect("screenshot");
+    assert_eq!(
+        pixel(&image, 100, 10),
+        static_color,
+        "without sticky siblings the later static node stays above the absolute node"
+    );
+    let point = Point::new(100.0, 10.0);
+    assert_eq!(app.tree().hit_test(point), Some(static_node));
+    assert_ne!(app.tree().hit_test(point), Some(absolute));
 }

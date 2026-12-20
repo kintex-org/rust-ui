@@ -826,19 +826,15 @@ struct StickyContext {
 }
 
 /// Clamps a sticky shift so the node's margin box stays inside the containing
-/// block without moving a node whose flow position already lies outside it.
+/// block without ever moving the node against its sticky direction: a positive
+/// shift stays positive and a negative shift stays negative.
 fn clamp_sticky_shift(shift: f32, origin: f32, min: f32, max: f32) -> f32 {
-    if shift == 0.0 {
-        return 0.0;
-    }
-    let min_shift = min - origin;
-    let max_shift = max - origin;
-    if min_shift <= max_shift {
-        shift.clamp(min_shift, max_shift)
-    } else if shift > 0.0 {
-        min_shift
+    if shift > 0.0 {
+        shift.min((max - origin).max(0.0))
+    } else if shift < 0.0 {
+        shift.max((min - origin).min(0.0))
     } else {
-        max_shift
+        0.0
     }
 }
 
@@ -868,13 +864,24 @@ pub(crate) fn root_visual_offset(node: &Node) -> Point {
     visual_offset_from_parent_origin(node, Point::ZERO)
 }
 
-/// Paint and hit-test ordering key of a child. `z-index` remains primary;
-/// sticky nodes paint after non-positioned siblings with the same z-index.
-pub(crate) fn paint_order_key(node: &Node) -> (i32, u8) {
-    (
-        node.computed_style.z_index,
-        u8::from(node.computed_style.position == Position::Sticky),
-    )
+/// Sorts a sibling list into paint and hit-test order.
+///
+/// `z-index` remains the primary key and the sort is stable, so document order
+/// breaks ties. When the list contains a sticky child, positioned children
+/// (`relative`, `absolute`, `fixed`, `sticky`) move after static siblings at
+/// the same z-index while keeping their relative document order. Sibling lists
+/// without a sticky child keep the existing z-index-only order unchanged.
+pub(crate) fn sort_paint_order(tree: &UiTree, children: &mut [NodeId]) {
+    let has_sticky = children.iter().any(|child| {
+        tree.node(*child)
+            .is_some_and(|node| node.computed_style.position == Position::Sticky)
+    });
+    children.sort_by_key(|child| {
+        tree.node(*child).map_or((0, 0), |node| {
+            let rank = u8::from(has_sticky && node.computed_style.position != Position::Static);
+            (node.computed_style.z_index, rank)
+        })
+    });
 }
 
 /// Dirty categories reported to a tree when a node changes.
@@ -7017,8 +7024,7 @@ impl UiTree {
             };
             if node.is_fragment() {
                 let mut children = self.effective_children(root);
-                children
-                    .sort_by_key(|child| self.node(*child).map(paint_order_key).unwrap_or((0, 0)));
+                sort_paint_order(self, &mut children);
                 for child in children.into_iter().rev() {
                     if let Some(hit) = self.hit_test_node(child, point, Point::ZERO, false) {
                         return Some(hit);
@@ -7107,7 +7113,7 @@ impl UiTree {
         };
         if children_visible {
             let mut children = self.effective_children(id);
-            children.sort_by_key(|child| self.node(*child).map(paint_order_key).unwrap_or((0, 0)));
+            sort_paint_order(self, &mut children);
             // Children are visually shifted by the scroll offset; adjust the
             // parent origin so child hit-testing uses scrolled positions.
             let child_parent_origin = node.bounds.origin + node.scroll_offset;
@@ -8165,6 +8171,96 @@ mod tests {
     }
 
     #[test]
+    fn sticky_shift_stays_in_its_direction_outside_parent() {
+        let run = |root_bounds: Rect,
+                   wrapper_bounds: Rect,
+                   header_bounds: Rect,
+                   scroll: Point,
+                   style: ComputedStyle|
+         -> (Point, Rect) {
+            let mut tree = UiTree::new();
+            let root = tree.mount_view(div().child(div().child(div())));
+            let wrapper = tree.node(root).unwrap().children()[0];
+            let header = tree.node(wrapper).unwrap().children()[0];
+            let root_style = ComputedStyle {
+                overflow_x: Overflow::Auto,
+                overflow_y: Overflow::Auto,
+                ..ComputedStyle::default()
+            };
+            set_test_node(&mut tree, root, root_bounds, root_style);
+            set_test_node(&mut tree, wrapper, wrapper_bounds, ComputedStyle::default());
+            set_test_node(&mut tree, header, header_bounds, style);
+            tree.node_mut(root).unwrap().scroll_content_size = Size::new(500.0, 500.0);
+            tree.node_mut(root).unwrap().scroll_offset = scroll;
+            tree.update_sticky_offsets(root);
+            (
+                tree.node(header).unwrap().sticky_offset,
+                tree.visual_bounds(header).unwrap(),
+            )
+        };
+
+        // top-0: flow box lies below the parent's bottom edge.
+        let (offset, bounds) = run(
+            Rect::new(0.0, 0.0, 200.0, 100.0),
+            Rect::new(0.0, 0.0, 200.0, 40.0),
+            Rect::new(0.0, 40.0, 200.0, 20.0),
+            Point::new(0.0, 50.0),
+            ComputedStyle {
+                position: Position::Sticky,
+                inset_top: Length::Px(0.0),
+                ..ComputedStyle::default()
+            },
+        );
+        assert_eq!(offset, Point::ZERO, "top shift must not move up");
+        assert_eq!(bounds.origin, Point::new(0.0, -10.0));
+
+        // left-0: flow box lies right of the parent's right edge.
+        let (offset, bounds) = run(
+            Rect::new(0.0, 0.0, 200.0, 100.0),
+            Rect::new(0.0, 0.0, 40.0, 100.0),
+            Rect::new(40.0, 0.0, 20.0, 100.0),
+            Point::new(50.0, 0.0),
+            ComputedStyle {
+                position: Position::Sticky,
+                inset_left: Length::Px(0.0),
+                ..ComputedStyle::default()
+            },
+        );
+        assert_eq!(offset, Point::ZERO, "left shift must not move left");
+        assert_eq!(bounds.origin, Point::new(-10.0, 0.0));
+
+        // bottom-0: flow box lies above the parent's top edge.
+        let (offset, bounds) = run(
+            Rect::new(0.0, 0.0, 200.0, 100.0),
+            Rect::new(0.0, 100.0, 200.0, 100.0),
+            Rect::new(0.0, 90.0, 200.0, 20.0),
+            Point::ZERO,
+            ComputedStyle {
+                position: Position::Sticky,
+                inset_bottom: Length::Px(0.0),
+                ..ComputedStyle::default()
+            },
+        );
+        assert_eq!(offset, Point::ZERO, "bottom shift must not move down");
+        assert_eq!(bounds.origin, Point::new(0.0, 90.0));
+
+        // right-0: flow box lies left of the parent's left edge.
+        let (offset, bounds) = run(
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+            Rect::new(100.0, 0.0, 100.0, 100.0),
+            Rect::new(90.0, 0.0, 20.0, 100.0),
+            Point::ZERO,
+            ComputedStyle {
+                position: Position::Sticky,
+                inset_right: Length::Px(0.0),
+                ..ComputedStyle::default()
+            },
+        );
+        assert_eq!(offset, Point::ZERO, "right shift must not move right");
+        assert_eq!(bounds.origin, Point::new(90.0, 0.0));
+    }
+
+    #[test]
     fn sticky_offset_handles_tall_element_and_oversized_parent() {
         let mut tree = UiTree::new();
         let root = tree.mount_view(div().child(div().child(div())));
@@ -8214,24 +8310,65 @@ mod tests {
     }
 
     #[test]
-    fn sticky_paint_order_stays_above_non_positioned_siblings() {
+    fn paint_order_groups_positioned_siblings_only_with_sticky() {
         let mut tree = UiTree::new();
-        let root = tree.mount_view(div().child(div()).child(div()));
-        let static_node = tree.node(root).unwrap().children()[0];
-        let sticky_node = tree.node(root).unwrap().children()[1];
-        let mut sticky = sticky_style();
-        sticky.z_index = 0;
-        set_test_node(&mut tree, sticky_node, Rect::ZERO, sticky);
-        assert!(
-            paint_order_key(tree.node(sticky_node).unwrap())
-                > paint_order_key(tree.node(static_node).unwrap())
+        let root = tree.mount_view(div().child(div()).child(div()).child(div()).child(div()));
+        let children = tree.node(root).unwrap().children().to_vec();
+        let static_node = children[0];
+        let sticky_node = children[1];
+        let absolute_node = children[2];
+        let relative_node = children[3];
+        set_test_node(&mut tree, sticky_node, Rect::ZERO, sticky_style());
+        set_test_node(
+            &mut tree,
+            absolute_node,
+            Rect::ZERO,
+            ComputedStyle {
+                position: Position::Absolute,
+                ..ComputedStyle::default()
+            },
         );
-        let mut negative = sticky_style();
-        negative.z_index = -1;
-        set_test_node(&mut tree, sticky_node, Rect::ZERO, negative);
-        assert!(
-            paint_order_key(tree.node(sticky_node).unwrap())
-                < paint_order_key(tree.node(static_node).unwrap()),
+        set_test_node(
+            &mut tree,
+            relative_node,
+            Rect::ZERO,
+            ComputedStyle {
+                position: Position::Relative,
+                ..ComputedStyle::default()
+            },
+        );
+
+        let mut list = vec![sticky_node, static_node];
+        sort_paint_order(&tree, &mut list);
+        assert_eq!(list, vec![static_node, sticky_node]);
+
+        let mut list = vec![sticky_node, absolute_node, relative_node, static_node];
+        sort_paint_order(&tree, &mut list);
+        assert_eq!(
+            list,
+            vec![static_node, sticky_node, absolute_node, relative_node],
+            "positioned siblings keep their document order"
+        );
+
+        let mut list = vec![absolute_node, static_node];
+        sort_paint_order(&tree, &mut list);
+        assert_eq!(
+            list,
+            vec![absolute_node, static_node],
+            "without a sticky sibling the existing order is unchanged"
+        );
+
+        let negative_sticky = ComputedStyle {
+            position: Position::Sticky,
+            z_index: -1,
+            ..ComputedStyle::default()
+        };
+        set_test_node(&mut tree, sticky_node, Rect::ZERO, negative_sticky);
+        let mut list = vec![sticky_node, static_node];
+        sort_paint_order(&tree, &mut list);
+        assert_eq!(
+            list,
+            vec![sticky_node, static_node],
             "z-index remains the primary paint order key"
         );
     }

@@ -35,7 +35,7 @@ use crate::traits::{
 };
 use crate::tree::{
     DirtyFlags, Node, NodeId, NodeKind, PresenceExit, PresenceLifecycle, UiTree, VisualAccum,
-    child_visual_offset, paint_order_key, root_visual_offset, shrink_corners, style_clip_corners,
+    child_visual_offset, root_visual_offset, shrink_corners, sort_paint_order, style_clip_corners,
     style_has_clip, style_transform, transform_is_identity, transform_to_affine,
 };
 
@@ -1183,7 +1183,7 @@ fn frame_root_inner(
                 .into_iter()
                 .filter(|child| tree.node(*child).is_some())
                 .collect();
-            children.sort_by_key(|child| tree.node(*child).map(paint_order_key).unwrap_or((0, 0)));
+            sort_paint_order(tree, &mut children);
             let root_foreground = tree
                 .node(root)
                 .map(|node| node.computed_style.foreground)
@@ -4711,7 +4711,7 @@ fn paint_node(
             .filter(|child| tree.node(*child).is_some())
             .collect()
     };
-    children.sort_by_key(|child| tree.node(*child).map(paint_order_key).unwrap_or((0, 0)));
+    sort_paint_order(tree, &mut children);
     let child_inherited = if foreground_animated {
         Some(effective_foreground)
     } else {

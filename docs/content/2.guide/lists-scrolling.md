@@ -34,10 +34,14 @@ is itself a scroll container, its scrollable content extent acts as the
 content box. Nested sticky elements include the shift of sticky ancestors
 between them and the scroll container.
 
-Sticky elements paint and hit-test above non-positioned siblings with the
-same `z-index`; `z-index` remains the primary stacking order, so `z-*` still
-changes the order or lifts a sticky element above an explicitly raised
-sibling. Trees without sticky elements keep their existing paint order.
+When a sibling list contains a sticky element, children with a positioned
+scheme (`relative`, `absolute`, `fixed`, `sticky`) paint and hit-test after
+static siblings at the same `z-index`, keeping document order among the
+positioned children. A later absolute sibling therefore still paints above an
+earlier sticky one, and static siblings lie below. Without sticky siblings
+the existing order is unchanged. `z-index` remains the primary stacking
+order, so `z-*` still changes the order or lifts an element above an
+explicitly raised sibling.
 
 `VirtualList` positions its rows itself. A `sticky` element inside a row
 works only within that row; the list does not provide sticky sections across
