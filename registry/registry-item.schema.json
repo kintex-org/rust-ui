@@ -34,7 +34,7 @@
     "features": {
       "type": "array",
       "items": {
-        "enum": ["icons", "code", "markdown"]
+        "enum": ["icons", "code", "code-all", "markdown"]
       },
       "description": "Facade features of the `rui` dependency the item needs. `cargo rui add` enables missing features on the existing `rui` dependency in Cargo.toml while preserving everything else; when the dependency form cannot be edited safely, Cargo.toml is left untouched and the exact line to add is printed. Unknown features are refused (RUI0013)."
     },

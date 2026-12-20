@@ -51,7 +51,7 @@ errors (exit 2) carry the code `USAGE`.
 | RUI0010 | Registry content above the size limit | split item into smaller files |
 | RUI0011 | Invalid token name (only letters, digits, `-`, `_`) or value (color), or dark token without light value | use oklch/hex/rgb/hsl |
 | RUI0012 | Cycle in `registry_dependencies` | remove an edge |
-| RUI0013 | Cargo dependency outside the fixed list of rui workspace crates or facade feature outside the allowed list (`icons`, `code`, `markdown`) | enter the crate or feature yourself in Cargo.toml or use another item |
+| RUI0013 | Cargo dependency outside the fixed list of rui workspace crates or facade feature outside the allowed list (`icons`, `code`, `code-all`, `markdown`) | enter the crate or feature yourself in Cargo.toml or use another item |
 | RUI0014 | `@namespace` not configured in `[registries]` | add entry in `rui.toml` |
 | RUI0015 | File recorded in `.rui/lock.json` missing | restore or re-add with `--force` |
 | RUI0016 | File access failed | check permissions/disk space; the message names the file |

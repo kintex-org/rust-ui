@@ -2663,6 +2663,7 @@ name = "rui"
 version = "0.1.0"
 dependencies = [
  "rui",
+ "rui-code",
  "rui-core",
  "rui-icons",
  "rui-inspect",

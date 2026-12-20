@@ -416,7 +416,7 @@ pub(crate) struct CratePlan {
 /// Facade features a registry item may request. The list is fixed because
 /// the feature names are part of the `rui` facade contract; anything else
 /// fails with RUI0013.
-pub(crate) const ALLOWED_FEATURES: &[&str] = &["icons", "code", "markdown"];
+pub(crate) const ALLOWED_FEATURES: &[&str] = &["icons", "code", "code-all", "markdown"];
 
 /// Validates one requested facade feature against [`ALLOWED_FEATURES`].
 pub(crate) fn validate_feature(feature: &str, context: &str) -> Result<(), Error> {

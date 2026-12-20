@@ -113,6 +113,7 @@ Run one from a checkout with `cargo run -p showcase`, `agent-desktop` or
 | `rui-inspect` | Inspect/MCP server for debug builds |
 | `rui-test` | Test harness and snapshot comparison |
 | `rui-icons` | Lucide icons as constants, optional through the feature `icons` |
+| `rui-code` | Incremental syntax highlighter, optional through the feature `code` (with `code-<language>` and `code-all`) |
 | `cargo-rui` | The `cargo rui` CLI |
 
 ## Documentation
