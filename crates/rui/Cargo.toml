@@ -54,11 +54,9 @@ rui-icons = { workspace = true, optional = true }
 rui-code = { workspace = true, optional = true }
 rui-markdown = { workspace = true, optional = true }
 
-[dev-dependencies]
 # Enables `hot-reload`, `inspect`, `icons`, `code`/`code-all` and `markdown`
 # for the integration and doc tests so that `cargo test --workspace` runs them;
 # regular builds stay without the features.
-rui = {
-    path = ".",
-    features = ["hot-reload", "inspect", "icons", "code", "code-all", "markdown"],
-}
+[dev-dependencies.rui]
+path = "."
+features = ["hot-reload", "inspect", "icons", "code", "code-all", "markdown"]
