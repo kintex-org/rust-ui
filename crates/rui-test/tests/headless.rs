@@ -291,3 +291,23 @@ fn obscured_editor_marks_access_without_exposing_text_or_selection() {
     assert_eq!(access.text_selection, None);
     assert!(access.character_lengths.is_empty());
 }
+
+#[test]
+fn waiting_fires_timers_of_an_idle_tree() {
+    let label = signal(String::from("waiting"));
+    let Some(mut app) = app_with(
+        div()
+            .test_id("start")
+            .on(Event::Click, move |cx| {
+                let due = cx.now() + Duration::from_millis(200);
+                cx.schedule_at(due, move || label.set(String::from("done")));
+            })
+            .child(text(move || label.get())),
+    ) else {
+        return;
+    };
+    app.click(Query::by_test_id("start")).unwrap();
+    assert!(!app.needs_frame(), "only the timer is pending");
+    app.wait_for(&Query::by_text("done"), Duration::from_secs(1))
+        .unwrap();
+}

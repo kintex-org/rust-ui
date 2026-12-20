@@ -817,6 +817,12 @@ impl HeadlessApp {
                     }
                     let step = (deadline - self.elapsed).min(Duration::from_millis(16));
                     self.elapsed += step;
+                    // An idle tree renders nothing on its own, so a due timer
+                    // or caret blink has to request its frame here.
+                    let now = self.now();
+                    if self.next_wakeup.is_some_and(|wakeup| wakeup <= now) {
+                        self.tree.handle().request_frame();
+                    }
                 }
             }
             Command::AdvanceTime { ms } => {
