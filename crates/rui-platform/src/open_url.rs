@@ -1,17 +1,10 @@
 //! Opening validated external URLs with the native browser launcher.
 
-use rui_core::traits::{PlatformError, UrlError, validate_open_url};
+use rui_core::traits::{PlatformError, validate_open_url};
 
 /// Validates `url` and hands it to the platform browser launcher.
 pub(crate) fn open(url: &str) -> Result<(), PlatformError> {
     validate_open_url(url).map_err(PlatformError::Url)?;
-    // The scheme check already prevents leading '-', but reject option-like
-    // values before starting any helper process.
-    if url.starts_with('-') {
-        return Err(PlatformError::Url(UrlError::InvalidUrl(String::from(
-            "URL must not start with '-'",
-        ))));
-    }
     platform::open(url)
 }
 

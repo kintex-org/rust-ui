@@ -103,6 +103,10 @@ fn open_url_rejects_hostile_shapes() {
         "https://[::1",
         "https://[::1]extra",
         "https://example.com\\@evil.test",
+        "https://example.com/\"",
+        "https://example.com/<script>",
+        "https://example.com/>",
+        "https://example.com/`id`",
     ] {
         assert!(
             matches!(validate_open_url(url), Err(UrlError::InvalidUrl(_))),

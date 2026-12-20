@@ -2323,8 +2323,9 @@ impl std::error::Error for UrlError {}
 ///
 /// Only absolute `http://` and `https://` URLs with a non-empty host are
 /// accepted. Validation runs before any process or shell call and rejects
-/// leading or embedded whitespace, control characters, backslashes, option-like
-/// leading `-`, and every scheme other than `http` and `https`.
+/// leading or embedded whitespace, control characters, backslashes, quotes,
+/// angle brackets, backticks, option-like leading `-`, and every scheme other
+/// than `http` and `https`.
 ///
 /// # Example
 ///
@@ -2372,6 +2373,11 @@ pub fn validate_open_url(url: &str) -> Result<(), UrlError> {
     }
     if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return Err(UrlError::UnsupportedScheme(scheme.to_ascii_lowercase()));
+    }
+    if url.contains(['"', '<', '>', '`']) {
+        return Err(UrlError::InvalidUrl(String::from(
+            "URL contains characters that are not valid in a URL",
+        )));
     }
     let Some(authority_and_path) = rest.strip_prefix("//") else {
         return Err(UrlError::InvalidUrl(String::from(
@@ -2934,6 +2940,12 @@ pub enum WindowCommand {
     Close,
     /// Replaces the window title.
     SetTitle(String),
+    /// Opens a validated `http` or `https` URL in the default browser.
+    ///
+    /// Prefer [`EventCtx::open_url`](crate::events::EventCtx::open_url) or
+    /// [`TreeHandle::open_url`](crate::tree::TreeHandle::open_url), which
+    /// validate the URL at once. Platform backends validate the URL again.
+    OpenUrl(String),
     /// Performs the platform's title bar double-click action.
     ///
     /// On macOS this follows the system setting for double-clicking the title

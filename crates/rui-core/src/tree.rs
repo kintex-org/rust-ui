@@ -33,7 +33,10 @@ use crate::reactive::{Effect, Owner, Prop, Signal, batch, effect, flush_effects,
 use crate::scene::{ImageSource, SurfaceId};
 use crate::scroll::{ScrollAxis, apply_scroll_delta, scroll_into_view_delta};
 use crate::text_selection::TextSelectionState;
-use crate::traits::{Clipboard, EditorFactory, EditorHandle, MemoryClipboard, WindowCommand};
+use crate::traits::{
+    Clipboard, EditorFactory, EditorHandle, MemoryClipboard, UrlError, WindowCommand,
+    validate_open_url,
+};
 use crate::view::{AnyView, ElementPatch, NodeRef, SourceLocation, View};
 
 /// Identifier of a node in a [`UiTree`].
@@ -1228,6 +1231,42 @@ impl TreeHandle {
         }
     }
 
+    /// Validates a URL and queues [`WindowCommand::OpenUrl`] for the app runner.
+    ///
+    /// The URL is validated immediately with [`validate_open_url`]; an invalid
+    /// URL returns the error and queues nothing. The queued command wakes the
+    /// app runner so it is flushed to [`Platform::open_url`](crate::traits::Platform::open_url)
+    /// even without an event.
+    ///
+    /// ```rust
+    /// use rui_core::tree::UiTree;
+    /// use rui_core::traits::{UrlError, WindowCommand};
+    ///
+    /// let mut tree = UiTree::new();
+    /// let handle = tree.handle();
+    /// assert_eq!(
+    ///     handle.open_url("file:///etc/passwd"),
+    ///     Err(UrlError::UnsupportedScheme(String::from("file")))
+    /// );
+    /// handle.open_url("https://example.com").unwrap();
+    /// assert_eq!(
+    ///     tree.take_window_commands(),
+    ///     vec![WindowCommand::OpenUrl(String::from("https://example.com"))]
+    /// );
+    /// ```
+    pub fn open_url(&self, url: &str) -> Result<(), UrlError> {
+        validate_open_url(url)?;
+        if let Some(shared) = self.shared.upgrade() {
+            let url = url.to_owned();
+            notify_request(&shared, |state| {
+                state
+                    .window_command_requests
+                    .push(WindowCommand::OpenUrl(url));
+            });
+        }
+        Ok(())
+    }
+
     /// Returns whether the currently focused node is `root` or one of its
     /// descendants.
     ///
@@ -1586,6 +1625,8 @@ pub(crate) struct TreeShared {
     pub(crate) selected_text_requested: bool,
     /// Set by `TreeHandle::clear_text_selection`, applied by `apply_requests`.
     pub(crate) clear_text_selection: bool,
+    /// Window commands queued through `TreeHandle` outside event dispatch.
+    pub(crate) window_command_requests: Vec<WindowCommand>,
 }
 
 /// Geometry of one node published to `TreeHandle` readers after layout.
@@ -2033,6 +2074,7 @@ impl UiTree {
             || !shared.focus_requests.is_empty()
             || !shared.scroll_requests.is_empty()
             || !shared.child_updates.is_empty()
+            || !shared.window_command_requests.is_empty()
         {
             return true;
         }
@@ -2818,6 +2860,11 @@ impl UiTree {
     /// assert!(tree.take_window_commands().is_empty());
     /// ```
     pub fn take_window_commands(&mut self) -> Vec<WindowCommand> {
+        {
+            let mut shared = self.shared.borrow_mut();
+            let pending = std::mem::take(&mut shared.window_command_requests);
+            self.window_commands.extend(pending);
+        }
         std::mem::take(&mut self.window_commands)
     }
 
@@ -2950,6 +2997,7 @@ impl UiTree {
             shared.focus_requests.clear();
             shared.scroll_requests.clear();
             shared.child_updates.clear();
+            shared.window_command_requests.clear();
             shared.boxes.clear();
             shared.frame_requested = false;
             shared.frame_notified = false;
@@ -6461,6 +6509,7 @@ impl UiTree {
                 invalidations,
                 child_updates,
                 color_scheme_requests,
+                window_command_requests,
             ) = {
                 let mut shared = self.shared.borrow_mut();
                 let frame_requested = shared.frame_requested;
@@ -6473,11 +6522,13 @@ impl UiTree {
                     std::mem::take(&mut shared.invalidations),
                     std::mem::take(&mut shared.child_updates),
                     std::mem::take(&mut shared.color_scheme_requests),
+                    std::mem::take(&mut shared.window_command_requests),
                 )
             };
             if frame_requested {
                 self.force_frame = true;
             }
+            self.window_commands.extend(window_command_requests);
             if std::mem::take(&mut self.shared.borrow_mut().clear_text_selection) {
                 self.clear_text_selection();
             }
@@ -6530,6 +6581,7 @@ impl UiTree {
                     || !shared.scroll_to_requests.is_empty()
                     || !shared.child_updates.is_empty()
                     || !shared.color_scheme_requests.is_empty()
+                    || !shared.window_command_requests.is_empty()
                     || shared.clear_text_selection
             };
             if !more {

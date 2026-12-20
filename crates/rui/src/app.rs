@@ -24,7 +24,7 @@ use rui_core::geom::Size;
 use rui_core::reactive::{register_platform_waker, run_ready_tasks};
 use rui_core::traits::{
     AppHandler, MenuSpec, Platform, PlatformError, RenderError, Renderer, TextSystem, TraySpec,
-    WindowCommand, WindowId, WindowOptions, WindowTarget,
+    WindowCommand, WindowId, WindowOptions, WindowTarget, validate_open_url,
 };
 use rui_core::tree::{NodeId, TreeHandle, UiTree};
 use rui_core::view::View;
@@ -589,12 +589,39 @@ fn warn_unsupported_or_propagate(error: PlatformError) -> Result<(), PlatformErr
     }
 }
 
+/// Returns `url` without user info, query, or fragment for error messages.
+fn redact_url_for_log(url: &str) -> String {
+    let without_suffix = url.split(['?', '#']).next().unwrap_or(url);
+    let Some((scheme, rest)) = without_suffix.split_once("://") else {
+        return without_suffix.to_owned();
+    };
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    format!("{scheme}://{host}{}", &rest[authority_end..])
+}
+
 fn flush_tree_commands(tree: &mut UiTree, platform: &mut dyn Platform, window: WindowId) {
     // Dialog requests queued by event handlers and tasks are dispatched
     // wherever window commands flush.
     drain_dialog_requests(platform);
     for command in tree.take_window_commands() {
-        platform.window_command(window, command);
+        match command {
+            WindowCommand::OpenUrl(url) => match validate_open_url(&url) {
+                Ok(()) => {
+                    if let Err(error) = platform.open_url(&url) {
+                        eprintln!(
+                            "rust-ui: failed to open {}: {error}",
+                            redact_url_for_log(&url)
+                        );
+                    }
+                }
+                Err(error) => eprintln!("rust-ui: refused URL command: {error}"),
+            },
+            command => platform.window_command(window, command),
+        }
     }
 }
 
@@ -969,10 +996,12 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::task::Waker;
 
     use rui_core::access::AccessUpdate;
-    use rui_core::geom::Rect;
+    use rui_core::events::{Event, InputEvent, PointerEvent, PointerPhase};
+    use rui_core::geom::{Point, Rect};
     use rui_core::overlay::Portal;
     use rui_core::traits::{
         Cursor, OpenDialogCallback, OpenDialogOptions, SaveDialogCallback, SaveDialogOptions,
@@ -980,6 +1009,7 @@ mod tests {
     };
     use rui_core::view::{NodeRef, div};
     use rui_primitives::text_input::{TextInput, TextInputProps};
+    use rui_style::{Theme, parse_class};
 
     use super::*;
 
@@ -995,6 +1025,8 @@ mod tests {
         next_wakeup: Option<Instant>,
         redraws: Vec<WindowId>,
         ime: Vec<ImeCall>,
+        maximized_queries: Cell<u32>,
+        opened_urls: Vec<String>,
     }
 
     impl DeadlinePlatform {
@@ -1086,7 +1118,92 @@ mod tests {
             Waker::noop().clone()
         }
 
+        fn window_maximized(&self, _id: WindowId) -> bool {
+            self.maximized_queries
+                .set(self.maximized_queries.get().saturating_add(1));
+            false
+        }
+
+        fn open_url(&mut self, url: &str) -> Result<(), PlatformError> {
+            self.opened_urls.push(url.to_owned());
+            Ok(())
+        }
+
         fn window_command(&mut self, _id: WindowId, _command: WindowCommand) {}
+    }
+
+    #[test]
+    fn runner_flushes_queued_open_url_and_requests_redraw() {
+        let mut tree = UiTree::new();
+        let handle = tree.handle();
+        handle
+            .open_url("https://example.com/docs?token=secret")
+            .unwrap();
+        let mut platform = DeadlinePlatform::default();
+        drive_wakeup(
+            &mut tree,
+            &mut platform,
+            Some(WindowId(1)),
+            None,
+            Instant::now(),
+        );
+        assert_eq!(
+            platform.opened_urls,
+            vec![String::from("https://example.com/docs?token=secret")]
+        );
+        assert_eq!(platform.redraws, vec![WindowId(1)]);
+    }
+
+    #[test]
+    fn runner_rejects_raw_open_url_command_without_calling_platform() {
+        let target = NodeRef::new();
+        let class = parse_class("w-[50px] h-[50px]", &Theme::default()).unwrap();
+        let mut tree = UiTree::new();
+        tree.mount_view(
+            div()
+                .class(class)
+                .node_ref(target.clone())
+                .on(Event::Click, |cx| {
+                    cx.window_command(WindowCommand::OpenUrl(String::from("file:///etc/passwd")));
+                }),
+        );
+        let mut layout = TaffyLayoutEngine::new();
+        let mut text = ParleyTextSystem::without_system_fonts();
+        let mut services = FrameServices::new(&mut layout, &mut text);
+        tree.frame(&mut services, Size::new(50.0, 50.0), 1.0, Instant::now());
+        let bounds = tree.node(target.id().unwrap()).unwrap().bounds();
+        let point = Point::new(bounds.origin.x + 5.0, bounds.origin.y + 5.0);
+        let now = Instant::now();
+        tree.handle_event_at(
+            InputEvent::Pointer(PointerEvent::new(PointerPhase::Down, point)),
+            now,
+        );
+        tree.handle_event_at(
+            InputEvent::Pointer(PointerEvent::new(PointerPhase::Up, point)),
+            now,
+        );
+        let mut platform = DeadlinePlatform::default();
+        flush_tree_commands(&mut tree, &mut platform, WindowId(1));
+        assert!(
+            platform.opened_urls.is_empty(),
+            "raw OpenUrl commands are validated before platform.open_url"
+        );
+    }
+
+    #[test]
+    fn redacted_url_removes_user_info_query_and_fragment() {
+        assert_eq!(
+            redact_url_for_log("https://user:pass@example.com:8443/docs?token=secret#part"),
+            "https://example.com:8443/docs"
+        );
+        assert_eq!(
+            redact_url_for_log("http://example.com?q=1"),
+            "http://example.com"
+        );
+        assert_eq!(
+            redact_url_for_log("https://example.com#frag"),
+            "https://example.com"
+        );
     }
 
     #[test]

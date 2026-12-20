@@ -714,6 +714,12 @@ impl Platform for PlatformState {
             self.queue_close_requested(id);
             return;
         }
+        if let WindowCommand::OpenUrl(url) = &command {
+            if let Err(error) = Platform::open_url(self, url) {
+                eprintln!("rust-ui: failed to open URL: {error}");
+            }
+            return;
+        }
         let Some(entry) = self.windows.get(&id) else {
             return;
         };
@@ -742,6 +748,7 @@ impl Platform for PlatformState {
                     TitleBarDoubleClick::None => {}
                 }
             }
+            WindowCommand::OpenUrl(_) => {}
             WindowCommand::Close => {}
         }
     }
