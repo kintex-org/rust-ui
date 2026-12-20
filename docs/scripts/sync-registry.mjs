@@ -55,6 +55,7 @@ const GROUP_MAP = {
   command: ['Overlays', 9],
   'scroll-area': ['Layout', 1],
   resizable: ['Layout', 2],
+  sidebar: ['Layout', 3],
 }
 
 const BLOCK_ORDER = {

@@ -66,7 +66,7 @@ fn all_pages_render() {
             app.set_dark_mode(dark).unwrap();
             let settle = std::time::Duration::from_secs(2);
             // These pages show animations that never end.
-            if matches!(page.id, "spinner" | "skeleton" | "progress") {
+            if matches!(page.id, "spinner" | "skeleton" | "progress" | "sidebar") {
                 app.advance_time(settle).unwrap();
             } else {
                 app.wait_for_animations(settle).unwrap();
@@ -440,6 +440,36 @@ fn sheet_snapshots() {
     };
     app.click(Query::by_name("Open sheet")).unwrap();
     assert_themes(&mut app, "sheet");
+}
+
+#[test]
+fn sidebar_snapshots() {
+    let stories: &[Story] = &[
+        ("sidebar-expanded", Size::new(960., 560.), || {
+            AnyView::new(items::sidebar::default())
+        }),
+        ("sidebar-icon", Size::new(960., 560.), || {
+            AnyView::new(items::sidebar::icon_mode())
+        }),
+        ("sidebar-floating", Size::new(960., 560.), || {
+            AnyView::new(items::sidebar::floating())
+        }),
+        ("sidebar-inset", Size::new(960., 560.), || {
+            AnyView::new(items::sidebar::inset())
+        }),
+        ("sidebar-nested", Size::new(960., 560.), || {
+            AnyView::new(items::sidebar::nested())
+        }),
+    ];
+    for (name, size, build) in stories {
+        let Some(mut app) = app(
+            *size,
+            view! { <div class="h-full w-full bg-background text-foreground">{build()}</div> },
+        ) else {
+            return;
+        };
+        assert_themes(&mut app, name);
+    }
 }
 
 #[test]

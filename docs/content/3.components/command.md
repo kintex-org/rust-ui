@@ -74,7 +74,7 @@ const INPUT_WRAPPER_DIALOG_CLASS: Class = tw!("h-12");
 const SEARCH_ICON_CLASS: Class = tw!("size-4 shrink-0 opacity-50");
 const SEARCH_ICON_DIALOG_CLASS: Class = tw!("size-5");
 const INPUT_CLASS: Class = tw!(
-    "flex h-10 w-full rounded-md bg-transparent py-3 text-sm outline-hidden disabled:cursor-not-allowed disabled:opacity-50"
+    "flex h-10 w-full overflow-hidden rounded-md bg-transparent py-3 text-sm outline-hidden disabled:cursor-not-allowed disabled:opacity-50"
 );
 const INPUT_DIALOG_CLASS: Class = tw!("h-12");
 const LIST_CLASS: Class = tw!("max-h-[300px] overflow-x-hidden overflow-y-auto");
