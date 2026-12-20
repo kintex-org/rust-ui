@@ -5823,3 +5823,22 @@ fn a_detached_subtree_does_not_keep_frames_pending() {
         "no frame reaches the detached nodes, so they must not request one"
     );
 }
+
+#[test]
+fn capture_handlers_add_no_tab_stop() {
+    let (mut layout, mut fake) = (StubLayout::new(), FakeText::default());
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(
+        div()
+            .on_capture(Event::KeyDown, |_cx| {})
+            .on_capture(Event::Click, |_cx| {})
+            .child(div().on(Event::Click, |_cx| {})),
+    );
+    frame(&mut tree, &mut layout, &mut fake);
+    let child = tree.node(root).unwrap().children()[0];
+    tree.handle_event(InputEvent::Key(KeyEvent::new(
+        Key::Named(NamedKey::Tab),
+        KeyState::Pressed,
+    )));
+    assert_eq!(tree.focus().focused(), Some(child));
+}

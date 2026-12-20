@@ -753,15 +753,14 @@ impl Node {
         ) {
             return true;
         }
-        let interactive = |list: &[(Event, EventHandler)]| {
-            list.iter().any(|(event, _)| {
-                matches!(
-                    event,
-                    Event::Press | Event::Click | Event::KeyDown | Event::TextInput
-                )
-            })
-        };
-        interactive(&self.handlers) || interactive(&self.capture_handlers)
+        // Capture handlers watch the events of descendants. They do not make
+        // the element a control, so they add no tab stop.
+        self.handlers.iter().any(|(event, _)| {
+            matches!(
+                event,
+                Event::Press | Event::Click | Event::KeyDown | Event::TextInput
+            )
+        })
     }
 
     pub(crate) fn tab_index(&self) -> Option<i32> {
