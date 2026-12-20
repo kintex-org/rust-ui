@@ -90,14 +90,19 @@ against it and produces a hostable registry directory with inline contents.
   `destructive`, so the error text can be adjusted separately. Code Block adds
   the 22 `code-*` token colors in light and dark. Dialog and
   AlertDialog bring `overlay` (darkening, no text token) and
-  `muted-foreground`, Popover, DropdownMenu, ContextMenu, Select and
-  Combobox `popover`, `popover-foreground` and `muted-foreground`, Toast
+  `muted-foreground`, Popover, DropdownMenu, ContextMenu, Select, Combobox and
+  Command `popover`, `popover-foreground` and `muted-foreground`, Toast
   `popover`, `popover-foreground` and `muted-foreground`, Sheet `overlay` and
-  `muted-foreground`, Table `muted-foreground`; Tooltip and Resizable use the
-  init tokens and bring no own tokens.
+  `muted-foreground`, Table `muted-foreground`, Sidebar the eight `sidebar*`
+  tokens (`sidebar`, `sidebar-foreground`, `sidebar-primary`,
+  `sidebar-primary-foreground`, `sidebar-accent`,
+  `sidebar-accent-foreground`, `sidebar-border`, `sidebar-ring`) in their zinc
+  light and dark values; Tooltip and Resizable use the init tokens and bring
+  no own tokens.
 - **Contrast of the token pairs** (by WCAG relative luminance; measured in
-  the fixture tests `registry_overlay_text_meets_contrast_in_light_and_dark`
-  and `registry_contrast_for_button_variants_tabs_and_placeholder`, which fail
+  the fixture tests `registry_overlay_text_meets_contrast_in_light_and_dark`,
+  `registry_command_text_meets_contrast_in_light_and_dark` and
+  `registry_contrast_for_button_variants_tabs_and_placeholder`, which fail
   below 4.5:1; all foreground/background pairs from light and dark meet
   WCAG AA ≥ 4.5:1). `overlay` is a darkening without text
   (`oklch(0 0 0 / 0.5)` in both themes) and therefore is not subject to a
@@ -173,6 +178,49 @@ against it and produces a hostable registry directory with inline contents.
     finite non-negative values summing to 100. Enter toggles the adjacent
     collapsible panel, and the grip uses `rui::icons::GRIP_VERTICAL`
     (`icons` feature).
+  - Sidebar takes the classes and parts from shadcn/ui `sidebar.tsx` in the
+    eight `sidebar*` zinc tokens. The mobile sheet is omitted: there is no
+    breakpoint hiding and no sheet fallback, so the desktop frame is always
+    shown. Widths in pixels live in the provider context instead of
+    `--sidebar-width` variables, and width transitions do not run. Because
+    `group-data-*`, `peer-data-*`, `has-data-*`, `in-data-*`, `after:*`, child
+    selectors, and `aria-disabled:` do not exist, the parts read open state,
+    active state, menu-button size, and action presence through context and
+    apply reactive classes; the rail line is an absolute child,
+    `group-hover:` stands in for `peer-hover:`, text children are wrapped in a
+    truncating span, and icons carry `size-4 shrink-0` themselves. `outline`
+    uses `ring-1 ring-sidebar-border` with `hover:ring-sidebar-accent` instead
+    of the `var(...)` shadow ring, and `tabular-nums` is omitted. Icon mode
+    uses `hidden` for labels, badges, sub menus, group labels, actions, and the
+    skeleton text instead of `-mt-8 opacity-0` or group selectors, so they leave
+    the accessibility tree too; the skeleton icon keeps `shrink-0` at 16 px.
+    The menu button text is only visually hidden (1 px absolute clip at opacity
+    0), so the children text still names the button in icon mode when no
+    `label` or `tooltip` is given; `label` wins, then the tooltip while
+    collapsed, and the tooltip is gated to the collapsed state through context.
+    `SidebarMenuAction` with `show_on_hover` reveals on `group-hover:`,
+    `focus-visible:`, and `data-[state=open]:`, because `group-focus-within`
+    does not exist. `SidebarTrigger` is a pressable with the ghost icon-button
+    classes and an accessible label instead of a `sr-only` span.
+    `SidebarContent` uses `min-h-full` instead of `min-h-svh`, the frame is
+    positioned inside its root (not fixed to the viewport) so previews and
+    embedded layouts clip it, and the right side mirrors with `order-last` and
+    a right container. Offcanvas content is `display: none` when collapsed, so
+    it takes no focus and is not exposed to accessibility. Nested groups
+    compose the Collapsible item; with `resizable` on the sidebar, the frame
+    draws the clamped width between `min_width` and `max_width`, and the rail
+    is a focusable `separator` named "Resize sidebar" with its pixel width
+    value, pointer capture, arrow keys, and Home/End. A plain click does not
+    toggle in that mode so it can be focused without collapsing, and a drag
+    never toggles. While an icon sidebar is collapsed the rail is a
+    non-focusable toggle button instead of an adjustable separator. A drag ends
+    on a mouse move without the primary button pressed; pointer cancel sends a
+    Release to the captured target, while window focus loss sends neither a
+    Release nor a Cancel, so the rail relies on the next move's button state.
+    Cookie persistence and the app-wide Cmd/Ctrl+B shortcut are not part of the
+    item; `use_sidebar().toggle()` can be called from such a handler.
+    `SidebarMenuSkeleton` takes a deterministic `width` percentage (default 70)
+    instead of a random width.
   - Sheet uses `bg-overlay` instead of `bg-black/50`, adds `max-h-full`,
     `overflow-hidden` and `text-foreground` to the panel (scrolling body and no
     document text color), adds `border-border` on side borders, and adds
@@ -202,6 +250,22 @@ against it and produces a hostable registry directory with inline contents.
   - The app shell's sidebar collapses without animation because the engine
     knows no width transitions; the keyboard shortcut works as long as focus
     is in the app shell.
+  - Command's group heading receives its classes through `heading_class`
+    instead of a child selector, and an item's optional `icon` carries its
+    size and muted color itself; icons placed in the item children are not
+    styled. `CommandDialog` takes its body through a `content` factory like
+    the dialog item and applies the dialog-specific sizes through a context;
+    the spacing between sibling groups (`… ~ [cmdk-group]:pt-0`) has no
+    counterpart. It forwards the command settings (`value` and its callback,
+    `highlighted_value` and its callback, `filter`, `filtering`, `loops`); an
+    uncontrolled search starts again from its initial value after close and
+    reopen, while a controlled value stays with the app. `sr-only` does not
+    exist: the dialog header uses an absolute 1 px transparent box that stays
+    in the accessibility tree and mounts inside the content, so it exists only
+    while the dialog is open. `placeholder:text-muted-foreground` and
+    `scroll-py-1` are omitted, and `border-b` gets `border-border`.
+    `CommandLoading` has no shadcn/ui counterpart and follows `CommandEmpty`.
+    `CommandShortcut` only shows its text and registers no shortcut.
 - Each component file is independently copyable, carries a short header
   comment, English rustdoc and at least one `#[story]` for the later headless
   preview. It uses only the facade `rui` and theme tokens; primitives come as
@@ -218,16 +282,25 @@ against it and produces a hostable registry directory with inline contents.
   `CardDescription`, `CardContent`, `CardFooter` and explicit
   `border-border`), Label (with reactive `disabled`), Separator (`horizontal`
   and `vertical`), Input (TextInput with placeholder, bound value, `disabled`,
-  `invalid` and accessible label), Textarea (multi-line input field),
+  `invalid` and accessible label; `overflow-hidden` clips long text and
+  placeholders to the field like a native input while the focus ring stays
+  outside the clip), Textarea (multi-line input field),
   Checkbox (tri-state with check/minus SVG), RadioGroup (exclusive options
   with dot indicator), Switch (`data-[state=…]:` incl. dark-mode thumb and
   `motion-reduce:`), Slider (single value and two-thumb range), Tabs (compact
   `w-fit` list, trigger, content with `data-[state=active]:`), ScrollArea
   (viewport with rounded scrollbar thumb), Table (shared grid columns,
   header/body/footer, selected rows, hover, horizontal scrolling, truncating
-  cells) and Resizable (panel group, panels, handle with grip, horizontal,
+  cells), Resizable (panel group, panels, handle with grip, horizontal,
   vertical and nested groups, controlled sizes, min/max, collapsible panels,
-  pointer capture, keyboard resizing and the `separator` role).
+  pointer capture, keyboard resizing and the `separator` role) and Sidebar
+  (provider with controlled or uncontrolled `open` and width, left/right side,
+  docked/floating/inset variants, offcanvas/icon/none collapsing, header,
+  scrolling content, footer, input, separator, groups with label and action,
+  menu with buttons/actions/badges/skeletons and sub menus, active and
+  disabled items, nested collapsible groups, icon-only mode with collapsed
+  tooltips, and an optional pixel-resizable rail with keyboard support and the
+  `separator` role).
 - Display and feedback components:
   - Kbd (`Kbd` for one key, `KbdGroup` for a combination). It only shows its
     children and registers no shortcut.
@@ -288,7 +361,16 @@ against it and produces a hostable registry directory with inline contents.
   ContextMenu (right-click menu at the mouse pointer), Select (trigger with
   chevron-down SVG and value/placeholder, Content, Item with checkmark),
   Combobox (text field with chevron button, filtering list with selection
-  checkmark and empty message), Tooltip (Provider, Root, Trigger, content
+  checkmark and empty message), Command (search input with search icon,
+  scrollable list, empty and loading messages, groups with headings, items
+  with optional icon, keywords, shortcut, disabled and force_mount state,
+  separator; custom filter, `filtering(false)` for asynchronous results,
+  controlled search and highlight, `loops`; `CommandDialog` composes Dialog
+  with a hidden title and description mounted inside the content while open,
+  optional close button, the same search, highlight, filter, filtering and
+  loops settings, focus into the search field and back to the trigger, Escape
+  and controlled `open`),
+  Tooltip (Provider, Root, Trigger, content
   factory with arrow; opens without delay unless `delay` is set) and Toast
   (Provider with queue, viewport with `item_class`, `close_class`,
   `action_class` and `cancel_class`; icons for info, success, warning, error
@@ -375,8 +457,8 @@ tests in `cli/cargo-rui/tests/cli.rs`. The reference registry provides
 shadcn/ui-styled components and blocks; `init` creates `src/ui/mod.rs`
 and `add` wires the copied modules. The fixture `apps/registry-fixture`
 compiles every registry item verbatim and checks mounting, basic interactions
-(Dialog, AlertDialog, Popover, menu, ContextMenu, Select, Combobox, Checkbox,
-RadioGroup, Slider, Textarea, ScrollArea, Table, Resizable, Sheet, Toast,
-Tooltip, Code Block, app shell) as well
+(Dialog, AlertDialog, Popover, menu, ContextMenu, Select, Combobox, Command,
+Checkbox, RadioGroup, Slider, Textarea, ScrollArea, Table, Resizable, Sheet,
+Sidebar, Toast, Tooltip, Code Block, app shell) as well
 as the text contrasts in light and dark; a CLI integration test runs `init` +
 `add` of every registry item in a fresh temp project and builds offline.

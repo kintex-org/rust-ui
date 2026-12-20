@@ -18,12 +18,14 @@ stories: ["default"]
 // selection, undo, and clipboard behavior. Classes follow the shadcn/ui
 // input; `class` is reactive and merges over the base style. The
 // `invalid` prop exposes `aria-invalid`/`data-invalid` and switches the
-// border and focus ring to the destructive token.
+// border and focus ring to the destructive token. `overflow-hidden` clips text
+// and placeholders to the field like a native input; the focus ring is painted
+// outside the clip and the caret stays inside the padding box.
 
 use rui::prelude::*;
 use rui::primitives::text_input::{TextInput, TextInputProps};
 
-const INPUT_CLASS: Class = tw!("flex h-9 w-full py-1 min-w-0 rounded-md border border-input bg-transparent px-3 text-sm text-foreground shadow-xs transition-[color,box-shadow] outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-50 data-[invalid=true]:border-destructive data-[invalid=true]:ring-destructive/20 dark:data-[invalid=true]:ring-destructive/40 dark:bg-input/30 motion-reduce:transition-none");
+const INPUT_CLASS: Class = tw!("flex h-9 w-full py-1 min-w-0 overflow-hidden rounded-md border border-input bg-transparent px-3 text-sm text-foreground shadow-xs transition-[color,box-shadow] outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-50 data-[invalid=true]:border-destructive data-[invalid=true]:ring-destructive/20 dark:data-[invalid=true]:ring-destructive/40 dark:bg-input/30 motion-reduce:transition-none");
 
 /// A single-line text input with placeholder, bound value, disabled and
 /// invalid states, and an accessible label.

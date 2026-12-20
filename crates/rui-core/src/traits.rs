@@ -1970,14 +1970,50 @@ pub enum Cursor {
     Help,
 }
 
+/// macOS title bar customization.
+///
+/// These options are honored only on macOS. Every other platform ignores them
+/// and keeps its regular native decorations.
+///
+/// # Example
+///
+/// ```rust
+/// use rui_core::geom::Point;
+/// use rui_core::traits::TitleBarOptions;
+///
+/// let titlebar = TitleBarOptions {
+///     hidden_title: true,
+///     traffic_light_position: Some(Point::new(12.0, 10.0)),
+/// };
+/// assert!(titlebar.hidden_title);
+/// assert_eq!(titlebar.traffic_light_position, Some(Point::new(12.0, 10.0)));
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TitleBarOptions {
+    /// Hides the title and draws window content below a transparent title bar.
+    ///
+    /// Only honored on macOS.
+    pub hidden_title: bool,
+    /// Places the traffic-light buttons at this logical-pixel offset from the
+    /// top-left corner of the window.
+    ///
+    /// The offset is applied after resize, full-screen, and appearance
+    /// changes. Only honored on macOS.
+    pub traffic_light_position: Option<Point>,
+}
+
 /// Options for creating a platform window.
 ///
 /// ```rust
-/// use rui_core::geom::Size;
-/// use rui_core::traits::WindowOptions;
+/// use rui_core::geom::{Point, Size};
+/// use rui_core::traits::{TitleBarOptions, WindowOptions};
 ///
-/// let options = WindowOptions::new("Demo", Size::new(800.0, 600.0));
+/// let mut options = WindowOptions::new("Demo", Size::new(800.0, 600.0));
 /// assert!(options.resizable);
+/// options.titlebar = TitleBarOptions {
+///     hidden_title: true,
+///     traffic_light_position: Some(Point::new(12.0, 10.0)),
+/// };
 /// ```
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowOptions {
@@ -1993,6 +2029,8 @@ pub struct WindowOptions {
     pub decorations: bool,
     /// Whether the window background is transparent.
     pub transparent: bool,
+    /// Title bar behavior. Honored on macOS; ignored on other platforms.
+    pub titlebar: TitleBarOptions,
 }
 
 impl WindowOptions {
@@ -2013,7 +2051,28 @@ impl WindowOptions {
             resizable: true,
             decorations: true,
             transparent: false,
+            titlebar: TitleBarOptions::default(),
         }
+    }
+
+    /// Replaces the title bar options.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::geom::Size;
+    /// use rui_core::traits::{TitleBarOptions, WindowOptions};
+    ///
+    /// let options = WindowOptions::new("Demo", Size::new(400.0, 300.0))
+    ///     .with_titlebar(TitleBarOptions {
+    ///         hidden_title: true,
+    ///         ..TitleBarOptions::default()
+    ///     });
+    /// assert!(options.titlebar.hidden_title);
+    /// ```
+    pub fn with_titlebar(mut self, titlebar: TitleBarOptions) -> Self {
+        self.titlebar = titlebar;
+        self
     }
 }
 
@@ -2212,13 +2271,173 @@ impl Default for SystemSettings {
     }
 }
 
+/// Failure while validating or opening an external URL.
+///
+/// Only `http` and `https` URLs are accepted. Validation rejects leading
+/// whitespace, control characters, embedded whitespace, malformed schemes, and
+/// missing hosts before any platform launcher runs.
+///
+/// # Example
+///
+/// ```rust
+/// use rui_core::traits::UrlError;
+///
+/// assert_eq!(UrlError::LeadingWhitespace.to_string(), "URL must not start with whitespace");
+/// assert_eq!(UrlError::UnsupportedScheme(String::from("file")).to_string(), "unsupported URL scheme `file`: only http and https are allowed");
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UrlError {
+    /// The URL begins with whitespace.
+    LeadingWhitespace,
+    /// The URL contains an ASCII or Unicode control character.
+    ControlCharacter,
+    /// The URL contains whitespace after the first character.
+    Whitespace,
+    /// The URL has no valid scheme, authority, or host.
+    InvalidUrl(String),
+    /// The scheme is valid but not `http` or `https`.
+    UnsupportedScheme(String),
+    /// The platform launcher failed to start or refused the URL.
+    Launch(String),
+}
+
+impl fmt::Display for UrlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LeadingWhitespace => f.write_str("URL must not start with whitespace"),
+            Self::ControlCharacter => f.write_str("URL must not contain control characters"),
+            Self::Whitespace => f.write_str("URL must not contain whitespace"),
+            Self::InvalidUrl(message) => write!(f, "invalid URL: {message}"),
+            Self::UnsupportedScheme(scheme) => write!(
+                f,
+                "unsupported URL scheme `{scheme}`: only http and https are allowed"
+            ),
+            Self::Launch(message) => write!(f, "could not open URL: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for UrlError {}
+
+/// Validates a URL before handing it to the system browser.
+///
+/// Only absolute `http://` and `https://` URLs with a non-empty host are
+/// accepted. Validation runs before any process or shell call and rejects
+/// leading or embedded whitespace, control characters, backslashes, quotes,
+/// angle brackets, backticks, option-like leading `-`, and every scheme other
+/// than `http` and `https`.
+///
+/// # Example
+///
+/// ```rust
+/// use rui_core::traits::{UrlError, validate_open_url};
+///
+/// assert!(validate_open_url("https://example.com/docs?q=1").is_ok());
+/// assert_eq!(validate_open_url(" https://example.com"), Err(UrlError::LeadingWhitespace));
+/// assert_eq!(validate_open_url("file:///etc/passwd"), Err(UrlError::UnsupportedScheme(String::from("file"))));
+/// assert!(matches!(validate_open_url("javascript:alert(1)"), Err(UrlError::UnsupportedScheme(_))));
+/// ```
+pub fn validate_open_url(url: &str) -> Result<(), UrlError> {
+    if url.is_empty() {
+        return Err(UrlError::InvalidUrl(String::from("URL is empty")));
+    }
+    if url.chars().next().is_some_and(char::is_whitespace) {
+        return Err(UrlError::LeadingWhitespace);
+    }
+    if url.chars().any(char::is_control) {
+        return Err(UrlError::ControlCharacter);
+    }
+    if url.chars().any(char::is_whitespace) {
+        return Err(UrlError::Whitespace);
+    }
+    if url.starts_with('-') {
+        return Err(UrlError::InvalidUrl(String::from(
+            "URL must not start with '-'",
+        )));
+    }
+    if url.contains('\\') {
+        return Err(UrlError::InvalidUrl(String::from(
+            "URL must not contain a backslash",
+        )));
+    }
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return Err(UrlError::InvalidUrl(String::from("missing scheme")));
+    };
+    let mut bytes = scheme.bytes();
+    let valid_scheme = bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'));
+    if !valid_scheme {
+        return Err(UrlError::InvalidUrl(String::from(
+            "scheme must start with a letter and contain only letters, digits, '+', '-', or '.'",
+        )));
+    }
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(UrlError::UnsupportedScheme(scheme.to_ascii_lowercase()));
+    }
+    if url.contains(['"', '<', '>', '`']) {
+        return Err(UrlError::InvalidUrl(String::from(
+            "URL contains characters that are not valid in a URL",
+        )));
+    }
+    let Some(authority_and_path) = rest.strip_prefix("//") else {
+        return Err(UrlError::InvalidUrl(String::from(
+            "expected // after the scheme",
+        )));
+    };
+    let authority_end = authority_and_path
+        .find(['/', '?', '#'])
+        .unwrap_or(authority_and_path.len());
+    let authority = &authority_and_path[..authority_end];
+    if authority.is_empty() {
+        return Err(UrlError::InvalidUrl(String::from("missing host")));
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = if let Some(bracket) = host_port.strip_prefix('[') {
+        let Some(end) = bracket.find(']') else {
+            return Err(UrlError::InvalidUrl(String::from("unclosed IPv6 host")));
+        };
+        let after = &bracket[end + 1..];
+        if !after.is_empty() && !after.starts_with(':') {
+            return Err(UrlError::InvalidUrl(String::from(
+                "unexpected characters after IPv6 host",
+            )));
+        }
+        if after.starts_with(':') && !valid_port(&after[1..]) {
+            return Err(UrlError::InvalidUrl(String::from("invalid port")));
+        }
+        &bracket[..end]
+    } else {
+        let (host, port) = host_port
+            .split_once(':')
+            .map_or((host_port, None), |(host, port)| (host, Some(port)));
+        if let Some(port) = port
+            && !valid_port(port)
+        {
+            return Err(UrlError::InvalidUrl(String::from("invalid port")));
+        }
+        host
+    };
+    if host.is_empty() {
+        return Err(UrlError::InvalidUrl(String::from("missing host")));
+    }
+    Ok(())
+}
+
+fn valid_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 /// Platform backend failure.
 ///
 /// ```rust
-/// use rui_core::traits::PlatformError;
+/// use rui_core::traits::{PlatformError, UrlError};
 ///
 /// let error = PlatformError::Unsupported(String::from("tray"));
 /// assert!(error.to_string().contains("tray"));
+/// let url_error = PlatformError::Url(UrlError::LeadingWhitespace);
+/// assert!(url_error.to_string().contains("whitespace"));
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlatformError {
@@ -2232,6 +2451,8 @@ pub enum PlatformError {
     Menu(String),
     /// The platform does not support the operation.
     Unsupported(String),
+    /// A URL was rejected or could not be opened.
+    Url(UrlError),
     /// Other platform error message.
     Other(String),
 }
@@ -2244,6 +2465,7 @@ impl fmt::Display for PlatformError {
             Self::Window(message) => write!(f, "window error: {message}"),
             Self::Menu(message) => write!(f, "menu error: {message}"),
             Self::Unsupported(message) => write!(f, "unsupported platform operation: {message}"),
+            Self::Url(error) => write!(f, "URL error: {error}"),
             Self::Other(message) => write!(f, "platform error: {message}"),
         }
     }
@@ -2571,6 +2793,47 @@ pub trait Platform {
     /// ```
     fn waker(&self) -> Waker;
 
+    /// Opens an `http` or `https` URL in the platform's default browser.
+    ///
+    /// The URL is validated first (see [`validate_open_url`]); every other
+    /// scheme, leading whitespace, control characters, and malformed URLs are
+    /// rejected with [`PlatformError::Url`]. The backend starts the system
+    /// mechanism with the URL as a single argument and never passes it through
+    /// a shell. The default implementation validates the URL and returns
+    /// [`PlatformError::Unsupported`].
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::traits::Platform;
+    ///
+    /// fn open(platform: &mut dyn Platform) {
+    ///     let _ = platform.open_url("https://example.com");
+    /// }
+    /// ```
+    fn open_url(&mut self, url: &str) -> Result<(), PlatformError> {
+        validate_open_url(url).map_err(PlatformError::Url)?;
+        Err(PlatformError::Unsupported(String::from(
+            "opening URLs in a browser",
+        )))
+    }
+
+    /// Returns whether the window is currently maximized.
+    ///
+    /// Backends without a maximized state report `false`.
+    ///
+    /// ```rust
+    /// use rui_core::traits::{Platform, WindowId};
+    ///
+    /// fn maximized(platform: &dyn Platform, window: WindowId) -> bool {
+    ///     platform.window_maximized(window)
+    /// }
+    /// ```
+    fn window_maximized(&self, id: WindowId) -> bool {
+        let _ = id;
+        false
+    }
+
     /// Executes a window management command for the given window.
     ///
     /// ```rust
@@ -2677,6 +2940,17 @@ pub enum WindowCommand {
     Close,
     /// Replaces the window title.
     SetTitle(String),
+    /// Opens a validated `http` or `https` URL in the default browser.
+    ///
+    /// Prefer [`EventCtx::open_url`](crate::events::EventCtx::open_url) or
+    /// [`TreeHandle::open_url`](crate::tree::TreeHandle::open_url), which
+    /// validate the URL at once. Platform backends validate the URL again.
+    OpenUrl(String),
+    /// Performs the platform's title bar double-click action.
+    ///
+    /// On macOS this follows the system setting for double-clicking the title
+    /// bar (maximize, minimize, or nothing); other platforms toggle maximize.
+    TitleBarDoubleClick,
 }
 
 /// Largest clipboard image in bytes of RGBA8 pixels (128 MiB).

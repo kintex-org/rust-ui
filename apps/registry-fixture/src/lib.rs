@@ -46,6 +46,7 @@ registry_item!(alert_dialog, "alert-dialog.rs");
 registry_item!(popover, "popover.rs");
 registry_item!(context_menu, "context-menu.rs");
 registry_item!(combobox, "combobox.rs");
+registry_item!(command, "command.rs");
 registry_item!(scroll_area, "scroll-area.rs");
 registry_item!(kbd, "kbd.rs");
 registry_item!(spinner, "spinner.rs");
@@ -64,6 +65,7 @@ registry_item!(table, "table.rs");
 registry_item!(resizable, "resizable.rs");
 registry_item!(sheet, "sheet.rs");
 registry_item!(code_block, "code-block.rs");
+registry_item!(sidebar, "sidebar.rs");
 
 #[cfg(test)]
 mod tests {
@@ -71,7 +73,9 @@ mod tests {
     use std::rc::Rc;
     use std::time::Duration;
 
-    use rui::core::events::{PointerKind, PointerPhase};
+    use rui::core::events::{
+        InputEvent, MouseButton, MouseButtons, PointerEvent, PointerKind, PointerPhase,
+    };
     use rui::core::geom::{Point, Rect};
     use rui::prelude::*;
     use rui::style::Rgba;
@@ -82,10 +86,10 @@ mod tests {
 
     use super::{
         alert, alert_dialog, app_shell, avatar, badge, button, card, checkbox, code_block,
-        collapsible, combobox, context_menu, dialog, dropdown_menu, empty, field, icon, input,
-        input_group, kbd, label, popover, progress, radio_group, resizable, scroll_area, select,
-        separator, settings_page, sheet, skeleton, slider, spinner, switch, table, tabs, textarea,
-        toast, toggle, toggle_group, tooltip,
+        collapsible, combobox, command, context_menu, dialog, dropdown_menu, empty, field, icon,
+        input, input_group, kbd, label, popover, progress, radio_group, resizable, scroll_area,
+        select, separator, settings_page, sheet, sidebar, skeleton, slider, spinner, switch, table,
+        tabs, textarea, toast, toggle, toggle_group, tooltip,
     };
 
     fn headless_app(root: impl View) -> Option<HeadlessApp> {
@@ -537,6 +541,32 @@ mod tests {
         let short = app.query_one(&area("Short")).expect("area");
         assert_eq!(short.value.as_deref(), Some("a\nb"));
         assert_eq!(sent.get(), 1);
+    }
+
+    fn pointer_with_button(phase: PointerPhase, point: Point, left: bool) -> InputEvent {
+        let mut event = PointerEvent::new(phase, point);
+        event.button = match phase {
+            PointerPhase::Down | PointerPhase::Up => Some(MouseButton::Left),
+            _ => None,
+        };
+        event.buttons = MouseButtons {
+            left,
+            ..MouseButtons::default()
+        };
+        InputEvent::Pointer(event)
+    }
+
+    fn drag_primary(app: &mut HeadlessApp, from: Point, to: Point) {
+        app.input(pointer_with_button(PointerPhase::Down, from, true))
+            .expect("press");
+        for step in 1..=4 {
+            let t = step as f32 / 4.0;
+            let point = Point::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+            app.input(pointer_with_button(PointerPhase::Move, point, true))
+                .expect("move");
+        }
+        app.input(pointer_with_button(PointerPhase::Up, to, false))
+            .expect("release");
     }
 
     /// Runs the frames a window would draw for pending requests.
@@ -4946,6 +4976,2466 @@ mod tests {
         }
     }
 
+    #[component]
+    fn SidebarShortcutProbe() -> impl View {
+        let sidebar = sidebar::use_sidebar();
+        view! {
+            <button
+                class="h-8 rounded-md border border-border px-3 text-sm"
+                on:click={move |_cx: &mut EventCtx<'_>| sidebar.toggle()}
+            >
+                "Toggle from context"
+            </button>
+        }
+    }
+
+    fn sidebar_frame(open: Prop<bool>, collapsible: sidebar::Collapsible) -> impl View {
+        view! {
+            <div class="flex h-full w-full bg-background text-foreground">
+                <sidebar::SidebarProvider open={open} class="h-full">
+                    <sidebar::Sidebar collapsible={collapsible}>
+                        <sidebar::SidebarHeader>
+                            <span>"Sidebar header"</span>
+                        </sidebar::SidebarHeader>
+                        <sidebar::SidebarContent>
+                            <sidebar::SidebarGroup>
+                                <sidebar::SidebarGroupLabel>"Platform"</sidebar::SidebarGroupLabel>
+                                <sidebar::SidebarGroupContent>
+                                    <sidebar::SidebarMenu>
+                                        <sidebar::SidebarMenuItem>
+                                            <sidebar::SidebarMenuButton
+                                                icon={rui::icons::HOUSE}
+                                                tooltip="Home"
+                                                label="Home"
+                                                active=true
+                                            >
+                                                "Home"
+                                            </sidebar::SidebarMenuButton>
+                                            <sidebar::SidebarMenuBadge>"3"</sidebar::SidebarMenuBadge>
+                                        </sidebar::SidebarMenuItem>
+                                        <sidebar::SidebarMenuItem>
+                                            <sidebar::SidebarMenuButton
+                                                icon={rui::icons::INBOX}
+                                                tooltip="Inbox"
+                                                label="Inbox"
+                                            >
+                                                "Inbox"
+                                            </sidebar::SidebarMenuButton>
+                                        </sidebar::SidebarMenuItem>
+                                    </sidebar::SidebarMenu>
+                                </sidebar::SidebarGroupContent>
+                            </sidebar::SidebarGroup>
+                        </sidebar::SidebarContent>
+                        <sidebar::SidebarRail />
+                    </sidebar::Sidebar>
+                    <sidebar::SidebarInset>
+                        <div class="flex h-12 items-center gap-2 px-3">
+                            <sidebar::SidebarTrigger label="Toggle navigation" />
+                            <span>"Main content"</span>
+                        </div>
+                    </sidebar::SidebarInset>
+                </sidebar::SidebarProvider>
+            </div>
+        }
+    }
+
+    #[test]
+    fn registry_sidebar_trigger_and_rail_toggle() {
+        let Some(mut app) = headless_app(sidebar_frame(
+            Prop::Value(true),
+            sidebar::Collapsible::Offcanvas,
+        )) else {
+            return;
+        };
+        let trigger = Query::by_role(AccessRole::Button).name("Toggle navigation");
+        let rail = Query::by_role(AccessRole::Button).name("Toggle sidebar");
+        let content = Query::by_text("Inbox");
+        let state = |app: &HeadlessApp| {
+            app.tree()
+                .nodes()
+                .find(|node| attr(app, node.id(), "data-slot").as_deref() == Some("sidebar"))
+                .and_then(|node| attr(app, node.id(), "data-state"))
+        };
+        assert_eq!(state(&app).as_deref(), Some("expanded"));
+        app.query_one(&content).expect("content visible");
+
+        app.click(trigger.clone()).expect("trigger closes");
+        settle(&mut app);
+        assert_eq!(state(&app).as_deref(), Some("collapsed"));
+        assert!(app.query(&content).expect("query").is_empty());
+        app.click(trigger.clone()).expect("trigger opens");
+        settle(&mut app);
+        assert_eq!(state(&app).as_deref(), Some("expanded"));
+        app.query_one(&content).expect("content visible again");
+
+        app.click(rail).expect("rail closes");
+        settle(&mut app);
+        assert_eq!(state(&app).as_deref(), Some("collapsed"));
+        assert!(app.query(&content).expect("query").is_empty());
+        app.click(trigger).expect("trigger opens again");
+        settle(&mut app);
+        app.query_one(&content).expect("content visible");
+    }
+
+    #[test]
+    fn registry_sidebar_controlled_state_and_context_toggle() {
+        let open = signal(true);
+        let changes = Rc::new(RefCell::new(Vec::<bool>::new()));
+        let recorded = changes.clone();
+        let Some(mut app) = headless_app(view! {
+            <div class="flex h-full w-full bg-background text-foreground">
+                <sidebar::SidebarProvider
+                    open={open}
+                    class="h-full"
+                    on_open_change={move |next: bool| recorded.borrow_mut().push(next)}
+                >
+                    <sidebar::Sidebar>
+                        <sidebar::SidebarContent>
+                            <span>"Controlled content"</span>
+                        </sidebar::SidebarContent>
+                        <sidebar::SidebarRail />
+                    </sidebar::Sidebar>
+                    <sidebar::SidebarInset>
+                        <div class="flex h-12 items-center gap-2 px-3">
+                            <sidebar::SidebarTrigger label="Toggle navigation" />
+                            <SidebarShortcutProbe />
+                        </div>
+                    </sidebar::SidebarInset>
+                </sidebar::SidebarProvider>
+            </div>
+        }) else {
+            return;
+        };
+        let content = Query::by_text("Controlled content");
+        app.query_one(&content).expect("initially open");
+        app.click(Query::by_role(AccessRole::Button).name("Toggle navigation"))
+            .expect("toggle request");
+        settle(&mut app);
+        // The callback fires, but the controlled binding stays open.
+        assert_eq!(*changes.borrow(), vec![false]);
+        app.query_one(&content)
+            .expect("controlled state does not change alone");
+        assert_eq!(
+            app.query(&Query::by_text("Controlled content"))
+                .expect("query")
+                .len(),
+            1
+        );
+
+        // The context toggle can be called from another handler.
+        app.click(Query::by_role(AccessRole::Button).name("Toggle from context"))
+            .expect("context toggle");
+        settle(&mut app);
+        assert_eq!(*changes.borrow(), vec![false, false]);
+
+        // The owner's binding changes the sidebar.
+        open.set(false);
+        settle(&mut app);
+        assert!(
+            app.query(&content).expect("query").is_empty(),
+            "offcanvas content leaves the tree"
+        );
+        assert!(
+            app.query(&Query::by_role(AccessRole::Button).name("Home"))
+                .expect("query")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn registry_sidebar_offcanvas_content_is_inert_and_focusable_when_open() {
+        let open = signal(true);
+        let Some(mut app) = headless_app(view! {
+            <div class="flex h-full w-full bg-background text-foreground">
+                <sidebar::SidebarProvider open={open} on_open_change={move |next: bool| open.set(next)} class="h-full">
+                    <sidebar::Sidebar>
+                        <sidebar::SidebarContent>
+                            <sidebar::SidebarInput label="Search" placeholder="Search..." />
+                            <sidebar::SidebarMenu>
+                                <sidebar::SidebarMenuItem>
+                                    <sidebar::SidebarMenuButton label="Home">"Home"</sidebar::SidebarMenuButton>
+                                </sidebar::SidebarMenuItem>
+                            </sidebar::SidebarMenu>
+                        </sidebar::SidebarContent>
+                        <sidebar::SidebarRail />
+                    </sidebar::Sidebar>
+                    <sidebar::SidebarInset>
+                        <div class="flex h-12 items-center gap-2 px-3">
+                            <sidebar::SidebarTrigger label="Toggle navigation" />
+                        </div>
+                    </sidebar::SidebarInset>
+                </sidebar::SidebarProvider>
+            </div>
+        }) else {
+            return;
+        };
+        let search = Query::by_role(AccessRole::TextInput).name("Search");
+        let home = Query::by_role(AccessRole::Button).name("Home");
+        app.query_one(&search).expect("search visible");
+        app.click(Query::by_role(AccessRole::Button).name("Toggle navigation"))
+            .expect("close");
+        settle(&mut app);
+        assert!(app.query(&search).expect("query").is_empty());
+        assert!(app.query(&home).expect("query").is_empty());
+        // Tabbing never reaches the closed offcanvas content.
+        for _ in 0..4 {
+            app.key("Tab").expect("tab");
+            if let Some(element) = focused(&mut app) {
+                assert_ne!(element.name.as_deref(), Some("Home"));
+                assert_ne!(element.name.as_deref(), Some("Search"));
+            }
+        }
+        open.set(true);
+        settle(&mut app);
+        app.query_one(&search).expect("search focusable again");
+        app.click(search).expect("focus search");
+        assert_eq!(
+            focused(&mut app).and_then(|element| element.name),
+            Some(String::from("Search"))
+        );
+    }
+
+    #[test]
+    fn registry_sidebar_icon_mode_keeps_names_and_shows_tooltips_only_collapsed() {
+        let open = signal(true);
+        let Some(mut app) = headless_app(view! {
+            <div class="flex h-full w-full bg-background text-foreground">
+                <sidebar::SidebarProvider open={open} on_open_change={move |next: bool| open.set(next)} class="h-full">
+                    <sidebar::Sidebar collapsible={sidebar::Collapsible::Icon}>
+                        <sidebar::SidebarContent>
+                            <sidebar::SidebarGroup>
+                                <sidebar::SidebarGroupLabel>"Platform"</sidebar::SidebarGroupLabel>
+                                <sidebar::SidebarGroupContent>
+                                    <sidebar::SidebarMenu>
+                                        <sidebar::SidebarMenuItem>
+                                            <sidebar::SidebarMenuButton icon={rui::icons::HOUSE} tooltip="Home">
+                                                "Home"
+                                            </sidebar::SidebarMenuButton>
+                                            <sidebar::SidebarMenuBadge>"9"</sidebar::SidebarMenuBadge>
+                                        </sidebar::SidebarMenuItem>
+                                        <sidebar::SidebarMenuItem>
+                                            <sidebar::SidebarMenuButton icon={rui::icons::INBOX} tooltip="Inbox" label="Inbox">
+                                                "Inbox"
+                                            </sidebar::SidebarMenuButton>
+                                        </sidebar::SidebarMenuItem>
+                                    </sidebar::SidebarMenu>
+                                </sidebar::SidebarGroupContent>
+                            </sidebar::SidebarGroup>
+                            <sidebar::SidebarMenuSub>
+                                <sidebar::SidebarMenuSubItem>
+                                    <sidebar::SidebarMenuSubButton label="Nested">"Nested"</sidebar::SidebarMenuSubButton>
+                                </sidebar::SidebarMenuSubItem>
+                            </sidebar::SidebarMenuSub>
+                        </sidebar::SidebarContent>
+                        <sidebar::SidebarRail />
+                    </sidebar::Sidebar>
+                    <sidebar::SidebarInset>
+                        <div class="flex h-12 items-center gap-2 px-3">
+                            <sidebar::SidebarTrigger label="Toggle navigation" />
+                        </div>
+                    </sidebar::SidebarInset>
+                </sidebar::SidebarProvider>
+            </div>
+        }) else {
+            return;
+        };
+        let home = Query::by_role(AccessRole::Button).name("Home");
+        let inbox = Query::by_role(AccessRole::Button).name("Inbox");
+        app.query_one(&home).expect("Home accessible when expanded");
+        app.query_one(&inbox)
+            .expect("Inbox accessible when expanded");
+        // Expanded: hover shows no tooltip, labels and badges are visible.
+        app.hover(home.clone()).expect("hover expanded");
+        app.advance_time(Duration::ZERO).expect("hover frame");
+        assert!(
+            app.query(&Query::by_role(AccessRole::Tooltip))
+                .expect("query")
+                .is_empty(),
+            "tooltip stays closed while expanded"
+        );
+        app.query_one(&Query::by_text("9")).expect("badge visible");
+        app.query_one(&Query::by_text("Platform"))
+            .expect("group label visible");
+        app.query_one(&Query::by_text("Nested"))
+            .expect("sub menu visible");
+
+        // Collapsed icon mode: labels, badges, sub menus, and group labels hide,
+        // buttons keep their names, and the tooltip opens on hover.
+        open.set(false);
+        settle(&mut app);
+        app.query_one(&home)
+            .expect("Home keeps its name in icon mode");
+        app.query_one(&inbox)
+            .expect("Inbox keeps its name in icon mode");
+        assert!(app.query(&Query::by_text("9")).expect("query").is_empty());
+        assert!(
+            app.query(&Query::by_text("Platform"))
+                .expect("query")
+                .is_empty()
+        );
+        assert!(
+            app.query(&Query::by_text("Nested"))
+                .expect("query")
+                .is_empty()
+        );
+        let home_node = app.query_one(&home).expect("Home").node_id();
+        let home_bounds = app.tree().node(home_node).expect("home").bounds();
+        assert!(
+            (home_bounds.size.width - 32.0).abs() < 0.5,
+            "{home_bounds:?}"
+        );
+        app.hover(home).expect("hover collapsed");
+        app.advance_time(Duration::ZERO)
+            .expect("tooltip timer frame");
+        let tooltip = app
+            .query_one(&Query::by_role(AccessRole::Tooltip))
+            .expect("tooltip opens while collapsed");
+        assert_eq!(
+            attr(&app, tooltip.node_id(), "data-state").as_deref(),
+            Some("open")
+        );
+        assert!(
+            app.query(&Query::by_text("Home")).expect("query").len() >= 2,
+            "tooltip text"
+        );
+
+        open.set(true);
+        settle(&mut app);
+        assert!(
+            app.query(&Query::by_role(AccessRole::Tooltip))
+                .expect("query")
+                .is_empty(),
+            "tooltip closes when expanded again"
+        );
+        app.query_one(&Query::by_text("9")).expect("badge back");
+    }
+
+    #[test]
+    fn registry_sidebar_drag_and_keyboard_resize_limits_and_report_width() {
+        let open = signal(true);
+        let reported = Rc::new(Cell::new(0.0_f64));
+        let sink = reported.clone();
+        let Some(mut app) = headless_app(view! {
+            <div class="flex h-full w-full bg-background text-foreground">
+                <sidebar::SidebarProvider
+                    open={open}
+                    width={256.0}
+                    on_open_change={move |next: bool| open.set(next)}
+                    on_width_change={move |next: f64| sink.set(next)}
+                    class="h-full"
+                >
+                    <sidebar::Sidebar resizable=true min_width=200.0 max_width=320.0>
+                        <sidebar::SidebarContent>
+                            <sidebar::SidebarMenu>
+                                <sidebar::SidebarMenuItem>
+                                    <sidebar::SidebarMenuButton label="Home">"Home"</sidebar::SidebarMenuButton>
+                                </sidebar::SidebarMenuItem>
+                            </sidebar::SidebarMenu>
+                        </sidebar::SidebarContent>
+                        <sidebar::SidebarRail />
+                    </sidebar::Sidebar>
+                    <sidebar::SidebarInset>
+                        <div class="flex h-12 items-center gap-2 px-3">
+                            <sidebar::SidebarTrigger label="Toggle navigation" />
+                        </div>
+                    </sidebar::SidebarInset>
+                </sidebar::SidebarProvider>
+            </div>
+        }) else {
+            return;
+        };
+        let sidebar_width = |app: &HeadlessApp| {
+            app.tree()
+                .nodes()
+                .find(|node| attr(app, node.id(), "data-slot").as_deref() == Some("sidebar"))
+                .expect("sidebar root")
+                .bounds()
+                .size
+                .width
+        };
+        let rail = Query::by_role(AccessRole::Separator).name("Resize sidebar");
+        let rail_id = app.query_one(&rail).expect("resizable rail").node_id();
+        assert_eq!(app.access_map()[&rail_id].numeric_value, Some(256.0));
+        assert_eq!(app.access_map()[&rail_id].min_numeric_value, Some(200.0));
+        assert_eq!(app.access_map()[&rail_id].max_numeric_value, Some(320.0));
+        assert_eq!(
+            attr(&app, rail_id, "aria-orientation").as_deref(),
+            Some("vertical")
+        );
+
+        // Drag right past max clamps at 320 and reports the width.
+        let center = app.tree().node(rail_id).expect("rail").bounds().center();
+        drag_primary(&mut app, center, Point::new(center.x + 300.0, center.y));
+        settle(&mut app);
+        assert_eq!(reported.get(), 320.0);
+        assert!(open.get(), "drag must not toggle");
+        assert!((sidebar_width(&app) - 320.0).abs() < 0.5);
+        let rail_id = app.query_one(&rail).expect("rail").node_id();
+        assert_eq!(app.access_map()[&rail_id].numeric_value, Some(320.0));
+
+        // Drag left past min clamps at 200.
+        let center = app.tree().node(rail_id).expect("rail").bounds().center();
+        drag_primary(&mut app, center, Point::new(center.x - 400.0, center.y));
+        settle(&mut app);
+        assert_eq!(reported.get(), 200.0);
+        assert!(open.get(), "drag release must not toggle");
+        assert!((sidebar_width(&app) - 200.0).abs() < 0.5);
+
+        // Clicking the separator focuses it without toggling.
+        app.click(rail.clone()).expect("focus rail");
+        settle(&mut app);
+        assert!(open.get(), "click in resizable mode must not toggle");
+        assert_eq!(
+            focused(&mut app).map(|element| element.role),
+            Some(AccessRole::Separator)
+        );
+        app.key("End").expect("end");
+        settle(&mut app);
+        assert_eq!(reported.get(), 320.0);
+        app.key("ArrowRight").expect("arrow at max");
+        settle(&mut app);
+        assert_eq!(reported.get(), 320.0);
+        app.key("Home").expect("home");
+        settle(&mut app);
+        assert_eq!(reported.get(), 200.0);
+        app.key("ArrowLeft").expect("arrow at min");
+        settle(&mut app);
+        assert_eq!(reported.get(), 200.0);
+        app.key("ArrowRight").expect("arrow right");
+        settle(&mut app);
+        assert_eq!(reported.get(), 216.0);
+        let rail_id = app.query_one(&rail).expect("rail").node_id();
+        assert_eq!(app.access_map()[&rail_id].numeric_value, Some(216.0));
+        assert_eq!(app.access_map()[&rail_id].value.as_deref(), Some("216"));
+    }
+
+    #[test]
+    fn registry_sidebar_right_side_mirrors_drag_direction() {
+        let reported = Rc::new(Cell::new(0.0_f64));
+        let sink = reported.clone();
+        let Some(mut app) = headless_app(view! {
+            <div class="flex h-full w-full bg-background text-foreground">
+                <sidebar::SidebarProvider
+                    width={256.0}
+                    on_width_change={move |next: f64| sink.set(next)}
+                    class="h-full"
+                >
+                    <sidebar::Sidebar side={sidebar::Side::Right} resizable=true min_width=200.0 max_width=320.0>
+                        <sidebar::SidebarContent>
+                            <span>"Right sidebar"</span>
+                        </sidebar::SidebarContent>
+                        <sidebar::SidebarRail />
+                    </sidebar::Sidebar>
+                    <sidebar::SidebarInset>
+                        <span>"Main"</span>
+                    </sidebar::SidebarInset>
+                </sidebar::SidebarProvider>
+            </div>
+        }) else {
+            return;
+        };
+        let rail = Query::by_role(AccessRole::Separator).name("Resize sidebar");
+        let rail_id = app.query_one(&rail).expect("rail").node_id();
+        let center = app.tree().node(rail_id).expect("rail").bounds().center();
+        drag_primary(&mut app, center, Point::new(center.x - 40.0, center.y));
+        settle(&mut app);
+        assert_eq!(reported.get(), 296.0);
+        let sidebar_root = app
+            .tree()
+            .nodes()
+            .find(|node| attr(&app, node.id(), "data-slot").as_deref() == Some("sidebar"))
+            .expect("root")
+            .bounds();
+        assert!(
+            (sidebar_root.size.width - 296.0).abs() < 0.5,
+            "{sidebar_root:?}"
+        );
+        assert!(
+            (sidebar_root.origin.x - (640.0 - 296.0)).abs() < 0.5,
+            "{sidebar_root:?}"
+        );
+        assert_eq!(
+            attr(&app, rail_id, "data-slot").as_deref(),
+            Some("sidebar-rail")
+        );
+        let rail_id = app.query_one(&rail).expect("rail").node_id();
+        let center = app.tree().node(rail_id).expect("rail").bounds().center();
+        drag_primary(&mut app, center, Point::new(center.x + 400.0, center.y));
+        settle(&mut app);
+        assert_eq!(reported.get(), 200.0);
+        let main = app
+            .tree()
+            .nodes()
+            .find(|node| attr(&app, node.id(), "data-slot").as_deref() == Some("sidebar-inset"))
+            .expect("inset")
+            .bounds();
+        assert!((main.origin.x - 0.0).abs() < 0.5, "{main:?}");
+    }
+
+    #[test]
+    fn registry_sidebar_nested_group_opens_and_closes() {
+        let Some(mut app) = headless_app(view! {
+            <div class="flex h-full w-full bg-background text-foreground">
+                <sidebar::SidebarProvider class="h-full">
+                    <sidebar::Sidebar>
+                        <sidebar::SidebarContent>
+                            <sidebar::SidebarMenu>
+                                <sidebar::SidebarMenuItem>
+                                    <collapsible::Collapsible open=false class="w-full">
+                                        <collapsible::CollapsibleTrigger as_child=true>
+                                            <sidebar::SidebarMenuButton
+                                                icon={rui::icons::FOLDERS}
+                                                tooltip="Projects"
+                                                label="Projects"
+                                            >
+                                                "Projects"
+                                            </sidebar::SidebarMenuButton>
+                                        </collapsible::CollapsibleTrigger>
+                                        <collapsible::CollapsibleContent>
+                                            <sidebar::SidebarMenuSub>
+                                                <sidebar::SidebarMenuSubItem>
+                                                    <sidebar::SidebarMenuSubButton label="Design System">
+                                                        "Design System"
+                                                    </sidebar::SidebarMenuSubButton>
+                                                </sidebar::SidebarMenuSubItem>
+                                            </sidebar::SidebarMenuSub>
+                                        </collapsible::CollapsibleContent>
+                                    </collapsible::Collapsible>
+                                </sidebar::SidebarMenuItem>
+                            </sidebar::SidebarMenu>
+                        </sidebar::SidebarContent>
+                    </sidebar::Sidebar>
+                    <sidebar::SidebarInset><span>"Main"</span></sidebar::SidebarInset>
+                </sidebar::SidebarProvider>
+            </div>
+        }) else {
+            return;
+        };
+        let trigger = Query::by_role(AccessRole::Button).name("Projects");
+        let sub = Query::by_role(AccessRole::Link).name("Design System");
+        assert!(app.query(&sub).expect("query").is_empty());
+        app.click(trigger.clone()).expect("open nested group");
+        settle(&mut app);
+        app.query_one(&sub).expect("nested item visible");
+        let trigger_node = app.query_one(&trigger).expect("trigger").node_id();
+        assert_eq!(
+            attr(&app, trigger_node, "aria-expanded").as_deref(),
+            Some("true")
+        );
+        assert_eq!(
+            attr(&app, trigger_node, "data-state").as_deref(),
+            Some("open")
+        );
+        app.click(trigger).expect("close nested group");
+        settle(&mut app);
+        assert!(app.query(&sub).expect("query").is_empty());
+    }
+
+    #[test]
+    fn registry_sidebar_active_and_disabled_items() {
+        let presses = Rc::new(Cell::new(0_u32));
+        let active_press = {
+            let presses = presses.clone();
+            move || presses.set(presses.get() + 1)
+        };
+        let disabled_press = {
+            let presses = presses.clone();
+            move || presses.set(presses.get() + 1)
+        };
+        let sub_presses = Rc::new(Cell::new(0_u32));
+        let active_sub_press = {
+            let sub_presses = sub_presses.clone();
+            move || sub_presses.set(sub_presses.get() + 1)
+        };
+        let disabled_sub_press = {
+            let sub_presses = sub_presses.clone();
+            move || sub_presses.set(sub_presses.get() + 1)
+        };
+        let Some(mut app) = headless_app(view! {
+            <div class="flex h-full w-full bg-background text-foreground">
+                <sidebar::SidebarProvider class="h-full">
+                    <sidebar::Sidebar>
+                        <sidebar::SidebarContent>
+                            <sidebar::SidebarMenu>
+                                <sidebar::SidebarMenuItem>
+                                    <sidebar::SidebarMenuButton
+                                        label="Active"
+                                        active=true
+                                        on_press={active_press}
+                                    >
+                                        "Active"
+                                    </sidebar::SidebarMenuButton>
+                                </sidebar::SidebarMenuItem>
+                                <sidebar::SidebarMenuItem>
+                                    <sidebar::SidebarMenuButton
+                                        label="Disabled"
+                                        disabled=true
+                                        on_press={disabled_press}
+                                    >
+                                        "Disabled"
+                                    </sidebar::SidebarMenuButton>
+                                </sidebar::SidebarMenuItem>
+                                <sidebar::SidebarMenuItem>
+                                    <sidebar::SidebarMenuSub>
+                                        <sidebar::SidebarMenuSubItem>
+                                            <sidebar::SidebarMenuSubButton
+                                                label="Active sub"
+                                                active=true
+                                                on_press={active_sub_press}
+                                            >
+                                                "Active sub"
+                                            </sidebar::SidebarMenuSubButton>
+                                        </sidebar::SidebarMenuSubItem>
+                                        <sidebar::SidebarMenuSubItem>
+                                            <sidebar::SidebarMenuSubButton
+                                                label="Disabled sub"
+                                                disabled=true
+                                                on_press={disabled_sub_press}
+                                            >
+                                                "Disabled sub"
+                                            </sidebar::SidebarMenuSubButton>
+                                        </sidebar::SidebarMenuSubItem>
+                                    </sidebar::SidebarMenuSub>
+                                </sidebar::SidebarMenuItem>
+                            </sidebar::SidebarMenu>
+                        </sidebar::SidebarContent>
+                    </sidebar::Sidebar>
+                    <sidebar::SidebarInset><span>"Main"</span></sidebar::SidebarInset>
+                </sidebar::SidebarProvider>
+            </div>
+        }) else {
+            return;
+        };
+        let active = app
+            .query_one(&Query::by_role(AccessRole::Button).name("Active"))
+            .expect("active");
+        let active_id = active.node_id();
+        assert_eq!(
+            attr(&app, active_id, "data-active").as_deref(),
+            Some("true")
+        );
+        let style = app
+            .tree()
+            .node(active_id)
+            .expect("active node")
+            .computed_style();
+        assert_eq!(
+            style.background_color.to_u8(),
+            token_rgba("sidebar-accent", false)
+        );
+        assert_eq!(
+            style.foreground.to_u8(),
+            token_rgba("sidebar-accent-foreground", false)
+        );
+        app.click(Query::by_role(AccessRole::Button).name("Active"))
+            .expect("press active");
+        assert_eq!(presses.get(), 1);
+        let disabled = app
+            .query_one(&Query::by_role(AccessRole::Button).name("Disabled"))
+            .expect("disabled");
+        assert!(disabled.disabled);
+        app.click(Query::by_role(AccessRole::Button).name("Disabled"))
+            .expect("click disabled");
+        assert_eq!(presses.get(), 1, "disabled item ignores clicks");
+
+        let active_sub = app
+            .query_one(&Query::by_role(AccessRole::Link).name("Active sub"))
+            .expect("active sub");
+        let active_sub_id = active_sub.node_id();
+        assert_eq!(
+            attr(&app, active_sub_id, "data-active").as_deref(),
+            Some("true")
+        );
+        let style = app
+            .tree()
+            .node(active_sub_id)
+            .expect("active sub node")
+            .computed_style();
+        assert_eq!(
+            style.background_color.to_u8(),
+            token_rgba("sidebar-accent", false)
+        );
+        app.click(Query::by_role(AccessRole::Link).name("Active sub"))
+            .expect("press active sub");
+        assert_eq!(sub_presses.get(), 1);
+        let disabled_sub = app
+            .query_one(&Query::by_role(AccessRole::Link).name("Disabled sub"))
+            .expect("disabled sub");
+        assert!(disabled_sub.disabled);
+        app.click(Query::by_role(AccessRole::Link).name("Disabled sub"))
+            .expect("click disabled sub");
+        assert_eq!(sub_presses.get(), 1, "disabled sub item ignores clicks");
+    }
+
+    #[test]
+    fn registry_sidebar_content_scrolls() {
+        let Some(mut app) = headless_app(view! {
+            <div class="flex h-48 w-full bg-background text-foreground">
+                <sidebar::SidebarProvider class="h-full">
+                    <sidebar::Sidebar>
+                        <sidebar::SidebarContent>
+                            <For each={(1..=20).collect::<Vec<u32>>()} key={|item: &u32| *item}>
+                                <div class="h-8 shrink-0 text-sm">{format!("Row {item}")}</div>
+                            </For>
+                        </sidebar::SidebarContent>
+                    </sidebar::Sidebar>
+                    <sidebar::SidebarInset><span>"Main"</span></sidebar::SidebarInset>
+                </sidebar::SidebarProvider>
+            </div>
+        }) else {
+            return;
+        };
+        let content = app
+            .tree()
+            .nodes()
+            .find(|node| attr(&app, node.id(), "data-slot").as_deref() == Some("sidebar-content"))
+            .expect("sidebar content")
+            .id();
+        let center = app.tree().node(content).expect("content").bounds().center();
+        app.scroll(center, 0.0, 120.0).expect("scroll content");
+        settle(&mut app);
+        assert!(
+            app.tree().scroll_offset(content).y > 0.0,
+            "sidebar content scrolls"
+        );
+    }
+
+    #[test]
+    fn registry_sidebar_text_meets_contrast_in_light_and_dark() {
+        let mut failures = Vec::new();
+        for dark in [false, true] {
+            let mode = if dark { "dark" } else { "light" };
+            let Some(mut app) = headless_app(view! {
+                <div class="flex h-full w-full bg-background text-foreground">
+                    <sidebar::SidebarProvider class="h-full">
+                        <sidebar::Sidebar class="w-64">
+                            <sidebar::SidebarHeader>
+                                <div class="flex items-center gap-2 p-2">
+                                    <span class="flex size-6 items-center justify-center rounded-md bg-sidebar-primary text-xs font-bold text-sidebar-primary-foreground">
+                                        "A"
+                                    </span>
+                                    <span class="text-sm font-semibold text-sidebar-foreground">"Acme Inc"</span>
+                                </div>
+                            </sidebar::SidebarHeader>
+                            <sidebar::SidebarContent>
+                                <sidebar::SidebarGroup>
+                                    <sidebar::SidebarGroupLabel>"Platform"</sidebar::SidebarGroupLabel>
+                                    <sidebar::SidebarGroupContent>
+                                        <sidebar::SidebarMenu>
+                                            <sidebar::SidebarMenuItem>
+                                                <sidebar::SidebarMenuButton label="Home">"Home"</sidebar::SidebarMenuButton>
+                                            </sidebar::SidebarMenuItem>
+                                            <sidebar::SidebarMenuItem>
+                                                <sidebar::SidebarMenuButton label="Inbox" active=true>
+                                                    "Inbox"
+                                                </sidebar::SidebarMenuButton>
+                                                <sidebar::SidebarMenuBadge>"24"</sidebar::SidebarMenuBadge>
+                                            </sidebar::SidebarMenuItem>
+                                            <sidebar::SidebarMenuItem>
+                                                <sidebar::SidebarMenuSub>
+                                                    <sidebar::SidebarMenuSubItem>
+                                                        <sidebar::SidebarMenuSubButton label="Design" active=true>
+                                                            "Design"
+                                                        </sidebar::SidebarMenuSubButton>
+                                                    </sidebar::SidebarMenuSubItem>
+                                                </sidebar::SidebarMenuSub>
+                                            </sidebar::SidebarMenuItem>
+                                        </sidebar::SidebarMenu>
+                                    </sidebar::SidebarGroupContent>
+                                </sidebar::SidebarGroup>
+                            </sidebar::SidebarContent>
+                        </sidebar::Sidebar>
+                        <sidebar::SidebarInset><span>"Main"</span></sidebar::SidebarInset>
+                    </sidebar::SidebarProvider>
+                </div>
+            }) else {
+                return;
+            };
+            if dark {
+                app.set_dark_mode(true).expect("dark mode");
+                app.advance_time(Duration::ZERO).expect("dark frame");
+            }
+            let sidebar_bg = token_color("sidebar", dark);
+            let accent_bg = token_color("sidebar-accent", dark);
+            let node_style = |app: &HeadlessApp, id: NodeId| {
+                app.tree().node(id).expect("node").computed_style().clone()
+            };
+            let group_label = app
+                .query_one(&Query::by_text("Platform"))
+                .expect("group label")
+                .node_id();
+            let style = node_style(&app, group_label);
+            check(
+                &format!("{mode} sidebar group label"),
+                style.foreground,
+                style.background_color,
+                sidebar_bg,
+                &mut failures,
+            );
+            let home = app
+                .query_one(&Query::by_role(AccessRole::Button).name("Home"))
+                .expect("home")
+                .node_id();
+            let style = node_style(&app, home);
+            check(
+                &format!("{mode} sidebar menu button"),
+                style.foreground,
+                style.background_color,
+                sidebar_bg,
+                &mut failures,
+            );
+            let inbox = app
+                .query_one(&Query::by_role(AccessRole::Button).name("Inbox"))
+                .expect("inbox")
+                .node_id();
+            let style = node_style(&app, inbox);
+            assert_eq!(
+                style.background_color.to_u8(),
+                token_rgba("sidebar-accent", dark)
+            );
+            check(
+                &format!("{mode} sidebar active item"),
+                style.foreground,
+                style.background_color,
+                sidebar_bg,
+                &mut failures,
+            );
+            let badge = app
+                .query_one(&Query::by_text("24"))
+                .expect("badge")
+                .node_id();
+            let style = node_style(&app, badge);
+            check(
+                &format!("{mode} sidebar active badge"),
+                style.foreground,
+                style.background_color,
+                accent_bg,
+                &mut failures,
+            );
+            let sub = app
+                .query_one(&Query::by_role(AccessRole::Link).name("Design"))
+                .expect("sub")
+                .node_id();
+            let style = node_style(&app, sub);
+            check(
+                &format!("{mode} sidebar active sub item"),
+                style.foreground,
+                style.background_color,
+                sidebar_bg,
+                &mut failures,
+            );
+            let mark = node_with_class(&app, "bg-sidebar-primary");
+            let style = node_style(&app, mark);
+            check(
+                &format!("{mode} sidebar primary mark"),
+                style.foreground,
+                style.background_color,
+                sidebar_bg,
+                &mut failures,
+            );
+        }
+        assert!(
+            failures.is_empty(),
+            "contrast below 4.5:1:\n{}",
+            failures.join("\n")
+        );
+    }
+    #[test]
+    fn registry_input_clips_text_to_narrow_bounds() {
+        let Some(mut app) = headless_app(view! {
+            <div class="flex flex-col gap-4 bg-background p-4 text-foreground">
+                <input::Input
+                    label="Placeholder"
+                    placeholder="A very long placeholder that overflows"
+                    class="w-8"
+                />
+                <input::Input
+                    label="Value"
+                    value="A very long value that overflows"
+                    class="w-8"
+                />
+            </div>
+        }) else {
+            return;
+        };
+        let placeholder = app
+            .query_one(&Query::by_role(AccessRole::TextInput).name("Placeholder"))
+            .expect("placeholder input");
+        let value = app
+            .query_one(&Query::by_role(AccessRole::TextInput).name("Value"))
+            .expect("value input");
+        assert_eq!(placeholder.bounds.size.width, 32.0);
+        assert_eq!(value.bounds.size.width, 32.0);
+        let image = app.screenshot().expect("screenshot");
+        let background = token_rgba("background", false);
+        let ink_right_of = |bounds: Rect| -> bool {
+            let start_x = (bounds.right() + 5.0).ceil() as u32;
+            let end_x = image.width.min(bounds.right() as u32 + 160);
+            let top = bounds.top().max(0.0) as u32;
+            let bottom = bounds.bottom().min(image.height as f32) as u32;
+            let mut found = false;
+            for y in top..bottom {
+                for x in start_x..end_x {
+                    let at = ((y * image.width + x) * 4) as usize;
+                    if image.data[at..at + 4] != background {
+                        found = true;
+                    }
+                }
+            }
+            found
+        };
+        assert!(
+            !ink_right_of(placeholder.bounds),
+            "long placeholder must not paint outside the 32 px field"
+        );
+        assert!(
+            !ink_right_of(value.bounds),
+            "long value must not paint outside the 32 px field"
+        );
+
+        // Focusing keeps the focus ring outside the clipped content and the
+        // caret inside the field.
+        app.click(Query::by_role(AccessRole::TextInput).name("Placeholder"))
+            .expect("focus placeholder input");
+        app.click(Query::by_role(AccessRole::TextInput).name("Value"))
+            .expect("focus value input");
+        app.key("End").expect("caret at end");
+        settle(&mut app);
+        let field = app
+            .query_one(&Query::by_role(AccessRole::TextInput).name("Value"))
+            .expect("value input")
+            .bounds;
+        let image = app.screenshot().expect("focused screenshot");
+        let left = field.left().max(0.0) as u32;
+        let top = field.top().max(0.0) as u32;
+        let bottom = field.bottom().min(image.height as f32) as u32;
+        let mut ring = false;
+        let foreground = token_rgba("foreground", false);
+        for y in top..bottom {
+            for x in 0..left {
+                if x + 4 < left {
+                    continue;
+                }
+                let at = ((y * image.width + x) * 4) as usize;
+                if image.data[at..at + 4] != background {
+                    ring = true;
+                }
+            }
+        }
+        fn has_caret(items: &[rui::scene::SceneItem], field: Rect, foreground: [u8; 4]) -> bool {
+            use rui::scene::{Brush, SceneItem};
+            items.iter().any(|item| match item {
+                SceneItem::Quad(quad) => {
+                    let solid = matches!(
+                        &quad.fill,
+                        Brush::Solid(color) if color.to_u8() == foreground
+                    );
+                    solid
+                        && quad.rect.size.width <= 2.0
+                        && quad.rect.size.height >= 8.0
+                        && quad.rect.left() >= field.left()
+                        && quad.rect.right() <= field.right()
+                        && quad.rect.top() >= field.top()
+                        && quad.rect.bottom() <= field.bottom()
+                }
+                SceneItem::Layer(layer) => has_caret(&layer.items, field, foreground),
+                _ => false,
+            })
+        }
+        let local = Rect::new(0.0, 0.0, field.size.width, field.size.height);
+        let caret = app
+            .scene()
+            .layers()
+            .iter()
+            .any(|layer| has_caret(&layer.items, local, foreground));
+        assert!(ring, "focus ring stays visible outside the clipped field");
+        assert!(caret, "caret stays inside the clipped field");
+        assert!(
+            !ink_right_of(field),
+            "focused long value must not paint outside the field"
+        );
+    }
+
+    #[test]
+    fn registry_sidebar_icon_skeleton_keeps_icon_and_hides_text() {
+        let open = signal(false);
+        let Some(app) = headless_app(view! {
+            <div class="flex h-full w-full bg-background text-foreground">
+                <sidebar::SidebarProvider
+                    open={open}
+                    on_open_change={move |next: bool| open.set(next)}
+                    class="h-full"
+                >
+                    <sidebar::Sidebar collapsible={sidebar::Collapsible::Icon}>
+                        <sidebar::SidebarContent>
+                            <sidebar::SidebarGroup>
+                                <sidebar::SidebarGroupContent>
+                                    <sidebar::SidebarMenuSkeleton show_icon=true />
+                                </sidebar::SidebarGroupContent>
+                            </sidebar::SidebarGroup>
+                        </sidebar::SidebarContent>
+                    </sidebar::Sidebar>
+                    <sidebar::SidebarInset><span>"Main"</span></sidebar::SidebarInset>
+                </sidebar::SidebarProvider>
+            </div>
+        }) else {
+            return;
+        };
+        let skeletons: Vec<NodeId> = app
+            .tree()
+            .nodes()
+            .filter(|node| {
+                node.computed_style().display != rui::Display::None
+                    && node
+                        .classes()
+                        .iter()
+                        .any(|class| class.source().contains("animate-pulse"))
+            })
+            .map(|node| node.id())
+            .collect();
+        assert_eq!(skeletons.len(), 1, "text skeleton hidden in icon mode");
+        let bounds = app.tree().node(skeletons[0]).expect("skeleton").bounds();
+        assert!((bounds.size.width - 16.0).abs() < 0.5, "{bounds:?}");
+        assert!((bounds.size.height - 16.0).abs() < 0.5, "{bounds:?}");
+    }
+
+    #[test]
+    fn registry_sidebar_menu_action_shows_on_keyboard_focus() {
+        let Some(mut app) = headless_app(view! {
+            <div class="flex h-full w-full bg-background text-foreground">
+                <sidebar::SidebarProvider class="h-full">
+                    <sidebar::Sidebar>
+                        <sidebar::SidebarContent>
+                            <sidebar::SidebarMenu>
+                                <sidebar::SidebarMenuItem>
+                                    <sidebar::SidebarMenuButton label="Settings">
+                                        "Settings"
+                                    </sidebar::SidebarMenuButton>
+                                    <sidebar::SidebarMenuAction
+                                        show_on_hover=true
+                                        label="More settings"
+                                    >
+                                        <svg src={rui::icons::MORE_HORIZONTAL.svg()} class="size-4 shrink-0" />
+                                    </sidebar::SidebarMenuAction>
+                                </sidebar::SidebarMenuItem>
+                            </sidebar::SidebarMenu>
+                        </sidebar::SidebarContent>
+                    </sidebar::Sidebar>
+                    <sidebar::SidebarInset><span>"Main"</span></sidebar::SidebarInset>
+                </sidebar::SidebarProvider>
+            </div>
+        }) else {
+            return;
+        };
+        let action = Query::by_role(AccessRole::Button).name("More settings");
+        let action_id = app.query_one(&action).expect("action").node_id();
+        assert_eq!(
+            app.tree()
+                .node(action_id)
+                .expect("action")
+                .computed_style()
+                .opacity,
+            0.0,
+            "action starts hidden"
+        );
+        app.key("Tab").expect("focus menu button");
+        app.key("Tab").expect("focus action");
+        settle(&mut app);
+        assert_eq!(
+            focused(&mut app).and_then(|element| element.name),
+            Some(String::from("More settings"))
+        );
+        let opacity = app
+            .tree()
+            .node(action_id)
+            .expect("action")
+            .computed_style()
+            .opacity;
+        assert_eq!(opacity, 1.0, "keyboard focus reveals the action");
+    }
+
+    #[test]
+    fn registry_sidebar_resizable_draws_clamped_width() {
+        let width = signal(100.0_f64);
+        let reported = Rc::new(Cell::new(0.0_f64));
+        let sink = reported.clone();
+        let Some(mut app) = headless_app(view! {
+            <div class="flex h-full w-full bg-background text-foreground">
+                <sidebar::SidebarProvider
+                    width={width}
+                    on_width_change={move |next: f64| {
+                        sink.set(next);
+                        width.set(next);
+                    }}
+                    class="h-full"
+                >
+                    <sidebar::Sidebar resizable=true min_width=200.0 max_width=320.0>
+                        <sidebar::SidebarContent><span>"Clamped"</span></sidebar::SidebarContent>
+                        <sidebar::SidebarRail />
+                    </sidebar::Sidebar>
+                    <sidebar::SidebarInset><span>"Main"</span></sidebar::SidebarInset>
+                </sidebar::SidebarProvider>
+            </div>
+        }) else {
+            return;
+        };
+        let widths = |app: &HeadlessApp| {
+            let root = app
+                .tree()
+                .nodes()
+                .find(|node| attr(app, node.id(), "data-slot").as_deref() == Some("sidebar"))
+                .expect("root")
+                .bounds()
+                .size
+                .width;
+            let container = app
+                .tree()
+                .nodes()
+                .find(|node| {
+                    attr(app, node.id(), "data-slot").as_deref() == Some("sidebar-container")
+                })
+                .expect("container")
+                .bounds()
+                .size
+                .width;
+            (root, container)
+        };
+        let rail = Query::by_role(AccessRole::Separator).name("Resize sidebar");
+        assert_eq!(widths(&app), (200.0, 200.0));
+        let rail_id = app.query_one(&rail).expect("rail").node_id();
+        assert_eq!(app.access_map()[&rail_id].numeric_value, Some(200.0));
+        width.set(1000.0);
+        settle(&mut app);
+        assert_eq!(widths(&app), (320.0, 320.0));
+        let rail_id = app.query_one(&rail).expect("rail").node_id();
+        assert_eq!(app.access_map()[&rail_id].numeric_value, Some(320.0));
+        width.set(100.0);
+        settle(&mut app);
+        assert_eq!(widths(&app), (200.0, 200.0));
+        let rail_id = app.query_one(&rail).expect("rail").node_id();
+        let center = app.tree().node(rail_id).expect("rail").bounds().center();
+        drag_primary(&mut app, center, Point::new(center.x + 40.0, center.y));
+        settle(&mut app);
+        assert_eq!(reported.get(), 240.0);
+        assert_eq!(widths(&app), (240.0, 240.0));
+    }
+
+    #[test]
+    fn registry_sidebar_resizable_rail_toggles_in_icon_mode() {
+        let open = signal(true);
+        let width = signal(256.0_f64);
+        let changes = Rc::new(Cell::new(0_u32));
+        let count = changes.clone();
+        let Some(mut app) = headless_app(view! {
+            <div class="flex h-full w-full bg-background text-foreground">
+                <sidebar::SidebarProvider
+                    open={open}
+                    width={width}
+                    on_open_change={move |next: bool| open.set(next)}
+                    on_width_change={move |next: f64| {
+                        count.set(count.get() + 1);
+                        width.set(next);
+                    }}
+                    class="h-full"
+                >
+                    <sidebar::Sidebar collapsible={sidebar::Collapsible::Icon} resizable=true min_width=200.0 max_width=320.0>
+                        <sidebar::SidebarContent><span>"Icons"</span></sidebar::SidebarContent>
+                        <sidebar::SidebarRail />
+                    </sidebar::Sidebar>
+                    <sidebar::SidebarInset><span>"Main"</span></sidebar::SidebarInset>
+                </sidebar::SidebarProvider>
+            </div>
+        }) else {
+            return;
+        };
+        let separator = Query::by_role(AccessRole::Separator).name("Resize sidebar");
+        app.query_one(&separator)
+            .expect("expanded rail is separator");
+        open.set(false);
+        settle(&mut app);
+        assert!(
+            app.query(&separator).expect("query").is_empty(),
+            "icon-collapsed rail is not an adjustable separator"
+        );
+        let toggle = Query::by_role(AccessRole::Button).name("Toggle sidebar");
+        app.click(toggle).expect("collapsed rail toggles");
+        settle(&mut app);
+        assert!(open.get());
+        assert_eq!(changes.get(), 0, "toggle does not resize");
+        assert_eq!(width.get(), 256.0);
+        app.query_one(&separator).expect("separator returns");
+    }
+
+    #[test]
+    fn registry_sidebar_drag_ends_when_primary_button_is_up() {
+        let reported = Rc::new(Cell::new(0.0_f64));
+        let sink = reported.clone();
+        let Some(mut app) = headless_app(view! {
+            <div class="flex h-full w-full bg-background text-foreground">
+                <sidebar::SidebarProvider
+                    width={256.0}
+                    on_width_change={move |next: f64| sink.set(next)}
+                    class="h-full"
+                >
+                    <sidebar::Sidebar resizable=true min_width=200.0 max_width=320.0>
+                        <sidebar::SidebarContent><span>"Resizable"</span></sidebar::SidebarContent>
+                        <sidebar::SidebarRail />
+                    </sidebar::Sidebar>
+                    <sidebar::SidebarInset><span>"Main"</span></sidebar::SidebarInset>
+                </sidebar::SidebarProvider>
+            </div>
+        }) else {
+            return;
+        };
+        let rail = Query::by_role(AccessRole::Separator).name("Resize sidebar");
+        let rail_id = app.query_one(&rail).expect("rail").node_id();
+        let start = app.tree().node(rail_id).expect("rail").bounds().center();
+        app.input(pointer_with_button(PointerPhase::Down, start, true))
+            .expect("press");
+        assert_eq!(app.tree().pointer_capture(), Some(rail_id));
+        let moved = Point::new(start.x + 32.0, start.y);
+        app.input(pointer_with_button(PointerPhase::Move, moved, true))
+            .expect("move with button");
+        settle(&mut app);
+        assert_eq!(reported.get(), 288.0);
+        // Releasing never arrived; a hover move without the primary button
+        // must end the drag instead of resizing further.
+        let hover = Point::new(start.x + 120.0, start.y);
+        app.input(pointer_with_button(PointerPhase::Move, hover, false))
+            .expect("move without button");
+        settle(&mut app);
+        assert_eq!(reported.get(), 288.0, "hover must not resize");
+        assert_eq!(app.tree().pointer_capture(), None, "drag capture ended");
+        let farther = Point::new(start.x + 200.0, start.y);
+        app.input(pointer_with_button(PointerPhase::Move, farther, false))
+            .expect("later hover");
+        settle(&mut app);
+        assert_eq!(reported.get(), 288.0, "later hover must not resize");
+
+        // Pointer cancel sends a Release to the captured target and also ends
+        // the drag.
+        let start = app.tree().node(rail_id).expect("rail").bounds().center();
+        app.input(pointer_with_button(PointerPhase::Down, start, true))
+            .expect("press again");
+        app.input(pointer_with_button(
+            PointerPhase::Move,
+            Point::new(start.x + 16.0, start.y),
+            true,
+        ))
+        .expect("move again");
+        settle(&mut app);
+        assert_eq!(reported.get(), 304.0);
+        app.input(InputEvent::Pointer(PointerEvent::new(
+            PointerPhase::Cancel,
+            Point::new(start.x + 16.0, start.y),
+        )))
+        .expect("cancel");
+        settle(&mut app);
+        assert_eq!(app.tree().pointer_capture(), None);
+        app.input(pointer_with_button(
+            PointerPhase::Move,
+            Point::new(start.x + 100.0, start.y),
+            false,
+        ))
+        .expect("hover after cancel");
+        settle(&mut app);
+        assert_eq!(reported.get(), 304.0);
+    }
+
+    #[test]
+    fn registry_sidebar_inset_follows_mounted_inset_sidebar() {
+        let show_inset = signal(true);
+        let show_normal = signal(false);
+        let Some(mut app) = headless_app(view! {
+            <div class="flex h-full w-full bg-background text-foreground">
+                <sidebar::SidebarProvider class="h-full">
+                    <Show when={show_inset}>
+                        <sidebar::Sidebar variant={sidebar::Variant::Inset}>
+                            <sidebar::SidebarContent><span>"Inset"</span></sidebar::SidebarContent>
+                        </sidebar::Sidebar>
+                    </Show>
+                    <Show when={show_normal}>
+                        <sidebar::Sidebar side={sidebar::Side::Right}>
+                            <sidebar::SidebarContent><span>"Normal"</span></sidebar::SidebarContent>
+                        </sidebar::Sidebar>
+                    </Show>
+                    <sidebar::SidebarInset><span>"Main"</span></sidebar::SidebarInset>
+                </sidebar::SidebarProvider>
+            </div>
+        }) else {
+            return;
+        };
+        let margin = |app: &HeadlessApp| {
+            let id = app
+                .tree()
+                .nodes()
+                .find(|node| attr(app, node.id(), "data-slot").as_deref() == Some("sidebar-inset"))
+                .expect("inset")
+                .id();
+            let style = app.tree().node(id).expect("inset").computed_style();
+            (style.margin_top, style.margin_left)
+        };
+        assert_eq!(margin(&app), (rui::Length::Px(8.0), rui::Length::Px(0.0)));
+        show_inset.set(false);
+        settle(&mut app);
+        assert_eq!(
+            margin(&app),
+            (rui::Length::Px(0.0), rui::Length::Px(0.0)),
+            "removing the inset sidebar clears the inset margins"
+        );
+        show_inset.set(true);
+        show_normal.set(true);
+        settle(&mut app);
+        assert_eq!(
+            margin(&app),
+            (rui::Length::Px(8.0), rui::Length::Px(0.0)),
+            "another normal sidebar does not clear the inset variant"
+        );
+        show_inset.set(false);
+        settle(&mut app);
+        assert_eq!(margin(&app), (rui::Length::Px(0.0), rui::Length::Px(0.0)));
+    }
+
+    #[test]
+    fn registry_sidebar_menu_button_without_label_uses_text() {
+        let open = signal(true);
+        let Some(mut app) = headless_app(view! {
+            <div class="flex h-full w-full bg-background text-foreground">
+                <sidebar::SidebarProvider
+                    open={open}
+                    on_open_change={move |next: bool| open.set(next)}
+                    class="h-full"
+                >
+                    <sidebar::Sidebar collapsible={sidebar::Collapsible::Icon}>
+                        <sidebar::SidebarContent>
+                            <sidebar::SidebarMenu>
+                                <sidebar::SidebarMenuItem>
+                                    <sidebar::SidebarMenuButton icon={rui::icons::HOUSE}>
+                                        "Documents"
+                                    </sidebar::SidebarMenuButton>
+                                </sidebar::SidebarMenuItem>
+                            </sidebar::SidebarMenu>
+                        </sidebar::SidebarContent>
+                        <sidebar::SidebarRail />
+                    </sidebar::Sidebar>
+                    <sidebar::SidebarInset><span>"Main"</span></sidebar::SidebarInset>
+                </sidebar::SidebarProvider>
+            </div>
+        }) else {
+            return;
+        };
+        let documents = Query::by_role(AccessRole::Button).name("Documents");
+        app.query_one(&documents)
+            .expect("named by its text while expanded");
+        open.set(false);
+        settle(&mut app);
+        let named = app
+            .query_one(&documents)
+            .expect("named by its hidden text in icon mode");
+        assert!((named.bounds.size.width - 32.0).abs() < 0.5);
+    }
+
+    fn command_sample(log: Rc<RefCell<Vec<String>>>) -> impl View {
+        let log_open = Rc::clone(&log);
+        let log_delete = Rc::clone(&log);
+        let log_copy = Rc::clone(&log);
+        let log_settings = Rc::clone(&log);
+        let log_theme = Rc::clone(&log);
+        view! {
+            <div class="bg-background p-4 text-foreground">
+                <command::Command class="w-[440px]">
+                    <command::CommandInput
+                        label="Search commands"
+                        placeholder="Type a command or search..."
+                    />
+                    <command::CommandList label="Commands">
+                        <command::CommandEmpty>"No commands found."</command::CommandEmpty>
+                        <command::CommandGroup heading="Suggestions">
+                            <command::CommandItem
+                                value="open"
+                                keywords={vec![String::from("file"), String::from("recent")]}
+                                icon={rui::icons::FOLDER}
+                                on_select={move |value: String| log_open.borrow_mut().push(value)}
+                            >
+                                "Open project"
+                                <command::CommandShortcut>"⌘O"</command::CommandShortcut>
+                            </command::CommandItem>
+                            <command::CommandItem
+                                value="delete"
+                                keywords={vec![String::from("remove")]}
+                                icon={rui::icons::TRASH_2}
+                                disabled=true
+                                on_select={move |value: String| log_delete.borrow_mut().push(value)}
+                            >
+                                "Delete project"
+                            </command::CommandItem>
+                            <command::CommandItem
+                                value="copy"
+                                keywords={vec![String::from("clipboard"), String::from("url")]}
+                                icon={rui::icons::COPY}
+                                on_select={move |value: String| log_copy.borrow_mut().push(value)}
+                            >
+                                "Copy link"
+                                <command::CommandShortcut>"⌘C"</command::CommandShortcut>
+                            </command::CommandItem>
+                        </command::CommandGroup>
+                        <command::CommandSeparator />
+                        <command::CommandGroup heading="Settings">
+                            <command::CommandItem
+                                value="settings"
+                                icon={rui::icons::SETTINGS}
+                                on_select={move |value: String| log_settings.borrow_mut().push(value)}
+                            >
+                                "Settings"
+                                <command::CommandShortcut>"⌘,"</command::CommandShortcut>
+                            </command::CommandItem>
+                            <command::CommandItem
+                                value="theme"
+                                keywords={vec![String::from("dark"), String::from("light")]}
+                                icon={rui::icons::MOON}
+                                on_select={move |value: String| log_theme.borrow_mut().push(value)}
+                            >
+                                "Toggle theme"
+                            </command::CommandItem>
+                        </command::CommandGroup>
+                    </command::CommandList>
+                </command::Command>
+            </div>
+        }
+    }
+
+    fn command_options(app: &mut HeadlessApp) -> Vec<rui::test::Element> {
+        app.advance_time(Duration::ZERO).expect("frame");
+        app.query(&Query::by_role(AccessRole::Option))
+            .expect("options")
+    }
+
+    fn command_option_named(app: &mut HeadlessApp, needle: &str) -> bool {
+        command_options(app).iter().any(|option| {
+            option
+                .name
+                .as_deref()
+                .is_some_and(|name| name.contains(needle))
+        })
+    }
+
+    fn highlighted_command_option(app: &mut HeadlessApp) -> Option<rui::test::Element> {
+        let options = command_options(app);
+        let selected: Vec<_> = options
+            .into_iter()
+            .filter(|option| {
+                attr(app, option.node_id(), "aria-selected").as_deref() == Some("true")
+            })
+            .collect();
+        assert!(selected.len() <= 1, "at most one highlighted option");
+        selected.into_iter().next()
+    }
+
+    fn focus_command_input(app: &mut HeadlessApp) {
+        app.click(Query::by_role(AccessRole::ComboBox))
+            .expect("focus command input");
+        app.advance_time(Duration::ZERO).expect("frame");
+        let input = app
+            .query_one(&Query::by_role(AccessRole::ComboBox))
+            .expect("combobox input");
+        assert!(input.focused, "the command input has focus");
+    }
+
+    fn clear_command_input(app: &mut HeadlessApp) {
+        loop {
+            let value = app
+                .query_one(&Query::by_role(AccessRole::ComboBox))
+                .expect("combobox input")
+                .value
+                .unwrap_or_default();
+            if value.is_empty() {
+                break;
+            }
+            app.key("Backspace").expect("backspace");
+        }
+    }
+
+    #[test]
+    fn registry_command_filters_highlights_and_selects() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let Some(mut app) = headless_app(command_sample(Rc::clone(&log))) else {
+            return;
+        };
+        focus_command_input(&mut app);
+        assert!(command_option_named(&mut app, "Open project"));
+        assert!(command_option_named(&mut app, "Delete project"));
+        assert!(command_option_named(&mut app, "Copy link"));
+        assert!(command_option_named(&mut app, "Settings"));
+        assert!(command_option_named(&mut app, "Toggle theme"));
+        assert_eq!(
+            highlighted_command_option(&mut app)
+                .and_then(|option| option.name)
+                .as_deref(),
+            Some("Open project ⌘O")
+        );
+
+        app.type_text("cop").expect("type a search");
+        app.advance_time(Duration::ZERO).expect("frame");
+        let options = command_options(&mut app);
+        assert_eq!(options.len(), 1, "only the copy command matches");
+        assert!(
+            options[0]
+                .name
+                .as_deref()
+                .is_some_and(|name| name.contains("Copy link"))
+        );
+        let highlighted = highlighted_command_option(&mut app).expect("highlighted option");
+        let combo = app
+            .query_one(&Query::by_role(AccessRole::ComboBox))
+            .expect("combobox input");
+        assert_eq!(
+            attr(&app, combo.node_id(), "aria-activedescendant"),
+            attr(&app, highlighted.node_id(), "id"),
+            "typing highlights the first match and points at it"
+        );
+        app.query_one(&Query::by_text("⌘C"))
+            .expect("the shortcut is visible");
+        app.key("Enter").expect("select");
+        assert_eq!(log.borrow().as_slice(), ["copy"]);
+    }
+
+    #[test]
+    fn registry_command_arrows_skip_disabled_and_enter_selects() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let Some(mut app) = headless_app(command_sample(Rc::clone(&log))) else {
+            return;
+        };
+        focus_command_input(&mut app);
+        assert!(
+            highlighted_command_option(&mut app)
+                .and_then(|option| option.name)
+                .as_deref()
+                == Some("Open project ⌘O")
+        );
+        app.key("ArrowDown").expect("down to copy");
+        assert_eq!(
+            highlighted_command_option(&mut app)
+                .and_then(|option| option.name)
+                .as_deref(),
+            Some("Copy link ⌘C"),
+            "the disabled delete entry is skipped"
+        );
+        app.key("ArrowDown").expect("down to settings");
+        assert_eq!(
+            highlighted_command_option(&mut app)
+                .and_then(|option| option.name)
+                .as_deref(),
+            Some("Settings ⌘,")
+        );
+        app.key("ArrowUp").expect("up to copy");
+        app.key("Enter").expect("select copy");
+        assert_eq!(log.borrow().as_slice(), ["copy"]);
+    }
+
+    #[test]
+    fn registry_command_empty_hides_groups_and_matches_keywords() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let Some(mut app) = headless_app(command_sample(Rc::clone(&log))) else {
+            return;
+        };
+        focus_command_input(&mut app);
+        app.type_text("clipboard").expect("search a keyword");
+        app.advance_time(Duration::ZERO).expect("frame");
+        assert_eq!(command_options(&mut app).len(), 1);
+        assert!(command_option_named(&mut app, "Copy link"));
+
+        clear_command_input(&mut app);
+        app.type_text("zzz").expect("search without matches");
+        app.advance_time(Duration::ZERO).expect("frame");
+        assert!(command_options(&mut app).is_empty());
+        app.query_one(&Query::by_text("No commands found."))
+            .expect("the empty message appears");
+        assert!(
+            app.query(&Query::by_role(AccessRole::Heading).name("Suggestions"))
+                .expect("headings")
+                .is_empty(),
+            "a hidden group hides its heading"
+        );
+        assert!(
+            app.query(&Query::by_role(AccessRole::Heading).name("Settings"))
+                .expect("headings")
+                .is_empty()
+        );
+        assert!(
+            app.query(&Query::by_role(AccessRole::Separator))
+                .expect("separators")
+                .is_empty()
+        );
+
+        clear_command_input(&mut app);
+        app.type_text("set").expect("search settings");
+        app.advance_time(Duration::ZERO).expect("frame");
+        assert!(command_option_named(&mut app, "Settings"));
+        assert!(!command_option_named(&mut app, "Open project"));
+        assert!(
+            app.query(&Query::by_role(AccessRole::Heading).name("Settings"))
+                .expect("headings")
+                .len()
+                == 1
+        );
+        assert!(
+            app.query(&Query::by_role(AccessRole::Heading).name("Suggestions"))
+                .expect("headings")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn registry_command_force_mount_keeps_items_and_groups() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let log_apple = Rc::clone(&log);
+        let log_pinned = Rc::clone(&log);
+        let log_hidden = Rc::clone(&log);
+        let Some(mut app) = headless_app(view! {
+            <div class="bg-background p-4 text-foreground">
+                <command::Command class="w-[440px]">
+                    <command::CommandInput label="Search commands" />
+                    <command::CommandList label="Commands">
+                        <command::CommandGroup heading="Fruit">
+                            <command::CommandItem
+                                value="apple"
+                                on_select={move |value: String| log_apple.borrow_mut().push(value)}
+                            >
+                                "Apple"
+                            </command::CommandItem>
+                            <command::CommandItem
+                                value="pinned"
+                                force_mount=true
+                                on_select={move |value: String| log_pinned.borrow_mut().push(value)}
+                            >
+                                "Pinned"
+                            </command::CommandItem>
+                        </command::CommandGroup>
+                        <command::CommandGroup heading="Pinned group" force_mount=true>
+                            <command::CommandItem
+                                value="hidden"
+                                on_select={move |value: String| log_hidden.borrow_mut().push(value)}
+                            >
+                                "Hidden"
+                            </command::CommandItem>
+                        </command::CommandGroup>
+                    </command::CommandList>
+                </command::Command>
+            </div>
+        }) else {
+            return;
+        };
+        focus_command_input(&mut app);
+        app.type_text("zzz").expect("search without matches");
+        app.advance_time(Duration::ZERO).expect("frame");
+        assert!(command_option_named(&mut app, "Pinned"));
+        assert!(!command_option_named(&mut app, "Apple"));
+        assert!(!command_option_named(&mut app, "Hidden"));
+        app.query_one(&Query::by_role(AccessRole::Heading).name("Pinned group"))
+            .expect("a force-mounted group keeps its heading");
+    }
+
+    #[test]
+    fn registry_command_custom_filter_and_controlled_state() {
+        let custom: command::FilterFn =
+            Rc::new(|value: &str, search: &str, _keywords: &[String]| {
+                if search == "special" && value == "tea" {
+                    1.0
+                } else {
+                    0.0
+                }
+            });
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let log_apple = Rc::clone(&log);
+        let log_tea = Rc::clone(&log);
+        let Some(mut app) = headless_app(view! {
+            <div class="bg-background p-4 text-foreground">
+                <command::Command class="w-[440px]" filter={custom}>
+                    <command::CommandInput label="Search commands" />
+                    <command::CommandList label="Commands">
+                        <command::CommandItem
+                            value="apple"
+                            on_select={move |value: String| log_apple.borrow_mut().push(value)}
+                        >
+                            "Apple"
+                        </command::CommandItem>
+                        <command::CommandItem
+                            value="tea"
+                            on_select={move |value: String| log_tea.borrow_mut().push(value)}
+                        >
+                            "Tea"
+                        </command::CommandItem>
+                    </command::CommandList>
+                </command::Command>
+            </div>
+        }) else {
+            return;
+        };
+        focus_command_input(&mut app);
+        assert!(command_option_named(&mut app, "Apple"));
+        assert!(command_option_named(&mut app, "Tea"));
+        app.type_text("special").expect("search with custom filter");
+        app.advance_time(Duration::ZERO).expect("frame");
+        assert!(!command_option_named(&mut app, "Apple"));
+        assert!(command_option_named(&mut app, "Tea"));
+
+        let search = signal(String::new());
+        let highlight = signal(Some(String::from("beta")));
+        let Some(mut app) = headless_app(view! {
+            <div class="bg-background p-4 text-foreground">
+                <command::Command
+                    class="w-[440px]"
+                    value={search}
+                    on_value_change={move |next: String| search.set(next)}
+                    highlighted_value={highlight}
+                    on_highlighted_value_change={move |next: Option<String>| highlight.set(next)}
+                >
+                    <command::CommandInput label="Search commands" />
+                    <command::CommandList label="Commands list">
+                        <command::CommandItem value="alpha">"Alpha"</command::CommandItem>
+                        <command::CommandItem value="beta">"Beta"</command::CommandItem>
+                        <command::CommandItem value="gamma">"Gamma"</command::CommandItem>
+                    </command::CommandList>
+                </command::Command>
+            </div>
+        }) else {
+            return;
+        };
+        focus_command_input(&mut app);
+        assert!(
+            highlighted_command_option(&mut app)
+                .and_then(|option| option.name)
+                .as_deref()
+                == Some("Beta")
+        );
+        let list = app
+            .query_one(&Query::by_role(AccessRole::ListBox))
+            .expect("listbox");
+        assert_eq!(list.name.as_deref(), Some("Commands list"));
+        app.type_text("g").expect("type into controlled search");
+        app.advance_time(Duration::ZERO).expect("frame");
+        assert_eq!(search.get(), "g");
+        assert_eq!(highlight.get().as_deref(), Some("gamma"));
+        assert!(command_option_named(&mut app, "Gamma"));
+        search.set(String::from("b"));
+        app.advance_time(Duration::from_millis(16)).expect("frame");
+        assert_eq!(
+            app.query_one(&Query::by_role(AccessRole::ComboBox))
+                .expect("combobox")
+                .value
+                .as_deref(),
+            Some("b")
+        );
+        assert!(command_option_named(&mut app, "Beta"));
+        assert_eq!(highlight.get().as_deref(), Some("beta"));
+    }
+
+    fn async_command_item(
+        value: String,
+        label: String,
+        log: Rc<RefCell<Vec<String>>>,
+    ) -> impl View {
+        view! {
+            <command::CommandItem
+                value={value}
+                on_select={move |selected: String| log.borrow_mut().push(selected)}
+            >
+                {label}
+            </command::CommandItem>
+        }
+    }
+
+    #[test]
+    fn registry_command_async_items_loading_and_filtering_off() {
+        let loading = signal(true);
+        let items = signal(Vec::<String>::new());
+        let search = signal(String::new());
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let log_for_items = Rc::clone(&log);
+        let Some(mut app) = headless_app(view! {
+            <div class="bg-background p-4 text-foreground">
+                <command::Command
+                    class="w-[440px]"
+                    value={search}
+                    on_value_change={move |next: String| search.set(next)}
+                    filtering={false}
+                >
+                    <command::CommandInput label="Search commands" placeholder="Search..." />
+                    <command::CommandList label="Commands">
+                        <Show when={move || loading.get()}>
+                            <command::CommandLoading>"Searching..."</command::CommandLoading>
+                        </Show>
+                        <Show when={move || !loading.get() && items.with(|values| values.is_empty())}>
+                            <command::CommandEmpty>"No results."</command::CommandEmpty>
+                        </Show>
+                        <For each={move || items.get()} key={|value: &String| value.clone()}>
+                            {async_command_item(
+                                item.clone(),
+                                format!("Result {}", item),
+                                Rc::clone(&log_for_items),
+                            )}
+                        </For>
+                    </command::CommandList>
+                </command::Command>
+            </div>
+        }) else {
+            return;
+        };
+        focus_command_input(&mut app);
+        app.query_one(&Query::by_text("Searching..."))
+            .expect("the loading state appears");
+        assert!(command_options(&mut app).is_empty());
+        app.type_text("alp").expect("type while loading");
+        assert_eq!(search.get(), "alp");
+        loading.set(false);
+        app.advance_time(Duration::from_millis(16)).expect("frame");
+        app.query_one(&Query::by_text("No results."))
+            .expect("the empty state appears without results");
+        items.set(vec![String::from("alpha"), String::from("beta")]);
+        app.advance_time(Duration::from_millis(32)).expect("frames");
+        assert!(command_option_named(&mut app, "Result alpha"));
+        assert!(
+            command_option_named(&mut app, "Result beta"),
+            "filtering(false) keeps async results visible under a search"
+        );
+        assert!(
+            app.query(&Query::by_text("No results."))
+                .expect("query")
+                .is_empty()
+        );
+        assert!(
+            app.query(&Query::by_text("Searching..."))
+                .expect("query")
+                .is_empty()
+        );
+        app.key("Enter").expect("select the first result");
+        assert_eq!(log.borrow().as_slice(), ["alpha"]);
+    }
+
+    fn command_dialog_view(open: Signal<bool>, selected: Rc<RefCell<Vec<String>>>) -> impl View {
+        view! {
+            <div class="bg-background p-4 text-foreground">
+                <button::Button on_press={move || open.set(true)}>
+                    "Open command palette"
+                </button::Button>
+                <command::CommandDialog
+                    open={open}
+                    on_open_change={move |next: bool| open.set(next)}
+                    content={move || {
+                        let selected_copy = Rc::clone(&selected);
+                        let selected_settings = Rc::clone(&selected);
+                        view! {
+                            <>
+                                <command::CommandInput
+                                    label="Search commands"
+                                    placeholder="Type a command..."
+                                />
+                                <command::CommandList label="Commands">
+                                    <command::CommandEmpty>"No commands found."</command::CommandEmpty>
+                                    <command::CommandGroup heading="Actions">
+                                        <command::CommandItem
+                                            value="copy"
+                                            on_select={move |value: String| {
+                                                selected_copy.borrow_mut().push(value);
+                                                open.set(false);
+                                            }}
+                                        >
+                                            "Copy link"
+                                        </command::CommandItem>
+                                        <command::CommandItem
+                                            value="settings"
+                                            on_select={move |value: String| {
+                                                selected_settings.borrow_mut().push(value);
+                                                open.set(false);
+                                            }}
+                                        >
+                                            "Settings"
+                                        </command::CommandItem>
+                                    </command::CommandGroup>
+                                </command::CommandList>
+                            </>
+                        }
+                    }}
+                />
+            </div>
+        }
+    }
+
+    #[test]
+    fn registry_command_dialog_focuses_escapes_and_closes_on_select() {
+        let open = signal(false);
+        let selected = Rc::new(RefCell::new(Vec::new()));
+        let Some(mut app) = headless_app(command_dialog_view(open, Rc::clone(&selected))) else {
+            return;
+        };
+        assert!(
+            app.query(&Query::by_role(AccessRole::Heading).name("Command Palette"))
+                .expect("headings")
+                .is_empty(),
+            "the title is not in the accessibility tree while closed"
+        );
+        assert!(
+            app.query(&Query::by_text("Search for a command to run..."))
+                .expect("text")
+                .is_empty(),
+            "the description is not in the accessibility tree while closed"
+        );
+        let trigger = Query::by_role(AccessRole::Button).name("Open command palette");
+        app.click(trigger.clone()).expect("open the palette");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        let dialog = app
+            .query_one(&Query::by_role(AccessRole::Dialog).name("Command Palette"))
+            .expect("the dialog has its accessible title");
+        let id = dialog.node_id();
+        assert_eq!(attr(&app, id, "aria-modal").as_deref(), Some("true"));
+        assert!(
+            attr(&app, id, "aria-describedby").is_some(),
+            "the description is linked"
+        );
+        assert_eq!(
+            app.access_map()
+                .get(&id)
+                .and_then(|node| node.description.as_deref()),
+            Some("Search for a command to run..."),
+            "the hidden description names the dialog"
+        );
+        assert!(
+            app_class_sources(&app)
+                .iter()
+                .any(|source| source.contains("h-12")),
+            "the dialog applies its input and item sizes"
+        );
+        let input = app
+            .query_one(&Query::by_role(AccessRole::ComboBox))
+            .expect("command input");
+        assert!(input.focused, "focus goes to the search field on open");
+        app.query_one(&Query::by_role(AccessRole::Button).name("Close"))
+            .expect("the corner close button is shown");
+
+        app.key("Escape").expect("escape");
+        app.advance_time(Duration::from_millis(500))
+            .expect("settle close");
+        assert!(
+            app.query(&Query::by_role(AccessRole::Dialog))
+                .expect("query")
+                .is_empty()
+        );
+        assert!(
+            app.query(&Query::by_role(AccessRole::Heading).name("Command Palette"))
+                .expect("headings")
+                .is_empty(),
+            "the title leaves the accessibility tree after close"
+        );
+        assert!(
+            app.query(&Query::by_text("Search for a command to run..."))
+                .expect("text")
+                .is_empty(),
+            "the description leaves the accessibility tree after close"
+        );
+        assert_eq!(
+            focused(&mut app).and_then(|element| element.name),
+            Some(String::from("Open command palette")),
+            "Escape returns focus to the trigger"
+        );
+
+        app.click(trigger.clone()).expect("reopen the palette");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        assert!(
+            app.query_one(&Query::by_role(AccessRole::ComboBox))
+                .expect("command input")
+                .focused
+        );
+        app.type_text("settings").expect("filter");
+        app.advance_time(Duration::ZERO).expect("frame");
+        assert_eq!(command_options(&mut app).len(), 1);
+        app.key("Enter").expect("select settings");
+        app.advance_time(Duration::from_millis(500))
+            .expect("settle close");
+        assert_eq!(selected.borrow().as_slice(), ["settings"]);
+        assert!(
+            app.query(&Query::by_role(AccessRole::Dialog))
+                .expect("query")
+                .is_empty(),
+            "selecting an item closes the dialog through controlled open"
+        );
+        assert_eq!(
+            focused(&mut app).and_then(|element| element.name),
+            Some(String::from("Open command palette")),
+            "selection also returns focus to the trigger"
+        );
+    }
+
+    #[test]
+    fn registry_command_dialog_forwards_controlled_search_and_filtering() {
+        let open = signal(true);
+        let search = signal(String::from("zzz"));
+        let Some(mut app) = headless_app(view! {
+            <div class="h-full w-full bg-background text-foreground">
+                <command::CommandDialog
+                    open={open}
+                    on_open_change={move |next: bool| open.set(next)}
+                    value={search}
+                    on_value_change={move |next: String| search.set(next)}
+                    filtering={false}
+                    content={move || view! {
+                        <>
+                            <command::CommandInput label="Search commands" />
+                            <command::CommandList label="Commands">
+                                <command::CommandGroup heading="Results">
+                                    <command::CommandItem value="alpha">"Alpha"</command::CommandItem>
+                                    <command::CommandItem value="beta">"Beta"</command::CommandItem>
+                                    <command::CommandItem value="gamma">"Gamma"</command::CommandItem>
+                                </command::CommandGroup>
+                            </command::CommandList>
+                        </>
+                    }}
+                />
+            </div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("open frame");
+        let input = app
+            .query_one(&Query::by_role(AccessRole::ComboBox))
+            .expect("command input");
+        assert_eq!(input.value.as_deref(), Some("zzz"));
+        assert!(
+            command_option_named(&mut app, "Alpha")
+                && command_option_named(&mut app, "Beta")
+                && command_option_named(&mut app, "Gamma"),
+            "filtering(false) keeps every entry visible in the dialog"
+        );
+        focus_command_input(&mut app);
+        app.type_text("alp").expect("edit controlled search");
+        app.advance_time(Duration::ZERO).expect("frame");
+        assert_eq!(search.get(), "zzzalp");
+        let input = app
+            .query_one(&Query::by_role(AccessRole::ComboBox))
+            .expect("command input");
+        assert_eq!(input.value.as_deref(), Some("zzzalp"));
+        assert!(
+            command_option_named(&mut app, "Gamma"),
+            "asynchronous results stay visible under the controlled search"
+        );
+        search.set(String::from("beta"));
+        app.advance_time(Duration::from_millis(16)).expect("frame");
+        let input = app
+            .query_one(&Query::by_role(AccessRole::ComboBox))
+            .expect("command input");
+        assert_eq!(input.value.as_deref(), Some("beta"));
+        assert!(command_option_named(&mut app, "Alpha"));
+    }
+
+    #[test]
+    fn registry_command_dialog_uncontrolled_search_resets_on_reopen() {
+        let open = signal(false);
+        let selected = Rc::new(RefCell::new(Vec::new()));
+        let Some(mut app) = headless_app(command_dialog_view(open, Rc::clone(&selected))) else {
+            return;
+        };
+        let trigger = Query::by_role(AccessRole::Button).name("Open command palette");
+        app.click(trigger.clone()).expect("open the palette");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        app.type_text("settings").expect("type a search");
+        app.advance_time(Duration::ZERO).expect("frame");
+        let input = app
+            .query_one(&Query::by_role(AccessRole::ComboBox))
+            .expect("command input");
+        assert_eq!(input.value.as_deref(), Some("settings"));
+        app.key("Escape").expect("close");
+        app.advance_time(Duration::from_millis(500))
+            .expect("settle close");
+        app.click(trigger).expect("reopen the palette");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        let input = app
+            .query_one(&Query::by_role(AccessRole::ComboBox))
+            .expect("command input");
+        assert!(
+            input.value.as_deref().unwrap_or_default().is_empty(),
+            "the uncontrolled search starts again from its initial value: {:?}",
+            input.value
+        );
+        assert!(command_option_named(&mut app, "Copy link"));
+        assert!(command_option_named(&mut app, "Settings"));
+    }
+
+    #[test]
+    fn registry_command_dialog_custom_filter_and_loops() {
+        let open = signal(true);
+        let filter: command::FilterFn =
+            Rc::new(|value: &str, search: &str, _keywords: &[String]| {
+                if search == "special" && value == "tea" {
+                    1.0
+                } else {
+                    0.0
+                }
+            });
+        let Some(mut app) = headless_app(view! {
+            <div class="h-full w-full bg-background text-foreground">
+                <command::CommandDialog
+                    open={open}
+                    filter={filter}
+                    loops={true}
+                    content={move || view! {
+                        <>
+                            <command::CommandInput label="Search commands" />
+                            <command::CommandList label="Commands">
+                                <command::CommandGroup heading="Drinks">
+                                    <command::CommandItem value="apple">"Apple"</command::CommandItem>
+                                    <command::CommandItem value="tea">"Tea"</command::CommandItem>
+                                </command::CommandGroup>
+                            </command::CommandList>
+                        </>
+                    }}
+                />
+            </div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("open frame");
+        focus_command_input(&mut app);
+        app.key("ArrowUp").expect("wrap to the last entry");
+        assert_eq!(
+            highlighted_command_option(&mut app)
+                .and_then(|option| option.name)
+                .as_deref(),
+            Some("Tea"),
+            "loops wraps inside the dialog"
+        );
+        app.type_text("special")
+            .expect("type a custom-filter search");
+        app.advance_time(Duration::ZERO).expect("frame");
+        assert!(!command_option_named(&mut app, "Apple"));
+        assert!(command_option_named(&mut app, "Tea"));
+    }
+
+    #[test]
+    fn registry_command_dialog_can_hide_the_close_button() {
+        let Some(mut app) = headless_app(view! {
+            <div class="bg-background p-4 text-foreground">
+                <command::CommandDialog
+                    open={true}
+                    show_close_button={false}
+                    content={move || view! {
+                        <command::CommandInput label="Search commands" />
+                    }}
+                />
+            </div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("frame");
+        app.query_one(&Query::by_role(AccessRole::Dialog))
+            .expect("the palette opens");
+        assert!(
+            app.query(&Query::by_role(AccessRole::Button).name("Close"))
+                .expect("buttons")
+                .is_empty(),
+            "show_close_button=false removes the corner close"
+        );
+    }
+
+    #[test]
+    fn registry_command_dialog_list_shrinks_in_a_low_window() {
+        let Some(mut app) = low_window_command_app() else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("open frame");
+        let box_id = node_with_class(&app, "max-w-lg");
+        let dialog_box = app.tree().node(box_id).expect("dialog box").bounds();
+        let list = app
+            .query_one(&Query::by_role(AccessRole::ListBox).name("Commands"))
+            .expect("list");
+        let list_bounds = list.bounds;
+        assert!(
+            list_bounds.size.height < 300.0,
+            "the list shrinks in a low window: {list_bounds:?}"
+        );
+        assert!(
+            list_bounds.origin.y + list_bounds.size.height
+                <= dialog_box.origin.y + dialog_box.size.height + 0.5,
+            "the list stays inside the dialog box: list {list_bounds:?}, box {dialog_box:?}"
+        );
+        focus_command_input(&mut app);
+        for step in 0..5 {
+            app.key("ArrowDown").expect("next entry");
+            app.advance_time(Duration::from_millis(16)).expect("frame");
+            assert!(
+                highlighted_command_option(&mut app).is_some(),
+                "an entry is highlighted at step {step}"
+            );
+        }
+        let last = app
+            .query_one(&Query::by_role(AccessRole::Option).name("Entry six"))
+            .expect("the last entry");
+        let last_bounds = last.bounds;
+        assert!(
+            last_bounds.origin.y >= list_bounds.origin.y - 0.5
+                && last_bounds.origin.y + last_bounds.size.height
+                    <= list_bounds.origin.y + list_bounds.size.height + 0.5,
+            "the last entry is fully visible in the list: {last_bounds:?} in {list_bounds:?}"
+        );
+        assert!(
+            last_bounds.origin.y + last_bounds.size.height
+                <= dialog_box.origin.y + dialog_box.size.height + 0.5,
+            "the last entry stays inside the dialog box: {last_bounds:?} in {dialog_box:?}"
+        );
+        assert!(
+            app.tree().scroll_offset(list.node_id()).y > 0.0,
+            "the list scrolled to reach the last entry"
+        );
+    }
+
+    fn low_window_command_app() -> Option<HeadlessApp> {
+        let open = signal(true);
+        let view = view! {
+            <div class="h-full w-full bg-background">
+                <command::CommandDialog
+                    open={open}
+                    content={move || view! {
+                        <>
+                            <command::CommandInput label="Search commands" />
+                            <command::CommandList label="Commands">
+                                <command::CommandGroup heading="Actions">
+                                    <command::CommandItem value="one">"Entry one"</command::CommandItem>
+                                    <command::CommandItem value="two">"Entry two"</command::CommandItem>
+                                    <command::CommandItem value="three">"Entry three"</command::CommandItem>
+                                    <command::CommandItem value="four">"Entry four"</command::CommandItem>
+                                    <command::CommandItem value="five">"Entry five"</command::CommandItem>
+                                    <command::CommandItem value="six">"Entry six"</command::CommandItem>
+                                </command::CommandGroup>
+                            </command::CommandList>
+                        </>
+                    }}
+                />
+            </div>
+        };
+        match HeadlessApp::new(rui::Size::new(640.0, 260.0), 1.0, view) {
+            Ok(app) => Some(app),
+            Err(error) => {
+                if std::env::var_os("CI").is_some() || std::env::var_os("RUI_REQUIRE_GPU").is_some()
+                {
+                    panic!("registry fixture headless test requires a wgpu adapter: {error}");
+                }
+                eprintln!("skipping headless test: {error}");
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn registry_command_accessibility_roles() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let Some(mut app) = headless_app(command_sample(Rc::clone(&log))) else {
+            return;
+        };
+        focus_command_input(&mut app);
+        let combo = app
+            .query_one(&Query::by_role(AccessRole::ComboBox))
+            .expect("combobox");
+        assert_eq!(
+            attr(&app, combo.node_id(), "aria-haspopup").as_deref(),
+            Some("listbox")
+        );
+        assert_eq!(
+            attr(&app, combo.node_id(), "aria-expanded").as_deref(),
+            Some("true")
+        );
+        let list = app
+            .query_one(&Query::by_role(AccessRole::ListBox))
+            .expect("listbox");
+        assert_eq!(list.name.as_deref(), Some("Commands"));
+        assert_eq!(
+            attr(&app, combo.node_id(), "aria-controls"),
+            attr(&app, list.node_id(), "id")
+        );
+        let highlighted = highlighted_command_option(&mut app).expect("highlighted option");
+        assert_eq!(
+            attr(&app, combo.node_id(), "aria-activedescendant"),
+            attr(&app, highlighted.node_id(), "id")
+        );
+        let disabled = app
+            .query_one(&Query::by_role(AccessRole::Option).name("Delete project"))
+            .expect("disabled option");
+        assert_eq!(
+            attr(&app, disabled.node_id(), "aria-disabled").as_deref(),
+            Some("true")
+        );
+        let group = app
+            .query(&Query::by_role(AccessRole::Group))
+            .expect("groups");
+        assert!(group.len() >= 2);
+    }
+
+    #[test]
+    fn registry_command_text_meets_contrast_in_light_and_dark() {
+        let mut failures = Vec::new();
+        for dark in [false, true] {
+            let mode = if dark { "dark" } else { "light" };
+            let Some(mut app) = headless_app(view! {
+                <div class="bg-background p-4 text-foreground">
+                    <command::Command class="w-[440px]">
+                        <command::CommandInput label="Search commands" placeholder="Search..." />
+                        <command::CommandList label="Commands">
+                            <command::CommandEmpty>"No commands found."</command::CommandEmpty>
+                            <command::CommandGroup heading="Suggestions">
+                                <command::CommandItem value="copy" icon={rui::icons::COPY}>
+                                    "Copy link"
+                                </command::CommandItem>
+                                <command::CommandItem value="settings" icon={rui::icons::SETTINGS}>
+                                    "Settings"
+                                    <command::CommandShortcut>"⌘,"</command::CommandShortcut>
+                                </command::CommandItem>
+                            </command::CommandGroup>
+                            <command::CommandLoading>"Loading commands..."</command::CommandLoading>
+                        </command::CommandList>
+                    </command::Command>
+                </div>
+            }) else {
+                return;
+            };
+            if dark {
+                app.set_dark_mode(true).expect("dark mode");
+                app.advance_time(Duration::ZERO).expect("frame");
+            }
+            let page = token_color("background", dark);
+            let popover = token_color("popover", dark);
+            let accent = token_color("accent", dark);
+            let style_of = |app: &HeadlessApp, id: NodeId| {
+                app.tree().node(id).expect("node").computed_style().clone()
+            };
+            let text_style = |app: &mut HeadlessApp, text: &str| {
+                let node = app
+                    .query_one(&Query::by_text(text))
+                    .unwrap_or_else(|error| panic!("{mode} {text}: {error}"))
+                    .node_id();
+                style_of(app, node)
+            };
+            let selected = text_style(&mut app, "Copy link");
+            check(
+                &format!("{mode} command selected item"),
+                selected.foreground,
+                accent,
+                page,
+                &mut failures,
+            );
+            let item = text_style(&mut app, "Settings");
+            check(
+                &format!("{mode} command item"),
+                item.foreground,
+                popover,
+                page,
+                &mut failures,
+            );
+            let shortcut = text_style(&mut app, "⌘,");
+            check(
+                &format!("{mode} command shortcut"),
+                shortcut.foreground,
+                popover,
+                page,
+                &mut failures,
+            );
+            let heading = app
+                .query_one(&Query::by_role(AccessRole::Heading).name("Suggestions"))
+                .expect("group heading");
+            let heading_style = style_of(&app, heading.node_id());
+            check(
+                &format!("{mode} command group heading"),
+                heading_style.foreground,
+                popover,
+                page,
+                &mut failures,
+            );
+            let loading = text_style(&mut app, "Loading commands...");
+            check(
+                &format!("{mode} command loading"),
+                loading.foreground,
+                popover,
+                page,
+                &mut failures,
+            );
+            focus_command_input(&mut app);
+            app.type_text("zzz").expect("show empty state");
+            app.advance_time(Duration::ZERO).expect("frame");
+            let empty = text_style(&mut app, "No commands found.");
+            check(
+                &format!("{mode} command empty"),
+                empty.foreground,
+                popover,
+                page,
+                &mut failures,
+            );
+        }
+        assert!(
+            failures.is_empty(),
+            "contrast below 4.5:1:\n{}",
+            failures.join("\n")
+        );
+    }
+    #[test]
+    fn registry_command_input_clips_long_text() {
+        let placeholder = signal(String::new());
+        let Some(mut app) = headless_app(view! {
+            <div class="bg-background p-4 text-foreground">
+                <command::Command class="w-[160px]">
+                    <command::CommandInput
+                        label="Search commands"
+                        placeholder={placeholder}
+                    />
+                    <command::CommandList label="Commands">
+                        <command::CommandItem value="alpha">"Alpha"</command::CommandItem>
+                    </command::CommandList>
+                </command::Command>
+            </div>
+        }) else {
+            return;
+        };
+        let bounds = app
+            .query_one(&Query::by_role(AccessRole::ComboBox).name("Search commands"))
+            .expect("command input")
+            .bounds;
+        let outside = |app: &mut HeadlessApp, baseline: &[u8]| -> bool {
+            let image = app.screenshot().expect("screenshot");
+            let start_x = (bounds.right() + 1.0).ceil() as u32;
+            let top = bounds.top().max(0.0) as u32;
+            // Keep to the 36 px input wrapper; the input node itself is 40 px
+            // high and its bottom edge overlaps the command list below.
+            let bottom = (bounds.top() + 36.0)
+                .min(bounds.bottom())
+                .min(image.height as f32) as u32;
+            for y in top..bottom {
+                for x in start_x..image.width {
+                    let at = ((y * image.width + x) * 4) as usize;
+                    if image.data[at..at + 4] != baseline[at..at + 4] {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        let baseline = app.screenshot().expect("baseline").data;
+        placeholder.set(String::from(
+            "A very long command search placeholder that overflows",
+        ));
+        settle(&mut app);
+        assert!(
+            !outside(&mut app, &baseline),
+            "long placeholder paints outside input bounds {bounds:?}"
+        );
+        placeholder.set(String::new());
+        settle(&mut app);
+        app.click(Query::by_role(AccessRole::ComboBox).name("Search commands"))
+            .expect("focus command input");
+        settle(&mut app);
+        let baseline = app.screenshot().expect("focused baseline").data;
+        app.type_text("A very long command search value that overflows")
+            .expect("type long search");
+        settle(&mut app);
+        assert!(
+            !outside(&mut app, &baseline),
+            "long search value paints outside input bounds {bounds:?}"
+        );
+    }
     fn has_class_source(app: &HeadlessApp, needle: &str) -> bool {
         app.tree().nodes().any(|node| {
             node.classes()

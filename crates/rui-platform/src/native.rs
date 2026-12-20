@@ -26,6 +26,88 @@ pub(crate) fn app_kit_window(
     }
 }
 
+/// Reads the macOS preference for double-clicking the window title bar.
+#[cfg(target_os = "macos")]
+pub(crate) fn title_bar_double_click_setting() -> Option<String> {
+    use objc2_foundation::{NSString, NSUserDefaults};
+
+    NSUserDefaults::standardUserDefaults()
+        .stringForKey(&NSString::from_str("AppleActionOnDoubleClick"))
+        .map(|value| value.to_string())
+}
+
+/// Applies the macOS title bar traffic-light position.
+#[cfg(target_os = "macos")]
+pub(crate) fn apply_titlebar(
+    window: &winit::window::Window,
+    titlebar: rui_core::traits::TitleBarOptions,
+) {
+    use objc2_app_kit::{NSWindowButton, NSWindowStyleMask};
+    use objc2_foundation::NSPoint;
+
+    let Some(position) = titlebar.traffic_light_position else {
+        return;
+    };
+    let Some(ns_window) = app_kit_window(window) else {
+        return;
+    };
+    if ns_window
+        .styleMask()
+        .contains(NSWindowStyleMask::FullScreen)
+    {
+        return;
+    }
+    let (Some(close), Some(minimize), Some(zoom)) = (
+        ns_window.standardWindowButton(NSWindowButton::CloseButton),
+        ns_window.standardWindowButton(NSWindowButton::MiniaturizeButton),
+        ns_window.standardWindowButton(NSWindowButton::ZoomButton),
+    ) else {
+        return;
+    };
+    // SAFETY: the close button belongs to a live NSWindow retained above, and
+    // its superview is the live title bar view for this call.
+    let Some(titlebar_view) = (unsafe { close.superview() }) else {
+        return;
+    };
+    // SAFETY: the title bar view belongs to the live window hierarchy above.
+    let Some(container) = (unsafe { titlebar_view.superview() }) else {
+        return;
+    };
+    let close_frame = close.frame();
+    let minimize_frame = minimize.frame();
+    let mut gap = minimize_frame.origin.x - (close_frame.origin.x + close_frame.size.width);
+    if !gap.is_finite() || gap < 0.0 {
+        gap = 6.0;
+    }
+    let geometry = crate::window::traffic_light_geometry(
+        ns_window.frame().size.height as f32,
+        titlebar_view.frame().size.height as f32,
+        close_frame.size.width as f32,
+        close_frame.size.height as f32,
+        gap as f32,
+        position,
+    );
+    let container_height = f64::from(geometry.container_height);
+    let container_y = f64::from(geometry.container_origin_y);
+    let mut container_frame = container.frame();
+    if (container_frame.size.height - container_height).abs() > 0.001
+        || (container_frame.origin.y - container_y).abs() > 0.001
+    {
+        container_frame.size.height = container_height;
+        container_frame.origin.y = container_y;
+        container.setFrame(container_frame);
+    }
+    let buttons = [&close, &minimize, &zoom];
+    for (button, (x, y)) in buttons.into_iter().zip(geometry.button_origins) {
+        let frame = button.frame();
+        let x = f64::from(x);
+        let y = f64::from(y);
+        if (frame.origin.x - x).abs() > 0.001 || (frame.origin.y - y).abs() > 0.001 {
+            button.setFrameOrigin(NSPoint { x, y });
+        }
+    }
+}
+
 /// Wraps the display owned by winit in a guest Wayland connection.
 #[cfg(target_os = "linux")]
 pub(crate) fn wayland_connection(
@@ -45,6 +127,47 @@ pub(crate) fn wayland_connection(
     // handle. The guest backend never disconnects the foreign display.
     let backend = unsafe { Backend::from_foreign_display(handle.display.as_ptr().cast()) };
     Some(Connection::from_backend(backend))
+}
+
+/// Opens a validated URL with the Windows shell.
+#[cfg(target_os = "windows")]
+pub(crate) fn shell_open_url(url: &str) -> Result<(), rui_core::traits::PlatformError> {
+    use rui_core::traits::{PlatformError, UrlError};
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::PCWSTR;
+
+    let operation = wide("open");
+    let target = wide(url);
+    // SAFETY: both wide buffers are null-terminated and stay alive for the
+    // call. ShellExecuteW does not start a shell; the URL is passed as the
+    // single lpFile argument.
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(operation.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as isize <= 32 {
+        return Err(PlatformError::Url(UrlError::Launch(format!(
+            "ShellExecuteW failed with code {}",
+            result.0 as isize
+        ))));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn wide(value: &str) -> Vec<u16> {
+    value
+        .encode_utf16()
+        .filter(|unit| *unit != 0)
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 /// Translates one winit message against the current application menu.

@@ -12,7 +12,7 @@ use rui::core::FrameOutput;
 use rui::core::access::AccessRole;
 use rui::core::events::{
     Event, InputEvent, Key, KeyEvent, KeyState, Modifiers, MouseButton, NamedKey, PointerEvent,
-    PointerPhase, ScrollEvent,
+    PointerPhase, ScrollEvent, WindowEvent,
 };
 use rui::core::geom::{Point, Rect};
 use rui::core::overlay::Portal;
@@ -199,6 +199,14 @@ impl App {
         if matches!(phase, PointerPhase::Down | PointerPhase::Up) {
             event.button = Some(MouseButton::Left);
         }
+        event.buttons.left = matches!(phase, PointerPhase::Down | PointerPhase::Move);
+        self.tree
+            .handle_event_at(InputEvent::Pointer(event), self.now)
+    }
+
+    fn buttonless_move(&mut self, point: Point) -> bool {
+        let mut event = PointerEvent::new(PointerPhase::Move, point);
+        event.button = Some(MouseButton::Left);
         self.tree
             .handle_event_at(InputEvent::Pointer(event), self.now)
     }
@@ -844,6 +852,32 @@ fn pointer_capture_and_prevented_presses_win() {
         app.drag(start, end);
         assert_eq!(app.tree.selected_text(), None, "capture: {capture}");
     }
+}
+
+#[test]
+fn buttonless_move_after_focus_loss_ends_selection_drag() {
+    let mut app = App::new(
+        div()
+            .class(class("select-text"))
+            .child(text("Hello brave world").test_id("one")),
+    );
+    let (start, end) = app.around("one", "brave");
+    app.press(start);
+    app.move_to(end);
+    assert_eq!(app.selected(), "brave");
+    app.tree
+        .handle_event_at(InputEvent::Window(WindowEvent::Focused(false)), app.now);
+    app.tree
+        .handle_event_at(InputEvent::Window(WindowEvent::Focused(true)), app.now);
+    let further = app.at("one", "Hello brave world".len());
+    app.buttonless_move(further);
+    assert_eq!(
+        app.selected(),
+        "brave",
+        "a buttonless mouse move ends the selection drag before extending it"
+    );
+    app.release(further);
+    assert_eq!(app.selected(), "brave");
 }
 
 #[test]

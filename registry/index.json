@@ -322,6 +322,22 @@
       "item": "items/sheet.json"
     },
     {
+      "name": "sidebar",
+      "type": "component",
+      "description": "Collapsible, resizable application sidebar with groups, nested collapsible groups, icon-only mode, and floating or inset frames",
+      "version": "0.1.0",
+      "categories": ["layout", "navigation"],
+      "item": "items/sidebar.json"
+    },
+    {
+      "name": "command",
+      "type": "component",
+      "description": "Command palette with search field, filtered groups, empty and loading messages, shortcuts, and a dialog variant",
+      "version": "0.1.0",
+      "categories": ["navigation", "overlay"],
+      "item": "items/command.json"
+    },
+    {
       "name": "code-block",
       "type": "component",
       "description": "Syntax-highlighted code block with language label, copy button, line numbers, wrapping, diff rows, and off-thread highlighting for large or streaming sources",

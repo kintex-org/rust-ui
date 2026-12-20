@@ -36,6 +36,7 @@ struct TestLayoutNode {
 struct TestLayout {
     next: u64,
     nodes: HashMap<LayoutId, TestLayoutNode>,
+    computes: usize,
 }
 
 impl TestLayout {
@@ -85,6 +86,7 @@ impl LayoutEngine for TestLayout {
         _scale: f32,
         _measure: &mut dyn FnMut(MeasureInput) -> Size,
     ) -> LayoutOutput {
+        self.computes += 1;
         let mut output = LayoutOutput::new(available);
         let size = layout_node(
             &self.nodes,
@@ -693,6 +695,72 @@ fn scroll_offset_does_not_trigger_layout() {
     let bounds_after = tree.node(root).unwrap().bounds();
     assert_eq!(bounds_before, bounds_after);
     assert_eq!(tree.scroll_offset(root).y, 50.0);
+}
+
+#[test]
+fn sticky_scroll_recomputes_offsets_without_relayout() {
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(
+        div()
+            .class(cls("w-[200px] h-[100px] overflow-y-auto"))
+            .test_id("scroll")
+            .child(
+                div()
+                    .class(cls("w-[200px] h-[220px]"))
+                    .child(div().class(cls("w-[200px] h-[40px]")).test_id("spacer"))
+                    .child(
+                        div()
+                            .class(cls("sticky top-0 w-[200px] h-[20px]"))
+                            .test_id("header"),
+                    )
+                    .child(div().class(cls("w-[200px] h-[160px]")).test_id("body")),
+            ),
+    );
+    let mut layout = TestLayout::new();
+    let size = Size::new(200.0, 160.0);
+    let start = Instant::now();
+    frame_at(&mut tree, &mut layout, size, start);
+    let header = tree
+        .nodes()
+        .find(|node| node.test_id() == Some("header"))
+        .expect("header")
+        .id();
+    let body = tree
+        .nodes()
+        .find(|node| node.test_id() == Some("body"))
+        .expect("body")
+        .id();
+    let header_layout = tree.node(header).unwrap().bounds();
+    let body_layout = tree.node(body).unwrap().bounds();
+    let computes_before = layout.computes;
+    assert_eq!(tree.visual_bounds(header).unwrap().origin.y, 40.0);
+
+    tree.set_scroll_offset(root, Point::new(0.0, 60.0));
+    frame_at(
+        &mut tree,
+        &mut layout,
+        size,
+        start + Duration::from_millis(16),
+    );
+    assert_eq!(layout.computes, computes_before, "scroll must not relayout");
+    assert_eq!(tree.node(header).unwrap().bounds(), header_layout);
+    assert_eq!(tree.node(body).unwrap().bounds(), body_layout);
+    assert_eq!(
+        tree.visual_bounds(header).unwrap().origin.y,
+        0.0,
+        "sticky header holds at top-0 without layout"
+    );
+    assert_eq!(tree.scroll_offset(root).y, 60.0);
+
+    tree.set_scroll_offset(root, Point::new(0.0, 0.0));
+    frame_at(
+        &mut tree,
+        &mut layout,
+        size,
+        start + Duration::from_millis(32),
+    );
+    assert_eq!(layout.computes, computes_before);
+    assert_eq!(tree.visual_bounds(header).unwrap().origin.y, 40.0);
 }
 
 // --- Review point tests ---

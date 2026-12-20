@@ -10,13 +10,13 @@ use rui_core::FrameServices;
 use rui_core::access::AccessNode;
 use rui_core::dialog::{DialogQueueGuard, DialogRequest, take_dialog_requests};
 use rui_core::events::{
-    InputEvent, Key, KeyEvent, KeyState, Modifiers, MouseButton, PointerEvent, PointerKind,
-    PointerPhase, ScrollEvent, WindowEvent,
+    InputEvent, Key, KeyEvent, KeyState, Modifiers, MouseButton, MouseButtons, PointerEvent,
+    PointerKind, PointerPhase, ScrollEvent, WindowEvent,
 };
 use rui_core::geom::{Point, Rect, Size};
 use rui_core::reactive::run_ready_tasks;
 use rui_core::scene::{Image, Scene};
-use rui_core::traits::{PlatformError, Renderer};
+use rui_core::traits::{PlatformError, Renderer, TextSystem};
 use rui_core::tree::{NodeId, NodeKind, UiTree};
 use rui_core::view::View;
 use rui_layout::TaffyLayoutEngine;
@@ -146,6 +146,7 @@ pub struct HeadlessApp {
     initialized: bool,
     dialogs: VecDeque<DialogRequest>,
     _dialog_guard: DialogQueueGuard,
+    buttons: MouseButtons,
 }
 
 impl HeadlessApp {
@@ -168,6 +169,48 @@ impl HeadlessApp {
     /// ```
     pub fn new(size: Size, scale: f32, root: impl View) -> Result<Self, TestError> {
         Self::new_with_dark_mode(size, scale, root, false)
+    }
+
+    /// Creates a headless app with additional font families registered on the
+    /// bundled-font text system.
+    ///
+    /// Each family name is the value used by `font-[Family]` classes and theme
+    /// `font` tokens. Invalid font data returns [`TestError::InvalidArgument`]
+    /// before initialization proceeds.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui_core::geom::Size;
+    /// use rui_core::view::div;
+    /// use rui_test::HeadlessApp;
+    ///
+    /// let font = std::fs::read("Display.ttf").unwrap_or_default();
+    /// let app = HeadlessApp::new_with_fonts(
+    ///     Size::new(400.0, 300.0),
+    ///     1.0,
+    ///     div(),
+    ///     [("Display", font)],
+    /// )
+    /// .unwrap();
+    /// assert_eq!(app.size(), Size::new(400.0, 300.0));
+    /// ```
+    pub fn new_with_fonts<N, D, I>(
+        size: Size,
+        scale: f32,
+        root: impl View,
+        fonts: I,
+    ) -> Result<Self, TestError>
+    where
+        N: Into<String>,
+        D: Into<Vec<u8>>,
+        I: IntoIterator<Item = (N, D)>,
+    {
+        let fonts = fonts
+            .into_iter()
+            .map(|(name, data)| (name.into(), data.into()))
+            .collect();
+        Self::new_inner(size, scale, root, false, fonts)
     }
 
     /// Creates a headless app with the theme selected before the first frame.
@@ -193,6 +236,16 @@ impl HeadlessApp {
         root: impl View,
         dark: bool,
     ) -> Result<Self, TestError> {
+        Self::new_inner(size, scale, root, dark, Vec::new())
+    }
+
+    fn new_inner(
+        size: Size,
+        scale: f32,
+        root: impl View,
+        dark: bool,
+        fonts: Vec<(String, Vec<u8>)>,
+    ) -> Result<Self, TestError> {
         if !size.width.is_finite()
             || !size.height.is_finite()
             || size.width <= 0.0
@@ -208,6 +261,11 @@ impl HeadlessApp {
                 "scale must be positive and finite, got {scale}"
             )));
         }
+        let mut text = ParleyTextSystem::without_system_fonts();
+        for (family, data) in fonts {
+            text.register_font(&family, data)
+                .map_err(|error| TestError::InvalidArgument(format!("font '{family}': {error}")))?;
+        }
         let renderer = {
             let _guard = RENDERER_INIT
                 .lock()
@@ -222,7 +280,6 @@ impl HeadlessApp {
         // requests that are still queued when the app is dropped.
         let dialog_guard = DialogQueueGuard::new();
         let mut tree = UiTree::new();
-        let text = ParleyTextSystem::without_system_fonts();
         tree.set_editor_factory(text.editor_factory());
         tree.set_image_sizer(rui_render::image_size::image_sizer());
         let _root = tree.mount_view(root);
@@ -243,6 +300,7 @@ impl HeadlessApp {
             initialized: false,
             dialogs: VecDeque::new(),
             _dialog_guard: dialog_guard,
+            buttons: MouseButtons::default(),
         };
         if dark {
             let now = app.now();
@@ -1039,8 +1097,26 @@ impl HeadlessApp {
                 point.x, point.y
             )));
         }
+        if kind == PointerKind::Mouse {
+            match phase {
+                PointerPhase::Down => {
+                    if let Some(button) = button {
+                        set_mouse_button(&mut self.buttons, button, true);
+                    }
+                }
+                PointerPhase::Up | PointerPhase::Cancel => {
+                    if let Some(button) = button {
+                        set_mouse_button(&mut self.buttons, button, false);
+                    } else {
+                        self.buttons = MouseButtons::default();
+                    }
+                }
+                PointerPhase::Move | PointerPhase::Enter | PointerPhase::Leave => {}
+            }
+        }
         let mut event = PointerEvent::new(phase, point);
         event.button = button;
+        event.buttons = self.buttons;
         event.kind = kind;
         self.tree
             .handle_event_at(InputEvent::Pointer(event), self.now());
@@ -1309,8 +1385,17 @@ impl HeadlessApp {
     }
 
     fn dispatch_pointer(&mut self, phase: PointerPhase, point: Point) {
-        let event = InputEvent::Pointer(PointerEvent::new(phase, point));
-        self.tree.handle_event_at(event, self.now());
+        match phase {
+            PointerPhase::Down => self.buttons.left = true,
+            PointerPhase::Up | PointerPhase::Cancel => {
+                self.buttons = MouseButtons::default();
+            }
+            PointerPhase::Move | PointerPhase::Enter | PointerPhase::Leave => {}
+        }
+        let mut event = PointerEvent::new(phase, point);
+        event.buttons = self.buttons;
+        self.tree
+            .handle_event_at(InputEvent::Pointer(event), self.now());
     }
 
     fn dispatch_character(&mut self, character: &str, modifiers: Modifiers) {
@@ -1350,6 +1435,17 @@ impl HeadlessApp {
     }
 }
 
+fn set_mouse_button(buttons: &mut MouseButtons, button: MouseButton, pressed: bool) {
+    match button {
+        MouseButton::Left => buttons.left = pressed,
+        MouseButton::Right => buttons.right = pressed,
+        MouseButton::Middle => buttons.middle = pressed,
+        MouseButton::Back => buttons.back = pressed,
+        MouseButton::Forward => buttons.forward = pressed,
+        MouseButton::Other(_) => {}
+    }
+}
+
 impl Drop for HeadlessApp {
     fn drop(&mut self) {
         // Answer still-parked requests with an error instead of dropping their
@@ -1381,6 +1477,23 @@ mod tests {
             HeadlessApp::new(Size::new(10.0, 10.0), 0.0, rui_core::view::div()),
             Err(TestError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn invalid_font_is_rejected_before_gpu_setup() {
+        match HeadlessApp::new_with_fonts(
+            Size::new(10.0, 10.0),
+            1.0,
+            rui_core::view::div(),
+            [("Broken Family", vec![1, 2, 3, 4])],
+        ) {
+            Err(TestError::InvalidArgument(message)) => {
+                assert!(message.contains("Broken Family"));
+                assert!(message.contains("font"));
+            }
+            Ok(_) => panic!("expected an invalid font error, got a running app"),
+            Err(other) => panic!("expected an invalid font error, got {other:?}"),
+        }
     }
 
     /// Builds a headless app or skips the test when no adapter is available.

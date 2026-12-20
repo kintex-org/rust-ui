@@ -14,6 +14,45 @@ via mouse wheel, trackpad and keyboard (arrows, Page Up/Down, Home/End);
 container. The core does not draw a visible scrollbar; for that there is
 `ScrollArea`.
 
+## Sticky positioning
+
+`sticky` keeps an element in normal flow, so its space stays reserved and
+siblings never move because of it. The inset utilities `top-*`, `right-*`,
+`bottom-*` and `left-*` define the minimum distance to the matching edge of
+the element's **nearest scroll-container ancestor on that axis** (any
+ancestor whose overflow is not `visible`, including `overflow-hidden`).
+Only set (non-`auto`) insets apply; if `top` and `bottom` conflict, `top`
+wins, and if `left` and `right` conflict, `left` wins. Percent insets resolve
+against the scroll container's padding box. Outer scroll containers do not
+change the shift; their scrolling moves the inner container and the sticky
+element together. Without a scroll-container ancestor the viewport is used,
+which produces no shift in practice.
+
+The element is clamped to its parent's content box, taking its own margins
+into account, so the next section eventually pushes it away. When the parent
+is itself a scroll container, its scrollable content extent acts as the
+content box. Nested sticky elements include the shift of sticky ancestors
+between them and the scroll container.
+
+When a sibling list contains a sticky element, children with a positioned
+scheme (`relative`, `absolute`, `fixed`, `sticky`) paint and hit-test after
+static siblings at the same `z-index`, keeping document order among the
+positioned children. A later absolute sibling therefore still paints above an
+earlier sticky one, and static siblings lie below. Without sticky siblings
+the existing order is unchanged. `z-index` remains the primary stacking
+order, so `z-*` still changes the order or lifts an element above an
+explicitly raised sibling.
+
+`VirtualList` positions its rows itself. A `sticky` element inside a row
+works only within that row; the list does not provide sticky sections across
+rows.
+
+Limits: rust-ui models no local elastic overscroll or rubber band, so scroll
+offsets are clamped to the scrollable range; fractional offsets are
+supported, and `display: none` clears the sticky shift. Sticky positioning
+does not alter layout bounds, layout computation, or scrollable content
+extents.
+
 Programmatically you control scroll containers via `TreeHandle` (from
 `UiTree::handle()`, `BuildCx::handle()` or `NodeRef`):
 

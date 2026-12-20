@@ -9,7 +9,9 @@ use std::time::Instant;
 
 use crate::access::AccessAction;
 use crate::geom::{Point, Size};
-use crate::traits::{Clipboard, MemoryClipboard, SystemSettings, WindowCommand};
+use crate::traits::{
+    Clipboard, MemoryClipboard, SystemSettings, UrlError, WindowCommand, validate_open_url,
+};
 use crate::tree::NodeId;
 
 /// Semantic event kind registered on elements with `Element::on`.
@@ -1212,5 +1214,37 @@ impl<'a> EventCtx<'a> {
     /// ```
     pub fn window_command(&mut self, command: WindowCommand) {
         self.actions.borrow_mut().window_commands.push(command);
+    }
+
+    /// Validates a URL and queues [`WindowCommand::OpenUrl`] for the runner.
+    ///
+    /// The URL is validated immediately with
+    /// [`validate_open_url`]; an invalid URL
+    /// returns the error and queues nothing. A valid URL is forwarded by the
+    /// app runner to [`Platform::open_url`](crate::traits::Platform::open_url),
+    /// which validates it again.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::events::{Event, EventCtx, EventPhase, InputEvent, Modifiers, WindowEvent};
+    /// use rui_core::traits::{UrlError, WindowCommand};
+    /// use rui_core::tree::NodeId;
+    ///
+    /// let input = InputEvent::Window(WindowEvent::CloseRequested);
+    /// let mut cx = EventCtx::new(Event::Click, &input, NodeId(1), NodeId(1), EventPhase::Bubble, Modifiers::NONE, None);
+    /// assert_eq!(
+    ///     cx.open_url(" https://example.com"),
+    ///     Err(UrlError::LeadingWhitespace)
+    /// );
+    /// cx.open_url("https://example.com").unwrap();
+    /// ```
+    pub fn open_url(&mut self, url: &str) -> Result<(), UrlError> {
+        validate_open_url(url)?;
+        self.actions
+            .borrow_mut()
+            .window_commands
+            .push(WindowCommand::OpenUrl(url.to_owned()));
+        Ok(())
     }
 }
