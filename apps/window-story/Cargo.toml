@@ -1,0 +1,15 @@
+[package]
+name = "window-story"
+description = "Story app for custom fonts, custom title bars, drag regions, and window controls"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rui = { workspace = true, features = ["icons"] }
