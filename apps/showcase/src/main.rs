@@ -64,6 +64,7 @@ catalog! {
         "empty", "Empty", "Placeholder for a view without content, with actions.", true, false, items::empty_demo;
         "icon", "Icon", "Lucide icon in the current text color with size, stroke width, and label.", true, false, items::icon::default;
         "collapsible", "Collapsible", "Section that a trigger shows and hides.", true, false, items::collapsible::default;
+        "table", "Table", "Table with shared grid columns, selected rows, hover, horizontal scrolling, and truncation.", true, true, items::table::default;
     ]
     "Form Controls" => [
         "input", "Input", "Single-line text field with placeholder, validation error, and disabled states.", true, false, items::inputs;

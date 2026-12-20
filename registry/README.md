@@ -91,8 +91,9 @@ against it and produces a hostable registry directory with inline contents.
   AlertDialog bring `overlay` (darkening, no text token) and
   `muted-foreground`, Popover, DropdownMenu, ContextMenu, Select and
   Combobox `popover`, `popover-foreground` and `muted-foreground`, Toast
-  `popover`, `popover-foreground` and `muted-foreground`; Tooltip uses the
-  init tokens `foreground`/`background` and brings no own tokens.
+  `popover`, `popover-foreground` and `muted-foreground`, Sheet `overlay` and
+  `muted-foreground`, Table `muted-foreground`; Tooltip and Resizable use the
+  init tokens and bring no own tokens.
 - **Contrast of the token pairs** (by WCAG relative luminance; measured in
   the fixture tests `registry_overlay_text_meets_contrast_in_light_and_dark`
   and `registry_contrast_for_button_variants_tabs_and_placeholder`, which fail
@@ -145,6 +146,11 @@ against it and produces a hostable registry directory with inline contents.
     as the next-to-last child.
   - In an Input Group a click on an addon also focuses a text area. A `Kbd` in
     an addon needs its radius and margin as a class.
+  - Table has no CSS table layout and takes an explicit `columns` grid
+    template shared through context by all rows; the selector rules for the
+    last body row, expanded rows and checkbox cells are missing (cells truncate
+    by default instead of widening the table), and `selected` drives the
+    selected row state.
   - AlertDialog lacks the small size and the media area, Tabs the line
     variant and the vertical orientation, Combobox chips, groups and the
     remove button.
@@ -171,8 +177,10 @@ against it and produces a hostable registry directory with inline contents.
   Checkbox (tri-state with check/minus SVG), RadioGroup (exclusive options
   with dot indicator), Switch (`data-[state=…]:` incl. dark-mode thumb and
   `motion-reduce:`), Slider (single value and two-thumb range), Tabs (compact
-  `w-fit` list, trigger, content with `data-[state=active]:`) and ScrollArea
-  (viewport with rounded scrollbar thumb).
+  `w-fit` list, trigger, content with `data-[state=active]:`), ScrollArea
+  (viewport with rounded scrollbar thumb), Table (shared grid columns,
+  header/body/footer, selected rows, hover, horizontal scrolling, truncating
+  cells).
 - Display and feedback components:
   - Kbd (`Kbd` for one key, `KbdGroup` for a combination). It only shows its
     children and registers no shortcut.
@@ -310,6 +318,7 @@ shadcn/ui-styled components and blocks; `init` creates `src/ui/mod.rs`
 and `add` wires the copied modules. The fixture `apps/registry-fixture`
 compiles every registry item verbatim and checks mounting, basic interactions
 (Dialog, AlertDialog, Popover, menu, ContextMenu, Select, Combobox, Checkbox,
-RadioGroup, Slider, Textarea, ScrollArea, Toast, Tooltip, app shell) as well
+RadioGroup, Slider, Textarea, ScrollArea, Table, Toast,
+Tooltip, app shell) as well
 as the text contrasts in light and dark; a CLI integration test runs `init` +
 `add` of every registry item in a fresh temp project and builds offline.

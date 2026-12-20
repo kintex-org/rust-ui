@@ -60,6 +60,7 @@ registry_item!(toggle, "toggle.rs");
 registry_item!(toggle_group, "toggle-group.rs");
 registry_item!(field, "field.rs");
 registry_item!(input_group, "input-group.rs");
+registry_item!(table, "table.rs");
 
 #[cfg(test)]
 mod tests {
@@ -80,7 +81,8 @@ mod tests {
         alert, alert_dialog, app_shell, avatar, badge, button, card, checkbox, collapsible,
         combobox, context_menu, dialog, dropdown_menu, empty, field, icon, input, input_group, kbd,
         label, popover, progress, radio_group, scroll_area, select, separator, settings_page,
-        skeleton, slider, spinner, switch, tabs, textarea, toast, toggle, toggle_group, tooltip,
+        skeleton, slider, spinner, switch, table, tabs, textarea, toast, toggle, toggle_group,
+        tooltip,
     };
 
     fn headless_app(root: impl View) -> Option<HeadlessApp> {
@@ -3965,5 +3967,159 @@ mod tests {
             settle(&mut app);
             assert!(app.query_one(&field).expect("field").disabled);
         }
+    }
+    #[test]
+    fn registry_table_aligns_columns_and_tracks_selection_hover_and_scroll() {
+        let selected = signal(true);
+        let long = "A very long workspace description that should truncate inside its column";
+        let Some(mut app) = headless_app(view! {
+            <div class="w-80 bg-background text-foreground">
+                <table::Table
+                    label="Invoices"
+                    columns={tw!("grid-cols-[10rem_6rem_6rem]")}
+                    class="rounded-lg border border-border"
+                >
+                    <table::TableHeader>
+                        <table::TableRow selected={false}>
+                            <table::TableHead>"Invoice"</table::TableHead>
+                            <table::TableHead>"Status"</table::TableHead>
+                            <table::TableHead>"Method"</table::TableHead>
+                        </table::TableRow>
+                    </table::TableHeader>
+                    <table::TableBody>
+                        <table::TableRow selected={selected}>
+                            <table::TableCell>"INV001"</table::TableCell>
+                            <table::TableCell>{long}</table::TableCell>
+                            <table::TableCell>"Card"</table::TableCell>
+                        </table::TableRow>
+                        <table::TableRow selected={false}>
+                            <table::TableCell>"INV002"</table::TableCell>
+                            <table::TableCell>"Pending"</table::TableCell>
+                            <table::TableCell>"PayPal"</table::TableCell>
+                        </table::TableRow>
+                    </table::TableBody>
+                    <table::TableFooter>
+                        <table::TableRow selected={false}>
+                            <table::TableCell class="col-span-2">"Total"</table::TableCell>
+                            <table::TableCell>"$1.00"</table::TableCell>
+                        </table::TableRow>
+                    </table::TableFooter>
+                    <table::TableCaption>"Invoices from this month."</table::TableCaption>
+                </table::Table>
+            </div>
+        }) else {
+            return;
+        };
+
+        // Roles: table, column headers, rows, and cells.
+        let table = Query::by_role(AccessRole::Table).name("Invoices");
+        app.query_one(&table).expect("table role and label");
+        let headers = app
+            .query(&Query::by_role(AccessRole::ColumnHeader))
+            .expect("headers");
+        assert_eq!(headers.len(), 3);
+        assert_eq!(headers[0].name.as_deref(), Some("Invoice"));
+        let rows = app.query(&Query::by_role(AccessRole::Row)).expect("rows");
+        assert_eq!(rows.len(), 4);
+        let cell = Query::by_role(AccessRole::Cell).name("INV001");
+        app.query_one(&cell).expect("cell role and contents");
+
+        // The header and body cells of a column share the same grid tracks.
+        let header = app
+            .query_one(&Query::by_role(AccessRole::ColumnHeader).name("Invoice"))
+            .expect("first header")
+            .bounds;
+        let first = app.query_one(&cell).expect("first cell").bounds;
+        let status_header = app
+            .query_one(&Query::by_role(AccessRole::ColumnHeader).name("Status"))
+            .expect("second header")
+            .bounds;
+        let second = app
+            .query_one(&Query::by_role(AccessRole::Cell).name(long))
+            .expect("long cell")
+            .bounds;
+        assert!(
+            (header.origin.x - first.origin.x).abs() < 0.5,
+            "{header:?} {first:?}"
+        );
+        assert!((status_header.origin.x - second.origin.x).abs() < 0.5);
+        assert!((header.size.width - first.size.width).abs() < 0.5);
+        assert!((status_header.size.width - second.size.width).abs() < 0.5);
+
+        // Long text truncates inside its column instead of widening the grid.
+        assert!(second.size.width <= 96.5, "{second:?}");
+        let long_node = app
+            .query_one(&Query::by_role(AccessRole::Cell).name(long))
+            .expect("long")
+            .node_id();
+        let style = app.tree().node(long_node).expect("cell").computed_style();
+        assert_eq!(style.text_overflow, rui::style::TextOverflow::Ellipsis);
+        assert_eq!(style.overflow_x, rui::style::Overflow::Hidden);
+
+        // Selected row state drives data-state and aria-selected.
+        let row_bounds = app.query_one(&cell).expect("cell").bounds;
+        let row = app
+            .query(&Query::by_role(AccessRole::Row))
+            .expect("rows")
+            .into_iter()
+            .find(|row| {
+                row.bounds.origin.y <= row_bounds.origin.y
+                    && row.bounds.origin.y + row.bounds.size.height
+                        >= row_bounds.origin.y + row_bounds.size.height
+            })
+            .expect("selected row")
+            .node_id();
+        assert_eq!(attr(&app, row, "data-state").as_deref(), Some("selected"));
+        assert_eq!(attr(&app, row, "aria-selected").as_deref(), Some("true"));
+        assert_eq!(app.access_map()[&row].selected, Some(true));
+        assert_eq!(
+            background(&app, row).to_u8(),
+            token_rgba("muted", false),
+            "selected row uses bg-muted"
+        );
+        selected.set(false);
+        settle(&mut app);
+        assert_eq!(attr(&app, row, "data-state"), None);
+        assert_eq!(attr(&app, row, "aria-selected").as_deref(), Some("false"));
+        assert_eq!(app.access_map()[&row].selected, Some(false));
+        assert_eq!(background(&app, row).a, 0.0);
+
+        // Hover highlights an unselected row.
+        let second_bounds = app
+            .query_one(&Query::by_role(AccessRole::Cell).name("INV002"))
+            .expect("second")
+            .bounds;
+        let second_row = app
+            .query(&Query::by_role(AccessRole::Row))
+            .expect("rows")
+            .into_iter()
+            .find(|row| {
+                row.bounds.origin.y <= second_bounds.origin.y
+                    && row.bounds.origin.y + row.bounds.size.height
+                        >= second_bounds.origin.y + second_bounds.size.height
+            })
+            .expect("second row")
+            .node_id();
+        let center = app.tree().node(second_row).expect("row").bounds().center();
+        move_to(&mut app, center);
+        app.advance_time(Duration::from_millis(300))
+            .expect("hover settle");
+        let hover = background(&app, second_row);
+        assert!(hover.a > 0.0, "hovered row gets a background");
+
+        // The outer container scrolls horizontally when the tracks overflow.
+        let container = node_with_class(&app, "overflow-x-auto");
+        assert_eq!(
+            app.tree()
+                .node(container)
+                .expect("container")
+                .computed_style()
+                .overflow_x,
+            rui::style::Overflow::Auto
+        );
+        let center = app.query_one(&table).expect("table").center();
+        app.scroll(center, 80.0, 0.0).expect("scroll table");
+        settle(&mut app);
+        assert!(app.tree().scroll_offset(container).x > 0.0);
     }
 }

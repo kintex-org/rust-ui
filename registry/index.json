@@ -296,6 +296,14 @@
       "version": "0.1.0",
       "categories": ["form"],
       "item": "items/input-group.json"
+    },
+    {
+      "name": "table",
+      "type": "component",
+      "description": "Table with shared grid columns, header, body, footer, caption, selected rows, hover, horizontal scrolling, and truncating cells",
+      "version": "0.1.0",
+      "categories": ["display", "layout"],
+      "item": "items/table.json"
     }
   ]
 }

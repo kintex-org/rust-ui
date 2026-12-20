@@ -387,3 +387,24 @@ fn focused_input_group_snapshots() {
     app.click(Query::by_text("12 results")).unwrap();
     assert_themes(&mut app, "input-group-focused");
 }
+
+#[test]
+fn table_snapshots() {
+    let stories: &[Story] = &[
+        ("table", Size::new(620., 380.), || {
+            AnyView::new(items::table::default())
+        }),
+        ("table-scroll", Size::new(420., 260.), || {
+            AnyView::new(items::table::horizontal_scroll())
+        }),
+    ];
+    for (name, size, build) in stories {
+        let Some(mut app) = app(
+            *size,
+            view! { <div class="flex h-full w-full items-center justify-center bg-background p-6 text-foreground">{build()}</div> },
+        ) else {
+            return;
+        };
+        assert_themes(&mut app, name);
+    }
+}
