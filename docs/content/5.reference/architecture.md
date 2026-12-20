@@ -284,8 +284,9 @@ Implementations with their own marker types (they prevent overlap with `From<T>`
 `ValueTag` for every `'static` value, `SignalTag` for `Signal<T>`, `MemoTag` for
 `Memo<T>`, `PropTag` for `Prop<T>`, `ClosureTag` for `Fn() -> T`, `StrTag` for
 `&'static str` into `String`. `ImageSrcTag` converts `&'static str`, `String`,
-`Arc<str>`, `Arc<Image>`, `Arc<[u8]>`, `EncodedImage`, and string signals/memos/props
-into `ImageSrc`; `ImageClosureTag` does the same for closures returning a string.
+`Arc<str>`, `Image`, `Arc<Image>`, `Arc<[u8]>`, `EncodedImage`, and string
+signals/memos/props into `ImageSrc`; `ImageClosureTag` does the same for closures
+returning a string.
 For attributes, `AttrValue` (`&'static str`,
 `String`, `bool`: `true` → `Some("true")`, `false` → `None`) is added with `AttrTag`,
 `AttrSignalTag`, `AttrMemoTag` and `AttrClosureTag`.
@@ -311,9 +312,10 @@ pub trait View: 'static {
   `ComponentView`. Strings, `Signal<String>` and `Memo<String>` are mounted as text nodes.
 - Builders: `div()`, `text(IntoProp<String>)`,
   `img(IntoProp<ImageSrc>, alt)`, `svg(IntoProp<String>)` yield an `Element`.
-  `ImageSrc` is a path/inline SVG string, decoded RGBA (`Arc<Image>`), or encoded
-  image bytes (`Arc<[u8]>`, `EncodedImage`); `From` conversions and existing
-  string/reactive string callers keep compiling. Content identity is computed
+  `ImageSrc` is a path/inline SVG string, decoded RGBA (`Image` or `Arc<Image>`,
+  including clipboard images), or encoded image bytes (`Arc<[u8]>`,
+  `EncodedImage`); `From` conversions and existing string/reactive string callers
+  keep compiling. Content identity is computed
   once for bytes (content hash) and is pointer-based for RGBA, so repeated
   frames do not hash pixels. Methods: `class(IntoProp<Class>)`,
   `class_if(IntoProp<bool>, IntoProp<Class>)`, `style` (`InlineStyle` closure),
@@ -804,7 +806,7 @@ preloads scene images for deterministic screenshots. Failed files are retried
 after a 500 ms backoff doubling up to 30 s, or immediately when the file's size
 or modification time changes, instead of decoding every frame. `ImageLoadState`
 signals (`image_load_state`/`set_image_load_state`) expose Loading, Loaded, and
-Failed to views; the registry Avatar follows them to show or hide its fallback.
+Failed to views, so components such as Avatar can show or hide fallbacks.
 Evicted cache entries drop their decoded pixels within the existing byte-bounded
 cache rules. `Surface` items draw their texture from the
 `SurfaceRegistry`; a thread-local paint registration in `rui-render` lets the

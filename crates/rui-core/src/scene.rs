@@ -190,10 +190,12 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
 /// use rui_core::scene::{Image, ImageSrc};
 ///
 /// let path = ImageSrc::from("logo.svg");
-/// let rgba = ImageSrc::from(Arc::new(Image::new(1, 1, vec![255; 4])));
+/// let rgba = ImageSrc::from(Image::new(1, 1, vec![255; 4]));
+/// let shared = ImageSrc::from(Arc::new(Image::new(1, 1, vec![255; 4])));
 /// let bytes = ImageSrc::from(Arc::<[u8]>::from(vec![0_u8, 1, 2]));
 /// assert!(!path.is_empty());
 /// assert!(!rgba.is_empty());
+/// assert!(!shared.is_empty());
 /// assert!(!bytes.is_empty());
 /// ```
 #[derive(Clone, Debug)]
@@ -264,6 +266,14 @@ impl From<Arc<str>> for ImageSrc {
     fn from(value: Arc<str>) -> Self {
         Self {
             kind: ImageSrcKind::Text(value),
+        }
+    }
+}
+
+impl From<Image> for ImageSrc {
+    fn from(value: Image) -> Self {
+        Self {
+            kind: ImageSrcKind::Rgba(Arc::new(value)),
         }
     }
 }

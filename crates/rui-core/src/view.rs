@@ -2191,8 +2191,8 @@ pub fn text<M>(content: impl IntoProp<String, M>) -> Element {
 /// Creates an image element builder.
 ///
 /// `src` accepts a file path or inline SVG string, pre-decoded RGBA pixels
-/// (`Arc<Image>`), or encoded image bytes (`Arc<[u8]>`) through [`ImageSrc`].
-/// String properties, signals, memos, and closures keep working.
+/// (`Image` or `Arc<Image>`), or encoded image bytes (`Arc<[u8]>`) through
+/// [`ImageSrc`]. String properties, signals, memos, and closures keep working.
 ///
 /// ```rust
 /// use std::sync::Arc;
@@ -2200,7 +2200,8 @@ pub fn text<M>(content: impl IntoProp<String, M>) -> Element {
 /// use rui_core::view::img;
 ///
 /// let _image = img("logo.svg", "Logo");
-/// let _rgba = img(Arc::new(Image::new(1, 1, vec![255; 4])), "Pixel");
+/// let _rgba = img(Image::new(1, 1, vec![255; 4]), "Pixel");
+/// let _shared = img(Arc::new(Image::new(1, 1, vec![255; 4])), "Shared");
 /// let _bytes = img(Arc::<[u8]>::from(vec![0_u8; 4]), "Bytes");
 /// ```
 pub fn img<SM, AM>(src: impl IntoProp<ImageSrc, SM>, alt: impl IntoProp<String, AM>) -> Element {

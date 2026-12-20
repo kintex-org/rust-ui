@@ -516,6 +516,12 @@ impl IntoProp<ImageSrc, ImageSrcTag> for Arc<str> {
     }
 }
 
+impl IntoProp<ImageSrc, ImageSrcTag> for Image {
+    fn into_prop(self) -> Prop<ImageSrc> {
+        Prop::Value(ImageSrc::from(self))
+    }
+}
+
 impl IntoProp<ImageSrc, ImageSrcTag> for Arc<Image> {
     fn into_prop(self) -> Prop<ImageSrc> {
         Prop::Value(ImageSrc::from(self))

@@ -267,6 +267,7 @@ fn image_inside_scrolled_container_paints_clips_and_hit_tests() {
 #[test]
 fn image_accepts_in_memory_rgba_and_encoded_bytes() {
     let rgba = std::sync::Arc::new(Image::new(2, 2, [0, 255, 0, 255].repeat(4)));
+    let pasted = Image::new(2, 2, [255, 255, 0, 255].repeat(4));
     let encoded_image = Image::new(2, 2, [0, 0, 255, 255].repeat(4));
     let bytes: std::sync::Arc<[u8]> = rui::render::image_to_png(&encoded_image)
         .expect("encode PNG")
@@ -274,14 +275,17 @@ fn image_accepts_in_memory_rgba_and_encoded_bytes() {
     let Some(mut app) = app_with(view! {
         <div class="flex items-start">
             <img src={rgba.clone()} alt="rgba" test_id="rgba" />
+            <img src={pasted} alt="pasted" test_id="pasted" />
             <img src={bytes.clone()} alt="bytes" test_id="bytes" />
         </div>
     }) else {
         return;
     };
     assert_eq!(bounds(&mut app, "rgba").size, Size::new(2.0, 2.0));
+    assert_eq!(bounds(&mut app, "pasted").size, Size::new(2.0, 2.0));
     assert_eq!(bounds(&mut app, "bytes").size, Size::new(2.0, 2.0));
     let image = app.screenshot().expect("screenshot");
     assert_eq!(pixel(&image, 1, 1), [0, 255, 0, 255], "RGBA source draws");
-    assert_eq!(pixel(&image, 3, 1), [0, 0, 255, 255], "encoded bytes draw");
+    assert_eq!(pixel(&image, 3, 1), [255, 255, 0, 255], "Image value draws");
+    assert_eq!(pixel(&image, 5, 1), [0, 0, 255, 255], "encoded bytes draw");
 }
