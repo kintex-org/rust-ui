@@ -150,24 +150,45 @@ pub(crate) fn titlebar_style(options: &WindowOptions) -> TitleBarStyle {
     }
 }
 
-/// Computes the origin of close, minimize, and zoom buttons in title bar space.
-///
-/// The inputs and result are in logical pixels; `position` is the top-left
-/// offset inside the title bar.
+/// Geometry of the native title bar container and its traffic lights.
 #[cfg(any(target_os = "macos", test))]
-pub(crate) fn traffic_light_origins(
-    titlebar_height: f32,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TrafficLightGeometry {
+    /// Height of the title bar container view.
+    pub(crate) container_height: f32,
+    /// Bottom origin of the container in window coordinates.
+    pub(crate) container_origin_y: f32,
+    /// Origins of the close, minimize, and zoom buttons in container space.
+    pub(crate) button_origins: [(f32, f32); 3],
+}
+
+/// Computes the title bar container and traffic light geometry.
+///
+/// All values are logical pixels. `position` is the top-left offset of the
+/// buttons from the window top-left corner. The container grows to keep the
+/// buttons clickable for tall offsets; their top edge sits at `position.y`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn traffic_light_geometry(
+    window_height: f32,
+    native_height: f32,
     button_width: f32,
     button_height: f32,
     gap: f32,
     position: Point,
-) -> [(f32, f32); 3] {
-    let y = titlebar_height - button_height - position.y;
-    [
-        (position.x, y),
-        (position.x + button_width + gap, y),
-        (position.x + 2.0 * (button_width + gap), y),
-    ]
+) -> TrafficLightGeometry {
+    let container_height = native_height.max(button_height + 2.0 * position.y);
+    let container_origin_y = window_height - container_height;
+    let y = container_height - position.y - button_height;
+    let stride = button_width + gap;
+    TrafficLightGeometry {
+        container_height,
+        container_origin_y,
+        button_origins: [
+            (position.x, y),
+            (position.x + stride, y),
+            (position.x + 2.0 * stride, y),
+        ],
+    }
 }
 
 /// Builds winit window attributes from the core window options.
@@ -265,9 +286,28 @@ mod tests {
     }
 
     #[test]
-    fn traffic_light_origins_keep_order_and_top_left_offset() {
-        let origins = traffic_light_origins(28.0, 14.0, 14.0, 8.0, Point::new(12.0, 10.0));
-        assert_eq!(origins, [(12.0, 4.0), (34.0, 4.0), (56.0, 4.0)]);
+    fn traffic_light_geometry_handles_top_offsets() {
+        for (offset, expected_height, expected_origin_y, expected_top) in [
+            (0.0, 28.0, 14.0, 0.0),
+            (10.0, 34.0, 10.0, 10.0),
+            (20.0, 54.0, 20.0, 20.0),
+            (30.0, 74.0, 30.0, 30.0),
+        ] {
+            let geometry =
+                traffic_light_geometry(800.0, 28.0, 14.0, 14.0, 8.0, Point::new(12.0, offset));
+            assert_eq!(geometry.container_height, expected_height);
+            assert_eq!(geometry.container_origin_y, 800.0 - expected_height);
+            assert_eq!(
+                geometry.button_origins,
+                [
+                    (12.0, expected_origin_y),
+                    (12.0 + 14.0 + 8.0, expected_origin_y),
+                    (12.0 + 2.0 * (14.0 + 8.0), expected_origin_y),
+                ]
+            );
+            let top_edge = geometry.container_height - (geometry.button_origins[0].1 + 14.0);
+            assert_eq!(top_edge, expected_top);
+        }
     }
 
     #[test]

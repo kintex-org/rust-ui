@@ -221,9 +221,10 @@ enum TitleBarDoubleClick {
     None,
 }
 
-/// Maps the macOS `AppleActionOnDoubleClick` preference to an action.
-fn title_bar_double_click_action(setting: Option<&str>) -> TitleBarDoubleClick {
-    match setting
+/// Maps the macOS `AppleActionOnDoubleClick` preference and the window's
+/// resizability to an action. Non-resizable windows never change size.
+fn title_bar_double_click_action(setting: Option<&str>, resizable: bool) -> TitleBarDoubleClick {
+    let action = match setting
         .map(str::trim)
         .map(str::to_ascii_lowercase)
         .as_deref()
@@ -232,6 +233,11 @@ fn title_bar_double_click_action(setting: Option<&str>) -> TitleBarDoubleClick {
         Some("none") => TitleBarDoubleClick::None,
         Some("maximize") | Some("zoom") | None => TitleBarDoubleClick::ToggleMaximize,
         Some(_) => TitleBarDoubleClick::ToggleMaximize,
+    };
+    if !resizable && action == TitleBarDoubleClick::ToggleMaximize {
+        TitleBarDoubleClick::None
+    } else {
+        action
     }
 }
 
@@ -740,7 +746,8 @@ impl Platform for PlatformState {
                 let setting = crate::native::title_bar_double_click_setting();
                 #[cfg(not(target_os = "macos"))]
                 let setting: Option<String> = None;
-                match title_bar_double_click_action(setting.as_deref()) {
+                match title_bar_double_click_action(setting.as_deref(), entry.window.is_resizable())
+                {
                     TitleBarDoubleClick::ToggleMaximize => {
                         entry.window.set_maximized(!entry.window.is_maximized());
                     }
@@ -1453,20 +1460,32 @@ mod tests {
     #[test]
     fn title_bar_double_click_maps_system_preference() {
         assert_eq!(
-            title_bar_double_click_action(Some("Minimize")),
+            title_bar_double_click_action(Some("Minimize"), true),
             TitleBarDoubleClick::Minimize
         );
         assert_eq!(
-            title_bar_double_click_action(Some(" none ")),
+            title_bar_double_click_action(Some(" none "), true),
             TitleBarDoubleClick::None
         );
         assert_eq!(
-            title_bar_double_click_action(Some("Maximize")),
+            title_bar_double_click_action(Some("Maximize"), true),
             TitleBarDoubleClick::ToggleMaximize
         );
         assert_eq!(
-            title_bar_double_click_action(None),
+            title_bar_double_click_action(None, true),
             TitleBarDoubleClick::ToggleMaximize
+        );
+        assert_eq!(
+            title_bar_double_click_action(Some("Maximize"), false),
+            TitleBarDoubleClick::None
+        );
+        assert_eq!(
+            title_bar_double_click_action(None, false),
+            TitleBarDoubleClick::None
+        );
+        assert_eq!(
+            title_bar_double_click_action(Some("Minimize"), false),
+            TitleBarDoubleClick::Minimize
         );
     }
 

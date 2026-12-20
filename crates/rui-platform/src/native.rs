@@ -69,25 +69,42 @@ pub(crate) fn apply_titlebar(
     let Some(titlebar_view) = (unsafe { close.superview() }) else {
         return;
     };
-    let bounds = titlebar_view.bounds();
+    // SAFETY: the title bar view belongs to the live window hierarchy above.
+    let Some(container) = (unsafe { titlebar_view.superview() }) else {
+        return;
+    };
     let close_frame = close.frame();
     let minimize_frame = minimize.frame();
     let mut gap = minimize_frame.origin.x - (close_frame.origin.x + close_frame.size.width);
     if !gap.is_finite() || gap < 0.0 {
         gap = 6.0;
     }
-    let origins = crate::window::traffic_light_origins(
-        bounds.size.height as f32,
+    let geometry = crate::window::traffic_light_geometry(
+        ns_window.frame().size.height as f32,
+        titlebar_view.frame().size.height as f32,
         close_frame.size.width as f32,
         close_frame.size.height as f32,
         gap as f32,
         position,
     );
-    for (button, (x, y)) in [&close, &minimize, &zoom].into_iter().zip(origins) {
-        button.setFrameOrigin(NSPoint {
-            x: f64::from(x),
-            y: f64::from(y),
-        });
+    let container_height = f64::from(geometry.container_height);
+    let container_y = f64::from(geometry.container_origin_y);
+    let mut container_frame = container.frame();
+    if (container_frame.size.height - container_height).abs() > 0.001
+        || (container_frame.origin.y - container_y).abs() > 0.001
+    {
+        container_frame.size.height = container_height;
+        container_frame.origin.y = container_y;
+        container.setFrame(container_frame);
+    }
+    let buttons = [&close, &minimize, &zoom];
+    for (button, (x, y)) in buttons.into_iter().zip(geometry.button_origins) {
+        let frame = button.frame();
+        let x = f64::from(x);
+        let y = f64::from(y);
+        if (frame.origin.x - x).abs() > 0.001 || (frame.origin.y - y).abs() > 0.001 {
+            button.setFrameOrigin(NSPoint { x, y });
+        }
     }
 }
 
