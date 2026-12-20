@@ -2171,12 +2171,9 @@ impl UiTree {
         if self.force_frame {
             return true;
         }
-        if self
-            .nodes
-            .iter()
-            .flatten()
-            .any(|node| !node.dirty.is_empty() || node.paint_subtree_dirty)
-        {
+        if self.nodes.iter().flatten().any(|node| {
+            (!node.dirty.is_empty() || node.paint_subtree_dirty) && self.is_framed(node.id)
+        }) {
             return true;
         }
         // Active animations (past their delay, not yet finished) keep frames
@@ -2222,6 +2219,20 @@ impl UiTree {
                 .unwrap_or(0)
                 != shared.frame_generation
         })
+    }
+
+    /// Returns whether `id` hangs below a root that frames visit.
+    ///
+    /// A mounted subtree that was never attached keeps its initial dirty
+    /// flags, because no frame reaches it. Counting those flags as pending
+    /// work would redraw the window forever. Attaching the subtree marks its
+    /// new parent dirty, which requests the frame.
+    fn is_framed(&self, id: NodeId) -> bool {
+        let mut current = id;
+        while let Some(parent) = self.node(current).and_then(|node| node.parent) {
+            current = parent;
+        }
+        self.overlay_root == Some(current) || self.roots.contains(&current)
     }
 
     /// Returns whether any root has animation entries, including animations

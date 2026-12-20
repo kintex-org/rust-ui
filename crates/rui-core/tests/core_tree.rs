@@ -5800,3 +5800,26 @@ fn an_empty_label_does_not_hide_the_referenced_one() {
     let node = output.a11y.nodes.iter().find(|node| node.id == field);
     assert_eq!(node.expect("field").label.as_deref(), Some("Email"));
 }
+
+#[test]
+fn a_detached_subtree_does_not_keep_frames_pending() {
+    struct MountsDetached;
+    impl View for MountsDetached {
+        fn mount(self, cx: &mut BuildCx<'_>) -> NodeId {
+            let _detached = div().child(text("never attached")).mount(cx);
+            div().child(text("visible")).mount(cx)
+        }
+    }
+
+    let mut tree = UiTree::new();
+    tree.mount_view(MountsDetached);
+    assert!(tree.needs_frame(), "the mounted root needs its first frame");
+    let (mut layout, mut fake) = (StubLayout::new(), FakeText::default());
+    for _ in 0..3 {
+        frame(&mut tree, &mut layout, &mut fake);
+    }
+    assert!(
+        !tree.needs_frame(),
+        "no frame reaches the detached nodes, so they must not request one"
+    );
+}
