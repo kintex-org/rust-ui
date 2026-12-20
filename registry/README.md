@@ -335,6 +335,36 @@ against it and produces a hostable registry directory with inline contents.
     off-thread highlighting above 16 KiB). It needs the facade features
     `code`, `code-all` and `icons`; `cargo rui add` enables them, and
     `code-all` can be replaced with individual `code-<language>` features.
+  - Markdown (reactive `source` rendered with `rui::markdown`; CommonMark
+    headings, paragraphs, ordered/unordered and nested lists, task lists,
+    quotes, tables with alignment, rules, fenced/indented code blocks,
+    strong/emphasis/strikethrough/inline code, links, images, soft/hard breaks,
+    bare `http(s)` autolinks and raw HTML as literal text). Needs the facade
+    features `markdown`, `code`, `code-all` and `icons`; `cargo rui add`
+    enables them, and `registry_dependencies` copies `code-block` and `table`.
+    Code blocks are rendered with `CodeBlock` (reactive source and fence
+    language; streaming a fence updates only changed lines) and tables use the
+    table item with an equal-column grid and cell alignment. `streaming`
+    defaults to true: appended `source` updates through `MarkdownStream` with
+    unfinished-syntax repair, while `streaming=false` calls `finish()` for the
+    canonical full parse; a non-prefix source resets the stream. Top-level
+    blocks keep stable `BlockId` keys: unchanged blocks retain their wrapper,
+    content nodes and cached text layouts, while a changed block remounts only
+    its content node. The engine has
+    no block-local layout or paint invalidation: a changed block marks its
+    ancestors and the root, so the frame re-runs layout and rebuilds the scene
+    for the document, and only the changed block is reshaped. Links never open
+    anything; `MarkdownLink` has the `link` role, is tabbable, activates by
+    click or Enter and calls `on_link` with the target exactly as written.
+    Task checkboxes are controlled by the model and call
+    `on_task_toggle((index, checked))` without changing state. Images never
+    load on their own: inline images show alt text (or target) unless the
+    reactive `images` map supplies a path or inline SVG per target, in which
+    case `MarkdownImage` draws it with the image view. Public parts
+    `MarkdownHeading`, `MarkdownParagraph`, `MarkdownList`, `MarkdownQuote`,
+    `MarkdownTable`, `MarkdownCodeBlock`, `MarkdownRule`, `MarkdownLink` and
+    `MarkdownImage` each take a reactive `class`; headings carry the heading
+    role and `aria-level` and lists the list role. It adds no own tokens.
   - Avatar (sizes `default`, `sm` and `lg`, `AvatarImage`, `AvatarFallback`,
     `AvatarBadge`, `AvatarGroup`, `AvatarGroupCount`).
   - Empty (`EmptyHeader`, `EmptyMedia` with the variants `default` and `icon`,
@@ -477,6 +507,7 @@ and `add` wires the copied modules. The fixture `apps/registry-fixture`
 compiles every registry item verbatim and checks mounting, basic interactions
 (Dialog, AlertDialog, Popover, menu, ContextMenu, Select, Combobox, Command,
 Checkbox, RadioGroup, Slider, Textarea, ScrollArea, Table, Resizable, Sheet,
-Sidebar, Toast, Tooltip, Window Controls, Code Block, app shell) as well
-as the text contrasts in light and dark; a CLI integration test runs `init` +
-`add` of every registry item in a fresh temp project and builds offline.
+Sidebar, Toast, Tooltip, Window Controls, Code Block, Markdown, app shell) as
+well as the text contrasts in light and dark; a CLI integration test runs
+`init` + `add` of every registry item in a fresh temp project and builds
+offline.

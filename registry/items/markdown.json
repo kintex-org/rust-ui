@@ -1,0 +1,27 @@
+{
+  "name": "markdown",
+  "type": "component",
+  "description": "Markdown renderer with CommonMark blocks and inline spans, tables, task lists, streaming updates, link and task callbacks, and restylable parts",
+  "version": "0.1.0",
+  "crates": [],
+  "features": [
+    "markdown",
+    "code",
+    "code-all",
+    "icons"
+  ],
+  "registry_dependencies": [
+    "code-block",
+    "table"
+  ],
+  "files": [
+    {
+      "path": "markdown.rs",
+      "target": "src/ui/markdown.rs"
+    }
+  ],
+  "tokens": {},
+  "categories": [
+    "display"
+  ]
+}

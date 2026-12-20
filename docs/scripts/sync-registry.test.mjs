@@ -68,6 +68,26 @@ test('sync-registry keeps code-block docs reproducible and idempotent', () => {
       .readFileSync(path.join(repoRoot, 'registry', 'items', 'code-block.rs'), 'utf8')
       .trimEnd()
     assert.ok(page.includes('```rust\n' + source + '\n```'), 'the embedded source is stale')
+
+    const markdownPage = first.get(path.join('3.components', 'markdown.md'))
+    assert.ok(markdownPage, 'markdown page was generated')
+    assert.match(markdownPage, /^group: "Components"$/m)
+    assert.match(markdownPage, /^order: 19$/m)
+    assert.match(
+      markdownPage,
+      /^stories: \["default","blocks","callbacks","streaming"\]$/m,
+    )
+    const markdownFragment = fs
+      .readFileSync(path.join(__dirname, 'fragments', 'markdown.md'), 'utf8')
+      .trimEnd()
+    assert.ok(markdownPage.includes(markdownFragment), 'markdown fragment is missing')
+    const markdownSource = fs
+      .readFileSync(path.join(repoRoot, 'registry', 'items', 'markdown.rs'), 'utf8')
+      .trimEnd()
+    assert.ok(
+      markdownPage.includes('```rust\n' + markdownSource + '\n```'),
+      'the embedded markdown source is stale',
+    )
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true })
   }

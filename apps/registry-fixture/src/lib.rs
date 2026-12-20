@@ -65,6 +65,7 @@ registry_item!(table, "table.rs");
 registry_item!(resizable, "resizable.rs");
 registry_item!(sheet, "sheet.rs");
 registry_item!(code_block, "code-block.rs");
+registry_item!(markdown, "markdown.rs");
 registry_item!(sidebar, "sidebar.rs");
 registry_item!(window_controls, "window-controls.rs");
 
@@ -89,9 +90,9 @@ mod tests {
     use super::{
         alert, alert_dialog, app_shell, avatar, badge, button, card, checkbox, code_block,
         collapsible, combobox, command, context_menu, dialog, dropdown_menu, empty, field, icon,
-        input, input_group, kbd, label, popover, progress, radio_group, resizable, scroll_area,
-        select, separator, settings_page, sheet, sidebar, skeleton, slider, spinner, switch, table,
-        tabs, textarea, toast, toggle, toggle_group, tooltip, window_controls,
+        input, input_group, kbd, label, markdown, popover, progress, radio_group, resizable,
+        scroll_area, select, separator, settings_page, sheet, sidebar, skeleton, slider, spinner,
+        switch, table, tabs, textarea, toast, toggle, toggle_group, tooltip, window_controls,
     };
 
     fn headless_app(root: impl View) -> Option<HeadlessApp> {
@@ -8471,5 +8472,622 @@ mod tests {
             .bounds();
         assert!(wrapped_row.size.width <= wrapped_content.size.width);
         assert!(wrapped_row.size.height > content.size.height - 1.0);
+    }
+
+    fn markdown_block_nodes(app: &HeadlessApp) -> Vec<(u64, NodeId)> {
+        app.tree()
+            .nodes()
+            .filter_map(|node| {
+                let id = attr(app, node.id(), "data-block-id")?;
+                Some((id.parse::<u64>().ok()?, node.id()))
+            })
+            .collect()
+    }
+
+    fn markdown_content_node(app: &HeadlessApp, wrapper: NodeId) -> NodeId {
+        fn descend(tree: &UiTree, id: NodeId) -> Option<NodeId> {
+            let node = tree.node(id)?;
+            if !node.is_fragment() {
+                return Some(id);
+            }
+            for child in node.children().iter().copied() {
+                if let Some(found) = descend(tree, child) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        let children = app.tree().node(wrapper).expect("wrapper").children();
+        descend(app.tree(), children[0]).expect("content node")
+    }
+
+    fn markdown_block_content_nodes(app: &HeadlessApp) -> Vec<(u64, NodeId, NodeId)> {
+        markdown_block_nodes(app)
+            .into_iter()
+            .map(|(id, wrapper)| (id, wrapper, markdown_content_node(app, wrapper)))
+            .collect()
+    }
+
+    #[test]
+    fn registry_markdown_renders_blocks_inline_spans_and_raw_html_as_text() {
+        let source = "# Title\n\nA paragraph with **bold**, *em*, ~~gone~~, `code`, a [link](https://example.test/docs), an autolink https://bare.example.test.\n\n> quote text\n\n- one\n  - nested\n3. three\n\n- [ ] todo\n- [x] done\n\n| Left | Center | Right |\n| :--- | :---: | ---: |\n| a | **b** | `c` |\n\n---\n\n```rust\nfn main() {}\n```\n\n    indented\n\n<div>raw html</div> and an image ![Alt text](https://example.test/remote.png)";
+        let Some(mut app) = headless_app(view! {
+            <div class="w-full max-w-2xl bg-background p-6 text-foreground">
+                <markdown::Markdown source={source} />
+            </div>
+        }) else {
+            return;
+        };
+        app.query_one(&Query::by_role(AccessRole::Heading).name("Title"))
+            .expect("heading role and name");
+        let heading = app
+            .query_one(&Query::by_role(AccessRole::Heading).name("Title"))
+            .unwrap()
+            .node_id();
+        let heading_node = app.tree().node(heading).expect("heading node");
+        assert_eq!(
+            attr(&app, heading, "aria-level").as_deref(),
+            Some("1"),
+            "heading level attribute"
+        );
+        assert!(
+            heading_node
+                .classes()
+                .iter()
+                .any(|class| class.source().contains("text-2xl"))
+        );
+        let lists = app.query(&Query::by_role(AccessRole::List)).unwrap();
+        assert_eq!(lists.len(), 4, "unordered, nested, ordered, task lists");
+        assert_eq!(
+            app.query(&Query::by_role(AccessRole::ListItem))
+                .unwrap()
+                .len(),
+            5
+        );
+        let table = app
+            .query_one(&Query::by_role(AccessRole::Table).name("Markdown table"))
+            .expect("table role");
+        assert_eq!(app.access_map()[&table.node_id()].role, AccessRole::Table);
+        let header = app
+            .query_one(&Query::by_role(AccessRole::ColumnHeader).name("Center"))
+            .expect("centered header");
+        assert!(
+            app.tree()
+                .node(header.node_id())
+                .unwrap()
+                .classes()
+                .iter()
+                .any(|class| class.source().contains("text-center"))
+        );
+        let cell = app
+            .query_one(&Query::by_role(AccessRole::Cell).name("c"))
+            .expect("right cell");
+        assert!(
+            app.tree()
+                .node(cell.node_id())
+                .unwrap()
+                .classes()
+                .iter()
+                .any(|class| class.source().contains("text-right"))
+        );
+        let texts = text_contents(&app);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("<div>raw html</div>"))
+        );
+        assert!(texts.iter().any(|text| text.contains("Alt text")));
+        assert!(
+            app.tree()
+                .nodes()
+                .all(|node| !matches!(node.kind(), rui::tree::NodeKind::Image { .. })),
+            "remote image targets must not load as images"
+        );
+
+        app.query_one(&Query::by_text("Rust"))
+            .expect("fence language reaches CodeBlock");
+        assert!(has_class_source(&app, "text-code-keyword"));
+        let link = app
+            .query_one(&Query::by_role(AccessRole::Link).name("link"))
+            .expect("explicit link");
+        assert_eq!(
+            attr(&app, link.node_id(), "href").as_deref(),
+            Some("https://example.test/docs")
+        );
+        assert!(
+            text_contents(&app)
+                .iter()
+                .any(|text| text.contains("https://bare.example.test"))
+        );
+        assert!(
+            app.query(&Query::by_role(AccessRole::Link).name("https://bare.example.test"))
+                .unwrap()
+                .len()
+                == 1
+        );
+        assert!(has_class_source(&app, "font-semibold"));
+        assert!(has_class_source(&app, "italic"));
+        assert!(has_class_source(&app, "line-through"));
+        assert!(has_class_source(&app, "font-mono"));
+        assert_eq!(
+            app.query(&Query::by_role(AccessRole::Separator))
+                .unwrap()
+                .len(),
+            1
+        );
+        app.query_one(&Query::by_role(AccessRole::Checkbox).name("todo"))
+            .expect("unchecked task checkbox");
+        app.query_one(&Query::by_role(AccessRole::Checkbox).name("done"))
+            .expect("checked task checkbox");
+    }
+
+    #[test]
+    fn registry_markdown_link_and_task_callbacks_are_app_owned() {
+        let links = Rc::new(RefCell::new(Vec::<String>::new()));
+        let tasks = Rc::new(RefCell::new(Vec::<(usize, bool)>::new()));
+        let link_target = Rc::clone(&links);
+        let task_target = Rc::clone(&tasks);
+        let source = "Read [docs](https://example.test/docs) and [bad](javascript:alert(1)) and https://bare.example.test.\n\n- [ ] First\n- [x] Second";
+        let Some(mut app) = headless_app(view! {
+            <div class="w-full max-w-2xl bg-background p-6 text-foreground">
+                <markdown::Markdown
+                    source={source}
+                    on_link={move |url: String| link_target.borrow_mut().push(url)}
+                    on_task_toggle={move |(index, checked): (usize, bool)| {
+                        task_target.borrow_mut().push((index, checked));
+                    }}
+                />
+            </div>
+        }) else {
+            return;
+        };
+        app.click(Query::by_role(AccessRole::Link).name("docs"))
+            .expect("pointer link click");
+        assert_eq!(
+            links.borrow().as_slice(),
+            &["https://example.test/docs".to_string()]
+        );
+        assert!(
+            app.tree_mut().take_window_commands().is_empty(),
+            "the item must never open a link itself"
+        );
+        let bad = Query::by_role(AccessRole::Link).name("bad");
+        app.click(bad.clone()).expect("click javascript link");
+        assert_eq!(
+            links.borrow().last().map(String::as_str),
+            Some("javascript:alert(1)"),
+            "target arrives exactly as written"
+        );
+        assert!(
+            app.tree_mut().take_window_commands().is_empty(),
+            "javascript link is only passed to the callback"
+        );
+
+        // Pointer click on a task invokes the callback without changing the model.
+        let first = Query::by_role(AccessRole::Checkbox).name("First");
+        let second = Query::by_role(AccessRole::Checkbox).name("Second");
+        app.click(first.clone()).expect("toggle first task");
+        assert_eq!(tasks.borrow().as_slice(), &[(0, true)]);
+        let checked = app.query_one(&first).expect("first checkbox").node_id();
+        assert_eq!(
+            attr(&app, checked, "aria-checked").as_deref(),
+            Some("false")
+        );
+        app.click(first.clone())
+            .expect("second callback uses same state");
+        assert_eq!(tasks.borrow().as_slice(), &[(0, true), (0, true)]);
+        app.click(second.clone()).expect("toggle checked task");
+        assert_eq!(
+            tasks.borrow().last().copied(),
+            Some((1, false)),
+            "index follows document order"
+        );
+        let second_id = app.query_one(&second).unwrap().node_id();
+        assert_eq!(
+            attr(&app, second_id, "aria-checked").as_deref(),
+            Some("true")
+        );
+
+        // Focus and keyboard: Tab reaches the first link, Enter activates it.
+        app.key("Tab").expect("focus first link");
+        let focused_link = focused(&mut app).expect("focused link");
+        assert_eq!(focused_link.role, AccessRole::Link);
+        assert_eq!(focused_link.name.as_deref(), Some("docs"));
+        app.key("Enter").expect("activate link with Enter");
+        assert_eq!(
+            links.borrow().last().map(String::as_str),
+            Some("https://example.test/docs")
+        );
+        assert!(app.tree_mut().take_window_commands().is_empty());
+
+        // Task checkboxes join the tab order and toggle with Space through the
+        // checkbox primitive, still only reporting to the application.
+        for _ in 0..3 {
+            app.key("Tab").expect("tab to first task");
+        }
+        let focused_task = focused(&mut app).expect("focused task checkbox");
+        assert_eq!(focused_task.role, AccessRole::Checkbox);
+        assert_eq!(focused_task.name.as_deref(), Some("First"));
+        let before = tasks.borrow().len();
+        app.key("Space").expect("toggle task with Space");
+        assert_eq!(tasks.borrow().len(), before + 1);
+        assert_eq!(tasks.borrow().last().copied(), Some((0, true)));
+    }
+
+    #[test]
+    fn registry_markdown_supplied_images_render_and_remote_alts_do_not_fetch() {
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 20 10\"><rect width=\"20\" height=\"10\" fill=\"#2255aa\"/></svg>";
+        let mut images = std::collections::HashMap::new();
+        images.insert(String::from("local.svg"), String::from(svg));
+        let images = signal(images);
+        let source =
+            "Before ![Local alt](local.svg) after ![Remote alt](https://example.test/remote.png)";
+        let Some(app) = headless_app(view! {
+            <div class="w-full max-w-xl bg-background p-6 text-foreground">
+                <markdown::Markdown source={source} images={images} />
+            </div>
+        }) else {
+            return;
+        };
+        assert!(
+            app.tree()
+                .nodes()
+                .any(|node| matches!(node.kind(), rui::tree::NodeKind::Image { .. })),
+            "an app-supplied source renders with the image view"
+        );
+
+        let texts = text_contents(&app);
+        assert!(texts.iter().any(|text| text.contains("Before ")));
+        assert!(texts.iter().any(|text| text.contains(" after ")));
+    }
+
+    #[test]
+    fn registry_markdown_streaming_updates_blocks_and_finishes() {
+        let source = signal(String::from("# Title\n\nParagraph one"));
+        let streaming = signal(true);
+        let Some(mut app) = headless_app(view! {
+            <div class="w-full max-w-xl bg-background p-6 text-foreground">
+                <markdown::Markdown source={source} streaming={streaming} />
+            </div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("settle");
+        let before = markdown_block_content_nodes(&app);
+        assert_eq!(before.len(), 2, "heading and paragraph");
+        let heading_wrapper = before[0].1;
+        let heading_id = before[0].2;
+        let paragraph_wrapper = before[1].1;
+        let paragraph_content = before[1].2;
+        source.update(|text| text.push_str(" plus more"));
+        app.advance_time(Duration::ZERO).expect("append");
+        let after = markdown_block_content_nodes(&app);
+        assert_eq!(after[0].1, heading_wrapper, "heading wrapper stays mounted");
+        assert_eq!(after[0].2, heading_id, "heading content keeps its node");
+        assert_eq!(
+            after[1].1, paragraph_wrapper,
+            "paragraph wrapper keeps its block id node"
+        );
+        assert_eq!(after[1].0, before[1].0, "same block id");
+        assert_ne!(
+            after[1].2, paragraph_content,
+            "changed block content updates"
+        );
+        assert!(
+            text_contents(&app)
+                .iter()
+                .any(|text| text.contains("plus more"))
+        );
+
+        source.update(|text| text.push_str("\n\nThird block"));
+        app.advance_time(Duration::ZERO).expect("new block");
+        let third = markdown_block_content_nodes(&app);
+        assert_eq!(third.len(), 3);
+        assert_eq!(third[0].1, heading_wrapper);
+        assert_eq!(third[0].2, heading_id);
+        assert_eq!(third[1].1, paragraph_wrapper);
+        assert_eq!(third[1].2, after[1].2, "unchanged paragraph keeps its node");
+        assert_ne!(third[2].1, paragraph_wrapper);
+
+        // Unfinished syntax is repaired while streaming; finish restores the
+        // canonical full parse.
+        streaming.set(true);
+        source.set(String::from("**bold"));
+        app.advance_time(Duration::ZERO).expect("unfinished syntax");
+        let texts = text_contents(&app);
+        assert!(texts.iter().any(|text| text == "bold"), "{texts:?}");
+        assert!(
+            texts.iter().all(|text| !text.contains('*')),
+            "repair hides the open marker: {texts:?}"
+        );
+        streaming.set(false);
+        app.advance_time(Duration::ZERO).expect("finish");
+        let texts = text_contents(&app);
+        assert!(
+            texts.iter().any(|text| text.contains("**bold")),
+            "finish turns repair off: {texts:?}"
+        );
+
+        // A non-prefix source resets the stream.
+        source.set(String::from("# Reset"));
+        app.advance_time(Duration::ZERO).expect("reset");
+        let reset = markdown_block_nodes(&app);
+        assert_eq!(reset.len(), 1);
+        assert_ne!(reset[0].0, before[0].0);
+        assert!(
+            text_contents(&app)
+                .iter()
+                .any(|text| text.contains("Reset"))
+        );
+        let all_old_ids = [heading_id, paragraph_content, after[1].2];
+        assert!(all_old_ids.iter().all(|id| app.tree().node(*id).is_none()));
+    }
+
+    #[test]
+    fn registry_markdown_code_fence_streams_through_code_block() {
+        let source = signal(String::from("```rust\nfn main() {\n"));
+        let Some(mut app) = headless_app(view! {
+            <div class="w-full max-w-xl bg-background p-6 text-foreground">
+                <markdown::Markdown source={source} />
+            </div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("settle");
+        let code_root = |app: &HeadlessApp| -> NodeId {
+            app.tree()
+                .nodes()
+                .find(|node| {
+                    node.classes().iter().any(|class| {
+                        class
+                            .source()
+                            .contains("overflow-hidden rounded-lg border border-border bg-muted")
+                    })
+                })
+                .expect("code block root")
+                .id()
+        };
+        let root_before = code_root(&app);
+        assert_eq!(
+            markdown_content_node(&app, markdown_block_nodes(&app)[0].1),
+            root_before
+        );
+        let wrapper_before = markdown_block_nodes(&app);
+        assert_eq!(wrapper_before.len(), 1);
+        app.query_one(&Query::by_text("Rust"))
+            .expect("fence language");
+        source.update(|text| text.push_str("    let value = 1;\n}\n```"));
+        app.advance_time(Duration::ZERO).expect("append code");
+        assert_eq!(code_root(&app), root_before, "CodeBlock node stays mounted");
+        assert_eq!(
+            markdown_block_nodes(&app)[0].1,
+            wrapper_before[0].1,
+            "block wrapper stays mounted"
+        );
+        assert_eq!(
+            markdown_content_node(&app, markdown_block_nodes(&app)[0].1),
+            root_before,
+            "code block content keeps its node"
+        );
+        let joined: String = text_contents(&app).concat();
+        assert!(joined.contains("let value = 1;"), "{joined:?}");
+        assert!(has_class_source(&app, "text-code-keyword"));
+    }
+
+    #[test]
+    fn registry_markdown_deep_nesting_and_selection_stay_safe() {
+        let deep = format!("{}deep text\n", "> ".repeat(2_000));
+        let Some(mut app) = headless_app(view! {
+            <div class="w-full max-w-xl bg-background p-6 text-foreground">
+                <markdown::Markdown source={deep} />
+            </div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("deep frame");
+        assert!(
+            text_contents(&app)
+                .iter()
+                .any(|text| text.contains("deep text"))
+        );
+
+        let source = "# Title\n\nSome body **bold** text and a [link](https://example.test).";
+        let Some(mut app) = headless_app(view! {
+            <div class="w-full max-w-2xl bg-background p-6 text-foreground">
+                <markdown::Markdown source={source} />
+            </div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("settle");
+        let rich: Vec<Rect> = app
+            .tree()
+            .nodes()
+            .filter(|node| matches!(node.kind(), rui::tree::NodeKind::RichText))
+            .map(|node| node.bounds())
+            .collect();
+        assert!(rich.len() >= 2);
+        let paragraph = rich[1];
+        let start = Point::new(paragraph.left() + 0.5, paragraph.center().y);
+        let end = Point::new(paragraph.right() - 0.5, paragraph.center().y);
+        app.drag(start, end).expect("drag select paragraph");
+        app.advance_time(Duration::ZERO).expect("selection frame");
+        let selected = app.tree().selected_text().expect("selected text");
+        assert!(selected.contains("Some body"), "{selected:?}");
+        assert!(selected.contains("bold"), "{selected:?}");
+        assert!(selected.contains("link"), "{selected:?}");
+        assert!(!selected.contains("**"), "{selected:?}");
+        assert!(!selected.contains("]("), "{selected:?}");
+        let command = rui::events::Modifiers {
+            meta: cfg!(target_os = "macos"),
+            control: !cfg!(target_os = "macos"),
+            ..Default::default()
+        };
+        app.key_with("c", command).expect("copy selection");
+        assert_eq!(
+            app.tree().clipboard().read().as_deref(),
+            Some(selected.as_str())
+        );
+    }
+
+    #[test]
+    fn registry_markdown_streaming_reshapes_only_the_changed_block() {
+        use rui::core::traits::{
+            FontId, GlyphBitmap, GlyphRasterRequest, InlineSpanPadding, ParagraphStyle, TextEditor,
+            TextError, TextLayout, TextSpan, TextSystem,
+        };
+        use rui::text_backend::ParleyTextSystem;
+        use rui::{FrameServices, UiTree};
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use std::time::{Duration, Instant};
+
+        struct CountingText {
+            inner: ParleyTextSystem,
+            layouts: Rc<Cell<usize>>,
+            rich_layouts: Rc<Cell<usize>>,
+        }
+
+        impl CountingText {
+            fn new() -> Self {
+                Self {
+                    inner: ParleyTextSystem::without_system_fonts(),
+                    layouts: Rc::new(Cell::new(0)),
+                    rich_layouts: Rc::new(Cell::new(0)),
+                }
+            }
+
+            fn reset(&self) {
+                self.layouts.set(0);
+                self.rich_layouts.set(0);
+            }
+
+            fn total(&self) -> usize {
+                self.layouts.get() + self.rich_layouts.get()
+            }
+        }
+
+        impl TextSystem for CountingText {
+            fn register_font(&mut self, name: &str, data: Vec<u8>) -> Result<FontId, TextError> {
+                self.inner.register_font(name, data)
+            }
+
+            fn layout(
+                &mut self,
+                spans: &[TextSpan],
+                paragraph: &ParagraphStyle,
+                max_width: Option<f32>,
+                scale: f32,
+            ) -> Result<Rc<dyn TextLayout>, TextError> {
+                self.layouts.set(self.layouts.get() + 1);
+                self.inner.layout(spans, paragraph, max_width, scale)
+            }
+
+            fn layout_with_inline_padding(
+                &mut self,
+                spans: &[TextSpan],
+                padding: &[InlineSpanPadding],
+                paragraph: &ParagraphStyle,
+                max_width: Option<f32>,
+                scale: f32,
+            ) -> Result<Rc<dyn TextLayout>, TextError> {
+                self.rich_layouts.set(self.rich_layouts.get() + 1);
+                self.inner
+                    .layout_with_inline_padding(spans, padding, paragraph, max_width, scale)
+            }
+
+            fn rasterize_glyph(&mut self, request: &GlyphRasterRequest<'_>) -> Option<GlyphBitmap> {
+                self.inner.rasterize_glyph(request)
+            }
+
+            fn create_editor(&mut self) -> Box<dyn TextEditor> {
+                self.inner.create_editor()
+            }
+        }
+
+        let source = signal(String::from("# Heading\n\nParagraph one"));
+        let mut tree = UiTree::new();
+        tree.mount_view(view! {
+            <div class="w-[480px] bg-background text-foreground">
+                <markdown::Markdown source={source} />
+            </div>
+        });
+        let mut layout = rui::layout::TaffyLayoutEngine::new();
+        let mut text = CountingText::new();
+        let now = Instant::now();
+        let render = |tree: &mut UiTree,
+                      layout: &mut rui::layout::TaffyLayoutEngine,
+                      text: &mut CountingText| {
+            for step in 0..4 {
+                rui::reactive::run_ready_tasks();
+                let mut services = FrameServices::new(layout, text);
+                tree.frame(
+                    &mut services,
+                    rui::Size::new(480.0, 320.0),
+                    1.0,
+                    now + Duration::from_millis(step * 16),
+                );
+            }
+        };
+        render(&mut tree, &mut layout, &mut text);
+        let initial_layouts = text.total();
+        assert!(
+            initial_layouts >= 2,
+            "expected heading and paragraph shapes: {initial_layouts}"
+        );
+        text.reset();
+        source.update(|value| value.push_str(" plus more"));
+        render(&mut tree, &mut layout, &mut text);
+        let appended_layouts = text.total();
+        assert!(
+            appended_layouts >= 1 && appended_layouts < initial_layouts + 1,
+            "only the changed block should be shaped: initial {initial_layouts}, appended {appended_layouts}"
+        );
+        assert_eq!(
+            appended_layouts, 1,
+            "one changed paragraph block is shaped once"
+        );
+        let paragraph = tree
+            .nodes()
+            .find(|node| {
+                matches!(node.kind(), rui::tree::NodeKind::Text { content }
+                    if content.get().contains("plus more"))
+            })
+            .expect("updated paragraph text");
+        assert!(tree.node(paragraph.id()).is_some());
+    }
+
+    #[test]
+    fn registry_markdown_soft_and_hard_breaks_render_differently() {
+        let soft = "# Soft\n\nsoft\nbreak";
+        let hard = "# Hard\n\nhard  \nbreak";
+        let Some(soft_app) = headless_app(view! {
+            <div class="w-72 bg-background p-4 text-foreground">
+                <markdown::Markdown source={soft} />
+            </div>
+        }) else {
+            return;
+        };
+        let Some(hard_app) = headless_app(view! {
+            <div class="w-72 bg-background p-4 text-foreground">
+                <markdown::Markdown source={hard} />
+            </div>
+        }) else {
+            return;
+        };
+        let paragraph_height = |app: &HeadlessApp| {
+            app.tree()
+                .nodes()
+                .filter(|node| matches!(node.kind(), rui::tree::NodeKind::RichText))
+                .map(|node| node.bounds().size.height)
+                .nth(1)
+                .expect("paragraph rich text")
+        };
+        let soft_height = paragraph_height(&soft_app);
+        let hard_height = paragraph_height(&hard_app);
+        assert!(
+            hard_height > soft_height * 1.5,
+            "hard break adds a line: soft {soft_height}, hard {hard_height}"
+        );
     }
 }

@@ -67,6 +67,7 @@ catalog! {
         "table", "Table", "Table with shared grid columns, selected rows, hover, horizontal scrolling, and truncation.", true, true, items::table::default;
         "window-controls", "Window Controls", "Minimize, maximize or restore, and close buttons for frameless windows.", true, false, items::window_controls::default;
         "code-block", "Code Block", "Syntax-highlighted code block with language label, copy button, line numbers, wrapping, and diff rows.", true, true, items::code_block::default;
+        "markdown", "Markdown", "Markdown document with CommonMark blocks, inline spans, tables, task lists, callbacks, and streaming updates.", true, true, items::markdown::default;
     ]
     "Form Controls" => [
         "input", "Input", "Single-line text field with placeholder, validation error, and disabled states.", true, false, items::inputs;
