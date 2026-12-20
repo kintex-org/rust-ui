@@ -17,8 +17,9 @@ use crate::anim::{AnimProperty, AnimValue, NodeAnimations};
 use crate::canvas::{CanvasDraw, CanvasState};
 use crate::events::{
     AccessEvent, Event, EventActions, EventCtx, EventHandler, EventPhase, FileDropEvent, ImeEvent,
-    InputEvent, Key, KeyEvent, KeyState, Modifiers, MouseButton, NamedKey, PointerEvent,
-    PointerPhase, ResizeEvent, ScrollEvent, TimerAction, TimerId, WindowEvent,
+    InputEvent, Key, KeyEvent, KeyState, Modifiers, MouseButton, MouseButtons, NamedKey,
+    PointerEvent, PointerKind, PointerPhase, ResizeEvent, ScrollEvent, TimerAction, TimerId,
+    WindowEvent,
 };
 use crate::focus::{FocusManager, FocusRestore, FocusScope};
 use crate::geom::{Affine, Corners, Insets, Point, Rect, Size};
@@ -4594,6 +4595,13 @@ impl UiTree {
                 handled
             }
             PointerPhase::Enter | PointerPhase::Move => {
+                if pointer.phase == PointerPhase::Move
+                    && pointer.kind == PointerKind::Mouse
+                    && pointer.buttons == MouseButtons::default()
+                    && self.has_active_pointer_sequence()
+                {
+                    let _ = self.cancel_pointer(input);
+                }
                 let hit = self.hit_test(pointer.position);
                 let mut handled = self.update_hover(hit, input);
                 let should_start = self
@@ -4787,32 +4795,59 @@ impl UiTree {
                 handled
             }
             PointerPhase::Cancel => {
-                let had_press = self.pressed.take().is_some() || self.pointer_down.is_some();
-                // Cancel ends presses and drags without a click: dispatch Release to
-                // the captured or pressed target so handlers can clean up, then
-                // drop all pointer state.
-                let release_target = self.pointer_capture.or_else(|| {
-                    self.pointer_down
-                        .as_ref()
-                        .and_then(|down| self.resolve_surviving(&down.chain, None))
-                });
-                if let Some(target) = release_target
-                    && self.node(target).is_some()
-                {
-                    let _ = self.dispatch_event(Event::Release, input, target, true);
-                }
-                self.pointer_down = None;
-                self.drag_region_press = None;
-                self.drag = None;
-                self.text_selection.cancel_drag();
-                self.pointer_capture = None;
-                self.shared.borrow_mut().pointer_capture = None;
-                if had_press {
-                    self.request_frame_internal();
-                }
+                let _ = self.cancel_pointer(input);
                 false
             }
         }
+    }
+
+    /// Whether a press, capture, or drag is still waiting for its pointer up.
+    fn has_active_pointer_sequence(&self) -> bool {
+        self.pressed.is_some()
+            || self.pointer_down.is_some()
+            || self.pointer_capture.is_some()
+            || self.drag_region_press.is_some()
+            || self.drag.is_some()
+    }
+
+    /// Ends presses and drags without a click: dispatches `Release` to the
+    /// captured or pressed target so handlers can clean up, then drops all
+    /// pointer state.
+    fn cancel_pointer(&mut self, input: &InputEvent) -> bool {
+        let had_press =
+            self.pressed.is_some() || self.pointer_down.is_some() || self.pointer_capture.is_some();
+        let release_target = self.pointer_capture.or_else(|| {
+            self.pointer_down
+                .as_ref()
+                .and_then(|down| self.resolve_surviving(&down.chain, None))
+        });
+        let mut handled = false;
+        if let Some(target) = release_target
+            && self.node(target).is_some()
+        {
+            handled = self
+                .dispatch_event(Event::Release, input, target, true)
+                .handled;
+        }
+        if let Some(drag) = self.file_drag.take()
+            && drag.active
+            && let Some(target) = drag.target
+            && self.node(target).is_some()
+        {
+            let result = self.dispatch_event(Event::DragEnd, input, target, true);
+            handled |= result.handled;
+        }
+        self.pressed = None;
+        self.pointer_down = None;
+        self.drag_region_press = None;
+        self.drag = None;
+        self.text_selection.cancel_drag();
+        self.pointer_capture = None;
+        self.shared.borrow_mut().pointer_capture = None;
+        if had_press {
+            self.request_frame_internal();
+        }
+        handled
     }
 
     /// Returns the click count a click on `target` would have now.
@@ -5961,7 +5996,6 @@ impl UiTree {
     fn handle_window(&mut self, window: &WindowEvent, input: &InputEvent) -> bool {
         match window {
             WindowEvent::Focused(false) => {
-                self.text_selection.cancel_drag();
                 if let Some(focused) = self.focus.focused() {
                     self.suspended_focus = Some((focused, self.focus.focus_visible()));
                 }

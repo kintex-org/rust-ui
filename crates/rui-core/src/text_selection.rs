@@ -1804,6 +1804,7 @@ mod tests {
     fn pointer(tree: &mut UiTree, phase: PointerPhase, x: f32, y: f32) {
         let mut event = PointerEvent::new(phase, Point::new(x, y));
         event.button = Some(MouseButton::Left);
+        event.buttons.left = matches!(phase, PointerPhase::Down | PointerPhase::Move);
         tree.handle_event(InputEvent::Pointer(event));
     }
 
@@ -1869,20 +1870,36 @@ mod tests {
 
     #[test]
     fn losing_the_window_focus_or_the_pointer_ends_the_drag() {
-        for cancel in [true, false] {
-            let mut tree = selectable(&["Hello world"]);
-            pointer(&mut tree, PointerPhase::Down, 0.0, 10.0);
-            pointer(&mut tree, PointerPhase::Move, 50.0, 10.0);
-            if cancel {
-                pointer(&mut tree, PointerPhase::Cancel, 50.0, 10.0);
-            } else {
-                tree.handle_event(InputEvent::Window(crate::events::WindowEvent::Focused(
-                    false,
-                )));
-            }
-            pointer(&mut tree, PointerPhase::Move, 90.0, 10.0);
-            assert_eq!(tree.selected_text().as_deref(), Some("Hello"));
-        }
+        let mut tree = selectable(&["Hello world"]);
+        pointer(&mut tree, PointerPhase::Down, 0.0, 10.0);
+        pointer(&mut tree, PointerPhase::Move, 50.0, 10.0);
+        tree.handle_event(InputEvent::Window(crate::events::WindowEvent::Focused(
+            false,
+        )));
+        pointer(&mut tree, PointerPhase::Move, 90.0, 10.0);
+        assert_eq!(
+            tree.selected_text().as_deref(),
+            Some("Hello wor"),
+            "a real drag continues while the window is unfocused"
+        );
+        tree.handle_event(InputEvent::Window(crate::events::WindowEvent::Focused(
+            true,
+        )));
+        let mut released = PointerEvent::new(PointerPhase::Move, Point::new(120.0, 10.0));
+        released.button = Some(MouseButton::Left);
+        tree.handle_event(InputEvent::Pointer(released));
+        assert_eq!(
+            tree.selected_text().as_deref(),
+            Some("Hello wor"),
+            "a buttonless mouse move ends the drag before extending it"
+        );
+
+        let mut tree = selectable(&["Hello world"]);
+        pointer(&mut tree, PointerPhase::Down, 0.0, 10.0);
+        pointer(&mut tree, PointerPhase::Move, 50.0, 10.0);
+        pointer(&mut tree, PointerPhase::Cancel, 50.0, 10.0);
+        pointer(&mut tree, PointerPhase::Move, 90.0, 10.0);
+        assert_eq!(tree.selected_text().as_deref(), Some("Hello"));
     }
 
     #[test]

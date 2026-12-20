@@ -825,6 +825,11 @@ mod tests {
             translator.mouse_input(ElementState::Pressed, WinitMouseButton::Other(7)),
         );
         assert_eq!(other.button, Some(MouseButton::Other(7)));
+        let dragged = pointer_event(translator.cursor_moved(PhysicalPosition::new(40.0, 60.0)));
+        assert!(
+            dragged.buttons.left,
+            "mouse moves while the button is held report it pressed"
+        );
         let up =
             pointer_event(translator.mouse_input(ElementState::Released, WinitMouseButton::Left));
         assert_eq!(up.phase, PointerPhase::Up);
@@ -848,6 +853,10 @@ mod tests {
         assert_eq!(down.kind, PointerKind::Touch);
         assert_eq!(down.phase, PointerPhase::Down);
         assert_eq!(down.position, Point::new(5.0, 10.0));
+        assert!(
+            down.buttons == MouseButtons::default(),
+            "touch events carry no mouse buttons"
+        );
         let moved = pointer_event(translator.touch(
             3,
             TouchPhase::Moved,
@@ -855,6 +864,7 @@ mod tests {
         ));
         assert_eq!(moved.phase, PointerPhase::Move);
         assert_eq!(moved.delta, Point::new(2.0, 3.0));
+        assert!(moved.buttons == MouseButtons::default());
         let up = pointer_event(translator.touch(
             3,
             TouchPhase::Ended,

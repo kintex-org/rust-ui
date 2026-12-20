@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use rui_core::access::AccessRole;
 use rui_core::events::{
-    InputEvent, MouseButton, MouseButtons, PointerEvent, PointerKind, PointerPhase,
+    InputEvent, MouseButton, MouseButtons, PointerEvent, PointerKind, PointerPhase, WindowEvent,
 };
 use rui_core::geom::Point;
 use rui_core::reactive::signal;
@@ -257,6 +257,46 @@ fn horizontal_drag_updates_the_value_from_track_bounds() {
         Some("75"),
         "dragging to 75% of the track sets the value to 75"
     );
+}
+
+#[test]
+fn focus_loss_then_buttonless_move_does_not_drag() {
+    let Some(mut app) = app_with(slider(
+        RootProps::builder().default_value(SliderValue::Single(0.0)),
+        vec![thumb(0, "thumb")],
+    )) else {
+        return;
+    };
+    let track = app.query_one(&Query::by_test_id("track")).expect("track");
+    let track_bounds = track.bounds;
+    let thumb_center = app
+        .query_one(&Query::by_test_id("thumb"))
+        .expect("thumb")
+        .center();
+    let id = app
+        .query_one(&Query::by_test_id("thumb"))
+        .expect("thumb")
+        .node_id();
+    let target = Point::new(
+        track_bounds.origin.x + track_bounds.size.width * 0.75,
+        track_bounds.origin.y + track_bounds.size.height / 2.0,
+    );
+
+    app.tree_mut()
+        .handle_event(pointer(PointerPhase::Down, thumb_center, true));
+    app.tree_mut()
+        .handle_event(InputEvent::Window(WindowEvent::Focused(false)));
+    app.tree_mut()
+        .handle_event(InputEvent::Window(WindowEvent::Focused(true)));
+    app.tree_mut()
+        .handle_event(pointer(PointerPhase::Move, target, false));
+
+    assert_eq!(
+        attr(&app, id, "aria-valuenow").as_deref(),
+        Some("0"),
+        "a focus change and a buttonless move must not continue the drag"
+    );
+    assert_eq!(app.tree().pointer_capture(), None);
 }
 
 #[test]
