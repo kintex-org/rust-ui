@@ -1131,6 +1131,7 @@ fn repair_inline_impl(core: &str, scanned: &mut usize) -> String {
     let mut edits: Vec<Range<usize>> = Vec::new();
     let mut incomplete: Option<IncompleteLink> = None;
     let mut trailing_closed: Option<Bracket> = None;
+    let mut trailing_bang: Option<usize> = None;
     let mut last_escaped: Option<usize> = None;
     let mut index = 0usize;
     while index < core.len() {
@@ -1203,7 +1204,7 @@ fn repair_inline_impl(core: &str, scanned: &mut usize) -> String {
         }
         if ch == '!' {
             if index + 1 == core.len() && last_escaped != Some(index) {
-                edits.push(index..index + 1);
+                trailing_bang = Some(index);
             }
             index += 1;
             continue;
@@ -1257,51 +1258,58 @@ fn repair_inline_impl(core: &str, scanned: &mut usize) -> String {
         index += ch.len_utf8();
     }
 
-    let add_open = |bracket: &Bracket, edits: &mut Vec<Range<usize>>| {
+    let add_open = |bracket: &Bracket, edits: &mut Vec<Range<usize>>| -> bool {
         if let Some(start) = bracket.image_start {
             edits.push(start..core.len());
+            true
         } else {
             edits.push(bracket.open..bracket.open + 1);
+            false
         }
     };
-    if let Some(incomplete) = incomplete {
-        for bracket in &brackets {
-            add_open(bracket, &mut edits);
-        }
-        let bracket = incomplete.bracket;
-        if let Some(start) = bracket.image_start {
-            edits.push(start..core.len());
-        } else {
-            edits.push(bracket.open..bracket.open + 1);
-            edits.push(incomplete.close..core.len());
-        }
-    } else if let Some(bracket) = trailing_closed {
+    let mut covered = false;
+    if incomplete.is_some() || trailing_closed.is_some() {
         for outer in &brackets {
-            add_open(outer, &mut edits);
-        }
-        if let Some(start) = bracket.image_start {
-            edits.push(start..core.len());
-        } else {
-            edits.push(bracket.open..bracket.open + 1);
-            if let Some(close) = bracket.close {
-                edits.push(close..close + 1);
-            }
-        }
-    } else {
-        for bracket in &brackets {
-            if let Some(start) = bracket.image_start {
-                edits.push(start..core.len());
+            if add_open(outer, &mut edits) {
+                covered = true;
                 break;
             }
-            edits.push(bracket.open..bracket.open + 1);
         }
+    }
+    if !covered {
+        if let Some(incomplete) = incomplete {
+            let bracket = incomplete.bracket;
+            if let Some(start) = bracket.image_start {
+                edits.push(start..core.len());
+            } else {
+                edits.push(bracket.open..bracket.open + 1);
+                edits.push(incomplete.close..core.len());
+            }
+        } else if let Some(bracket) = trailing_closed {
+            if let Some(start) = bracket.image_start {
+                edits.push(start..core.len());
+            } else {
+                edits.push(bracket.open..bracket.open + 1);
+                if let Some(close) = bracket.close {
+                    edits.push(close..close + 1);
+                }
+            }
+        } else {
+            for bracket in &brackets {
+                if add_open(bracket, &mut edits) {
+                    break;
+                }
+            }
+        }
+    }
+    if let Some(index) = trailing_bang {
+        edits.push(index..index + 1);
     }
 
     edits.retain(|range| range.start < range.end && range.start < core.len());
     for range in &mut edits {
         range.end = range.end.min(core.len());
     }
-    edits.sort_unstable_by_key(|range| range.start);
     let mut merged: Vec<Range<usize>> = Vec::with_capacity(edits.len());
     for range in edits {
         if let Some(last) = merged.last_mut()
