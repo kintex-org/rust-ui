@@ -20,6 +20,25 @@ fn submit_composer(app: &mut rui::test::HeadlessApp) {
         .expect("submit shortcut");
 }
 
+/// Waits until the first Markdown line of a simulated reply is rendered.
+fn wait_for_reply(app: &mut rui::test::HeadlessApp, reply: &str) {
+    let first = reply.lines().next().expect("reply has a first line");
+    app.wait_for(&Query::by_text(first), Duration::from_secs(30))
+        .unwrap_or_else(|error| panic!("reply line {first:?} did not render: {error}"));
+}
+
+/// Advances the virtual clock until the simulated reply has finished typing.
+fn finish_reply(app: &mut rui::test::HeadlessApp, state: &AppState) {
+    for _ in 0..2_000 {
+        if state.typing.get_untracked().is_none() {
+            return;
+        }
+        app.advance_time(Duration::from_millis(10))
+            .expect("advance reply typing");
+    }
+    panic!("simulated reply did not finish");
+}
+
 #[test]
 fn thread_selection_switches_the_chat() {
     let state = AppState::new();
@@ -116,9 +135,10 @@ fn send_button_appends_user_message_and_agent_types_the_reply() {
         "the agent reply types character by character"
     );
 
-    let full = app
-        .wait_for(&Query::by_text(&reply), Duration::from_secs(30))
-        .expect("full reply");
+    wait_for_reply(&mut app, &reply);
+    finish_reply(&mut app, &state);
+    let first = reply.lines().next().unwrap();
+    let full = app.query_one(&Query::by_text(first)).expect("full reply");
     assert!(full.bounds.size.width > 0.0);
     assert!(state.typing.get_untracked().is_none(), "typing finished");
 }
@@ -140,8 +160,8 @@ fn submit_shortcut_sends_the_composer() {
         "Ctrl+Enter (Cmd+Enter on macOS) sends"
     );
     let reply = agent_reply_text("Keyboard");
-    app.wait_for(&Query::by_text(&reply), Duration::from_secs(30))
-        .expect("full reply");
+    wait_for_reply(&mut app, &reply);
+    finish_reply(&mut app, &state);
 }
 
 #[test]
@@ -421,8 +441,8 @@ fn new_messages_scroll_the_chat_to_the_end() {
         return;
     };
     let scroll_id = app
-        .query_one(&Query::by_test_id("message-scroll"))
-        .expect("scroll area")
+        .query_one(&Query::by_role(AccessRole::List).name("Messages"))
+        .expect("message list")
         .node_id();
     for index in 0..6 {
         app.click(Query::by_test_id("composer"))
@@ -430,11 +450,8 @@ fn new_messages_scroll_the_chat_to_the_end() {
         let draft = format!("Message {index} with some more text to fill");
         app.type_text(&draft).expect("type");
         app.click(Query::by_test_id("send")).expect("send");
-        app.wait_for(
-            &Query::by_text(agent_reply_text(&draft)),
-            Duration::from_secs(30),
-        )
-        .expect("reply");
+        let reply = agent_reply_text(&draft);
+        wait_for_reply(&mut app, &reply);
     }
     let offset = app.tree().scroll_offset(scroll_id);
     assert!(
@@ -474,11 +491,14 @@ fn tooltips_open_on_hover_and_toasts_are_visible() {
     state.delete_thread(1);
     app.advance_time(Duration::ZERO).expect("frame");
     assert_eq!(
-        app.query(&Query::by_role(AccessRole::Status))
-            .unwrap()
-            .len(),
+        app.query(&Query::by_text("Thread deleted")).unwrap().len(),
         1,
-        "the toast shows with role status"
+        "the toast shows its message"
+    );
+    let statuses = app.query(&Query::by_role(AccessRole::Status)).unwrap();
+    assert!(
+        statuses.len() >= 2,
+        "the toast shows with role status next to the chat follow status"
     );
 }
 
@@ -498,10 +518,21 @@ fn messages_show_author_labels_and_code_blocks() {
         1,
         "the agent author label shows"
     );
-    let code = app
-        .query(&Query::by_text(
-            "let list = VirtualList::new(items, |item| item.id, |item, _| {\n    div().child(text(item.title.clone()))\n})\n.row_height(32.0);",
-        ))
-        .unwrap();
-    assert_eq!(code.len(), 1, "the code block shows in monospace");
+    app.query_one(&Query::by_text("Rust"))
+        .expect("fenced code reaches the code block item");
+    let code_text: String = app
+        .tree()
+        .nodes()
+        .filter_map(|node| match node.kind() {
+            rui::tree::NodeKind::Text { content } => Some(content.get()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        code_text.contains("VirtualList::new"),
+        "the code block shows its highlighted lines: {code_text}"
+    );
+    assert!(code_text.contains(".row_height(32.0);"));
+    app.query_one(&Query::by_role(AccessRole::Button).name("Copy"))
+        .expect("code block copy action");
 }

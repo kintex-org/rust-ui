@@ -377,3 +377,83 @@ RUI_REQUIRE_GPU=1 cargo test -p perf
 - Windowed measurements require a visible window and a GPU adapter; the
   headless tests skip themselves without an adapter, unless `CI` or
   `RUI_REQUIRE_GPU` is set.
+
+
+## Streaming chat benchmark (agent-desktop scenario)
+
+The streaming-chat acceptance scenario lives in
+`apps/agent-desktop/src/scenario.rs` and is shared by the demo
+(`cargo run -p agent-desktop -- --scenario`), the headless contract tests
+(`apps/agent-desktop/tests/streaming_chat.rs`) and the offscreen benchmark
+binary `bench_chat`. The scenario has 1,000 messages with stable ids and a
+streamed Markdown answer with fenced code blocks; the long variant has 6,149
+words in 108 explicitly bounded chunks (seed `6840335469300290049`), the short
+variant 584 words in 11 chunks. `ScenarioSession` provides `append`, `finish`
+and `reset`; the benchmark drives the same `app_view` through Taffy, Parley
+and wgpu at 1200×800 scale 2 without presenting.
+
+Command: `cargo run --release -p agent-desktop --bin bench_chat` (or
+`cargo run --release -p agent-desktop --bin bench_chat -- long`). It prints one
+JSON line per measured chunk/finish plus a summary per scenario. Each chunk
+line contains scenario size, chunk index, shown words, frame count, mounted
+rows/nodes, event/tree/render/frame timings and follow/at-end/offset
+observations.
+
+### Measured results (current host, macOS, release, offscreen)
+
+Final run (2026-12-20, no visible window, no VSync/display claim). `event_us`
+includes the reactive operation and effect flush, `tree_us` is
+`UiTree::frame` (style, layout, paint, accessibility), and `render_us` covers
+`render_to_texture` submission plus the `device.poll(wait_indefinitely)` GPU
+completion wait. `frame_us` is the sum event + tree + render per frame.
+
+```json
+{"type":"summary","scenario":"short","seed":6840335469300290049,"messages":1000,"answer_words":584,"chunks":11,"initial_settle_frames":2,"early":{"from_chunk":0,"to_chunk":3,"frame_us_mean":5156.3,"tree_us_mean":805.3,"render_us_mean":4323.7,"frame_us_p95":7330.3},"late":{"from_chunk":7,"to_chunk":10,"frame_us_mean":3959.7,"tree_us_mean":929.0,"render_us_mean":3005.4,"frame_us_p95":6221.7},"late_over_early_frame":0.77}
+{"type":"summary","scenario":"long","seed":6840335469300290049,"messages":1000,"answer_words":6149,"chunks":108,"initial_settle_frames":2,"early":{"from_chunk":0,"to_chunk":3,"frame_us_mean":3027.0,"tree_us_mean":571.9,"render_us_mean":2441.2,"frame_us_p95":4384.5},"late":{"from_chunk":104,"to_chunk":107,"frame_us_mean":10295.4,"tree_us_mean":7366.4,"render_us_mean":2622.5,"frame_us_p95":18612.2},"late_over_early_frame":3.40}
+```
+
+Representative chunk observations: early long chunk 0 (`shown_words` 56,
+9 mounted rows, 539 nodes, `event_us` 27.8, `tree_us` 481.9, `render_us`
+2605.1, `frame_first_us` 4115.6, following/at_end true, offset = max_offset
+95477.00) versus late long chunk 105 (`shown_words` 6075, 4 mounted rows, 7914
+nodes, `event_us` 707.9, `tree_us` 7383.5, `render_us` 2588.2,
+`frame_first_us` 17383.6, offset = max_offset 119625.50). The mounted row
+window stays bounded (4–9 rows) while the tree grows only with the rendered
+blocks of the single answer row.
+
+### Found and fixed bottleneck (registry Markdown)
+
+The first run exposed growth in the reactive update path:
+`event_us` reached 15.5–16.7 ms on late long chunks and the late long summary
+was `frame_us_mean: 15651.7` (`tree_us_mean: 7306.8`). Cause: the copied
+registry Markdown item cloned the entire `Vec<TopBlock>` document for every
+block on each update (`blocks.get()` in the id list and per-block content and
+code-source bindings), and its source effect reset the block list even when
+source/streaming state had not changed. The block list is now read through
+`Signal::with` per touched block, code block source/language closures clone
+only their own code block, and unchanged effect runs return early
+(`registry/items/markdown.rs`). The first post-fix offscreen run (before the
+GPU wait was moved into the render timing) had late long `event_us` around
+0.45–0.71 ms and `frame_us_mean: 7407.5`.
+
+### Remaining scaling blockers
+
+Reactive path: this is improved but still not demonstrated linear in changed
+text. On each streaming update the id list still collects every block id, and
+each mounted block content closure and code-source lookup scans the full block
+list (`ids` is O(B), each per-block lookup is O(B), so lookups are O(B²) across
+mounted blocks) while cloning only the matching block. Measured late long
+`event_us` is still ~0.45–0.71 ms versus ~0.03 ms early and grows with the
+block count; incremental block indexing would be needed to make this path
+independent of total block count.
+
+Root layout/paint: the remaining dominant late long-answer cost is tree
+layout/paint. The registry Markdown item documents that a changed block marks
+its ancestors and root layout dirty and the engine has no block-local layout
+or paint invalidation, so each append lays out the growing set of blocks in
+the answer row (8,013 nodes at 6,149 words, late `tree_us_mean` 7366.4,
+`frame_first_us` 15.9–17.4 ms, `frame_us_p95` 18.6 ms; the mean across the
+append and follow-settle frames is 10.3 ms with render including the GPU
+wait). The late long append frame exceeds one 8.33 ms 120 Hz frame on this
+host. No 120 Hz visible-window claim is made; fixing this would require
+block-local layout/paint invalidation in the shared engine.

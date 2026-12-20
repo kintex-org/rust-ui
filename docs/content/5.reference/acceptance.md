@@ -190,6 +190,64 @@ IME release follows focus).
   in every `cargo test --workspace` with.
 - Open: repetition on Linux and Windows (same commands).
 
+## 7. Streaming-chat acceptance (milestone)
+
+**Status: partially met — offscreen benchmark and headless contracts executed
+on macOS; visible-window 120 Hz, Linux/Windows, input and assistive checks
+open.**
+
+Implemented in the existing `agent-desktop` app (no parallel chat app):
+
+- Chat messages render through the registry Markdown item
+  (`registry/items/markdown.rs`) with its sibling `code_block` and `table`
+  modules included verbatim and only the existing `rui` features `markdown`,
+  `code`, `code-all` and `icons` enabled. The app also mirrors its dark signal
+  into the tree color scheme so semantic tokens in Markdown/code blocks follow
+  the settings switch.
+- The plain message `For`/anchor path was replaced by `VirtualList::reactive`
+  with stable `Message.id` keys, `RowHeightMode::Measured`, `follow_end` tied
+  to the auto-scroll setting and a `VirtualListHandle`. Growing answers stay
+  at the end, upward scrolling releases following without a jump on later
+  chunks, returning to the end resumes it, and the accessible follow status
+  plus "Jump to latest" action call `scroll_to_end`. Text selection and the
+  composer stay wired to the same state.
+- Deterministic scenario in `apps/agent-desktop/src/scenario.rs`: 1,000
+  messages with stable ids and a streamed Markdown answer of 6,149 words (long
+  variant; short 584 words) with fenced code blocks, fixed seed, explicit chunk
+  boundaries, and `append`/`finish`/`reset` operations driven by the demo
+  (`--scenario` / `RUI_SCENARIO=1`), tests and benchmark.
+- Headless contract tests in `apps/agent-desktop/tests/streaming_chat.rs`
+  cover scenario size/determinism, bounded mounted rows and tree size, stable
+  row and Markdown block node ids, append/finish/reset, follow_end growth,
+  scroll-up release without jumps, scroll-to-end resume and Jump to latest,
+  accessible follow/at_end status, Markdown/fenced-code rendering, text
+  selection, composer send, and virtual-clock cancellation of `schedule_demo`
+  callbacks after reset/finish. State tests cover streaming plain-text copies
+  matching the displayed source prefix and ordinary composer reply prefixes.
+  Existing interaction, virtual-list, sidebar, palette, toast and snapshot
+  tests remain green; light/dark goldens were regenerated for the intentional
+  Markdown/status UI change and inspected.
+- Offscreen benchmark `cargo run --release -p agent-desktop --bin bench_chat`
+  (Taffy/Parley/wgpu, 1200×800 scale 2; `render_us` includes render submission
+  plus `device.poll(wait_indefinitely)`) emitted JSON with scenario size, chunk
+  index, word/message counts, mounted rows/nodes, frame/work timings and
+  follow/offset observations. Final summary (current host, no visible window):
+  short early `frame_us_mean` 5156.3 / late 3959.7 (ratio 0.77); long early
+  3027.0 / late 10295.4 (ratio 3.40), late `tree_us_mean` 7366.4,
+  `render_us_mean` 2622.5, `frame_us_p95` 18612.2, mounted rows 4–9. The run
+  exposed and fixed an O(blocks × document) clone in registry Markdown
+  (late `event_us` dropped from ~15.5–16.7 ms to ~0.45–0.71 ms). The reactive
+  path still scans the block list per block (`ids` O(B) plus per-block O(B)
+  lookups), so it remains superlinear in block count; details are in
+  [performance](/reference/performance).
+- Open/not met: no visible-window 120 Hz measurement was run, and the late
+  long-answer append frame in the offscreen release run is ~15.9–17.4 ms
+  (`frame_us_p95` 18.6 ms), above one 8.33 ms frame, because registry Markdown
+  relies on the engine's documented root layout rebuild (no block-local
+  layout/paint invalidation) and the reactive block lookups are not yet
+  indexed incrementally. Real Linux/Windows, physical keyboard/layouts, screen
+  readers, IME and real GPU/window checks were not run in this milestone.
+
 ## Supplementary M5 checks (mandatory program from AGENTS.md)
 
 All actually executed on the measurement system (macOS), state after the

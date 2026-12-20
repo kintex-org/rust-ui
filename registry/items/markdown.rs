@@ -31,7 +31,13 @@
 // and the root layout dirty and the frame runs the layout engine and scene
 // rebuild for the document; unchanged blocks keep their nodes and cached text
 // layouts (they are not reshaped). There is no block-local layout or paint
-// invalidation in the engine.
+// invalidation in the engine. On a streaming update the component reads the
+// block list through `Signal::with` per block instead of cloning the whole
+// document for every block, and an effect run with unchanged source and
+// streaming state returns without resetting the block list. The ids list still
+// collects every block id and each mounted block content and code-source
+// closure scans the full block list, so the reactive update remains
+// superlinear in block count until block contents are indexed incrementally.
 //
 // Links and images never open or fetch anything. A link has the `link` role,
 // is tabbable and activates on click or Enter; activation calls `on_link`
@@ -581,6 +587,7 @@ pub fn Markdown(
             let is_streaming = streaming.get();
             let mut state = stream.borrow_mut();
             let previous = state.0.source().to_string();
+            let mut changed = false;
             if next != previous {
                 if next.starts_with(&previous) {
                     state.0.append(&next[previous.len()..]);
@@ -588,10 +595,15 @@ pub fn Markdown(
                     state.0.set_source(&next);
                 }
                 state.1 = false;
+                changed = true;
             }
             if !is_streaming && !state.1 {
                 state.0.finish();
                 state.1 = true;
+                changed = true;
+            }
+            if !changed {
+                return;
             }
             let current = state.0.blocks().to_vec();
             {
@@ -624,11 +636,7 @@ pub fn Markdown(
         images,
     };
     let ids = move || {
-        blocks
-            .get()
-            .iter()
-            .map(|block| block.id)
-            .collect::<Vec<_>>()
+        blocks.with(|blocks| blocks.iter().map(|block| block.id).collect::<Vec<_>>())
     };
     let list = For::new(
         ids,
@@ -640,12 +648,13 @@ pub fn Markdown(
                 let generation = image_generation;
                 move || {
                     let generation = generation.get();
-                    blocks
-                        .get()
-                        .into_iter()
-                        .filter(|block| block.id == id)
-                        .map(|block| (block, generation))
-                        .collect::<Vec<_>>()
+                    blocks.with(|blocks| {
+                        blocks
+                            .iter()
+                            .filter(|block| block.id == id)
+                            .map(|block| (block.clone(), generation))
+                            .collect::<Vec<_>>()
+                    })
                 }
             };
             let items = For::new(
@@ -662,21 +671,25 @@ pub fn Markdown(
                     let ctx = render_ctx.clone();
                     if matches!(block.block, Block::CodeBlock { .. }) {
                         let source = Prop::closure(move || {
-                            find_block(&blocks.get(), id).map_or_else(String::new, |block| {
-                                match &block.block {
-                                    Block::CodeBlock { text, .. } => text.clone(),
-                                    _ => String::new(),
-                                }
+                            blocks.with(|blocks| {
+                                find_block(blocks, id).map_or_else(String::new, |block| {
+                                    match &block.block {
+                                        Block::CodeBlock { text, .. } => text.clone(),
+                                        _ => String::new(),
+                                    }
+                                })
                             })
                         });
                         let language = Prop::closure(move || {
-                            find_block(&blocks.get(), id).map_or_else(String::new, |block| {
-                                match &block.block {
-                                    Block::CodeBlock { language, .. } => {
-                                        language.clone().unwrap_or_default()
+                            blocks.with(|blocks| {
+                                find_block(blocks, id).map_or_else(String::new, |block| {
+                                    match &block.block {
+                                        Block::CodeBlock { language, .. } => {
+                                            language.clone().unwrap_or_default()
+                                        }
+                                        _ => String::new(),
                                     }
-                                    _ => String::new(),
-                                }
+                                })
                             })
                         });
                         AnyView::new(MarkdownCodeBlock(
