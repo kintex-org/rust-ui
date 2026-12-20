@@ -29,7 +29,10 @@ use rui_core::geom::Size;
 use rui_core::overlay::{OverlayContext, Portal};
 use rui_core::reactive::{Callback, IntoCallback, IntoProp, Prop, signal, use_context};
 use rui_core::view::{Children, ExitVisibility, SourceLocation, View, component, div};
-use rui_style::{Class, Condition, Length, Position as CssPosition, Prop as StyleProp, StyleDecl};
+use rui_style::{
+    Class, Condition, Display, FlexDirection, Length, Position as CssPosition, Prop as StyleProp,
+    StyleDecl,
+};
 
 use crate::shared::hidden_class;
 
@@ -831,7 +834,7 @@ pub fn Popper(props: PopperProps) -> impl View {
                 .modal(modal)
                 .anchor(anchor)
                 .position(options)
-                .class(class)
+                .class(Prop::closure(move || POPPER_CLASS.merge(class.get())))
                 .dismiss_on_escape(dismiss_on_escape)
                 .dismiss_on_outside_pointer(dismiss_on_outside_pointer)
                 .dismiss_on_focus_outside(dismiss_on_focus_outside);
@@ -867,6 +870,19 @@ pub fn Popper(props: PopperProps) -> impl View {
         },
     )
 }
+
+/// The overlay limits the popper to the space beside the anchor. As a flex
+/// column the popper passes that limit on to a panel that clips or scrolls.
+const POPPER_CLASS: Class = Class::from_static(
+    "flex flex-col",
+    &[
+        StyleDecl::new(Condition::Always, StyleProp::Display(Display::Flex)),
+        StyleDecl::new(
+            Condition::Always,
+            StyleProp::FlexDirection(FlexDirection::Column),
+        ),
+    ],
+);
 
 /// Shows a list that stays mounted while it is closed.
 ///

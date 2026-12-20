@@ -3648,6 +3648,11 @@ impl UiTree {
             };
             let entry = &mut self.overlay_entries[index];
             if entry.last_anchor != Some(anchor) || entry.last_viewport != Some(viewport) {
+                // The size limit of the old viewport must not shape the size
+                // that decides about the side in the new one.
+                if entry.last_viewport != Some(viewport) {
+                    entry.position = None;
+                }
                 entry.last_anchor = Some(anchor);
                 entry.last_viewport = Some(viewport);
                 marks.push(entry.content);
@@ -3741,6 +3746,13 @@ impl UiTree {
             let Some(content_node) = self.node(content) else {
                 continue;
             };
+            // Hidden content has no size. Forgetting its position also drops
+            // the size limit derived from it, so the content is measured at
+            // its natural size when it opens and can flip to a larger side.
+            if content_node.computed_style.display == Display::None {
+                self.overlay_entries[index].position = None;
+                continue;
+            }
             let size = content_node.bounds.size;
             let result = compute_position(Anchor::Rect(anchor_rect), size, &options, viewport);
             let position_changed = previous != Some(result);
