@@ -90,6 +90,7 @@ fn key_event(key: Key, mods: Modifiers, composing: bool) -> InputEvent {
     InputEvent::Key(KeyEvent {
         key: key.clone(),
         physical_key: key,
+        key_without_modifiers: Key::Unidentified,
         state: KeyState::Pressed,
         modifiers: mods,
         text: None,
@@ -1297,6 +1298,7 @@ fn key_event_with_text(key: Key, mods: Modifiers, text: &str) -> InputEvent {
     InputEvent::Key(KeyEvent {
         key: key.clone(),
         physical_key: key,
+        key_without_modifiers: Key::Unidentified,
         state: KeyState::Pressed,
         modifiers: mods,
         text: Some(text.to_string()),

@@ -109,6 +109,7 @@ fn key_event(key: Key) -> InputEvent {
     InputEvent::Key(KeyEvent {
         key: key.clone(),
         physical_key: key,
+        key_without_modifiers: Key::Unidentified,
         state: KeyState::Pressed,
         modifiers: Modifiers::NONE,
         text: None,

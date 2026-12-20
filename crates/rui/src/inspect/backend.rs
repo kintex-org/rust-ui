@@ -455,6 +455,7 @@ fn dispatch_key_event(
 ) {
     let event = KeyEvent {
         physical_key: key.clone(),
+        key_without_modifiers: key.clone(),
         key,
         state,
         modifiers,

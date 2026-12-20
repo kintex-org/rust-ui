@@ -152,6 +152,9 @@ pub mod prelude {
     pub use crate::reactive::{
         IntoProp, Prop, Signal, batch, effect, memo, provide_context, signal, use_context,
     };
+    pub use crate::shortcut::{
+        Shortcut, ShortcutCtx, ShortcutError, ShortcutHandle, TextPlatform, use_shortcut,
+    };
     pub use crate::style::{Class, Condition, Theme};
     pub use crate::tree::{ColorScheme, NodeId, UiTree};
     pub use crate::view::{AnyView, Switch, View, div, img, rich_text, svg, text};
