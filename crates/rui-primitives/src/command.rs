@@ -74,7 +74,7 @@ use std::rc::Rc;
 
 use rui_core::NodeId;
 use rui_core::access::AccessRole;
-use rui_core::events::{Event, EventCtx, InputEvent, Key, KeyState, NamedKey};
+use rui_core::events::{Event, EventCtx, InputEvent, Key, KeyState, NamedKey, TimerId};
 use rui_core::reactive::{
     Callback, IntoCallback, IntoProp, Prop, Signal, effect, on_cleanup, provide_context, signal,
     untrack, use_context,
@@ -93,7 +93,10 @@ use crate::text_field::{FieldKind, FieldMount, TextField};
 /// score for a match (larger scores rank higher) and `0.0` or a non-positive
 /// value for no match. The filter is never called for an empty or
 /// whitespace-only search, or while filtering is disabled; every item is
-/// visible then. [`default_filter`] implements this contract.
+/// visible then. The filter must depend only on its arguments: results are
+/// cached per search and item revision, so changes to signals or external
+/// state that the filter reads do not trigger a new scoring pass.
+/// [`default_filter`] implements this contract.
 ///
 /// # Example
 ///
@@ -243,11 +246,48 @@ struct ItemEntry {
     node: NodeRef,
 }
 
+#[cfg(test)]
+mod test_counters {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ENTRY_COPIES: Cell<usize> = const { Cell::new(0) };
+        static SCORE_ENTRIES: Cell<usize> = const { Cell::new(0) };
+        static RECONCILE_RUNS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn add_entry_copies(count: usize) {
+        ENTRY_COPIES.with(|value| value.set(value.get() + count));
+    }
+
+    pub(super) fn add_score_entries(count: usize) {
+        SCORE_ENTRIES.with(|value| value.set(value.get() + count));
+    }
+
+    pub(super) fn add_reconcile_run() {
+        RECONCILE_RUNS.with(|value| value.set(value.get() + 1));
+    }
+
+    pub(super) fn snapshot() -> (usize, usize, usize) {
+        (
+            ENTRY_COPIES.with(Cell::get),
+            SCORE_ENTRIES.with(Cell::get),
+            RECONCILE_RUNS.with(Cell::get),
+        )
+    }
+
+    pub(super) fn reset() {
+        ENTRY_COPIES.with(|value| value.set(0));
+        SCORE_ENTRIES.with(|value| value.set(0));
+        RECONCILE_RUNS.with(|value| value.set(0));
+    }
+}
+
 /// Registered items in registration order and a revision that changes on every
 /// registration or removal.
 #[derive(Clone, Default)]
 struct ItemsState {
-    entries: Vec<ItemEntry>,
+    entries: Rc<Vec<ItemEntry>>,
     revision: u64,
 }
 
@@ -256,7 +296,7 @@ struct ItemsState {
 struct ScoreState {
     /// Whether a real search is active; when false every item is visible.
     scoring: bool,
-    scores: HashMap<String, f64>,
+    scores: Rc<HashMap<String, f64>>,
 }
 
 /// Inputs that determine the cached scores.
@@ -283,23 +323,80 @@ struct CommandContext {
     scores: Signal<ScoreState>,
     score_key: Rc<RefCell<Option<ScoreKey>>>,
     tree: Rc<RefCell<Option<TreeHandle>>>,
+    tick: Signal<u64>,
+    scheduled: Rc<Cell<bool>>,
+    timer: Rc<Cell<Option<TimerId>>>,
+    disposed: Rc<Cell<bool>>,
 }
 
 impl CommandContext {
     /// Registers an item and invalidates the cached scores.
     fn register_item(&self, entry: ItemEntry) {
         self.items.update(|state| {
-            state.entries.push(entry);
+            #[cfg(test)]
+            if Rc::strong_count(&state.entries) > 1 {
+                test_counters::add_entry_copies(state.entries.len());
+            }
+            Rc::make_mut(&mut state.entries).push(entry);
             state.revision = state.revision.wrapping_add(1);
         });
+        self.schedule_reconcile();
     }
 
     /// Removes an item by DOM id and invalidates the cached scores.
     fn unregister_item(&self, id: &str) {
         self.items.update(|state| {
-            state.entries.retain(|item| item.id != id);
+            #[cfg(test)]
+            if Rc::strong_count(&state.entries) > 1 {
+                test_counters::add_entry_copies(state.entries.len());
+            }
+            Rc::make_mut(&mut state.entries).retain(|item| item.id != id);
             state.revision = state.revision.wrapping_add(1);
         });
+        self.schedule_reconcile();
+    }
+
+    /// Schedules one reconciliation on the next frame, coalescing batch item
+    /// registrations that happen during the same frame.
+    fn schedule_reconcile(&self) {
+        if self.disposed.get() || self.scheduled.replace(true) {
+            return;
+        }
+        if let Some(handle) = self.tree.borrow().clone() {
+            let scheduled = Rc::clone(&self.scheduled);
+            let timer = Rc::clone(&self.timer);
+            let tick = self.tick;
+            let timer_id = handle.schedule_at(handle.now(), move || {
+                scheduled.set(false);
+                timer.set(None);
+                let _ = tick.try_update(|value| *value = value.wrapping_add(1));
+            });
+            self.timer.set(Some(timer_id));
+            handle.request_frame();
+        } else {
+            self.scheduled.set(false);
+        }
+    }
+
+    /// Cancels a pending reconciliation when the root is disposed.
+    fn cancel_reconcile(&self) {
+        self.disposed.set(true);
+        self.scheduled.set(false);
+        if let Some(timer) = self.timer.take()
+            && let Some(handle) = self.tree.borrow().clone()
+        {
+            handle.cancel_timer(timer);
+        }
+    }
+
+    /// Returns a shared handle to the registered items.
+    fn entries(&self) -> Rc<Vec<ItemEntry>> {
+        self.items.with(|state| Rc::clone(&state.entries))
+    }
+
+    /// Returns a shared handle to the cached scores.
+    fn score_state(&self) -> ScoreState {
+        self.scores.with(Clone::clone)
     }
 
     /// Returns the cached score of an item.
@@ -318,21 +415,16 @@ impl CommandContext {
 
     /// Returns whether the item matches or is kept mounted by `force_mount`.
     fn item_visible(&self, item: &ItemEntry) -> bool {
-        if item.force_mount.get() {
-            return true;
-        }
-        let state = self.scores.get();
-        !state.scoring || Self::score(&state, item) > 0.0
+        let force_mount = item.force_mount.get();
+        let state = self.score_state();
+        force_mount || !state.scoring || Self::score(&state, item) > 0.0
     }
 
     /// Returns whether at least one item is currently visible.
     fn has_visible_item(&self) -> bool {
-        let state = self.scores.get();
-        self.items
-            .get()
-            .entries
-            .iter()
-            .any(|item| Self::visible_in(&state, item))
+        let state = self.score_state();
+        let entries = self.entries();
+        entries.iter().any(|item| Self::visible_in(&state, item))
     }
 
     /// Sorts items into document order once every item has a published
@@ -354,14 +446,14 @@ impl CommandContext {
 
     /// Returns items in document order and whether all positions are known.
     fn document_entries(&self) -> (Vec<ItemEntry>, bool) {
-        let state = self.items.get();
-        Self::sorted_entries(&state.entries)
+        let entries = self.entries();
+        Self::sorted_entries(&entries)
     }
 
     /// Returns the values of visible, enabled items in document order.
     fn visible_enabled_values(&self) -> Vec<String> {
         let (entries, _) = self.document_entries();
-        let state = self.scores.get();
+        let state = self.score_state();
         entries
             .into_iter()
             .filter(|item| !item.disabled.get() && Self::visible_in(&state, item))
@@ -399,9 +491,11 @@ impl CommandContext {
                 };
                 scores.insert(item.id.clone(), score);
             }
+            #[cfg(test)]
+            test_counters::add_score_entries(scores.len());
             ScoreState {
                 scoring: true,
-                scores,
+                scores: Rc::new(scores),
             }
         };
         self.scores.set(state.clone());
@@ -451,7 +545,7 @@ impl CommandContext {
     /// Selects a visible, enabled item by value.
     fn select(&self, value: &str) -> bool {
         let (entries, _) = self.document_entries();
-        let state = self.scores.get();
+        let state = self.score_state();
         let Some(item) = entries.into_iter().find(|item| {
             item.value == value && !item.disabled.get() && Self::visible_in(&state, item)
         }) else {
@@ -477,7 +571,7 @@ impl CommandContext {
     fn highlighted_item_id(&self) -> Option<String> {
         let value = self.highlight.get()?;
         let (entries, _) = self.document_entries();
-        let state = self.scores.get();
+        let state = self.score_state();
         entries
             .into_iter()
             .find(|item| {
@@ -658,7 +752,9 @@ impl RootPropsBuilder {
     /// Sets a custom filter function replacing [`default_filter`].
     ///
     /// The filter is not called for an empty or whitespace-only search or
-    /// while filtering is disabled; every item is visible then.
+    /// while filtering is disabled; every item is visible then. It must depend
+    /// only on its arguments: scores are cached per search and item revision,
+    /// so reading signals inside the filter does not trigger a new scoring.
     ///
     /// # Example
     ///
@@ -860,6 +956,7 @@ pub fn Root(props: RootProps) -> impl View {
                 on_highlighted_value_change,
             );
             let id_prefix = next_id_prefix("command");
+            let tick = signal(0_u64);
             let context = CommandContext {
                 value: value.read.clone(),
                 set_value: Rc::clone(&value.write),
@@ -874,13 +971,18 @@ pub fn Root(props: RootProps) -> impl View {
                 scores: signal(ScoreState::default()),
                 score_key: Rc::new(RefCell::new(None)),
                 tree: Rc::new(RefCell::new(None)),
+                tick,
+                scheduled: Rc::new(Cell::new(false)),
+                timer: Rc::new(Cell::new(None)),
+                disposed: Rc::new(Cell::new(false)),
             };
             provide_context(context.clone());
+            let cleanup = context.clone();
+            on_cleanup(move || cleanup.cancel_reconcile());
             // Static children mount after the root body; waiting for the
             // mounted marker keeps the initial highlight from being cleared
             // before the first items register.
             let ready = signal(false);
-            let tick = signal(0_u64);
 
             // Reconcile the highlight after search or item changes: a new
             // search highlights the best ranked match; asynchronous items keep
@@ -888,18 +990,20 @@ pub fn Root(props: RootProps) -> impl View {
             // item in document order.
             let last_query = Rc::new(RefCell::new(context.value.get()));
             let pending_search = Rc::new(Cell::new(false));
-            let deferring = Rc::new(Cell::new(false));
-            let tree_handle = Rc::clone(&context.tree);
             let reconcile = context.clone();
             effect(move || {
                 if !ready.get() {
                     return;
                 }
+                #[cfg(test)]
+                test_counters::add_reconcile_run();
                 let _ = tick.get();
                 let query = reconcile.value.get();
                 let filtering = reconcile.filtering.get();
-                let items_state = reconcile.items.get();
-                for item in &items_state.entries {
+                let (entries, revision) = reconcile
+                    .items
+                    .with_untracked(|state| (Rc::clone(&state.entries), state.revision));
+                for item in entries.iter() {
                     let _ = item.disabled.get();
                     let _ = item.force_mount.get();
                 }
@@ -912,35 +1016,17 @@ pub fn Root(props: RootProps) -> impl View {
                 if search_changed {
                     pending_search.set(true);
                 }
-                let any_positioned = items_state
-                    .entries
+                let any_positioned = entries
                     .iter()
                     .any(|item| item.node.document_order(&item.node).is_some());
-                let (ordered, all_positioned) =
-                    CommandContext::sorted_entries(&items_state.entries);
+                let (ordered, all_positioned) = CommandContext::sorted_entries(&entries);
                 if !all_positioned && any_positioned {
                     // New nodes get a published position in the next frame;
                     // waiting keeps the fallback on the first visible row.
-                    if !deferring.replace(true) {
-                        if let Some(handle) = tree_handle.borrow().clone() {
-                            let deferring = Rc::clone(&deferring);
-                            handle.schedule_at(handle.now(), move || {
-                                deferring.set(false);
-                                tick.update(|value| *value = value.wrapping_add(1));
-                            });
-                            handle.request_frame();
-                        } else {
-                            deferring.set(false);
-                        }
-                    }
+                    reconcile.schedule_reconcile();
                     return;
                 }
-                let state = reconcile.ensure_scores(
-                    &query,
-                    filtering,
-                    items_state.revision,
-                    &items_state.entries,
-                );
+                let state = reconcile.ensure_scores(&query, filtering, revision, &entries);
                 let enabled: Vec<&ItemEntry> = ordered
                     .iter()
                     .filter(|item| !item.disabled.get() && CommandContext::visible_in(&state, item))
@@ -976,14 +1062,17 @@ pub fn Root(props: RootProps) -> impl View {
                     return;
                 }
                 let highlight = scroll.highlight.get();
-                let items = scroll.items.get();
                 let Some(value) = highlight else {
                     return;
                 };
-                if let Some(item) = items.entries.into_iter().find(|item| item.value == value)
-                    && scroll.item_visible(&item)
-                {
-                    item.node.scroll_into_view();
+                let entries = scroll
+                    .items
+                    .with_untracked(|state| Rc::clone(&state.entries));
+                if let Some(item) = entries.iter().find(|item| item.value == value) {
+                    let visible = untrack(|| scroll.item_visible(item));
+                    if visible {
+                        item.node.scroll_into_view();
+                    }
                 }
             });
 
@@ -1708,7 +1797,7 @@ pub fn Group(props: GroupProps) -> impl View {
                     if force_mount.get() {
                         return true;
                     }
-                    context.items.get().entries.iter().any(|item| {
+                    context.entries().iter().any(|item| {
                         item.group.as_deref() == Some(token.as_str()) && context.item_visible(item)
                     })
                 })
@@ -2528,4 +2617,149 @@ pub fn Separator(props: PartProps) -> impl View {
                 .finish(props.children)
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use rui_core::geom::Size;
+    use rui_core::view::For;
+    use rui_style::{Theme, parse_class};
+    use rui_test::{HeadlessApp, Query};
+
+    use super::*;
+
+    fn test_class(source: &str) -> Class {
+        parse_class(source, &Theme::default()).expect("valid test class")
+    }
+
+    #[test]
+    fn counted_cost_stays_linear() {
+        const ITEMS: usize = 1000;
+        const GROUPS: usize = 20;
+
+        // 1,000 items arriving in one For update reconcile once per frame, not
+        // once per item.
+        let items = signal(Vec::<String>::new());
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let log_for_items = Rc::clone(&log);
+        let list = For::new(
+            items,
+            |value: &String| value.clone(),
+            move |value: &String| {
+                let log = Rc::clone(&log_for_items);
+                Item(
+                    ItemProps::builder()
+                        .value(value.clone())
+                        .class(test_class("w-[300px] h-[12px]"))
+                        .on_select(move |selected: String| log.borrow_mut().push(selected))
+                        .build(),
+                )
+            },
+        );
+        let view = Root(
+            RootProps::builder()
+                .class(test_class("flex flex-col w-[360px]"))
+                .children(
+                    Children::new()
+                        .child(Input(
+                            InputProps::builder()
+                                .label("Search")
+                                .test_id("input")
+                                .class(test_class("w-[320px] h-[32px]"))
+                                .build(),
+                        ))
+                        .child(List(
+                            ListProps::builder()
+                                .class(test_class("flex flex-col w-[320px]"))
+                                .child(list)
+                                .build(),
+                        )),
+                )
+                .build(),
+        );
+        let Ok(mut app) = HeadlessApp::new(Size::new(640.0, 480.0), 1.0, view) else {
+            return;
+        };
+        app.advance_time(Duration::from_millis(16)).expect("frame");
+        test_counters::reset();
+        items.set((0..ITEMS).map(|index| format!("item-{index:04}")).collect());
+        app.advance_time(Duration::from_millis(16)).expect("frame");
+        app.advance_time(Duration::from_millis(16)).expect("frame");
+        let (_, _, reconcile_runs) = test_counters::snapshot();
+        println!("counted batch registration reconcile_runs={reconcile_runs}");
+        assert!(
+            reconcile_runs <= 4,
+            "1,000 items in one For update should reconcile once per frame, got {reconcile_runs} runs"
+        );
+        drop(app);
+
+        // One keystroke with 1,000 items in 20 groups must not deep-copy item
+        // or score collections through signal reads.
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mut groups = Children::new();
+        for group in 0..GROUPS {
+            let mut rows = Children::new();
+            for row in 0..(ITEMS / GROUPS) {
+                let index = group * (ITEMS / GROUPS) + row;
+                let item_log = Rc::clone(&log);
+                rows.push(Item(
+                    ItemProps::builder()
+                        .value(format!("item-{index:04}"))
+                        .test_id(format!("item-{index:04}"))
+                        .class(test_class("w-[300px] h-[12px]"))
+                        .on_select(move |value: String| item_log.borrow_mut().push(value))
+                        .build(),
+                ));
+            }
+            groups.push(Group(
+                GroupProps::builder()
+                    .heading(format!("Group {group}"))
+                    .class(test_class("flex flex-col w-[320px]"))
+                    .children(rows)
+                    .build(),
+            ));
+        }
+        let view = Root(
+            RootProps::builder()
+                .class(test_class("flex flex-col w-[360px]"))
+                .children(
+                    Children::new()
+                        .child(Input(
+                            InputProps::builder()
+                                .label("Search")
+                                .test_id("input")
+                                .class(test_class("w-[320px] h-[32px]"))
+                                .build(),
+                        ))
+                        .child(List(
+                            ListProps::builder()
+                                .class(test_class("flex flex-col w-[320px]"))
+                                .children(groups)
+                                .build(),
+                        )),
+                )
+                .build(),
+        );
+        let Ok(mut app) = HeadlessApp::new(Size::new(640.0, 480.0), 1.0, view) else {
+            return;
+        };
+        app.advance_time(Duration::from_millis(16)).expect("frame");
+        app.click(Query::by_test_id("input")).expect("focus input");
+        test_counters::reset();
+        app.type_text("i").expect("type one character");
+        let (entry_copies, score_entries, reconcile_runs) = test_counters::snapshot();
+        println!(
+            "counted search entry_copies={entry_copies} score_entries={score_entries} reconcile_runs={reconcile_runs}"
+        );
+        assert!(
+            entry_copies <= 4 * ITEMS,
+            "a keystroke copies item entries at most linearly: {entry_copies}"
+        );
+        assert!(
+            score_entries <= 4 * ITEMS,
+            "a keystroke builds score entries at most linearly: {score_entries}"
+        );
+    }
 }

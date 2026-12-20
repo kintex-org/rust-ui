@@ -271,9 +271,10 @@ on shadcn/ui's Command (cmdk). The parts are `Input` (role `combobox`), `List`
   ignores case, and works on Unicode scalar values. `Root::filter` replaces it;
   an empty or whitespace-only search shows every item and never calls the
   filter, and `filtering(false)` keeps every item visible for asynchronously
-  fetched results. `force_mount(true)` keeps an item or group visible. Scores
-  are cached once per search and item revision, so filtering and navigation do
-  not re-run the filter per item.
+  fetched results. `force_mount(true)` keeps an item or group visible. The
+  filter must depend only on its arguments: scores are cached once per search
+  and item revision, so filtering and navigation do not re-run the filter per
+  item and signal reads inside a filter do not trigger a new scoring pass.
 - Visibility: a group with no visible item hides together with its heading,
   and `Separator` hides while the search text is non-empty. `Empty` shows when
   no item is visible; `Loading` is mounted by the app while it waits.
