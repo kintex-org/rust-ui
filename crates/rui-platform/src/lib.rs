@@ -48,6 +48,7 @@ use rui_core::traits::{
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent as WinitWindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::WindowId as WinitWindowId;
 
 use crate::access::{AccessState, action_target};
@@ -372,13 +373,17 @@ impl PlatformState {
             WinitWindowEvent::ModifiersChanged(modifiers) => {
                 Some(entry.translator.modifiers_changed(modifiers.state()))
             }
-            WinitWindowEvent::KeyboardInput { event, .. } => Some(entry.translator.key(
-                &event.logical_key,
-                event.physical_key,
-                event.text.as_deref(),
-                event.state,
-                event.repeat,
-            )),
+            WinitWindowEvent::KeyboardInput { event, .. } => {
+                let key_without_modifiers = event.key_without_modifiers();
+                Some(entry.translator.key(
+                    &event.logical_key,
+                    &key_without_modifiers,
+                    event.physical_key,
+                    event.text.as_deref(),
+                    event.state,
+                    event.repeat,
+                ))
+            }
             WinitWindowEvent::Ime(ime) => Some(entry.translator.ime(&ime)),
             WinitWindowEvent::Focused(focused) => {
                 entry.set_focused(focused);

@@ -43,6 +43,19 @@ pub struct Owner {
     pub(crate) inner: Rc<OwnerInner>,
 }
 
+/// Weak handle to an [`Owner`] for registrations that must not keep a scope alive.
+#[derive(Clone)]
+pub(crate) struct WeakOwner {
+    inner: Weak<OwnerInner>,
+}
+
+impl WeakOwner {
+    /// Returns the owner when its scope is still alive.
+    pub(crate) fn upgrade(&self) -> Option<Owner> {
+        self.inner.upgrade().map(|inner| Owner { inner })
+    }
+}
+
 impl fmt::Debug for Owner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Owner")
@@ -168,6 +181,13 @@ impl Owner {
         OWNER_STACK.with(|stack| stack.borrow_mut().push(self.clone()));
         let _guard = OwnerStackGuard;
         f()
+    }
+
+    /// Creates a weak handle that does not keep the scope alive.
+    pub(crate) fn downgrade(&self) -> WeakOwner {
+        WeakOwner {
+            inner: Rc::downgrade(&self.inner),
+        }
     }
 
     /// Returns whether this owner has been disposed.

@@ -35,45 +35,17 @@ use rui_style::Class;
 use crate::field::{Attributes, connect_control, inherit_disabled, inherit_invalid};
 use crate::input_group::{InputGroupContext, connect_field};
 
-/// Platform conventions for text editing shortcuts.
-///
-/// Word-wise navigation uses Option on macOS and Control elsewhere; clipboard
-/// and history shortcuts use Command on macOS and Control elsewhere. The
-/// primary selection is a Linux convention. The default follows the compile
-/// target; tests override it with the `platform` builder method on
-/// [`TextInput`](crate::text_input::TextInput) and
-/// [`TextArea`](crate::text_area::TextArea).
-///
-/// # Example
-///
-/// ```rust
-/// use rui_primitives::text_input::TextPlatform;
-///
-/// assert_ne!(TextPlatform::MacOs, TextPlatform::Linux);
-/// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TextPlatform {
-    /// macOS conventions (Option/Command modifiers).
-    MacOs,
-    /// Linux conventions (Control modifier, primary selection).
-    Linux,
-    /// Windows conventions (Control modifier).
-    Windows,
+pub use rui_core::shortcut::TextPlatform;
+
+/// Platform methods used by the text field editing rules.
+trait TextPlatformExt {
+    fn word_modifier(self, mods: Modifiers) -> bool;
+    fn command_modifier(self, mods: Modifiers) -> bool;
+    fn is_mac(&self) -> bool;
+    fn is_linux(&self) -> bool;
 }
 
-impl Default for TextPlatform {
-    fn default() -> Self {
-        if cfg!(target_os = "macos") {
-            Self::MacOs
-        } else if cfg!(target_os = "windows") {
-            Self::Windows
-        } else {
-            Self::Linux
-        }
-    }
-}
-
-impl TextPlatform {
+impl TextPlatformExt for TextPlatform {
     /// Returns whether the modifier means word-wise movement on this platform.
     /// Ctrl+Alt (AltGr) never counts, so AltGr characters do not move by words.
     fn word_modifier(self, mods: Modifiers) -> bool {
@@ -92,11 +64,11 @@ impl TextPlatform {
         }
     }
 
-    fn is_mac(self) -> bool {
+    fn is_mac(&self) -> bool {
         matches!(self, Self::MacOs)
     }
 
-    fn is_linux(self) -> bool {
+    fn is_linux(&self) -> bool {
         matches!(self, Self::Linux)
     }
 }

@@ -468,6 +468,13 @@ pub struct KeyEvent {
     pub key: Key,
     /// Physical key position independent of the active keyboard layout.
     pub physical_key: Key,
+    /// Key value ignoring all modifiers, when the platform reports one.
+    ///
+    /// On macOS this is the layout key before Option/Shift/Command altered
+    /// it; winit provides it through `key_without_modifiers`. Unidentified
+    /// when the platform does not supply the value or a synthetic event has
+    /// none.
+    pub key_without_modifiers: Key,
     /// Pressed or released state.
     pub state: KeyState,
     /// Active modifiers.
@@ -493,6 +500,7 @@ impl KeyEvent {
         Self {
             key,
             physical_key: Key::Unidentified,
+            key_without_modifiers: Key::Unidentified,
             state,
             modifiers: Modifiers::NONE,
             text: None,
@@ -512,6 +520,20 @@ impl KeyEvent {
     /// ```
     pub fn with_physical_key(mut self, physical_key: Key) -> Self {
         self.physical_key = physical_key;
+        self
+    }
+
+    /// Sets the layout key without modifiers and returns the updated event.
+    ///
+    /// ```rust
+    /// use rui_core::events::{Key, KeyEvent, KeyState, NamedKey};
+    ///
+    /// let event = KeyEvent::new(Key::Character(String::from("@")), KeyState::Pressed)
+    ///     .with_key_without_modifiers(Key::Character(String::from("l")));
+    /// assert_eq!(event.key_without_modifiers, Key::Character(String::from("l")));
+    /// ```
+    pub fn with_key_without_modifiers(mut self, key_without_modifiers: Key) -> Self {
+        self.key_without_modifiers = key_without_modifiers;
         self
     }
 }
