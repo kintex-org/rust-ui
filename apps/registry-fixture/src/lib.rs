@@ -4034,6 +4034,18 @@ mod tests {
         for row in &rows {
             assert_eq!(app.access_map()[&row.node_id()].role, AccessRole::Row);
         }
+        let row_for = |app: &mut HeadlessApp, bounds: Rect| {
+            app.query(&Query::by_role(AccessRole::Row))
+                .expect("rows")
+                .into_iter()
+                .find(|row| {
+                    row.bounds.origin.y <= bounds.origin.y
+                        && row.bounds.origin.y + row.bounds.size.height
+                            >= bounds.origin.y + bounds.size.height
+                })
+                .expect("row containing bounds")
+                .node_id()
+        };
         let cell = Query::by_role(AccessRole::Cell).name("INV001");
         let first_cell_id = app
             .query_one(&cell)
@@ -4062,6 +4074,29 @@ mod tests {
         assert!((status_header.origin.x - second.origin.x).abs() < 0.5);
         assert!((header.size.width - first.size.width).abs() < 0.5);
         assert!((status_header.size.width - second.size.width).abs() < 0.5);
+
+        // The footer row omits its bottom border so it does not double the table border.
+        let footer_bounds = app
+            .query_one(&Query::by_role(AccessRole::Cell).name("$1.00"))
+            .expect("footer cell")
+            .bounds;
+        let footer_row = row_for(&mut app, footer_bounds);
+        let footer_style = app
+            .tree()
+            .node(footer_row)
+            .expect("footer row")
+            .computed_style();
+        assert_eq!(
+            footer_style.border_bottom_width, 0.0,
+            "footer row has no bottom border"
+        );
+        let body_row = row_for(&mut app, first);
+        let body_style = app
+            .tree()
+            .node(body_row)
+            .expect("body row")
+            .computed_style();
+        assert_eq!(body_style.border_bottom_width, 1.0);
 
         // Long text truncates inside its column instead of widening the grid.
         assert!(second.size.width <= 96.5, "{second:?}");
@@ -4138,6 +4173,85 @@ mod tests {
         app.scroll(center, 80.0, 0.0).expect("scroll table");
         settle(&mut app);
         assert!(app.tree().scroll_offset(container).x > 0.0);
+    }
+
+    #[test]
+    fn registry_table_header_centers_text_and_keeps_right_alignment() {
+        let Some(mut app) = headless_app(view! {
+            <div class="w-80 bg-background text-foreground">
+                <table::Table
+                    label="Centered headers"
+                    columns={tw!("grid-cols-[10rem_6rem_6rem]")}
+                >
+                    <table::TableHeader>
+                        <table::TableRow>
+                            <table::TableHead>"Invoice"</table::TableHead>
+                            <table::TableHead class="text-right">"Amount"</table::TableHead>
+                            <table::TableHead>"A very long header that should truncate inside its column"</table::TableHead>
+                        </table::TableRow>
+                    </table::TableHeader>
+                    <table::TableBody>
+                        <table::TableRow>
+                            <table::TableCell>"INV001"</table::TableCell>
+                            <table::TableCell class="text-right">"$5.00"</table::TableCell>
+                            <table::TableCell>"Value"</table::TableCell>
+                        </table::TableRow>
+                    </table::TableBody>
+                </table::Table>
+            </div>
+        }) else {
+            return;
+        };
+        for (label, right_aligned) in [("Invoice", false), ("Amount", true)] {
+            let cell = app
+                .query_one(&Query::by_role(AccessRole::ColumnHeader).name(label))
+                .expect("header cell")
+                .bounds;
+            let text = app
+                .query_one(&Query::by_text(label))
+                .expect("header text")
+                .bounds;
+            let cell_center = cell.origin.y + cell.size.height * 0.5;
+            let text_center = text.origin.y + text.size.height * 0.5;
+            assert!(
+                (cell_center - text_center).abs() <= 1.0,
+                "{label}: text center {text_center} vs cell center {cell_center} ({cell:?} {text:?})"
+            );
+            if right_aligned {
+                let right_gap = cell.origin.x + cell.size.width - (text.origin.x + text.size.width);
+                assert!(
+                    (right_gap - 8.0).abs() <= 1.5,
+                    "{label}: text stays right aligned with px-2 padding, gap {right_gap}"
+                );
+            }
+        }
+        // Header and body columns still share the same grid tracks.
+        let header = app
+            .query_one(&Query::by_role(AccessRole::ColumnHeader).name("Amount"))
+            .expect("second header")
+            .bounds;
+        let body = app
+            .query_one(&Query::by_role(AccessRole::Cell).name("$5.00"))
+            .expect("second cell")
+            .bounds;
+        assert!((header.origin.x - body.origin.x).abs() < 0.5);
+        assert!((header.size.width - body.size.width).abs() < 0.5);
+
+        // Long header text still truncates inside its column.
+        let long = "A very long header that should truncate inside its column";
+        let long_cell = app
+            .query_one(&Query::by_role(AccessRole::ColumnHeader).name(long))
+            .expect("long header")
+            .node_id();
+        let long_bounds = app.tree().node(long_cell).expect("long header").bounds();
+        assert!(long_bounds.size.width <= 96.5, "{long_bounds:?}");
+        let style = app
+            .tree()
+            .node(long_cell)
+            .expect("long header")
+            .computed_style();
+        assert_eq!(style.text_overflow, rui::style::TextOverflow::Ellipsis);
+        assert_eq!(style.overflow_x, rui::style::Overflow::Hidden);
     }
 
     fn resizable_group(sizes: Signal<Vec<f64>>) -> impl View {

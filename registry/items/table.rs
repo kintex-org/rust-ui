@@ -11,15 +11,18 @@
 //   template, so `TableRow` adds `grid` and `Table` takes a `columns` prop.
 // - `TableHeader`'s `[&_tr]:border-b`, `TableBody`'s
 //   `[&_tr:last-child]:border-0` and `TableFooter`'s `[&>tr]:last:border-b-0`
-//   need child selectors that do not exist; rows carry `border-b` themselves
-//   and the last body row keeps its bottom border unless it overrides it with
-//   `class="border-b-0"`.
+//   need child selectors that do not exist; rows carry `border-b` themselves,
+//   the last body row keeps its bottom border unless it overrides it with
+//   `class="border-b-0"`, and `TableFooter` provides a context so its rows
+//   omit the bottom border. With several footer rows every footer row omits
+//   it, not only the last one.
 // - `has-aria-expanded:bg-muted/50` and the checkbox-cell child selectors
 //   `[&:has([role=checkbox])]:pr-0` and
 //   `[&>[role=checkbox]]:translate-y-[2px]` do not exist; selected rows use
 //   `data-[state=selected]:` from the `selected` prop.
-// - `align-middle` and `caption-bottom` utilities do not exist: rows add
-//   `items-center` for vertical alignment and the table omits `caption-bottom`.
+// - `align-middle` and `caption-bottom` utilities do not exist: header cells
+//   and rows add `items-center` for vertical alignment and the table omits
+//   `caption-bottom`.
 // - `Table` uses `w-[max-content] min-w-full` instead of `w-full` so the
 //   overflow container measures the shared tracks; cells add
 //   `min-w-0 truncate` to truncate instead of widening the table (pass
@@ -42,14 +45,20 @@ const FOOTER_CLASS: Class = tw!("border-t border-border bg-muted/50 font-medium"
 const ROW_CLASS: Class = tw!(
     "border-b border-border transition-colors hover:bg-muted/50 data-[state=selected]:bg-muted grid items-center motion-reduce:transition-none"
 );
-const HEAD_CLASS: Class =
-    tw!("h-10 px-2 text-left font-medium whitespace-nowrap text-foreground min-w-0 truncate");
+const HEAD_CLASS: Class = tw!(
+    "h-10 px-2 text-left font-medium whitespace-nowrap text-foreground min-w-0 truncate flex flex-col justify-center"
+);
 const CELL_CLASS: Class = tw!("p-2 whitespace-nowrap min-w-0 truncate");
+const FOOTER_ROW_CLASS: Class = tw!("border-b-0");
 const CAPTION_CLASS: Class = tw!("mt-4 text-sm text-muted-foreground");
 
 /// Column template provided by [`Table`] to every row.
 #[derive(Clone)]
 struct TableColumns(Prop<Class>);
+
+/// Marks rows inside [`TableFooter`] so they omit their bottom border.
+#[derive(Clone)]
+struct TableFooterContext;
 
 /// A table with an explicit grid column template shared by all rows.
 ///
@@ -120,6 +129,7 @@ pub fn TableBody(class: Prop<Class>, children: rui::Children) -> impl View {
 /// `class` is reactive and merges over the footer style.
 #[component]
 pub fn TableFooter(class: Prop<Class>, children: rui::Children) -> impl View {
+    provide_context(TableFooterContext);
     let merged = {
         let user = class;
         move || FOOTER_CLASS.merge(user.get())
@@ -141,9 +151,17 @@ pub fn TableRow(
     let columns = use_context::<TableColumns>()
         .map(|columns| columns.0)
         .unwrap_or(Prop::Value(DEFAULT_COLUMNS));
+    let in_footer = use_context::<TableFooterContext>().is_some();
     let merged = {
         let user = class;
-        move || ROW_CLASS.merge(columns.get()).merge(user.get())
+        move || {
+            let base = if in_footer {
+                ROW_CLASS.merge(FOOTER_ROW_CLASS)
+            } else {
+                ROW_CLASS
+            };
+            base.merge(columns.get()).merge(user.get())
+        }
     };
     let state = {
         let selected = selected.clone();
