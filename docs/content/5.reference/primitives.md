@@ -275,8 +275,9 @@ on shadcn/ui's Command (cmdk). The parts are `Input` (role `combobox`), `List`
   filter must depend only on its arguments: scores are cached once per search
   and item revision, so filtering and navigation do not re-run the filter per
   item and signal reads inside a filter do not trigger a new scoring pass.
-- Visibility: a group with no visible item hides together with its heading,
-  and `Separator` hides while the search text is non-empty. `Empty` shows when
+- Visibility: a group with no visible item hides together with its heading
+  (`heading_class` styles the heading), and `Separator` hides while the search
+  text is non-empty. `Empty` shows when
   no item is visible; `Loading` is mounted by the app while it waits.
 - Highlight and order: a changed search highlights the best ranked match (ties:
   first in document order) and scrolls it into view. Arrow up/down, Home, and

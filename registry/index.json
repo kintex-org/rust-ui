@@ -328,6 +328,14 @@
       "version": "0.1.0",
       "categories": ["layout", "navigation"],
       "item": "items/sidebar.json"
+    },
+    {
+      "name": "command",
+      "type": "component",
+      "description": "Command palette with search field, filtered groups, empty and loading messages, shortcuts, and a dialog variant",
+      "version": "0.1.0",
+      "categories": ["navigation", "overlay"],
+      "item": "items/command.json"
     }
   ]
 }

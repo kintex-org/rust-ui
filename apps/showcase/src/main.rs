@@ -89,6 +89,7 @@ catalog! {
         "tooltip", "Tooltip", "Short popup hint opened on hover or keyboard focus.", true, false, items::tooltip::default;
         "toast", "Toast", "Queued notifications with kinds, action buttons, and updates in place.", true, false, items::toasts;
         "sheet", "Sheet", "Side panel sliding from an edge with overlay, header, scrolling body, and footer.", true, false, items::sheet::default;
+        "command", "Command", "Searchable command palette with groups, shortcuts, empty and loading states, and a dialog.", true, false, items::command::default;
     ]
     "Layout" => [
         "scroll-area", "Scroll Area", "Scrollable viewport paired with a subtle draggable scrollbar thumb.", true, false, items::scroll_area::default;
