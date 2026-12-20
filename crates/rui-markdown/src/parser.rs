@@ -22,12 +22,22 @@ pub(crate) struct DefValue {
     pub title: Option<String>,
 }
 
+/// The last leaf of a block that streaming repair can target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RepairLeaf {
+    Inline(Range<usize>),
+    Code,
+    Html,
+    None,
+}
+
 /// A parsed block with its global range and the reference labels it used.
 #[derive(Clone, Debug)]
 pub(crate) struct ParsedBlock {
     pub block: Block,
     pub range: Range<usize>,
     pub ref_labels: BTreeSet<String>,
+    pub leaf: RepairLeaf,
 }
 
 /// A parsed slice: blocks and the reference definitions found in it.
@@ -246,6 +256,153 @@ fn convert_event(event: Event<'_>, range: Range<usize>, base: usize) -> Ev {
     }
 }
 
+#[derive(Clone, Copy)]
+enum LeafFrame {
+    Wrapper { start: Option<usize>, end: usize },
+    Other,
+    Ignore,
+}
+
+fn extend_range(start: &mut Option<usize>, end: &mut usize, range: &Range<usize>) {
+    if start.is_none_or(|value| range.start < value) {
+        *start = Some(range.start);
+    }
+    if range.end > *end {
+        *end = range.end;
+    }
+}
+
+fn find_last_leaf(events: &[Ev], ranges: &[Range<usize>]) -> RepairLeaf {
+    let mut stack: Vec<LeafFrame> = Vec::new();
+    let mut inline_depth = 0usize;
+    let mut implicit: Option<(usize, usize)> = None;
+    let mut last = RepairLeaf::None;
+    let mut index = 0usize;
+    while index < events.len() {
+        let range = &ranges[index];
+        match &events[index] {
+            Ev::Start(kind) if is_block_start(kind) => {
+                if let Some((start, end)) = implicit.take() {
+                    last = RepairLeaf::Inline(start..end);
+                }
+                match kind {
+                    TagKind::Paragraph | TagKind::Heading(_) | TagKind::TableCell => {
+                        stack.push(LeafFrame::Wrapper {
+                            start: None,
+                            end: 0,
+                        });
+                    }
+                    TagKind::CodeBlock(_) => {
+                        last = RepairLeaf::Code;
+                        stack.push(LeafFrame::Ignore);
+                    }
+                    TagKind::HtmlBlock => {
+                        last = RepairLeaf::Html;
+                        stack.push(LeafFrame::Ignore);
+                    }
+                    _ => stack.push(LeafFrame::Other),
+                }
+            }
+            Ev::Rule => {
+                implicit = None;
+                last = RepairLeaf::None;
+            }
+            Ev::End => {
+                if inline_depth > 0 {
+                    inline_depth -= 1;
+                    match stack.last_mut() {
+                        Some(LeafFrame::Wrapper { start, end }) => {
+                            extend_range(start, end, range);
+                        }
+                        Some(LeafFrame::Ignore) => {}
+                        _ => match &mut implicit {
+                            Some((start, end)) => {
+                                if range.start < *start {
+                                    *start = range.start;
+                                }
+                                if range.end > *end {
+                                    *end = range.end;
+                                }
+                            }
+                            None => implicit = Some((range.start, range.end)),
+                        },
+                    }
+                } else {
+                    if let Some((start, end)) = implicit.take() {
+                        last = RepairLeaf::Inline(start..end);
+                    }
+                    if let Some(LeafFrame::Wrapper { start, end }) = stack.pop()
+                        && let Some(start) = start
+                        && end > start
+                    {
+                        last = RepairLeaf::Inline(start..end);
+                    }
+                }
+            }
+            Ev::TaskListMarker(..) => {
+                if let Some((start, end)) = implicit.take() {
+                    last = RepairLeaf::Inline(start..end);
+                }
+            }
+            Ev::Start(_) => {
+                if matches!(stack.last(), Some(LeafFrame::Ignore)) {
+                    index += 1;
+                    continue;
+                }
+                inline_depth += 1;
+                match stack.last_mut() {
+                    Some(LeafFrame::Wrapper { start, end }) => extend_range(start, end, range),
+                    Some(LeafFrame::Ignore) => {}
+                    _ => match &mut implicit {
+                        Some((start, end)) => {
+                            if range.start < *start {
+                                *start = range.start;
+                            }
+                            if range.end > *end {
+                                *end = range.end;
+                            }
+                        }
+                        None => implicit = Some((range.start, range.end)),
+                    },
+                }
+            }
+            Ev::Text(_) | Ev::Code(_) | Ev::RawHtml(_) | Ev::SoftBreak | Ev::HardBreak => {
+                if matches!(stack.last(), Some(LeafFrame::Ignore)) {
+                    index += 1;
+                    continue;
+                }
+                match stack.last_mut() {
+                    Some(LeafFrame::Wrapper { start, end }) => extend_range(start, end, range),
+                    Some(LeafFrame::Ignore) => {}
+                    _ => match &mut implicit {
+                        Some((start, end)) => {
+                            if range.start < *start {
+                                *start = range.start;
+                            }
+                            if range.end > *end {
+                                *end = range.end;
+                            }
+                        }
+                        None => implicit = Some((range.start, range.end)),
+                    },
+                }
+            }
+        }
+        index += 1;
+    }
+    if let Some((start, end)) = implicit
+        && end > start
+    {
+        last = RepairLeaf::Inline(start..end);
+    }
+    if let RepairLeaf::Inline(range) = &last
+        && range.start >= range.end
+    {
+        return RepairLeaf::None;
+    }
+    last
+}
+
 /// Parses one top-level block source slice.
 pub(crate) fn parse_block_slice(
     src: &str,
@@ -260,16 +417,19 @@ pub(crate) fn parse_block_slice(
     };
     let parser = Parser::new_with_broken_link_callback(src, options(), Some(resolver));
     let mut events = Vec::new();
+    let mut ranges = Vec::new();
     let mut first_range: Option<Range<usize>> = None;
     for (event, range) in parser.into_offset_iter() {
         if first_range.is_none() {
             first_range = Some(base + range.start..base + range.end);
         }
+        ranges.push(base + range.start..base + range.end);
         events.push(convert_event(event, range, base));
     }
     if events.is_empty() {
         return None;
     }
+    let leaf = find_last_leaf(&events, &ranges);
     let mut index = 0;
     let mut task = None;
     let block = if matches!(events.first(), Some(Ev::Rule)) {
@@ -285,6 +445,7 @@ pub(crate) fn parse_block_slice(
         block,
         range,
         ref_labels,
+        leaf,
     })
 }
 
@@ -607,6 +768,13 @@ fn consume_end(events: &[Ev], index: &mut usize) {
     }
 }
 
+fn flush_text(pending: &mut String, in_link: bool, out: &mut Vec<Inline>) {
+    if !pending.is_empty() {
+        let text = std::mem::take(pending);
+        push_text(&text, !in_link, out);
+    }
+}
+
 fn parse_inline_container(
     events: &[Ev],
     index: &mut usize,
@@ -616,14 +784,18 @@ fn parse_inline_container(
     stop_at_block: bool,
 ) -> Vec<Inline> {
     let mut out = Vec::new();
+    let mut pending = String::new();
     while *index < events.len() {
+        if let Ev::Text(text) = &events[*index] {
+            pending.push_str(text);
+            *index += 1;
+            continue;
+        }
+        flush_text(&mut pending, in_link, &mut out);
         match &events[*index] {
             Ev::End => break,
             Ev::Start(kind) if stop_at_block && is_block_start(kind) => break,
-            Ev::Text(text) => {
-                push_text(text, !in_link, &mut out);
-                *index += 1;
-            }
+            Ev::Text(_) => unreachable!(),
             Ev::Code(code) => {
                 out.push(Inline::Code(code.clone()));
                 *index += 1;
@@ -731,6 +903,7 @@ fn parse_inline_container(
             }
         }
     }
+    flush_text(&mut pending, in_link, &mut out);
     out
 }
 
@@ -838,8 +1011,19 @@ fn push_text(text: &str, autolink: bool, out: &mut Vec<Inline>) {
     }
 }
 
-fn repair_trailing_link(core: &str) -> String {
+fn repair_one_trailing_link(core: &str) -> String {
     let bytes = core.as_bytes();
+    if let Some(stripped) = core.strip_suffix('!') {
+        let mut before = stripped.len();
+        let mut backslashes = 0usize;
+        while before > 0 && bytes[before - 1] == b'\\' {
+            backslashes += 1;
+            before -= 1;
+        }
+        if backslashes.is_multiple_of(2) {
+            return stripped.to_string();
+        }
+    }
     let mut open = None;
     for index in (0..bytes.len()).rev() {
         if bytes[index] == b'[' {
@@ -858,8 +1042,23 @@ fn repair_trailing_link(core: &str) -> String {
     let Some(open) = open else {
         return core.to_string();
     };
+    let mut image_start = None;
+    if open > 0 && bytes[open - 1] == b'!' {
+        let mut before = open - 1;
+        let mut backslashes = 0usize;
+        while before > 0 && bytes[before - 1] == b'\\' {
+            backslashes += 1;
+            before -= 1;
+        }
+        if backslashes.is_multiple_of(2) {
+            image_start = Some(open - 1);
+        }
+    }
     let after_open = &core[open + 1..];
     let Some(close_rel) = after_open.find(']') else {
+        if let Some(start) = image_start {
+            return core[..start].to_string();
+        }
         let mut out = String::with_capacity(core.len() - 1);
         out.push_str(&core[..open]);
         out.push_str(after_open);
@@ -868,6 +1067,9 @@ fn repair_trailing_link(core: &str) -> String {
     let close = open + 1 + close_rel;
     let after_close = &core[close + 1..];
     if after_close.is_empty() {
+        if let Some(start) = image_start {
+            return core[..start].to_string();
+        }
         let mut out = String::with_capacity(core.len() - 2);
         out.push_str(&core[..open]);
         out.push_str(&core[open + 1..close]);
@@ -876,6 +1078,9 @@ fn repair_trailing_link(core: &str) -> String {
     if let Some(rest) = after_close.strip_prefix('(')
         && !rest.contains(')')
     {
+        if let Some(start) = image_start {
+            return core[..start].to_string();
+        }
         let mut out = String::with_capacity(close);
         out.push_str(&core[..open]);
         out.push_str(&core[open + 1..close]);
@@ -884,10 +1089,30 @@ fn repair_trailing_link(core: &str) -> String {
     core.to_string()
 }
 
+fn repair_trailing_link(core: &str) -> String {
+    let mut current = repair_one_trailing_link(core);
+    loop {
+        let next = repair_one_trailing_link(&current);
+        if next == current {
+            return current;
+        }
+        current = next;
+    }
+}
+
 struct OpenDelimiter {
-    marker: String,
+    ch: char,
+    remaining: usize,
     start: usize,
     content_start: usize,
+}
+
+fn is_space(value: Option<char>) -> bool {
+    value.is_none_or(char::is_whitespace)
+}
+
+fn is_punct(value: Option<char>) -> bool {
+    value.is_some_and(|c| c.is_ascii_punctuation())
 }
 
 fn repair_inline(core: &str) -> String {
@@ -929,40 +1154,51 @@ fn repair_inline(core: &str) -> String {
                 continue;
             }
             stack.push(OpenDelimiter {
-                marker: "`".repeat(run),
+                ch: '`',
+                remaining: run,
                 start: index,
                 content_start: index + run,
             });
             break;
         }
-        if ch == '*' || ch == '~' {
-            let double = core.as_bytes().get(index + 1) == Some(&(ch as u8));
-            let marker = if double {
-                if ch == '*' { "**" } else { "~~" }.to_string()
-            } else {
-                ch.to_string()
-            };
-            let length = marker.len();
+        if ch == '*' || ch == '_' || ch == '~' {
+            let run = core[index..]
+                .chars()
+                .take_while(|c| *c == ch)
+                .map(char::len_utf8)
+                .sum::<usize>()
+                / ch.len_utf8();
+            let length = run * ch.len_utf8();
             let prev = core[..index].chars().next_back();
             let next = core[index + length..].chars().next();
-            let prev_nonspace = prev.is_some_and(|c| !c.is_whitespace());
-            let next_nonspace = next.is_some_and(|c| !c.is_whitespace());
-            let closes = stack
-                .last()
-                .is_some_and(|open| open.marker == marker && prev_nonspace);
-            if closes {
-                stack.pop();
-            } else if index + length == core.len() {
+            let left = !is_space(next) && (!is_punct(next) || is_space(prev) || is_punct(prev));
+            let right = !is_space(prev) && (!is_punct(prev) || is_space(next) || is_punct(next));
+            let (can_open, can_close) = if ch == '_' {
+                (
+                    left && (!right || is_punct(prev)),
+                    right && (!left || is_punct(next)),
+                )
+            } else {
+                (left, right)
+            };
+            let mut remaining = if can_close { run } else { 0 };
+            while remaining > 0 {
+                let Some(position) = stack.iter().rposition(|open| open.ch == ch) else {
+                    break;
+                };
+                if remaining >= stack[position].remaining {
+                    remaining -= stack[position].remaining;
+                    stack.remove(position);
+                } else {
+                    stack[position].remaining -= remaining;
+                    remaining = 0;
+                }
+            }
+            let open_len = if can_close { remaining } else { run };
+            if (index + length == core.len() || can_open) && open_len > 0 {
                 stack.push(OpenDelimiter {
-                    marker,
-                    start: index,
-                    content_start: index + length,
-                });
-                index += length;
-                continue;
-            } else if next_nonspace {
-                stack.push(OpenDelimiter {
-                    marker,
+                    ch,
+                    remaining: open_len,
                     start: index,
                     content_start: index + length,
                 });
@@ -983,7 +1219,9 @@ fn repair_inline(core: &str) -> String {
         }
     }
     for open in stack.iter().rev() {
-        core.push_str(&open.marker);
+        for _ in 0..open.remaining {
+            core.push(open.ch);
+        }
     }
     core
 }
@@ -1011,10 +1249,27 @@ fn strip_partial_fence_line(source: &str) -> Option<&str> {
     None
 }
 
-fn strip_partial_block_line(source: &str) -> Option<&str> {
-    if let Some(stem) = strip_partial_fence_line(source) {
-        return Some(stem);
+fn strip_trailing_partial_fence_line(source: &str) -> Option<&str> {
+    let content = source.trim_end_matches(['\n', '\r']);
+    if content.is_empty() {
+        return None;
     }
+    let line_start = content.rfind('\n').map_or(0, |p| p + 1);
+    let line = &content[line_start..];
+    let cleaned = line.trim_start_matches([' ', '\t', '>']);
+    let marker = cleaned.chars().next();
+    if matches!(marker, Some('`') | Some('~')) {
+        let marker_char = marker.unwrap_or('`');
+        let count = cleaned.chars().take_while(|c| *c == marker_char).count();
+        let rest = &cleaned[count..];
+        if (1..=2).contains(&count) && rest.trim().is_empty() {
+            return Some(&source[..line_start]);
+        }
+    }
+    None
+}
+
+fn strip_partial_delimiter_line(source: &str) -> Option<&str> {
     let content = source.trim_end_matches(['\n', '\r']);
     if content.is_empty() {
         return None;
@@ -1041,6 +1296,72 @@ fn strip_partial_block_line(source: &str) -> Option<&str> {
     None
 }
 
+fn trailing_line_start(source: &str) -> Option<usize> {
+    let content = source.trim_end_matches(['\n', '\r']);
+    if content.is_empty() {
+        return None;
+    }
+    Some(content.rfind('\n').map_or(0, |p| p + 1))
+}
+
+fn is_partial_block_marker(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let trimmed = trimmed.trim_end_matches([' ', '\t']);
+    if trimmed.chars().all(|c| c == '#') {
+        return true;
+    }
+    if trimmed.chars().all(|c| c == '-') || trimmed.chars().all(|c| c == '=') {
+        return true;
+    }
+    if matches!(trimmed, "+" | "*") {
+        return true;
+    }
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    if (1..=9).contains(&digits) {
+        let rest = &trimmed[digits..];
+        return rest.is_empty() || matches!(rest, "." | ")");
+    }
+    false
+}
+
+fn strip_unfinished_block_lines(mut source: &str, allow_pipes: bool, allow_partial: bool) -> &str {
+    if allow_pipes {
+        while let Some(line_start) = trailing_line_start(source) {
+            let content = source.trim_end_matches(['\n', '\r']);
+            let line = &content[line_start..];
+            let rest = line.trim_start_matches(' ');
+            let leading = line.len() - rest.len();
+            if leading <= 3 && rest.starts_with('|') {
+                source = &source[..line_start];
+            } else {
+                break;
+            }
+        }
+    }
+    if allow_partial {
+        if let Some(stem) = strip_partial_fence_line(source) {
+            source = stem;
+        }
+        if !matches!(source.as_bytes().last(), Some(b'|'))
+            && let Some(stem) = strip_partial_delimiter_line(source)
+        {
+            source = stem;
+        }
+        let ends_newline = source.ends_with(['\n', '\r']);
+        if !ends_newline && let Some(line_start) = trailing_line_start(source) {
+            let content = source.trim_end_matches(['\n', '\r']);
+            let line = &content[line_start..];
+            if is_partial_block_marker(line) {
+                source = &source[..line_start];
+            }
+        }
+    }
+    source
+}
+
 fn is_fenced_code(slice: &str) -> bool {
     let first = slice.lines().next().unwrap_or("");
     let trimmed = first.trim_start_matches(' ');
@@ -1049,27 +1370,202 @@ fn is_fenced_code(slice: &str) -> bool {
 }
 
 /// Applies streaming repair to the last open block source.
-pub(crate) fn repair_open_source(slice: &str, raw: &Block) -> Option<String> {
+pub(crate) fn repair_open_source(
+    slice: &str,
+    base: usize,
+    raw: &Block,
+    leaf: &RepairLeaf,
+) -> Option<String> {
     if matches!(raw, Block::CodeBlock { .. }) {
         if is_fenced_code(slice)
-            && let Some(stem) = strip_partial_fence_line(slice)
+            && let Some(stem) = strip_trailing_partial_fence_line(slice)
         {
             return Some(stem.to_string());
         }
         return Some(slice.to_string());
     }
-    let mut working = slice;
-    if !matches!(raw, Block::Table(_))
-        && let Some(stem) = strip_partial_block_line(working)
-    {
-        working = stem;
+    if matches!(leaf, RepairLeaf::Code) {
+        if let Some(stem) = strip_trailing_partial_fence_line(slice) {
+            return Some(stem.to_string());
+        }
+        return Some(slice.to_string());
     }
+    if matches!(leaf, RepairLeaf::Html) {
+        return Some(slice.to_string());
+    }
+    let allow_structural = !matches!(raw, Block::Table(_));
+    let working = strip_unfinished_block_lines(slice, allow_structural, allow_structural);
     if working.trim().is_empty() {
         return None;
     }
-    let end = working.trim_end().len();
-    let (core, tail) = working.split_at(end);
-    let mut repaired = repair_inline(core);
-    repaired.push_str(tail);
-    Some(repaired)
+    let RepairLeaf::Inline(leaf_range) = leaf else {
+        return Some(working.to_string());
+    };
+    let start = leaf_range.start.saturating_sub(base);
+    let end = leaf_range.end.saturating_sub(base).min(working.len());
+    if start >= end || start > working.len() {
+        return Some(working.to_string());
+    }
+    let end = end.max(start);
+    if !working.is_char_boundary(start) || !working.is_char_boundary(end) {
+        return Some(working.to_string());
+    }
+    let (head, rest) = working.split_at(start);
+    let (leaf_slice, tail) = rest.split_at(end - start);
+    let leaf_working = if allow_structural {
+        strip_unfinished_block_lines(leaf_slice, true, true)
+    } else {
+        leaf_slice
+    };
+    let leaf_end = leaf_working.trim_end().len();
+    let (leaf_core, leaf_tail) = leaf_working.split_at(leaf_end);
+    let mut repaired_leaf = repair_inline(leaf_core);
+    repaired_leaf.push_str(leaf_tail);
+    let mut result = String::with_capacity(head.len() + repaired_leaf.len() + tail.len());
+    result.push_str(head);
+    result.push_str(&repaired_leaf);
+    result.push_str(tail);
+    if result.trim().is_empty() {
+        None
+    } else {
+        Some(result)
+    }
+}
+
+/// Parses a complete document in one pass for the test oracle.
+#[cfg(test)]
+pub(crate) fn parse_document(src: &str) -> Vec<(Block, Range<usize>)> {
+    let parser = Parser::new_ext(src, options());
+    let mut events = Vec::new();
+    let mut ranges = Vec::new();
+    for (event, range) in parser.into_offset_iter() {
+        ranges.push(range.clone());
+        events.push(convert_event(event, range, 0));
+    }
+    let mut out = Vec::new();
+    let mut index = 0usize;
+    while index < events.len() {
+        if let Ev::Start(kind) = &events[index]
+            && is_block_start(kind)
+        {
+            let start = line_start_of(src, ranges[index].start);
+            let end = ranges[index].end;
+            let mut task = None;
+            let block = parse_block_element(&events, &mut index, 0, &mut task);
+            out.push((block, start..end));
+            continue;
+        }
+        if matches!(events[index], Ev::Rule) {
+            let range = &ranges[index];
+            out.push((
+                Block::ThematicBreak,
+                line_start_of(src, range.start)..range.end,
+            ));
+        }
+        index += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stream::MarkdownStream;
+
+    fn streamed(source: &str) -> Vec<(Block, Range<usize>)> {
+        let mut stream = MarkdownStream::new();
+        stream.append(source);
+        stream.finish();
+        stream
+            .blocks()
+            .iter()
+            .map(|block| (block.block.clone(), block.source_range.clone()))
+            .collect()
+    }
+
+    fn streamed_chunks(source: &str, size: usize) -> Vec<(Block, Range<usize>)> {
+        let mut stream = MarkdownStream::new();
+        let mut start = 0usize;
+        while start < source.len() {
+            let mut end = (start + size).min(source.len());
+            while end > start && !source.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end == start {
+                end = start + source[start..].chars().next().unwrap().len_utf8();
+            }
+            stream.append(&source[start..end]);
+            start = end;
+        }
+        stream.finish();
+        stream
+            .blocks()
+            .iter()
+            .map(|block| (block.block.clone(), block.source_range.clone()))
+            .collect()
+    }
+
+    const DOCS: &[&str] = &[
+        "# Heading\n\nParagraph with **strong**, *em*, ~~strike~~, `code` and [link](https://example.com \"title\").\n\n![alt](image.png) and https://bare.example/path.\n",
+        "- one\n- two\n\n- loose one\n\n- loose two\n\n3. three\n4. four\n",
+        "1. Run this:\n\n   ```rust\n   let x = *p + a[0;\n   ```\n\n   | a | b |\n   | --- | --- |\n   | 1 | 2 |\n\n> quote with [ref][late]\n>\n> [late]: https://inside.test\n\n2. last\n",
+        "| a | b | c |\n| :- | :-: | -: |\n| 1 | **2** | 3 |\n| 4 | 5 | `6` |\n",
+        "<div>raw block</div>\n\ninline <b>html</b> and <http://auto.test>\n\nGrüße **Welt** — 🚀\n",
+        "[one][a] and [b] and ![pic][img]\n\nmiddle paragraph\n\n[a]: https://a.test \"A\"\n[b]: https://b.test\n\nlast [a]\n\n[img]: img.png\n",
+        "a\r\nb\r\n\r\n- x\r\n- y\r\n\r\n> q\r\n\r\n    indented\r\n",
+        "Here are the steps:\n- first\n  - nested\n\n1. one\n\n   ```\n   code\n   ```\n\n2. two\n",
+        "text with a \\* literal and `a * b` code\n\n> lazy\nquote\n\n<!-- comment -->\n",
+    ];
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+    }
+
+    #[test]
+    fn oracle_equivalence_on_documents_and_generated_answers() {
+        for (index, source) in DOCS.iter().enumerate() {
+            let expected = parse_document(source);
+            assert_eq!(streamed(source), expected, "doc {index}");
+            assert_eq!(streamed_chunks(source, 7), expected, "chunked doc {index}");
+        }
+        let fragments = [
+            "# Heading\n\n",
+            "Here are the steps:\n- one\n- two\n\n",
+            "1. Run:\n\n   ```rust\n   let x = 1;\n   ```\n\n",
+            "> quote with [ref][late]\n>\n> second line\n\n",
+            "| a | b |\n| --- | --- |\n| 1 | 2 |\n\n",
+            "See https://example.com/path and **bold** text.\n\n",
+            "- [ ] open\n- [x] done\n\n",
+            "[late]: https://example.com/late\n",
+            "<div>html</div>\n\n",
+            "Setext\n------\n\n",
+        ];
+        let mut rng = Lcg(42);
+        for case in 0..60 {
+            let mut source = String::new();
+            let parts = 1 + (rng.next() % 6) as usize;
+            for _ in 0..parts {
+                let index = (rng.next() as usize) % fragments.len();
+                source.push_str(fragments[index]);
+            }
+            let expected = parse_document(&source);
+            assert_eq!(
+                streamed(&source),
+                expected,
+                "generated case {case}: {source:?}"
+            );
+            assert_eq!(
+                streamed_chunks(&source, 5),
+                expected,
+                "chunked generated case {case}: {source:?}"
+            );
+        }
+    }
 }

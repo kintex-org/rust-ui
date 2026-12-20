@@ -67,6 +67,82 @@ struct BlockMeta {
     ref_labels: BTreeSet<String>,
 }
 
+#[derive(Clone, Copy)]
+enum FenceLine {
+    Leading(u8),
+    Marker { count: usize, after: bool },
+    Other,
+}
+
+#[derive(Clone, Copy)]
+struct FastCode {
+    block_id: BlockId,
+    marker: u8,
+    marker_len: usize,
+    line_start: usize,
+    line: FenceLine,
+    displayed_end: usize,
+    processed_end: usize,
+}
+
+fn feed_line_byte(line: &mut FenceLine, byte: u8, marker: u8) {
+    *line = match *line {
+        FenceLine::Leading(spaces) => {
+            if byte == b' ' {
+                if spaces < 3 {
+                    FenceLine::Leading(spaces + 1)
+                } else {
+                    FenceLine::Other
+                }
+            } else if byte == marker {
+                FenceLine::Marker {
+                    count: 1,
+                    after: false,
+                }
+            } else {
+                FenceLine::Other
+            }
+        }
+        FenceLine::Marker { count, after } => {
+            if byte == marker && !after {
+                FenceLine::Marker {
+                    count: count + 1,
+                    after: false,
+                }
+            } else if matches!(byte, b' ' | b'\t') {
+                FenceLine::Marker { count, after: true }
+            } else {
+                FenceLine::Other
+            }
+        }
+        FenceLine::Other => FenceLine::Other,
+    };
+}
+
+fn line_is_closing(line: FenceLine, marker_len: usize) -> bool {
+    matches!(line, FenceLine::Marker { count, .. } if count >= marker_len)
+}
+
+fn line_is_partial_fence(line: FenceLine) -> bool {
+    matches!(line, FenceLine::Marker { count, .. } if (1..=2).contains(&count))
+}
+
+fn raw_ends_with_closing(raw: &str, marker: u8, marker_len: usize) -> bool {
+    let content = raw.trim_end_matches(['\n', '\r']);
+    if content.is_empty() {
+        return false;
+    }
+    let line = content.rsplit('\n').next().unwrap_or("");
+    let cleaned = line.trim_start_matches(' ');
+    if line.len() - cleaned.len() > 3 {
+        return false;
+    }
+    let marker_char = marker as char;
+    let count = cleaned.chars().take_while(|c| *c == marker_char).count();
+    let rest = &cleaned[count..];
+    count >= marker_len && rest.trim().is_empty()
+}
+
 struct Prepared {
     scan: crate::parser::ParsedSlice,
     effective: HashMap<String, DefValue>,
@@ -77,7 +153,13 @@ struct Prepared {
 /// Incremental Markdown parser for streamed answers.
 ///
 /// The stream keeps finished blocks and only reparses the trailing open block
-/// and blocks with reference links whose definitions changed.
+/// and blocks with reference links whose definitions changed. An open
+/// top-level fenced code block is updated incrementally from the appended
+/// text until a closing fence arrives, so appending costs time linear in the
+/// appended bytes. Other open blocks (a long paragraph, list or quote) are
+/// reparsed from their start on each append, so appending costs time
+/// proportional to that one open block rather than the whole document; once it
+/// closes, later appends do not touch it again.
 ///
 /// # Example
 ///
@@ -102,6 +184,7 @@ pub struct MarkdownStream {
     ref_index: HashMap<String, BTreeSet<BlockId>>,
     pending_start: usize,
     open_id: Option<BlockId>,
+    fast_code: Option<FastCode>,
     next_id: u64,
     #[cfg(test)]
     parsed_bytes: usize,
@@ -136,6 +219,7 @@ impl MarkdownStream {
             ref_index: HashMap::new(),
             pending_start: 0,
             open_id: None,
+            fast_code: None,
             next_id: 1,
             #[cfg(test)]
             parsed_bytes: 0,
@@ -166,13 +250,21 @@ impl MarkdownStream {
             delta.removed.extend(old_ids);
             return delta;
         }
+        let old_len = self.source.len();
         self.source.push_str(text);
+        if !text.contains('\r')
+            && let Some(delta) = self.try_fast_code_append(old_len)
+        {
+            return delta;
+        }
+        self.fast_code = None;
         self.ingest(false)
     }
 
     /// Replaces the source and starts a fresh streaming parse.
     ///
-    /// Identifiers keep increasing for the lifetime of the stream.
+    /// Identifiers keep increasing for the lifetime of the stream. The returned
+    /// delta lists old blocks as removed and new blocks as added or changed.
     ///
     /// # Example
     ///
@@ -181,21 +273,28 @@ impl MarkdownStream {
     ///
     /// let mut stream = MarkdownStream::new();
     /// stream.append("# Old");
-    /// stream.set_source("# New");
+    /// let delta = stream.set_source("# New");
     /// assert_eq!(stream.source(), "# New");
     /// assert_eq!(stream.blocks().len(), 1);
+    /// assert_eq!(delta.removed.len(), 1);
+    /// assert_eq!(delta.added.len(), 1);
     /// ```
-    pub fn set_source(&mut self, source: &str) {
+    pub fn set_source(&mut self, source: &str) -> StreamDelta {
+        let old_ids: Vec<BlockId> = self.blocks.iter().map(|block| block.id).collect();
         self.clear_state();
         self.finished = false;
         self.source.clear();
         self.source.push_str(source);
-        let _ = self.ingest(false);
+        let mut delta = self.ingest(false);
+        delta.removed.extend(old_ids);
+        delta.removed.sort_by_key(|id| id.0);
+        delta
     }
 
     /// Finishes the stream and turns streaming repair off.
     ///
-    /// After this call the blocks equal a full parse of the source.
+    /// After this call the blocks equal a full parse of the source. The
+    /// returned delta covers changes caused by turning repair off.
     ///
     /// # Example
     ///
@@ -204,15 +303,17 @@ impl MarkdownStream {
     ///
     /// let mut stream = MarkdownStream::new();
     /// stream.append("**open");
-    /// stream.finish();
+    /// let delta = stream.finish();
     /// assert_eq!(stream.blocks().len(), 1);
+    /// assert_eq!(delta.changed.len(), 1);
     /// ```
-    pub fn finish(&mut self) {
+    pub fn finish(&mut self) -> StreamDelta {
         if self.finished {
-            return;
+            return StreamDelta::default();
         }
         self.finished = true;
-        let _ = self.ingest(true);
+        self.fast_code = None;
+        self.ingest(true)
     }
 
     /// Returns the source text received so far.
@@ -254,6 +355,127 @@ impl MarkdownStream {
         self.ref_index.clear();
         self.pending_start = 0;
         self.open_id = None;
+        self.fast_code = None;
+    }
+
+    fn init_fast_code(&self, id: BlockId, old_len: usize) -> Option<FastCode> {
+        let block = self.blocks.last()?;
+        if block.id != id || self.pending_start != block.source_range.start {
+            return None;
+        }
+        if block.source_range.end != old_len {
+            return None;
+        }
+        let Block::CodeBlock { text, .. } = &block.block else {
+            return None;
+        };
+        let slice = self.source.get(block.source_range.start..old_len)?;
+        let marker = match *slice.as_bytes().first()? {
+            b'`' => b'`',
+            b'~' => b'~',
+            _ => return None,
+        };
+        let marker_len = slice.bytes().take_while(|byte| *byte == marker).count();
+        if marker_len < 3 {
+            return None;
+        }
+        let newline = slice.find('\n')?;
+        let content_start = block.source_range.start + newline + 1;
+        if slice.contains('\r') {
+            return None;
+        }
+        let raw_old = self.source.get(content_start..old_len)?;
+        if raw_old.contains('\r') || raw_ends_with_closing(raw_old, marker, marker_len) {
+            return None;
+        }
+        if raw_old.get(..text.len())? != text {
+            return None;
+        }
+        let relative_line_start = raw_old.rfind('\n').map_or(0, |p| p + 1);
+        let line_start = content_start + relative_line_start;
+        let mut line = FenceLine::Leading(0);
+        for byte in self.source.get(line_start..old_len)?.bytes() {
+            feed_line_byte(&mut line, byte, marker);
+        }
+        Some(FastCode {
+            block_id: id,
+            marker,
+            marker_len,
+            line_start,
+            line,
+            displayed_end: content_start + text.len(),
+            processed_end: old_len,
+        })
+    }
+
+    fn try_fast_code_append(&mut self, old_len: usize) -> Option<StreamDelta> {
+        let id = self.open_id?;
+        let mut fast = match self.fast_code {
+            Some(fast) if fast.block_id == id && fast.processed_end == old_len => fast,
+            Some(_) => {
+                self.fast_code = None;
+                return None;
+            }
+            None => self.init_fast_code(id, old_len)?,
+        };
+        let end = self.source.len();
+        let bytes = self.source.as_bytes();
+        let mut closing = false;
+        for (position, &byte) in bytes.iter().enumerate().take(end).skip(old_len) {
+            if byte == b'\n' {
+                if line_is_closing(fast.line, fast.marker_len) {
+                    closing = true;
+                }
+                fast.line = FenceLine::Leading(0);
+                fast.line_start = position + 1;
+            } else {
+                feed_line_byte(&mut fast.line, byte, fast.marker);
+            }
+        }
+        if !closing && line_is_closing(fast.line, fast.marker_len) {
+            closing = true;
+        }
+        if closing {
+            self.fast_code = None;
+            return None;
+        }
+        let displayed_end = if line_is_partial_fence(fast.line) {
+            fast.line_start
+        } else {
+            end
+        };
+        if displayed_end < fast.displayed_end {
+            self.fast_code = None;
+            return None;
+        }
+        let mut delta = StreamDelta::default();
+        let block_index = self.blocks.len().checked_sub(1)?;
+        if self.blocks[block_index].id != id {
+            self.fast_code = None;
+            return None;
+        }
+        if displayed_end > fast.displayed_end {
+            let chunk = self
+                .source
+                .get(fast.displayed_end..displayed_end)?
+                .to_string();
+            let Block::CodeBlock { text, .. } = &mut self.blocks[block_index].block else {
+                self.fast_code = None;
+                return None;
+            };
+            text.push_str(&chunk);
+            self.blocks[block_index].revision += 1;
+            delta.changed.push(id);
+        }
+        self.blocks[block_index].source_range.end = end;
+        fast.displayed_end = displayed_end;
+        fast.processed_end = end;
+        #[cfg(test)]
+        {
+            self.parsed_bytes += end - old_len;
+        }
+        self.fast_code = Some(fast);
+        Some(delta)
     }
 
     fn prepare(&self, finished: bool, stats: &mut usize) -> Prepared {
@@ -297,33 +519,34 @@ impl MarkdownStream {
             }
         }
         let mut displayed_last = None;
-        if !finished && !raw_blocks.is_empty() {
-            let last = raw_blocks.last().expect("checked non-empty");
-            let Some(slice) = self.source.get(last.range.clone()) else {
-                displayed_last = Some(None);
-                return Prepared {
-                    scan,
-                    effective,
-                    raw_blocks,
-                    displayed_last,
+        if !finished {
+            while let Some(last) = raw_blocks.last() {
+                let display = if let Some(slice) = self.source.get(last.range.clone()) {
+                    match repair_open_source(slice, last.range.start, &last.block, &last.leaf) {
+                        None => Some(None),
+                        Some(repaired) if repaired == slice => Some(Some(last.block.clone())),
+                        Some(repaired) if repaired.is_empty() => Some(None),
+                        Some(repaired) => {
+                            *stats += repaired.len();
+                            let parsed = parse_block_slice(
+                                &repaired,
+                                last.range.start,
+                                &effective,
+                                Some(last.range.clone()),
+                            );
+                            Some(parsed.map(|block| block.block))
+                        }
+                    }
+                } else {
+                    Some(None)
                 };
-            };
-            match repair_open_source(slice, &last.block) {
-                None => displayed_last = Some(None),
-                Some(repaired) if repaired == slice => {
-                    displayed_last = Some(Some(last.block.clone()));
+                let hidden = !matches!(display, Some(Some(_)));
+                if hidden && raw_blocks.len() >= 2 {
+                    raw_blocks.pop();
+                    continue;
                 }
-                Some(repaired) if repaired.is_empty() => displayed_last = Some(None),
-                Some(repaired) => {
-                    *stats += repaired.len();
-                    let parsed = parse_block_slice(
-                        &repaired,
-                        last.range.start,
-                        &effective,
-                        Some(last.range.clone()),
-                    );
-                    displayed_last = Some(parsed.map(|block| block.block));
-                }
+                displayed_last = display;
+                break;
             }
         }
         Prepared {
@@ -576,6 +799,32 @@ mod tests {
             }
         }
         text
+    }
+
+    #[test]
+    fn open_fenced_code_appends_only_new_text() {
+        let mut source = String::from("```rust\n");
+        for _ in 0..5_000 {
+            source.push_str("x\n");
+        }
+        source.push_str("```");
+        let mut stream = MarkdownStream::new();
+        for chunk in source.as_bytes().chunks(8) {
+            let chunk = std::str::from_utf8(chunk).expect("ascii chunk");
+            stream.append(chunk);
+        }
+        let parsed = stream.parsed_bytes;
+        assert!(
+            parsed <= source.len() * 4,
+            "parsed {parsed} bytes for a {}-byte code block",
+            source.len()
+        );
+        let block = &stream.blocks()[0].block;
+        assert!(matches!(
+            block,
+            Block::CodeBlock { language, text }
+                if language.as_deref() == Some("rust") && text.matches('\n').count() == 5_000
+        ));
     }
 
     #[test]
