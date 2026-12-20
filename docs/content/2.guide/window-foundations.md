@@ -66,8 +66,18 @@ transitions, and appearance changes. Both options are honored only on macOS.
 Every other platform ignores them and keeps its regular native decorations.
 
 Automated tests cover the option mapping and the traffic-light geometry for
-offsets `0`, `10`, `20`, and `30`. The native placement was not observed in a
-real window, including resize, full-screen, and appearance transitions.
+offsets `0`, `10`, `20`, and `30`. In a real macOS window (`cargo run -p
+window-story`) the traffic lights were observed at offsets `0`, `10`, `20`,
+and `30`, after resizing the window, and after double-click maximize/restore;
+entering full screen hid the native traffic lights. Dragging by the title bar
+was not observed because the synthetic desktop drag released the pointer
+before the queued mouse-down reached the app. Leaving full screen and a
+light/dark appearance change were not observed; changing the appearance would
+require changing the system setting. The custom font, the sticky header, the
+button inside the title bar clicking without dragging, and opening
+`https://example.com` in the default browser were observed in the same macOS
+run. Linux and Windows frameless windows, `window-controls`, and the resize
+edges were tested headless only.
 
 ## Drag regions
 

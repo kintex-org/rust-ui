@@ -4,7 +4,7 @@ description: "Syntax-highlighted code block with language label, copy button, li
 name: "code-block"
 module: "src/ui/code_block.rs"
 group: "Components"
-order: 17
+order: 18
 categories: ["display"]
 stories: ["default","line_numbers","languages","diff","streaming","unknown_language"]
 ---

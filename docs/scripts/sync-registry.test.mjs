@@ -54,10 +54,13 @@ test('sync-registry keeps code-block docs reproducible and idempotent', () => {
       assert.equal(fs.readFileSync(checkedIn, 'utf8'), content, `${file} drifted from the repo`)
     }
 
-    const page = first.get('3.components/code-block.md')
+    const page = first.get(path.join('3.components', 'code-block.md'))
     assert.ok(page, 'code-block page was generated')
     assert.match(page, /^group: "Components"$/m)
-    assert.match(page, /^order: 17$/m)
+    assert.match(page, /^order: 18$/m)
+    const windowControls = first.get(path.join('3.components', 'window-controls.md'))
+    assert.ok(windowControls, 'window-controls page was generated')
+    assert.match(windowControls, /^order: 17$/m)
     assert.match(page, /^stories: \["default","line_numbers","languages","diff","streaming","unknown_language"\]$/m)
     const fragment = fs.readFileSync(path.join(__dirname, 'fragments', 'code-block.md'), 'utf8').trimEnd()
     assert.ok(page.includes(fragment), 'the maintained fragment is missing from the page')
