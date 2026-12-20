@@ -418,7 +418,10 @@ fn apply_prop(
         }
         Prop::Cursor(v) => style.cursor = *v,
         Prop::PointerEvents(v) => style.pointer_events = *v,
-        Prop::UserSelect(v) => style.user_select = *v,
+        Prop::UserSelect(v) => {
+            style.user_select = *v;
+            style.has_own_user_select = true;
+        }
         Prop::Foreground(v) => {
             style.foreground = resolved_color(*v, cx);
             style.has_own_foreground = true;
