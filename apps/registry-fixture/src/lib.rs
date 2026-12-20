@@ -3982,7 +3982,7 @@ mod tests {
                     class="rounded-lg border border-border"
                 >
                     <table::TableHeader>
-                        <table::TableRow selected={false}>
+                        <table::TableRow>
                             <table::TableHead>"Invoice"</table::TableHead>
                             <table::TableHead>"Status"</table::TableHead>
                             <table::TableHead>"Method"</table::TableHead>
@@ -3994,14 +3994,14 @@ mod tests {
                             <table::TableCell>{long}</table::TableCell>
                             <table::TableCell>"Card"</table::TableCell>
                         </table::TableRow>
-                        <table::TableRow selected={false}>
+                        <table::TableRow>
                             <table::TableCell>"INV002"</table::TableCell>
                             <table::TableCell>"Pending"</table::TableCell>
                             <table::TableCell>"PayPal"</table::TableCell>
                         </table::TableRow>
                     </table::TableBody>
                     <table::TableFooter>
-                        <table::TableRow selected={false}>
+                        <table::TableRow>
                             <table::TableCell class="col-span-2">"Total"</table::TableCell>
                             <table::TableCell>"$1.00"</table::TableCell>
                         </table::TableRow>
@@ -4075,12 +4075,19 @@ mod tests {
         assert!((header.size.width - first.size.width).abs() < 0.5);
         assert!((status_header.size.width - second.size.width).abs() < 0.5);
 
-        // The footer row omits its bottom border so it does not double the table border.
+        // Rows without `selected` publish no selection state.
+        let header_row = row_for(&mut app, header);
+        assert_eq!(attr(&app, header_row, "aria-selected"), None);
+        assert_eq!(attr(&app, header_row, "data-state"), None);
+        assert_eq!(app.access_map()[&header_row].selected, None);
         let footer_bounds = app
             .query_one(&Query::by_role(AccessRole::Cell).name("$1.00"))
             .expect("footer cell")
             .bounds;
         let footer_row = row_for(&mut app, footer_bounds);
+        assert_eq!(attr(&app, footer_row, "aria-selected"), None);
+        assert_eq!(app.access_map()[&footer_row].selected, None);
+        // The footer row omits its bottom border so it does not double the table border.
         let footer_style = app
             .tree()
             .node(footer_row)
@@ -4110,17 +4117,7 @@ mod tests {
 
         // Selected row state drives data-state and aria-selected.
         let row_bounds = app.query_one(&cell).expect("cell").bounds;
-        let row = app
-            .query(&Query::by_role(AccessRole::Row))
-            .expect("rows")
-            .into_iter()
-            .find(|row| {
-                row.bounds.origin.y <= row_bounds.origin.y
-                    && row.bounds.origin.y + row.bounds.size.height
-                        >= row_bounds.origin.y + row_bounds.size.height
-            })
-            .expect("selected row")
-            .node_id();
+        let row = row_for(&mut app, row_bounds);
         assert_eq!(attr(&app, row, "data-state").as_deref(), Some("selected"));
         assert_eq!(attr(&app, row, "aria-selected").as_deref(), Some("true"));
         assert_eq!(app.access_map()[&row].selected, Some(true));
@@ -4141,17 +4138,10 @@ mod tests {
             .query_one(&Query::by_role(AccessRole::Cell).name("INV002"))
             .expect("second")
             .bounds;
-        let second_row = app
-            .query(&Query::by_role(AccessRole::Row))
-            .expect("rows")
-            .into_iter()
-            .find(|row| {
-                row.bounds.origin.y <= second_bounds.origin.y
-                    && row.bounds.origin.y + row.bounds.size.height
-                        >= second_bounds.origin.y + second_bounds.size.height
-            })
-            .expect("second row")
-            .node_id();
+        let second_row = row_for(&mut app, second_bounds);
+        assert_eq!(attr(&app, second_row, "aria-selected"), None);
+        assert_eq!(attr(&app, second_row, "data-state"), None);
+        assert_eq!(app.access_map()[&second_row].selected, None);
         let center = app.tree().node(second_row).expect("row").bounds().center();
         move_to(&mut app, center);
         app.advance_time(Duration::from_millis(300))

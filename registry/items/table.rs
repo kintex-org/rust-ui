@@ -30,8 +30,8 @@
 // - `border-border` and `motion-reduce:transition-none` are explicit because
 //   the engine has no default border color and reduced motion disables
 //   transitions everywhere.
-// - `TableRow` sets `aria-selected` from `selected`; `Table` takes an optional
-//   `label` for its accessible name.
+// - `TableRow` sets `aria-selected` only when `selected` is provided; `Table`
+//   takes an optional `label` for its accessible name.
 // `class` is reactive on every part.
 
 use rui::prelude::*;
@@ -137,14 +137,59 @@ pub fn TableFooter(class: Prop<Class>, children: rui::Children) -> impl View {
     view! { <div class={merged}>{children}</div> }
 }
 
+/// Presence and value of a [`TableRow`]'s selected state.
+///
+/// The `selected` prop accepts a `bool`, signal, memo, or `Prop<bool>` through
+/// `IntoProp`; omitting it leaves the row without selection state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowSelection(Option<bool>);
+
+/// Marker selecting a plain boolean for [`RowSelection`].
+#[doc(hidden)]
+pub struct SelectionValueTag;
+/// Marker selecting a signal for [`RowSelection`].
+#[doc(hidden)]
+pub struct SelectionSignalTag;
+/// Marker selecting a memo for [`RowSelection`].
+#[doc(hidden)]
+pub struct SelectionMemoTag;
+/// Marker selecting a stored prop for [`RowSelection`].
+#[doc(hidden)]
+pub struct SelectionPropTag;
+
+impl rui::reactive::IntoProp<RowSelection, SelectionValueTag> for bool {
+    fn into_prop(self) -> Prop<RowSelection> {
+        Prop::Value(RowSelection(Some(self)))
+    }
+}
+
+impl rui::reactive::IntoProp<RowSelection, SelectionSignalTag> for rui::reactive::Signal<bool> {
+    fn into_prop(self) -> Prop<RowSelection> {
+        Prop::closure(move || RowSelection(Some(self.get())))
+    }
+}
+
+impl rui::reactive::IntoProp<RowSelection, SelectionMemoTag> for rui::reactive::Memo<bool> {
+    fn into_prop(self) -> Prop<RowSelection> {
+        Prop::closure(move || RowSelection(Some(self.get())))
+    }
+}
+
+impl rui::reactive::IntoProp<RowSelection, SelectionPropTag> for Prop<bool> {
+    fn into_prop(self) -> Prop<RowSelection> {
+        Prop::closure(move || RowSelection(Some(self.get())))
+    }
+}
+
 /// A row of the table, laid out on the shared column template.
 ///
 /// `selected` drives the selected row state (`data-state="selected"` and
-/// `aria-selected`) and may be reactive. `class` is reactive and merges over
-/// the row style.
+/// `aria-selected`); set it to `true` or `false` (or a reactive value) to
+/// publish `aria-selected`, and omit it for rows that are not selectable.
+/// `class` is reactive and merges over the row style.
 #[component]
 pub fn TableRow(
-    #[prop(default)] selected: Prop<bool>,
+    #[prop(default)] selected: Prop<RowSelection>,
     class: Prop<Class>,
     children: rui::Children,
 ) -> impl View {
@@ -165,11 +210,22 @@ pub fn TableRow(
     };
     let state = {
         let selected = selected.clone();
-        move || selected.get().then(|| String::from("selected"))
+        move || {
+            selected
+                .get()
+                .0
+                .filter(|selected| *selected)
+                .map(|_| String::from("selected"))
+        }
     };
     let aria_selected = {
         let selected = selected;
-        move || Some(if selected.get() { "true" } else { "false" }.to_string())
+        move || {
+            selected
+                .get()
+                .0
+                .map(|selected| if selected { "true" } else { "false" }.to_string())
+        }
     };
     view! {
         <div
@@ -243,7 +299,7 @@ pub fn default() -> impl View {
                 class="rounded-lg border border-border"
             >
                 <TableHeader>
-                    <TableRow selected={false}>
+                    <TableRow>
                         <TableHead>"Invoice"</TableHead>
                         <TableHead>"Status"</TableHead>
                         <TableHead class="text-right">"Method"</TableHead>
@@ -267,7 +323,7 @@ pub fn default() -> impl View {
                     </TableRow>
                 </TableBody>
                 <TableFooter>
-                    <TableRow selected={false}>
+                    <TableRow>
                         <TableCell class="col-span-2">"Total"</TableCell>
                         <TableCell class="text-right">"$2,500.00"</TableCell>
                     </TableRow>
@@ -296,7 +352,7 @@ pub fn horizontal_scroll() -> impl View {
                 class="rounded-lg border border-border"
             >
                 <TableHeader>
-                    <TableRow selected={false}>
+                    <TableRow>
                         <TableHead>"Workspace"</TableHead>
                         <TableHead>"Description"</TableHead>
                         <TableHead>"Status"</TableHead>
@@ -304,7 +360,7 @@ pub fn horizontal_scroll() -> impl View {
                 </TableHeader>
                 <TableBody>
                     <For each={rows.to_vec()} key={|row: &(&'static str, &'static str, &'static str)| row.0}>
-                        <TableRow selected={false}>
+                        <TableRow>
                             <TableCell>{item.0}</TableCell>
                             <TableCell>{item.1}</TableCell>
                             <TableCell>{item.2}</TableCell>
