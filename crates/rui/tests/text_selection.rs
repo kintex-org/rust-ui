@@ -1342,3 +1342,49 @@ fn text_in_an_overlay_is_its_own_scope() {
     assert_eq!(app.selected(), "Page");
     assert_eq!(app.highlights().len(), 1);
 }
+
+fn label_with_checkbox(clicks: Rc<Cell<usize>>) -> App {
+    App::new(
+        div()
+            .class(class("flex flex-col"))
+            .child(
+                div()
+                    .class(class("select-text"))
+                    .attr("for", "box")
+                    .child(text("Toggle me").test_id("label-text")),
+            )
+            .child(
+                div()
+                    .role(AccessRole::Checkbox)
+                    .attr("id", "box")
+                    .test_id("box")
+                    .on(Event::Click, move |_| clicks.set(clicks.get() + 1)),
+            ),
+    )
+}
+
+#[test]
+fn plain_click_on_selectable_label_activates_its_control() {
+    let clicks = Rc::new(Cell::new(0));
+    let mut app = label_with_checkbox(Rc::clone(&clicks));
+    let (start, _) = app.around("label-text", "Toggle");
+    app.click(start);
+    assert_eq!(clicks.get(), 1);
+    assert_eq!(app.tree.focus().focused(), Some(app.id("box")));
+}
+
+#[test]
+fn dragging_to_select_text_in_label_does_not_activate_its_control() {
+    let clicks = Rc::new(Cell::new(0));
+    let mut app = label_with_checkbox(Rc::clone(&clicks));
+    let (start, end) = app.around("label-text", "Toggle");
+    app.click(start);
+    assert_eq!(clicks.get(), 1);
+    assert_eq!(app.tree.focus().focused(), Some(app.id("box")));
+
+    app.now += Duration::from_secs(2);
+    app.drag(start, end);
+    assert_eq!(app.selected(), "Toggle");
+    assert_eq!(clicks.get(), 1, "a drag must not activate the control");
+    assert_eq!(app.tree.focus().focused(), None);
+}
