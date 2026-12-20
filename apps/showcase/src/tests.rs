@@ -548,3 +548,114 @@ fn command_snapshots() {
     app.click(Query::by_name("Open command palette")).unwrap();
     assert_themes(&mut app, "command-dialog");
 }
+
+/// A page without an endless animation settles, so the window stops drawing.
+#[test]
+fn still_pages_stop_requesting_frames() {
+    for page in PAGES {
+        let Some(mut app) = app(Size::new(920., 640.), preview(*page)) else {
+            return;
+        };
+        app.advance_time(std::time::Duration::from_secs(5)).unwrap();
+        let endless = matches!(page.id, "spinner" | "skeleton" | "progress" | "sidebar");
+        assert_eq!(app.needs_frame(), endless, "{}", page.id);
+    }
+}
+
+/// A click on the text next to a control reaches the control.
+#[test]
+fn labels_activate_their_controls() {
+    use rui::access::AccessChecked;
+    for (page, text, role, name) in [
+        ("button", "Disable button", AccessRole::Switch, "Disable"),
+        ("radio-group", "Compact", AccessRole::Radio, "Compact"),
+        (
+            "checkbox",
+            "Indeterminate state (click to check)",
+            AccessRole::Checkbox,
+            "Select all items",
+        ),
+        (
+            "switch",
+            "Product updates",
+            AccessRole::Switch,
+            "Product updates",
+        ),
+    ] {
+        let page = *PAGES.iter().find(|p| p.id == page).unwrap();
+        let Some(mut app) = app(Size::new(920., 640.), preview(page)) else {
+            return;
+        };
+        let control = Query::by_role(role).name(name);
+        let checked = |app: &mut HeadlessApp| {
+            let id = app.query_one(&control).unwrap().node_id();
+            app.access_map()[&id].checked
+        };
+        let before = checked(&mut app);
+        assert_ne!(before, Some(AccessChecked::True), "{name}");
+        app.click(Query::by_text(text)).unwrap();
+        let after = checked(&mut app);
+        assert_eq!(after, Some(AccessChecked::True), "{name}");
+    }
+    let page = *PAGES.iter().find(|p| p.id == "input").unwrap();
+    let Some(mut app) = app(Size::new(920., 640.), preview(page)) else {
+        return;
+    };
+    app.click(Query::by_text("Email")).unwrap();
+    assert!(app.query_one(&Query::by_name("Email")).unwrap().focused);
+}
+
+/// The menu opens above its trigger when that side has more room, and scrolls
+/// inside the window when neither side is tall enough.
+#[test]
+fn dropdown_menu_stays_inside_a_small_window() {
+    let page = *PAGES.iter().find(|p| p.id == "dropdown-menu").unwrap();
+    for height in [480., 620., 900.] {
+        let Some(mut app) = app(Size::new(920., height), preview(page)) else {
+            return;
+        };
+        // The second round opens a menu that was closed and stayed mounted.
+        for round in 0..2 {
+            let trigger = Query::by_role(AccessRole::Button).name("Open menu");
+            app.click(trigger.clone()).unwrap();
+            app.advance_time(std::time::Duration::from_secs(1)).unwrap();
+            let menu = app.query_one(&Query::by_role(AccessRole::Menu)).unwrap();
+            assert!(
+                menu.bounds.top() >= 0. && menu.bounds.bottom() <= height,
+                "{height} round {round}: {:?}",
+                menu.bounds
+            );
+            let trigger = app.query_one(&trigger).unwrap().bounds;
+            assert_eq!(menu.bounds.top() > trigger.top(), height == 900.);
+            app.key("End").unwrap();
+            let last = app.query_one(&Query::by_name("Delete")).unwrap().bounds;
+            assert!(last.bottom() <= menu.bounds.bottom(), "{height}: {last:?}");
+            app.key("Escape").unwrap();
+            app.advance_time(std::time::Duration::from_secs(1)).unwrap();
+        }
+    }
+}
+
+/// The event display around the preview adds no tab stop of its own.
+#[test]
+fn tab_reaches_the_first_control_of_a_page() {
+    let page = *PAGES.iter().find(|p| p.id == "radio-group").unwrap();
+    let Some(mut app) = app(Size::new(920., 640.), preview(page)) else {
+        return;
+    };
+    app.key("Tab").unwrap();
+    let radio = |name: &str| Query::by_role(AccessRole::Radio).name(name);
+    assert!(app.query_one(&radio("Comfortable")).unwrap().focused);
+    app.key("ArrowDown").unwrap();
+    assert!(app.query_one(&radio("Compact")).unwrap().focused);
+}
+
+#[test]
+fn search_prefers_names_over_groups() {
+    let ids = |query: &str| matches(query).iter().map(|p| p.id).collect::<Vec<_>>();
+    assert!(ids("comb").contains(&"combobox"));
+    assert!(!ids("co").contains(&"button"), "the group is not a name");
+    assert!(ids("Overlays").contains(&"dropdown-menu"));
+    assert_eq!(ids(" ").len(), PAGES.len());
+    assert!(ids("no such page").is_empty());
+}

@@ -6,7 +6,7 @@ pub(super) fn press() -> impl View {
     view! {
         <div class="flex items-center gap-3">
             <pressable::Pressable
-                label="Activate"
+                label="Press me"
                 class="inline-flex h-9 shrink-0 select-none items-center justify-center gap-2 whitespace-nowrap rounded-md px-4 py-2 text-sm font-medium transition-all outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50 motion-reduce:transition-none border border-border bg-background text-foreground shadow-xs hover:bg-accent hover:text-accent-foreground dark:border-input dark:bg-input/30 dark:hover:bg-input/50"
                 on:press={move || n.update(|v| *v += 1)}
             >

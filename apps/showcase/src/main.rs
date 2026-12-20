@@ -92,12 +92,12 @@ catalog! {
         "tooltip", "Tooltip", "Short popup hint opened on hover or keyboard focus.", true, false, items::tooltip::default;
         "toast", "Toast", "Queued notifications with kinds, action buttons, and updates in place.", true, false, items::toasts;
         "sheet", "Sheet", "Side panel sliding from an edge with overlay, header, scrolling body, and footer.", true, false, items::sheet::default;
-        "command", "Command", "Searchable command palette with groups, shortcuts, empty and loading states, and a dialog.", true, false, items::command::default;
+        "command", "Command", "Searchable command palette with groups, shortcuts, empty and loading states, and a dialog.", true, false, items::command_preview;
     ]
     "Layout" => [
         "scroll-area", "Scroll Area", "Scrollable viewport paired with a subtle draggable scrollbar thumb.", true, false, items::scroll_area::default;
         "resizable", "Resizable", "Panel groups with draggable handles, collapsible panels, and keyboard resizing.", true, true, items::resizable::default;
-        "sidebar", "Sidebar", "Collapsible, resizable application sidebar with nested groups, icon mode, and floating or inset frames.", true, true, items::sidebar::default;
+        "sidebar", "Sidebar", "Collapsible, resizable application sidebar with nested groups, icon mode, and floating or inset frames.", true, true, items::sidebar_preview;
         "virtual-list", "Virtual List", "Mounts only visible rows and a small overscan buffer across 10,000 items.", false, false, examples::list;
         "layout", "Flexbox and Grid", "Compare flexible rows with multi-column CSS Grid layouts.", false, true, examples::layout;
         "pressable", "Pressable", "Low-level press primitive handling pointer, Enter, and Space.", false, false, examples::press;
@@ -114,15 +114,17 @@ catalog! {
 
 fn matches(query: &str) -> Vec<Page> {
     let q = query.trim().to_lowercase();
-    PAGES
-        .iter()
-        .copied()
-        .filter(|p| {
-            p.id.contains(&q)
-                || p.title.to_lowercase().contains(&q)
-                || p.group.to_lowercase().contains(&q)
-        })
-        .collect()
+    let pages = |wanted: &dyn Fn(&Page) -> bool| -> Vec<Page> {
+        PAGES.iter().copied().filter(|p| wanted(p)).collect()
+    };
+    let named = pages(&|p| p.id.contains(&q) || p.title.to_lowercase().contains(&q));
+    if named.is_empty() {
+        // Group names share letters with many pages ("co" is in "Components"),
+        // so they only count when no page has a matching name.
+        pages(&|p| p.group.to_lowercase().contains(&q))
+    } else {
+        named
+    }
 }
 
 struct Gallery;

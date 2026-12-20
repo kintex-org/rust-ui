@@ -100,14 +100,14 @@ pub(super) fn buttons() -> impl View {
                         {move || format!("Clicks {}", count.get())}
                     </badge::Badge>
                 </div>
-                <div class="flex items-center gap-2.5">
+                <Linked class={tw!("flex items-center gap-2.5")}>
                     <switch::Switch
                         label="Disable"
                         checked={disabled}
                         on:change={move |v| disabled.set(v)}
                     />
-                    <label::Label>"Disable button"</label::Label>
-                </div>
+                    <LinkedLabel>"Disable button"</LinkedLabel>
+                </Linked>
             </div>
         </div>
     }
@@ -124,17 +124,17 @@ pub(super) fn cards() -> impl View {
                 <card::CardDescription>"Deploy your new project in one click."</card::CardDescription>
             </card::CardHeader>
             <card::CardContent class="flex flex-col gap-4">
-                <div class="flex flex-col gap-1.5">
-                    <label::Label>"Name"</label::Label>
+                <Linked class={tw!("flex flex-col gap-1.5")}>
+                    <LinkedLabel>"Name"</LinkedLabel>
                     <input::Input
                         label="Project name"
                         placeholder="Name of your project"
                         value={project}
                         on:change={move |s: String| project.set(s)}
                     />
-                </div>
-                <div class="flex flex-col gap-1.5">
-                    <label::Label>"Framework"</label::Label>
+                </Linked>
+                <Linked class={tw!("flex flex-col gap-1.5")}>
+                    <LinkedLabel>"Framework"</LinkedLabel>
                     <select::Select
                         placeholder="Select framework"
                         value={framework}
@@ -149,7 +149,7 @@ pub(super) fn cards() -> impl View {
                             <select::SelectItem value="egui" label="egui" />
                         </select::SelectContent>
                     </select::Select>
-                </div>
+                </Linked>
                 <span class="text-xs text-muted-foreground">{move || status.get()}</span>
             </card::CardContent>
             <card::CardFooter class="justify-between">
@@ -183,8 +183,8 @@ pub(super) fn inputs() -> impl View {
     let email = signal(String::new());
     view! {
         <div class="flex w-80 flex-col gap-5">
-            <div class="flex flex-col gap-1.5">
-                <label::Label>"Email"</label::Label>
+            <Linked class={tw!("flex flex-col gap-1.5")}>
+                <LinkedLabel>"Email"</LinkedLabel>
                 <input::Input
                     label="Email"
                     placeholder="email@example.com"
@@ -192,18 +192,18 @@ pub(super) fn inputs() -> impl View {
                     on:change={move |s: String| email.set(s)}
                 />
                 <span class="text-xs text-muted-foreground">"We will never share your email."</span>
-            </div>
-            <div class="flex flex-col gap-1.5">
-                <label::Label>"Validation error"</label::Label>
+            </Linked>
+            <Linked class={tw!("flex flex-col gap-1.5")}>
+                <LinkedLabel>"Validation error"</LinkedLabel>
                 <input::Input label="Error" invalid=true value="not-an-email" />
                 <span class="text-xs font-medium text-destructive-text">
                     "Enter a valid email address."
                 </span>
-            </div>
-            <div class="flex flex-col gap-1.5">
-                <label::Label disabled=true>"Disabled"</label::Label>
+            </Linked>
+            <Linked class={tw!("flex flex-col gap-1.5")} disabled=true>
+                <LinkedLabel>"Disabled"</LinkedLabel>
                 <input::Input label="Locked" disabled=true value="Read-only value" />
-            </div>
+            </Linked>
         </div>
     }
 }
@@ -213,35 +213,35 @@ pub(super) fn checkboxes() -> impl View {
     let select_all = signal(checkbox::CheckState::Indeterminate);
     view! {
         <div class="flex w-96 flex-col gap-4">
-            <div class="flex items-start gap-3">
+            <Linked class={tw!("flex items-start gap-3")}>
                 <checkbox::Checkbox
                     label="Accept terms and conditions"
                     checked={terms}
                     on:change={move |v| terms.set(v)}
                 />
                 <div class="flex flex-col gap-1">
-                    <label::Label>"Accept terms and conditions"</label::Label>
+                    <LinkedLabel>"Accept terms and conditions"</LinkedLabel>
                     <span class="text-xs text-muted-foreground">
                         "You agree to our terms of service and privacy policy."
                     </span>
                 </div>
-            </div>
-            <div class="flex items-center gap-3">
+            </Linked>
+            <Linked class={tw!("flex items-center gap-3")}>
                 <checkbox::Checkbox
                     label="Select all items"
                     checked={select_all}
                     on:change={move |v| select_all.set(v)}
                 />
-                <label::Label>"Indeterminate state (click to check)"</label::Label>
-            </div>
-            <div class="flex items-center gap-3">
+                <LinkedLabel>"Indeterminate state (click to check)"</LinkedLabel>
+            </Linked>
+            <Linked class={tw!("flex items-center gap-3")} disabled=true>
                 <checkbox::Checkbox
                     label="Disabled option"
                     checked={checkbox::CheckState::Unchecked}
                     disabled=true
                 />
-                <label::Label disabled=true>"Disabled option"</label::Label>
-            </div>
+                <LinkedLabel>"Disabled option"</LinkedLabel>
+            </Linked>
         </div>
     }
 }
@@ -251,9 +251,9 @@ pub(super) fn switches() -> impl View {
     let marketing = signal(false);
     view! {
         <div class="flex w-96 flex-col gap-3">
-            <div class="flex items-center justify-between gap-4 rounded-lg border border-border bg-card p-4">
+            <Linked class={tw!("flex items-center justify-between gap-4 rounded-lg border border-border bg-card p-4")}>
                 <div class="flex flex-col gap-0.5">
-                    <label::Label>"Airplane mode"</label::Label>
+                    <LinkedLabel>"Airplane mode"</LinkedLabel>
                     <span class="text-xs text-muted-foreground">"Disable wireless connections."</span>
                 </div>
                 <switch::Switch
@@ -261,10 +261,10 @@ pub(super) fn switches() -> impl View {
                     checked={airplane}
                     on:change={move |v| airplane.set(v)}
                 />
-            </div>
-            <div class="flex items-center justify-between gap-4 rounded-lg border border-border bg-card p-4">
+            </Linked>
+            <Linked class={tw!("flex items-center justify-between gap-4 rounded-lg border border-border bg-card p-4")}>
                 <div class="flex flex-col gap-0.5">
-                    <label::Label>"Product updates"</label::Label>
+                    <LinkedLabel>"Product updates"</LinkedLabel>
                     <span class="text-xs text-muted-foreground">"Receive release notes by email."</span>
                 </div>
                 <switch::Switch
@@ -272,14 +272,14 @@ pub(super) fn switches() -> impl View {
                     checked={marketing}
                     on:change={move |v| marketing.set(v)}
                 />
-            </div>
-            <div class="flex items-center justify-between gap-4 rounded-lg border border-border bg-card p-4">
+            </Linked>
+            <Linked class={tw!("flex items-center justify-between gap-4 rounded-lg border border-border bg-card p-4")} disabled=true>
                 <div class="flex flex-col gap-0.5">
-                    <label::Label disabled=true>"Locked"</label::Label>
+                    <LinkedLabel>"Locked"</LinkedLabel>
                     <span class="text-xs text-muted-foreground">"Managed by workspace policy."</span>
                 </div>
                 <switch::Switch label="Locked" disabled=true />
-            </div>
+            </Linked>
         </div>
     }
 }
@@ -289,9 +289,9 @@ pub(super) fn sliders() -> impl View {
     let range = signal(slider::SliderValue::Range(25.0, 75.0));
     view! {
         <div class="flex w-80 flex-col gap-6">
-            <div class="flex flex-col gap-2.5">
+            <Linked class={tw!("flex flex-col gap-2.5")}>
                 <div class="flex items-center justify-between text-sm">
-                    <label::Label>"Volume"</label::Label>
+                    <LinkedLabel>"Volume"</LinkedLabel>
                     <span class="font-mono text-xs text-muted-foreground">
                         {move || format!("{} %", volume.get().thumb(0))}
                     </span>
@@ -301,11 +301,11 @@ pub(super) fn sliders() -> impl View {
                     value={volume}
                     on:change={move |v| volume.set(v)}
                 />
-            </div>
+            </Linked>
             <separator::Separator />
-            <div class="flex flex-col gap-2.5">
+            <Linked class={tw!("flex flex-col gap-2.5")}>
                 <div class="flex items-center justify-between text-sm">
-                    <label::Label>"Price range"</label::Label>
+                    <LinkedLabel>"Price range"</LinkedLabel>
                     <span class="font-mono text-xs text-muted-foreground">
                         {move || format!("${} - ${}", range.get().thumb(0), range.get().thumb(1))}
                     </span>
@@ -315,9 +315,38 @@ pub(super) fn sliders() -> impl View {
                     value={range}
                     on:change={move |v| range.set(v)}
                 />
-            </div>
+            </Linked>
         </div>
     }
+}
+
+/// Groups one control with its [`LinkedLabel`], like `htmlFor` on the web: a
+/// click on the label focuses or toggles the control.
+#[component]
+fn Linked(
+    class: Class,
+    #[prop(default)] disabled: Prop<bool>,
+    children: rui::Children,
+) -> impl View {
+    rui::primitives::field::Root(
+        rui::primitives::field::RootProps::builder()
+            .class(class)
+            .disabled(disabled)
+            .children(children)
+            .build(),
+    )
+}
+
+/// A registry label that belongs to the control of its [`Linked`] group.
+#[component]
+fn LinkedLabel(children: rui::Children) -> impl View {
+    let label = view! { <label::Label>{children}</label::Label> };
+    rui::primitives::field::Label(
+        rui::primitives::field::PartProps::builder()
+            .as_child(true)
+            .children(rui::Children::new().child(label))
+            .build(),
+    )
 }
 
 pub(super) fn labels() -> impl View {
@@ -326,17 +355,17 @@ pub(super) fn labels() -> impl View {
     let email = signal(String::new());
     view! {
         <div class="flex w-80 flex-col gap-5">
-            <div class="flex items-center gap-2.5">
+            <Linked class={tw!("flex items-center gap-2.5")}>
                 <checkbox::Checkbox
                     label="Accept terms and conditions"
                     checked={accepted}
                     on:change={move |v| accepted.set(v)}
                 />
-                <label::Label>"Accept terms and conditions"</label::Label>
-            </div>
+                <LinkedLabel>"Accept terms and conditions"</LinkedLabel>
+            </Linked>
             <separator::Separator />
-            <div class="flex flex-col gap-1.5">
-                <label::Label disabled={disabled}>"Email address"</label::Label>
+            <Linked class={tw!("flex flex-col gap-1.5")} disabled={disabled}>
+                <LinkedLabel>"Email address"</LinkedLabel>
                 <input::Input
                     label="Email address"
                     placeholder="name@example.com"
@@ -345,15 +374,15 @@ pub(super) fn labels() -> impl View {
                     on:change={move |s: String| email.set(s)}
                 />
                 <span class="text-xs text-muted-foreground">"Used for account notifications."</span>
-            </div>
-            <div class="flex items-center justify-between rounded-lg border border-border bg-card px-3.5 py-2.5">
-                <label::Label>"Disable field"</label::Label>
+            </Linked>
+            <Linked class={tw!("flex items-center justify-between rounded-lg border border-border bg-card px-3.5 py-2.5")}>
+                <LinkedLabel>"Disable field"</LinkedLabel>
                 <switch::Switch
                     label="Disable field"
                     checked={disabled}
                     on:change={move |v| disabled.set(v)}
                 />
-            </div>
+            </Linked>
         </div>
     }
 }
@@ -380,22 +409,22 @@ pub(super) fn tabs_demo() -> impl View {
                             </card::CardDescription>
                         </card::CardHeader>
                         <card::CardContent class="flex flex-col gap-3">
-                            <div class="flex flex-col gap-1.5">
-                                <label::Label>"Name"</label::Label>
+                            <Linked class={tw!("flex flex-col gap-1.5")}>
+                                <LinkedLabel>"Name"</LinkedLabel>
                                 <input::Input
                                     label="Name"
                                     value={name}
                                     on:change={move |s: String| name.set(s)}
                                 />
-                            </div>
-                            <div class="flex flex-col gap-1.5">
-                                <label::Label>"Username"</label::Label>
+                            </Linked>
+                            <Linked class={tw!("flex flex-col gap-1.5")}>
+                                <LinkedLabel>"Username"</LinkedLabel>
                                 <input::Input
                                     label="Username"
                                     value={username}
                                     on:change={move |s: String| username.set(s)}
                                 />
-                            </div>
+                            </Linked>
                         </card::CardContent>
                         <card::CardFooter class="justify-between">
                             <span class="text-xs text-muted-foreground">{move || status.get()}</span>
@@ -416,24 +445,24 @@ pub(super) fn tabs_demo() -> impl View {
                             </card::CardDescription>
                         </card::CardHeader>
                         <card::CardContent class="flex flex-col gap-3">
-                            <div class="flex flex-col gap-1.5">
-                                <label::Label>"Current password"</label::Label>
+                            <Linked class={tw!("flex flex-col gap-1.5")}>
+                                <LinkedLabel>"Current password"</LinkedLabel>
                                 <input::Input
                                     label="Current password"
                                     placeholder="Current password"
                                     value={current_pw}
                                     on:change={move |s: String| current_pw.set(s)}
                                 />
-                            </div>
-                            <div class="flex flex-col gap-1.5">
-                                <label::Label>"New password"</label::Label>
+                            </Linked>
+                            <Linked class={tw!("flex flex-col gap-1.5")}>
+                                <LinkedLabel>"New password"</LinkedLabel>
                                 <input::Input
                                     label="New password"
                                     placeholder="New password"
                                     value={new_pw}
                                     on:change={move |s: String| new_pw.set(s)}
                                 />
-                            </div>
+                            </Linked>
                         </card::CardContent>
                         <card::CardFooter class="justify-between">
                             <span class="text-xs text-muted-foreground">{move || status.get()}</span>
@@ -469,22 +498,22 @@ pub(super) fn dialogs() -> impl View {
                             </dialog::DialogDescription>
                         </dialog::DialogHeader>
                         <div class="flex flex-col gap-3 py-1">
-                            <div class="flex flex-col gap-1.5">
-                                <label::Label>"Name"</label::Label>
+                            <Linked class={tw!("flex flex-col gap-1.5")}>
+                                <LinkedLabel>"Name"</LinkedLabel>
                                 <input::Input
                                     label="Name"
                                     value={name}
                                     on:change={move |s: String| name.set(s)}
                                 />
-                            </div>
-                            <div class="flex flex-col gap-1.5">
-                                <label::Label>"Username"</label::Label>
+                            </Linked>
+                            <Linked class={tw!("flex flex-col gap-1.5")}>
+                                <LinkedLabel>"Username"</LinkedLabel>
                                 <input::Input
                                     label="Username"
                                     value={username}
                                     on:change={move |s: String| username.set(s)}
                                 />
-                            </div>
+                            </Linked>
                         </div>
                         <dialog::DialogFooter>
                             <dialog::DialogClose label="Cancel">"Cancel"</dialog::DialogClose>
@@ -520,17 +549,32 @@ pub(super) fn app_shell_preview() -> impl View {
     }
 }
 
+/// Reserves the full height, so the palette stays in place while the list
+/// shrinks under the search.
+pub(super) fn command_preview() -> impl View {
+    view! { <div class="h-80">{command::default()}</div> }
+}
+
+/// The sidebar fills its parent, so the preview gives it a window-like frame.
+pub(super) fn sidebar_preview() -> impl View {
+    view! {
+        <div class="h-[480px] w-full overflow-hidden rounded-xl border border-border shadow-sm">
+            {sidebar::default()}
+        </div>
+    }
+}
+
 pub(super) fn selects() -> impl View {
     view! {
-        <div class="flex w-60 flex-col gap-5">
-            <div class="flex flex-col gap-1.5">
-                <label::Label>"Workspace"</label::Label>
+        <div class="flex w-48 flex-col gap-5">
+            <Linked class={tw!("flex flex-col gap-1.5")}>
+                <LinkedLabel>"Workspace"</LinkedLabel>
                 {select::default()}
-            </div>
-            <div class="flex flex-col gap-1.5">
-                <label::Label>"Unselected placeholder"</label::Label>
+            </Linked>
+            <Linked class={tw!("flex flex-col gap-1.5")}>
+                <LinkedLabel>"Unselected placeholder"</LinkedLabel>
                 {select::placeholder()}
-            </div>
+            </Linked>
         </div>
     }
 }
