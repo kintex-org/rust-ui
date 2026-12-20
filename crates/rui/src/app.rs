@@ -428,15 +428,15 @@ impl App {
         let pending_text = self
             .system_fonts
             .then(ParleyTextSystem::start_with_system_fonts);
+        let pending_renderer = self
+            .gpu_context
+            .is_none()
+            .then(|| std::thread::spawn(WgpuRenderer::try_new));
         let mut text = match pending_text {
             Some(pending) => pending.finish(),
             None => ParleyTextSystem::without_system_fonts(),
         };
         register_fonts(&mut text, self.fonts)?;
-        let pending_renderer = self
-            .gpu_context
-            .is_none()
-            .then(|| std::thread::spawn(WgpuRenderer::try_new));
         let mut platform = WinitPlatform::new();
         let renderer = self.gpu_context.map(WgpuRenderer::with_context);
         let mut tree = UiTree::new();
@@ -821,6 +821,14 @@ impl AppHandler for AppRunner {
             }
             return;
         }
+        let refresh_maximized = matches!(
+            &event,
+            InputEvent::Window(
+                WindowEvent::Resized(_)
+                    | WindowEvent::ScaleFactorChanged(_)
+                    | WindowEvent::Focused(_)
+            )
+        );
         match &event {
             InputEvent::Window(WindowEvent::CreateFailed(message)) => {
                 eprintln!("rust-ui: window creation failed: {message}");
@@ -836,8 +844,10 @@ impl AppHandler for AppRunner {
         }
         self.tree.handle_event(event);
         self.flush_commands(platform, window);
-        self.tree
-            .set_window_maximized(platform.window_maximized(window));
+        if refresh_maximized {
+            self.tree
+                .set_window_maximized(platform.window_maximized(window));
+        }
         if self.tree.needs_frame() {
             platform.request_redraw(window);
         }
@@ -854,8 +864,6 @@ impl AppHandler for AppRunner {
         }
         self.size = target.size;
         self.scale = target.scale;
-        self.tree
-            .set_window_maximized(platform.window_maximized(target.window));
         let now = Instant::now();
         let output = {
             let mut services = FrameServices::new(&mut self.layout, &mut self.text);
@@ -1204,6 +1212,72 @@ mod tests {
             redact_url_for_log("https://example.com#frag"),
             "https://example.com"
         );
+    }
+
+    fn test_runner(tree: UiTree) -> AppRunner {
+        AppRunner {
+            tree,
+            layout: TaffyLayoutEngine::new(),
+            text: ParleyTextSystem::without_system_fonts(),
+            renderer: None,
+            pending_renderer: None,
+            init_error: Rc::new(RefCell::new(None)),
+            window: Some(WindowId(1)),
+            size: Size::new(320.0, 200.0),
+            scale: 1.0,
+            options: None,
+            close_handler: None,
+            menu_handler: None,
+            frame_handler: None,
+            frame_stats_handler: None,
+            frame_meter: FrameMeter::default(),
+            wakeups: 0,
+            hot_reload: DevHook::from_env(),
+            started: Instant::now(),
+            next_wakeup: None,
+            smoke_frame_limit: None,
+            frames_drawn: 0,
+            #[cfg(all(debug_assertions, feature = "inspect"))]
+            inspect: None,
+            #[cfg(all(debug_assertions, feature = "inspect"))]
+            inspect_requested: false,
+        }
+    }
+
+    #[test]
+    fn maximized_state_is_queried_only_after_window_events() {
+        let mut platform = DeadlinePlatform::default();
+        let mut runner = test_runner(UiTree::new());
+        let move_event =
+            InputEvent::Pointer(PointerEvent::new(PointerPhase::Move, Point::new(5.0, 5.0)));
+        runner.event(&mut platform, WindowId(1), move_event);
+        assert_eq!(
+            platform.maximized_queries.get(),
+            0,
+            "pointer moves do not query the window state"
+        );
+        assert!(platform.redraws.is_empty());
+
+        runner.event(
+            &mut platform,
+            WindowId(1),
+            InputEvent::Window(WindowEvent::Resized(Size::new(320.0, 200.0))),
+        );
+        assert_eq!(platform.maximized_queries.get(), 1);
+
+        runner.event(
+            &mut platform,
+            WindowId(1),
+            InputEvent::Window(WindowEvent::Focused(true)),
+        );
+        assert_eq!(platform.maximized_queries.get(), 2);
+
+        runner.event(
+            &mut platform,
+            WindowId(1),
+            InputEvent::Window(WindowEvent::ScaleFactorChanged(2.0)),
+        );
+        assert_eq!(platform.maximized_queries.get(), 3);
     }
 
     #[test]

@@ -260,19 +260,11 @@ impl HeadlessApp {
                 "scale must be positive and finite, got {scale}"
             )));
         }
-        // Activate the dialog queue before mounting so view constructors and
-        // event handlers can queue file dialog requests; the guard fails
-        // requests that are still queued when the app is dropped.
-        let dialog_guard = DialogQueueGuard::new();
-        let mut tree = UiTree::new();
         let mut text = ParleyTextSystem::without_system_fonts();
         for (family, data) in fonts {
             text.register_font(&family, data)
                 .map_err(|error| TestError::InvalidArgument(format!("font '{family}': {error}")))?;
         }
-        tree.set_editor_factory(text.editor_factory());
-        tree.set_image_sizer(rui_render::image_size::image_sizer());
-        let _root = tree.mount_view(root);
         let renderer = {
             let _guard = RENDERER_INIT
                 .lock()
@@ -280,6 +272,14 @@ impl HeadlessApp {
             let context = shared_gpu_context()?;
             WgpuRenderer::with_context(context)
         };
+        // Activate the dialog queue before mounting so view constructors and
+        // event handlers can queue file dialog requests; the guard fails
+        // requests that are still queued when the app is dropped.
+        let dialog_guard = DialogQueueGuard::new();
+        let mut tree = UiTree::new();
+        tree.set_editor_factory(text.editor_factory());
+        tree.set_image_sizer(rui_render::image_size::image_sizer());
+        let _root = tree.mount_view(root);
         let mut app = Self {
             tree,
             layout: TaffyLayoutEngine::new(),
