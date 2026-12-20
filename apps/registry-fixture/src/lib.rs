@@ -4015,16 +4015,31 @@ mod tests {
 
         // Roles: table, column headers, rows, and cells.
         let table = Query::by_role(AccessRole::Table).name("Invoices");
-        app.query_one(&table).expect("table role and label");
+        let table_id = app
+            .query_one(&table)
+            .expect("table role and label")
+            .node_id();
+        assert_eq!(app.access_map()[&table_id].role, AccessRole::Table);
         let headers = app
             .query(&Query::by_role(AccessRole::ColumnHeader))
             .expect("headers");
         assert_eq!(headers.len(), 3);
         assert_eq!(headers[0].name.as_deref(), Some("Invoice"));
+        assert_eq!(
+            app.access_map()[&headers[0].node_id()].role,
+            AccessRole::ColumnHeader
+        );
         let rows = app.query(&Query::by_role(AccessRole::Row)).expect("rows");
         assert_eq!(rows.len(), 4);
+        for row in &rows {
+            assert_eq!(app.access_map()[&row.node_id()].role, AccessRole::Row);
+        }
         let cell = Query::by_role(AccessRole::Cell).name("INV001");
-        app.query_one(&cell).expect("cell role and contents");
+        let first_cell_id = app
+            .query_one(&cell)
+            .expect("cell role and contents")
+            .node_id();
+        assert_eq!(app.access_map()[&first_cell_id].role, AccessRole::Cell);
 
         // The header and body cells of a column share the same grid tracks.
         let header = app
@@ -4146,8 +4161,8 @@ mod tests {
     }
 
     fn splitter_node(app: &mut HeadlessApp) -> NodeId {
-        app.query_one(&Query::by_role(AccessRole::Splitter).name("Resize panel"))
-            .expect("splitter")
+        app.query_one(&Query::by_role(AccessRole::Separator).name("Resize panel"))
+            .expect("separator")
             .node_id()
     }
 
@@ -4158,9 +4173,12 @@ mod tests {
             return;
         };
         let handle = splitter_node(&mut app);
-        assert_eq!(app.access_map()[&handle].numeric_value, Some(50.0));
-        assert_eq!(app.access_map()[&handle].min_numeric_value, Some(0.0));
-        assert_eq!(app.access_map()[&handle].max_numeric_value, Some(80.0));
+        let access = &app.access_map()[&handle];
+        assert_eq!(access.role, AccessRole::Separator);
+        assert_eq!(access.value.as_deref(), Some("50"));
+        assert_eq!(access.numeric_value, Some(50.0));
+        assert_eq!(access.min_numeric_value, Some(0.0));
+        assert_eq!(access.max_numeric_value, Some(80.0));
         let style = app.tree().node(handle).expect("handle").computed_style();
         assert_eq!(style.cursor, rui::CursorStyle::ResizeHorizontal);
         assert_eq!(
@@ -4218,7 +4236,7 @@ mod tests {
         assert!(right_bounds.origin.x > left_bounds.origin.x);
 
         // Clamping never goes past max/min, and NaN/negative input is projected.
-        app.click(Query::by_role(AccessRole::Splitter).name("Resize panel"))
+        app.click(Query::by_role(AccessRole::Separator).name("Resize panel"))
             .expect("focus handle");
         app.key("End").expect("end");
         settle(&mut app);
@@ -4273,6 +4291,73 @@ mod tests {
     }
 
     #[test]
+    fn registry_resizable_limits_and_separator_accessibility() {
+        let sizes = signal(vec![50.0, 50.0]);
+        let Some(mut app) = headless_app(view! {
+            <div class="h-40 w-[640px] bg-background text-foreground">
+                <resizable::ResizablePanelGroup
+                    sizes={sizes}
+                    on_sizes_change={move |next: Vec<f64>| sizes.set(next)}
+                >
+                    <resizable::ResizablePanel default_size=50.0 min_size=20.0 max_size=70.0>
+                        <div class="h-full">"Left"</div>
+                    </resizable::ResizablePanel>
+                    <resizable::ResizableHandle label="Resize limits" />
+                    <resizable::ResizablePanel default_size=50.0 min_size=20.0>
+                        <div class="h-full">"Right"</div>
+                    </resizable::ResizablePanel>
+                </resizable::ResizablePanelGroup>
+            </div>
+        }) else {
+            return;
+        };
+        let handle = app
+            .query_one(&Query::by_role(AccessRole::Separator).name("Resize limits"))
+            .expect("separator")
+            .node_id();
+        let access = &app.access_map()[&handle];
+        assert_eq!(access.role, AccessRole::Separator);
+        assert_eq!(access.value.as_deref(), Some("50"));
+        assert_eq!(access.numeric_value, Some(50.0));
+        assert_eq!(access.min_numeric_value, Some(20.0));
+        assert_eq!(access.max_numeric_value, Some(70.0));
+
+        // Dragging past either bound stops at the panel's min and max.
+        let center = app.tree().node(handle).expect("handle").bounds().center();
+        app.drag(center, Point::new(center.x - 320.0, center.y))
+            .expect("drag left");
+        settle(&mut app);
+        assert!((sizes.get()[0] - 20.0).abs() < 1e-6, "{:?}", sizes.get());
+        let center = app.tree().node(handle).expect("handle").bounds().center();
+        app.drag(center, Point::new(center.x + 320.0, center.y))
+            .expect("drag right");
+        settle(&mut app);
+        assert!((sizes.get()[0] - 70.0).abs() < 1e-6, "{:?}", sizes.get());
+
+        // Keyboard limits: Home/End reach the bounds and arrows stop there.
+        app.click(Query::by_role(AccessRole::Separator).name("Resize limits"))
+            .expect("focus separator");
+        app.key("Home").expect("home");
+        settle(&mut app);
+        assert!((sizes.get()[0] - 20.0).abs() < 1e-6, "{:?}", sizes.get());
+        app.key("ArrowLeft").expect("arrow at min");
+        settle(&mut app);
+        assert!((sizes.get()[0] - 20.0).abs() < 1e-6, "{:?}", sizes.get());
+        app.key("ArrowRight").expect("arrow right");
+        settle(&mut app);
+        assert!((sizes.get()[0] - 21.0).abs() < 1e-6, "{:?}", sizes.get());
+        app.key("End").expect("end");
+        settle(&mut app);
+        assert!((sizes.get()[0] - 70.0).abs() < 1e-6, "{:?}", sizes.get());
+        app.key("ArrowRight").expect("arrow at max");
+        settle(&mut app);
+        assert!((sizes.get()[0] - 70.0).abs() < 1e-6, "{:?}", sizes.get());
+        let access = &app.access_map()[&handle];
+        assert_eq!(access.value.as_deref(), Some("70"));
+        assert_eq!(access.numeric_value, Some(70.0));
+    }
+
+    #[test]
     fn registry_resizable_vertical_nested_and_window_resize() {
         let Some(mut app) = headless_app(view! {
             <div class="h-60 w-72 bg-background text-foreground">
@@ -4283,7 +4368,7 @@ mod tests {
         };
         // The vertical group has top/bottom panels and a horizontal handle.
         let outer = app
-            .query_one(&Query::by_role(AccessRole::Splitter).name("Resize header"))
+            .query_one(&Query::by_role(AccessRole::Separator).name("Resize header"))
             .expect("outer handle");
         let outer_id = outer.node_id();
         assert_eq!(
@@ -4302,7 +4387,7 @@ mod tests {
 
         // The nested horizontal group keeps its own sizes.
         let inner = app
-            .query_one(&Query::by_role(AccessRole::Splitter).name("Resize columns"))
+            .query_one(&Query::by_role(AccessRole::Separator).name("Resize columns"))
             .expect("inner handle");
         let inner_id = inner.node_id();
         assert_eq!(
@@ -4393,6 +4478,7 @@ mod tests {
         app.click(Query::by_role(AccessRole::Button).name("Open sheet"))
             .expect("open");
         app.advance_time(Duration::ZERO).expect("open frame");
+        settle(&mut app);
         let dialog = app
             .query_one(&Query::by_role(AccessRole::Dialog))
             .expect("sheet panel");
@@ -4412,6 +4498,30 @@ mod tests {
             }),
             "side animation and motion-reduce: {sources:?}"
         );
+
+        // Focus stays inside the sheet while tabbing.
+        let dialog_id = id;
+        for step in 0..12 {
+            app.key("Tab").expect("tab within sheet");
+            let focused_node = app
+                .tree()
+                .focus()
+                .focused()
+                .unwrap_or_else(|| panic!("focus stays in sheet at tab {step}"));
+            let mut current = Some(focused_node);
+            let mut inside = false;
+            while let Some(node) = current {
+                if node == dialog_id {
+                    inside = true;
+                    break;
+                }
+                current = app.tree().node(node).and_then(|node| node.parent());
+            }
+            assert!(
+                inside,
+                "focus escaped the sheet at tab {step}: {focused_node:?}"
+            );
+        }
 
         // Right side: the panel is flush to the right edge and capped by sm:max-w-sm.
         let panel = dialog.bounds;
@@ -4489,6 +4599,43 @@ mod tests {
             app.query(&Query::by_role(AccessRole::Dialog))
                 .expect("query")
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn registry_sheet_reduced_motion_opens_at_the_end_state() {
+        let open = signal(false);
+        let Some(mut app) = headless_app(sheet_app(open)) else {
+            return;
+        };
+        app.tree_mut().set_reduced_motion(true);
+        app.click(Query::by_role(AccessRole::Button).name("Open sheet"))
+            .expect("open");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        assert!(
+            app.animations_idle(),
+            "sheet must skip animations under reduced motion"
+        );
+        let panel = app
+            .query_one(&Query::by_role(AccessRole::Dialog))
+            .expect("panel")
+            .bounds;
+        assert!(
+            (panel.origin.x + panel.size.width - 640.0).abs() < 1.0,
+            "panel starts at its final position: {panel:?}"
+        );
+        let first = app.screenshot().expect("first");
+        app.advance_time(Duration::from_millis(200)).expect("wait");
+        let second = app.screenshot().expect("second");
+        assert_eq!(first.data, second.data);
+
+        app.key("Escape").expect("escape");
+        app.advance_time(Duration::ZERO).expect("close frame");
+        assert!(
+            app.query(&Query::by_role(AccessRole::Dialog))
+                .expect("query")
+                .is_empty(),
+            "sheet closes without an exit animation under reduced motion"
         );
     }
 

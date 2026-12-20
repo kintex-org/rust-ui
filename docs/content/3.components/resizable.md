@@ -18,17 +18,22 @@ stories: ["default","nested_and_collapsible"]
 // panel, and handle (with the lucide grip for `with_handle`). The behavior —
 // panel sizes as percentages, controlled or uncontrolled sizes, pointer drag
 // with pointer capture, arrow keys, Home/End, Enter to collapse, and the
-// `splitter` role with its value — lives in this file. Sizes are stored as
+// `separator` role with its value — lives in this file. Sizes are stored as
 // fractions of the group and the panels grow with `flex-grow`, so they survive
 // a window resize and are projected to finite, non-negative percentages summing
 // to 100. Panel sizes are percentages of the group, `min_size`, `max_size` and
 // `collapsed_size` are percentages as well. Differences from shadcn/ui:
 // - `data-[orientation=...]:` replaces `aria-[orientation=...]:` because the
 //   style engine has no attribute-condition variant on `aria-*`.
-// - The 4 px hit area is an absolute child instead of an `after:` pseudo
-//   element, and the grip rotates with the handle because child selectors do
-//   not exist.
-// - `class` is reactive on every part.
+// - `after:*` pseudo elements and `[&[aria-orientation=horizontal]>div]` child
+//   selectors do not exist: an absolute child supplies the 4 px hit area with
+//   the same geometry, and the grip rotates from the orientation context.
+// - `cursor-col-resize` and `data-[orientation=horizontal]:cursor-row-resize`
+//   are added because the engine does not set a resize cursor itself.
+// - The grip adds `border-border` because the engine has no default border
+//   color.
+// - Sizing, collapsing, keyboard and pointer behavior replace
+//   `react-resizable-panels`; `class` is reactive on every part.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -41,11 +46,10 @@ use rui::{CursorStyle, Length, StyleDecl, StyleProp};
 
 const GROUP_CLASS: Class = tw!("flex h-full w-full data-[orientation=vertical]:flex-col");
 const HANDLE_CLASS: Class = tw!(
-    "relative flex w-px cursor-col-resize items-center justify-center bg-border outline-none focus-visible:ring-1 focus-visible:ring-ring focus-visible:ring-offset-1 data-[orientation=horizontal]:h-px data-[orientation=horizontal]:w-full data-[orientation=horizontal]:cursor-row-resize"
+    "relative flex w-px items-center justify-center bg-border focus-visible:ring-1 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:outline-hidden data-[orientation=horizontal]:h-px data-[orientation=horizontal]:w-full cursor-col-resize data-[orientation=horizontal]:cursor-row-resize"
 );
 const GRIP_CLASS: Class =
     tw!("z-10 flex h-4 w-3 items-center justify-center rounded-xs border border-border bg-border");
-const GRIP_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"9\" cy=\"5\" r=\"1\"/><circle cx=\"9\" cy=\"12\" r=\"1\"/><circle cx=\"9\" cy=\"19\" r=\"1\"/><circle cx=\"15\" cy=\"5\" r=\"1\"/><circle cx=\"15\" cy=\"12\" r=\"1\"/><circle cx=\"15\" cy=\"19\" r=\"1\"/></svg>";
 
 /// Orientation of a resizable panel group.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -586,8 +590,8 @@ pub fn ResizablePanel(
 
 /// The draggable separator between two [`ResizablePanel`]s.
 ///
-/// It has role `splitter` and publishes the size of the panel before it as its
-/// value. Dragging captures the pointer and updates both adjacent panels;
+/// It has role `separator` and publishes the size of the panel before it as its
+/// value, minimum, and maximum. Dragging captures the pointer and updates both adjacent panels;
 /// arrow keys move the handle by 1% (Left/Right on horizontal groups, Up/Down
 /// on vertical groups, plus the orthogonal pair for assistive technology),
 /// Home/End reach the feasible ends, and Enter collapses or expands an
@@ -616,7 +620,7 @@ pub fn ResizableHandle(
     };
     let hit_class = match orientation {
         Orientation::Horizontal => tw!("absolute inset-y-0 left-1/2 w-1 -translate-x-1/2"),
-        Orientation::Vertical => tw!("absolute inset-x-0 top-1/2 h-1 -translate-y-1/2"),
+        Orientation::Vertical => tw!("absolute left-0 top-1/2 h-1 w-full -translate-y-1/2"),
     };
     let grip_class = match orientation {
         Orientation::Horizontal => GRIP_CLASS,
@@ -637,7 +641,7 @@ pub fn ResizableHandle(
     };
 
     let mut handle = div()
-        .role(AccessRole::Splitter)
+        .role(AccessRole::Separator)
         .class(merged)
         .label(label)
         .attr("tabindex", "0")
@@ -842,7 +846,7 @@ pub fn ResizableHandle(
     if with_handle {
         handle = handle.child(view! {
             <div class={grip_class}>
-                <svg src={GRIP_SVG} class="size-2.5" />
+                <svg src={rui::icons::GRIP_VERTICAL.svg()} class="size-2.5" />
             </div>
         });
     }

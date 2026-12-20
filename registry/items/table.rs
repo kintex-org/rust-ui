@@ -7,17 +7,26 @@
 // context with every `TableRow`; header and body cells therefore align while
 // each row stays an independent element, which also suits a later virtual list.
 // Differences from shadcn/ui:
-// - `TableHeader`'s `[&_tr]:border-b` and `TableBody`'s
-//   `[&_tr:last-child]:border-0` need child selectors that do not exist; rows
-//   carry `border-b` themselves and the last body row keeps its bottom border
-//   unless it overrides it with `class="border-b-0"`.
-// - `has-aria-expanded:` and the checkbox-cell child selectors do not exist;
-//   selected rows use `data-[state=selected]:` from the `selected` prop.
-// - Vertical cell alignment uses `items-center` on the row and `caption-bottom`
-//   is omitted, because `align-middle` and `caption-side` utilities do not exist.
-// - Cells truncate their text (`min-w-0 truncate`) instead of widening the
-//   table, because the shared grid template defines the column widths; pass
-//   `overflow-visible` or `whitespace-normal` in `class` to opt out.
+// - There is no CSS table layout: rows are grids on the shared `columns`
+//   template, so `TableRow` adds `grid` and `Table` takes a `columns` prop.
+// - `TableHeader`'s `[&_tr]:border-b`, `TableBody`'s
+//   `[&_tr:last-child]:border-0` and `TableFooter`'s `[&>tr]:last:border-b-0`
+//   need child selectors that do not exist; rows carry `border-b` themselves
+//   and the last body row keeps its bottom border unless it overrides it with
+//   `class="border-b-0"`.
+// - `has-aria-expanded:bg-muted/50` and the checkbox-cell child selectors
+//   `[&:has([role=checkbox])]:pr-0` and
+//   `[&>[role=checkbox]]:translate-y-[2px]` do not exist; selected rows use
+//   `data-[state=selected]:` from the `selected` prop.
+// - `align-middle` and `caption-bottom` utilities do not exist: rows add
+//   `items-center` for vertical alignment and the table omits `caption-bottom`.
+// - `Table` uses `w-[max-content] min-w-full` instead of `w-full` so the
+//   overflow container measures the shared tracks; cells add
+//   `min-w-0 truncate` to truncate instead of widening the table (pass
+//   `overflow-visible` or `whitespace-normal` in `class` to opt out).
+// - `border-border` and `motion-reduce:transition-none` are explicit because
+//   the engine has no default border color and reduced motion disables
+//   transitions everywhere.
 // - `TableRow` sets `aria-selected` from `selected`; `Table` takes an optional
 //   `label` for its accessible name.
 // `class` is reactive on every part.
@@ -31,10 +40,11 @@ const HEADER_CLASS: Class = Class::EMPTY;
 const BODY_CLASS: Class = Class::EMPTY;
 const FOOTER_CLASS: Class = tw!("border-t border-border bg-muted/50 font-medium");
 const ROW_CLASS: Class = tw!(
-    "grid items-center border-b border-border transition-colors hover:bg-muted/50 data-[state=selected]:bg-muted motion-reduce:transition-none"
+    "border-b border-border transition-colors hover:bg-muted/50 data-[state=selected]:bg-muted grid items-center motion-reduce:transition-none"
 );
-const HEAD_CLASS: Class = tw!("h-10 min-w-0 truncate px-2 text-left font-medium text-foreground");
-const CELL_CLASS: Class = tw!("min-w-0 truncate p-2");
+const HEAD_CLASS: Class =
+    tw!("h-10 px-2 text-left font-medium whitespace-nowrap text-foreground min-w-0 truncate");
+const CELL_CLASS: Class = tw!("p-2 whitespace-nowrap min-w-0 truncate");
 const CAPTION_CLASS: Class = tw!("mt-4 text-sm text-muted-foreground");
 
 /// Column template provided by [`Table`] to every row.

@@ -146,21 +146,41 @@ against it and produces a hostable registry directory with inline contents.
     as the next-to-last child.
   - In an Input Group a click on an addon also focuses a text area. A `Kbd` in
     an addon needs its radius and margin as a class.
-  - Table has no CSS table layout and takes an explicit `columns` grid
-    template shared through context by all rows; the selector rules for the
-    last body row, expanded rows and checkbox cells are missing (cells truncate
-    by default instead of widening the table), and `selected` drives the
-    selected row state.
-  - Resizable keeps panel sizes as percentages with `flex-grow`, so they
-    survive window resize and are projected to finite non-negative values
-    summing to 100. It uses `data-[orientation=…]:` instead of
-    `aria-[orientation=…]:`, an absolute hit-area child instead of the `after:`
-    pseudo element, and rotates the grip with the handle because child
-    selectors do not exist. Sizes, minimum, maximum and collapsed sizes are
-    percentages; Enter toggles the adjacent collapsible panel.
-  - Sheet uses `max-h-full` and hidden overflow so `SheetBody` scrolls in top
-    and bottom sheets too; `SheetOverlay` is a separate part before the
-    content, and the close button uses `focus-visible:`.
+  - Table has no CSS table layout: rows are grids on a shared `columns`
+    template, so `Table` takes `columns` and `TableRow` adds `grid`. Child
+    selectors for header/body/footer borders (`[&_tr]:border-b`,
+    `[&_tr:last-child]:border-0`, `[&>tr]:last:border-b-0`), expanded-row
+    highlighting (`has-aria-expanded:`) and checkbox cells
+    (`[&:has([role=checkbox])]:pr-0`, `[&>[role=checkbox]]:translate-y-[2px]`)
+    do not exist; the last body row keeps its bottom border unless it overrides
+    it with `border-b-0`, and `selected` drives the selected row state.
+    `align-middle` and `caption-bottom` are unavailable (rows use
+    `items-center`, the table omits `caption-bottom`), the table uses
+    `w-[max-content] min-w-full` so the overflow container measures the
+    shared tracks, cells add `min-w-0 truncate` instead of widening, and
+    `border-border` and `motion-reduce:transition-none` are explicit.
+  - Resizable uses `data-[orientation=…]:` instead of `aria-[orientation=…]:`;
+    the `after:` hit area becomes an absolute child, and the grip rotates from
+    the orientation context instead of a child selector. `cursor-col-resize`
+    and `data-[orientation=horizontal]:cursor-row-resize` are added, the grip
+    adds `border-border`, and sizing, collapsing, keyboard and pointer behavior
+    are implemented here with percentage sizes instead of
+    `react-resizable-panels`; sizes survive window resize and are projected to
+    finite non-negative values summing to 100. Enter toggles the adjacent
+    collapsible panel, and the grip uses `rui::icons::GRIP_VERTICAL`
+    (`icons` feature).
+  - Sheet uses `bg-overlay` instead of `bg-black/50`, adds `max-h-full`,
+    `overflow-hidden` and `text-foreground` to the panel (scrolling body and no
+    document text color), adds `border-border` on side borders, and adds
+    `motion-reduce:animate-none`/`transition-none`. The corner close omits
+    `ring-offset-background` (unsupported), uses `focus-visible:` instead of
+    `focus:`, keeps `outline-hidden`, adds the reduced-motion transition
+    override and draws the X with `rui::icons::X` (`icons` feature).
+    `SheetOverlay` is a separate part before `SheetContent` (shadcn mounts the
+    portal and overlay inside the content), `SheetBody` has no shadcn
+    counterpart (like `DialogBody`), and `SheetTrigger`/`SheetClose` use the
+    ready-made outline button of `DialogTrigger`/`DialogClose` while shadcn
+    leaves them unstyled.
   - AlertDialog lacks the small size and the media area, Tabs the line
     variant and the vertical orientation, Combobox chips, groups and the
     remove button.

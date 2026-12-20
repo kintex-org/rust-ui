@@ -15,10 +15,19 @@
 //   in top and bottom sheets too instead of growing past the window.
 // - `SheetOverlay` is a separate part placed before `SheetContent`, matching
 //   the registry dialog; shadcn's `SheetContent` mounts its overlay inside.
+// - The overlay uses the `overlay` token instead of `bg-black/50`, like Dialog.
 // - The panel sets `text-foreground` itself, because the engine has no
-//   document-level text color.
-// - The close button uses `focus-visible:` instead of `focus:` and carries the
-//   motion-reduce transition override of the other components.
+//   document-level text color, and side borders use `border-border` because
+//   there is no default border color.
+// - The close button omits `ring-offset-background` (ring-offset colors do not
+//   exist), uses `focus-visible:` instead of `focus:`, keeps `outline-hidden`,
+//   and carries `motion-reduce:transition-none`; the panel and overlay carry
+//   `motion-reduce:animate-none` and the panel `motion-reduce:transition-none`.
+// - `SheetBody` has no shadcn counterpart; it follows the scrollable-content
+//   pattern like `DialogBody`. `SheetTrigger` and `SheetClose` render the
+//   ready-made outline button of `DialogTrigger` and `DialogClose` because
+//   shadcn leaves them unstyled and the registry overlay components share that
+//   convention.
 // `class` is reactive on every part.
 
 use rui::prelude::*;
@@ -35,7 +44,7 @@ const OVERLAY_CLASS: Class = tw!(
     "fixed inset-0 z-50 bg-overlay data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:animate-in data-[state=open]:fade-in-0 motion-reduce:animate-none"
 );
 const CONTENT_BASE_CLASS: Class = tw!(
-    "fixed z-50 flex max-h-full flex-col gap-4 overflow-hidden bg-background text-foreground shadow-lg transition ease-in-out data-[state=closed]:animate-out data-[state=closed]:duration-300 data-[state=open]:animate-in data-[state=open]:duration-500 motion-reduce:animate-none motion-reduce:transition-none"
+    "fixed z-50 flex flex-col gap-4 bg-background shadow-lg transition ease-in-out data-[state=closed]:animate-out data-[state=closed]:duration-300 data-[state=open]:animate-in data-[state=open]:duration-500 max-h-full overflow-hidden text-foreground motion-reduce:animate-none motion-reduce:transition-none"
 );
 const RIGHT_CLASS: Class = tw!(
     "inset-y-0 right-0 h-full w-3/4 border-l border-border data-[state=closed]:slide-out-to-right data-[state=open]:slide-in-from-right sm:max-w-sm"
@@ -60,7 +69,7 @@ const CLOSE_CLASS: Class = tw!(
     "inline-flex h-9 shrink-0 select-none items-center justify-center gap-2 whitespace-nowrap rounded-md px-4 py-2 text-sm font-medium transition-all outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:pointer-events-none disabled:opacity-50 motion-reduce:transition-none border border-border bg-background text-foreground shadow-xs hover:bg-accent hover:text-accent-foreground dark:border-input dark:bg-input/30 dark:hover:bg-input/50"
 );
 const CORNER_CLOSE_CLASS: Class = tw!(
-    "absolute right-4 top-4 rounded-xs opacity-70 transition-opacity hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none data-[state=open]:bg-secondary motion-reduce:transition-none"
+    "absolute top-4 right-4 rounded-xs opacity-70 transition-opacity hover:opacity-100 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:outline-hidden disabled:pointer-events-none data-[state=open]:bg-secondary motion-reduce:transition-none"
 );
 const BODY_CLASS: Class = tw!("relative flex min-h-16 flex-1");
 const BODY_VIEWPORT_CLASS: Class = tw!(
@@ -70,9 +79,6 @@ const BODY_SCROLLBAR_CLASS: Class = tw!(
     "absolute inset-y-0 right-0 flex w-2.5 select-none border-l border-transparent p-px transition-colors data-[state=hidden]:hidden motion-reduce:transition-none"
 );
 const BODY_THUMB_CLASS: Class = tw!("rounded-full bg-border");
-
-/// Cross icon of the close button in the corner.
-const CLOSE_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M18 6 6 18\"/><path d=\"m6 6 12 12\"/></svg>";
 
 /// Side of the window a sheet slides in from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -254,18 +260,18 @@ pub fn SheetContent(props: SheetContentProps) -> impl View {
         ContentProps::builder()
             .class(merged)
             .content(move || {
-                let close = show_close_button.then(|| {
-                    Close(
-                        CloseProps::builder()
-                            .label("Close")
-                            .class(CORNER_CLOSE_CLASS)
-                            .children(
-                                rui::Children::new()
-                                    .child(view! { <svg src={CLOSE_SVG} class="size-4" /> }),
-                            )
-                            .build(),
-                    )
-                });
+                let close =
+                    show_close_button.then(|| {
+                        Close(
+                            CloseProps::builder()
+                                .label("Close")
+                                .class(CORNER_CLOSE_CLASS)
+                                .children(rui::Children::new().child(
+                                    view! { <svg src={rui::icons::X.svg()} class="size-4" /> },
+                                ))
+                                .build(),
+                        )
+                    });
                 let mut children = rui::Children::new().child(content());
                 if let Some(close) = close {
                     children = children.child(close);

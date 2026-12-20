@@ -4,6 +4,7 @@
   "description": "Side sheet sliding from any of four edges with overlay, header, scrolling body, footer, and close button",
   "version": "0.1.0",
   "crates": [],
+  "features": ["icons"],
   "registry_dependencies": [],
   "files": [{ "path": "sheet.rs", "target": "src/ui/sheet.rs" }],
   "tokens": {
