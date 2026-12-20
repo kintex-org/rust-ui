@@ -816,14 +816,21 @@ selects synchronous decoding (`ImageLoadingMode::Sync`) and preloads scene image
 for deterministic screenshots. Failed files are retried after a 500 ms backoff
 doubling up to 30 s, or immediately when the file's size or modification time
 changes, instead of decoding every frame; only failed files drawn in the latest
-frame schedule a retry wakeup. `ImageLoadState` signals
-(`image_load_state`/`set_image_load_state`) expose Loading, Loaded, and Failed to
-views, so components such as Avatar can show or hide fallbacks; registry entries
-are allocated only when asked through `image_load_state` and unused entries are
-released. File and SVG text source ids use allocation identity instead of hashing
-contents per frame. Cache eviction runs after the current frame's sources are
-known, never evicts entries drawn in the latest frame, and drops their decoded
-pixels within the existing byte-bounded cache rules. `Surface` items draw their texture from the
+frame schedule a retry wakeup. `ImageLoadState` exposes Loading, Loaded, and
+Failed to views through `image_load_state(&ImageSource) -> ImageLoadState` and
+`set_image_load_state`. `image_load_state` returns the current value and tracks
+the read, so no signal handle leaves the registry: the state is known from the
+first frame that draws the image, a read inside an effect/memo/binding subscribes
+to updates, and an untracked read keeps nothing alive. Registry entries are
+allocated only when asked through `image_load_state`; `set_image_load_state`
+returns `false` before hashing while the registry is empty, and entries with no
+readers are pruned at the end of `UiTree::frame`. File and SVG text source ids
+use content identity (content hash and length), RGBA sources keep allocation
+identity, and encoded bytes use their precomputed content identity. Cache
+eviction runs after the current frame's sources are known, never evicts entries
+or failures drawn in the latest frame, applies the failure limit in
+`finish_frame`, and drops decoded pixels within the existing byte-bounded cache
+rules. `Surface` items draw their texture from the
 `SurfaceRegistry`; a thread-local paint registration in `rui-render` lets the
 renderer paint into its own texture in physical element size before the UI pass (device,
 queue, encoder including target, format and size), again only on new size, changed

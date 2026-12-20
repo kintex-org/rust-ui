@@ -842,22 +842,21 @@ impl ImageLoader {
         files + encoded
     }
 
-    fn evict_failed_if_needed(&mut self, keep_file: Option<&str>, keep_encoded: Option<ImageId>) {
-        while self.failure_count() >= MAX_CACHE_FAILURES {
+    fn evict_failed_if_needed(&mut self, frame: u64) {
+        while self.failure_count() > MAX_CACHE_FAILURES {
             let oldest_file = self
                 .files
                 .iter()
-                .filter(|(path, entry)| {
-                    matches!(entry.state, FileEntryState::Failed { .. })
-                        && keep_file != Some(path.as_str())
+                .filter(|(_, entry)| {
+                    matches!(entry.state, FileEntryState::Failed { .. }) && entry.last_used < frame
                 })
                 .min_by_key(|(_, entry)| entry.last_used)
                 .map(|(path, entry)| (path.clone(), entry.last_used));
             let oldest_encoded = self
                 .encoded
                 .iter()
-                .filter(|(id, entry)| {
-                    matches!(entry.state, EncodedEntryState::Failed) && keep_encoded != Some(**id)
+                .filter(|(_, entry)| {
+                    matches!(entry.state, EncodedEntryState::Failed) && entry.last_used < frame
                 })
                 .min_by_key(|(_, entry)| entry.last_used)
                 .map(|(id, entry)| (*id, entry.last_used));
@@ -973,7 +972,6 @@ impl ImageLoader {
         {
             self.total_bytes = self.total_bytes.saturating_sub(old.byte_size());
         }
-        self.evict_failed_if_needed(Some(path), None);
         self.files.insert(
             path.to_string(),
             FileEntry {
@@ -1009,7 +1007,6 @@ impl ImageLoader {
         {
             self.total_bytes = self.total_bytes.saturating_sub(old.byte_size());
         }
-        self.evict_failed_if_needed(None, Some(id));
         self.encoded.insert(
             id,
             EncodedEntry {
@@ -1113,6 +1110,7 @@ impl ImageLoader {
             }
         }
         self.evict_to_limit(frame);
+        self.evict_failed_if_needed(frame);
     }
 
     /// Loads a file source, submitting a background job when needed.
@@ -1881,12 +1879,145 @@ mod tests {
         std::fs::remove_file(&path_str).ok();
     }
 
+    fn drive_visible_file_failures() -> (ImageLoader, Arc<Mutex<HashMap<CompletionKey, usize>>>) {
+        struct Hook {
+            calls: Mutex<HashMap<CompletionKey, usize>>,
+        }
+        let hook_state = Arc::new(Hook {
+            calls: Mutex::new(HashMap::new()),
+        });
+        let hook_calls = Arc::clone(&hook_state);
+        let mut loader = ImageLoader::default();
+        loader.set_test_workers(1);
+        loader.set_test_hook(Arc::new(move |key| {
+            *lock(&hook_calls.calls).entry(key.clone()).or_default() += 1;
+            None
+        }));
+        let paths: Vec<String> = (0..100)
+            .map(|i| format!("/nonexistent/visible_failure_{i}.png"))
+            .collect();
+        let start = Instant::now();
+        let mut frame = 1u64;
+        loop {
+            assert!(frame < 10, "visible failures keep re-decoding");
+            let mut all_failed = true;
+            for path in &paths {
+                if !matches!(
+                    loader.load_file(path, frame, start),
+                    ImageLoadOutcome::Failed
+                ) {
+                    all_failed = false;
+                }
+            }
+            if !all_failed {
+                loader.wait_for_all_results();
+                loader.process_completions(frame, start);
+                loader.finish_frame(frame);
+                frame += 1;
+                continue;
+            }
+            loader.finish_frame(frame);
+            break;
+        }
+        let total = |state: &Arc<Hook>| -> usize { lock(&state.calls).values().sum() };
+        assert_eq!(
+            total(&hook_state),
+            100,
+            "first round decodes all failures once"
+        );
+        // No deadline has expired yet; redrawing all 100 must not submit again.
+        let later = start + Duration::from_millis(10);
+        for path in &paths {
+            assert!(matches!(
+                loader.load_file(path, frame + 1, later),
+                ImageLoadOutcome::Failed
+            ));
+        }
+        loader.wait_for_all_results();
+        loader.process_completions(frame + 1, later);
+        loader.finish_frame(frame + 1);
+        assert_eq!(
+            total(&hook_state),
+            100,
+            "visible failures must not be evicted or decoded again before backoff"
+        );
+        let calls_out = Arc::new(Mutex::new(lock(&hook_state.calls).clone()));
+        (loader, calls_out)
+    }
+
+    #[test]
+    fn visible_file_failures_are_not_evicted_before_retry_deadline() {
+        let (_loader, calls) = drive_visible_file_failures();
+        assert_eq!(calls.lock().unwrap().len(), 100);
+    }
+
+    #[test]
+    fn visible_encoded_failures_are_not_evicted_before_retry_deadline() {
+        struct Hook {
+            calls: Mutex<HashMap<CompletionKey, usize>>,
+        }
+        let hook_state = Arc::new(Hook {
+            calls: Mutex::new(HashMap::new()),
+        });
+        let hook_calls = Arc::clone(&hook_state);
+        let mut loader = ImageLoader::default();
+        loader.set_test_workers(1);
+        loader.set_test_hook(Arc::new(move |key| {
+            *lock(&hook_calls.calls).entry(key.clone()).or_default() += 1;
+            None
+        }));
+        let images: Vec<EncodedImage> = (0..100u32)
+            .map(|i| EncodedImage::new(i.to_le_bytes().to_vec()))
+            .collect();
+        let start = Instant::now();
+        let mut frame = 1u64;
+        loop {
+            assert!(frame < 10, "visible encoded failures keep re-decoding");
+            let mut all_failed = true;
+            for image in &images {
+                if !matches!(
+                    loader.load_encoded(image, frame, start),
+                    ImageLoadOutcome::Failed
+                ) {
+                    all_failed = false;
+                }
+            }
+            if !all_failed {
+                loader.wait_for_all_results();
+                loader.process_completions(frame, start);
+                loader.finish_frame(frame);
+                frame += 1;
+                continue;
+            }
+            loader.finish_frame(frame);
+            break;
+        }
+        assert_eq!(lock(&hook_state.calls).values().sum::<usize>(), 100);
+        let later = start + Duration::from_millis(10);
+        for image in &images {
+            assert!(matches!(
+                loader.load_encoded(image, frame + 1, later),
+                ImageLoadOutcome::Failed
+            ));
+        }
+        loader.wait_for_all_results();
+        loader.process_completions(frame + 1, later);
+        loader.finish_frame(frame + 1);
+        assert_eq!(
+            lock(&hook_state.calls).values().sum::<usize>(),
+            100,
+            "visible encoded failures stay cached"
+        );
+    }
+
     #[test]
     fn failures_are_bounded_by_count() {
         let mut loader = sync_loader();
         let now = Instant::now();
         for i in 0..(MAX_CACHE_FAILURES + 8) {
-            loader.load_file(&format!("/nonexistent/failure_{i}.png"), i as u64 + 1, now);
+            let frame = i as u64 + 1;
+            loader.load_file(&format!("/nonexistent/failure_{i}.png"), frame, now);
+            loader.finish_frame(frame);
         }
         assert_eq!(loader.failure_count(), MAX_CACHE_FAILURES);
     }

@@ -365,54 +365,57 @@ thread_local! {
     > = RefCell::new(HashMap::new());
 }
 
-fn prune_image_states(keep: ImageId) {
+/// Removes load-state entries with no reactive readers.
+pub(crate) fn prune_image_load_states() {
     IMAGE_STATES.with(|states| {
         let mut states = states.borrow_mut();
-        states.retain(|id, (_, signal)| {
-            *id == keep || crate::reactive::signal_subscriber_count(signal.id) > 0
-        });
+        states.retain(|_, (_, signal)| crate::reactive::signal_subscriber_count(signal.id) > 0);
     });
 }
 
-/// Returns the reactive load state signal for an image source.
+/// Reads the current load state of an image source and tracks the read.
 ///
 /// Inline SVG and pre-decoded RGBA sources start as [`ImageLoadState::Loaded`];
 /// file and encoded sources start as [`ImageLoadState::Loading`]. The renderer
-/// updates the state when a load completes or fails.
+/// updates the state when a load completes or fails. Inside a reactive effect,
+/// memo, or view binding the read subscribes to future state changes; an
+/// untracked read keeps nothing alive. The state is known from the first frame
+/// that draws the image; entries without readers are pruned at the end of
+/// [`crate::tree::UiTree::frame`].
 ///
 /// # Example
 ///
 /// ```rust
-/// use rui_core::scene::{ImageSource, image_load_state};
+/// use rui_core::scene::{ImageSource, ImageLoadState, image_load_state, set_image_load_state};
 ///
 /// let source = ImageSource::File(std::sync::Arc::from("portrait.png"));
-/// let state = image_load_state(&source);
-/// assert_eq!(state.get_untracked(), rui_core::scene::ImageLoadState::Loading);
+/// assert_eq!(image_load_state(&source), ImageLoadState::Loading);
+/// assert!(set_image_load_state(&source, ImageLoadState::Loaded));
+/// assert_eq!(image_load_state(&source), ImageLoadState::Loaded);
 /// ```
-pub fn image_load_state(source: &ImageSource) -> crate::reactive::Signal<ImageLoadState> {
+pub fn image_load_state(source: &ImageSource) -> ImageLoadState {
     let id = source.id();
     let existing = IMAGE_STATES.with(|states| states.borrow().get(&id).map(|(_, signal)| *signal));
-    if let Some(signal) = existing {
-        prune_image_states(id);
-        return signal;
-    }
-    let initial = match source {
-        ImageSource::Rgba(_) | ImageSource::Svg(_) => ImageLoadState::Loaded,
-        ImageSource::File(_) | ImageSource::Encoded(_) => ImageLoadState::Loading,
-    };
-    let owner = crate::reactive::Owner::new();
-    let signal = owner.with(|| crate::reactive::signal(initial));
-    IMAGE_STATES.with(|states| {
-        states.borrow_mut().insert(id, (owner, signal));
+    let signal = existing.unwrap_or_else(|| {
+        let initial = match source {
+            ImageSource::Rgba(_) | ImageSource::Svg(_) => ImageLoadState::Loaded,
+            ImageSource::File(_) | ImageSource::Encoded(_) => ImageLoadState::Loading,
+        };
+        let owner = crate::reactive::Owner::new();
+        let signal = owner.with(|| crate::reactive::signal(initial));
+        IMAGE_STATES.with(|states| {
+            states.borrow_mut().insert(id, (owner, signal));
+        });
+        signal
     });
-    prune_image_states(id);
-    signal
+    signal.get()
 }
 
 /// Updates the load state signal for an image source.
 ///
 /// Returns whether the state changed. Call on the UI thread; the renderer calls
-/// this when a background decode completes.
+/// this when a background decode completes or fails. Returns `false` without
+/// hashing the source while no load-state entry exists.
 ///
 /// # Example
 ///
@@ -420,22 +423,23 @@ pub fn image_load_state(source: &ImageSource) -> crate::reactive::Signal<ImageLo
 /// use rui_core::scene::{ImageLoadState, ImageSource, image_load_state, set_image_load_state};
 ///
 /// let source = ImageSource::File(std::sync::Arc::from("photo.jpg"));
-/// let state = image_load_state(&source);
+/// assert_eq!(image_load_state(&source), ImageLoadState::Loading);
 /// assert!(set_image_load_state(&source, ImageLoadState::Loaded));
-/// assert_eq!(state.get_untracked(), ImageLoadState::Loaded);
+/// assert_eq!(image_load_state(&source), ImageLoadState::Loaded);
 /// ```
 pub fn set_image_load_state(source: &ImageSource, state: ImageLoadState) -> bool {
+    if IMAGE_STATES.with(|states| states.borrow().is_empty()) {
+        return false;
+    }
     let id = source.id();
     let signal = IMAGE_STATES.with(|states| states.borrow().get(&id).map(|(_, signal)| *signal));
     let Some(signal) = signal else {
         return false;
     };
     if signal.get_untracked() == state {
-        prune_image_states(id);
         return false;
     }
     signal.set(state);
-    prune_image_states(id);
     true
 }
 
@@ -491,12 +495,12 @@ impl ImageSource {
             Self::Encoded(image) => image.identity(),
             Self::Svg(text) => ImageId {
                 kind: 2,
-                hash: text.as_ptr() as usize as u64,
+                hash: hash_bytes(text.as_bytes()),
                 len: text.len() as u64,
             },
             Self::File(path) => ImageId {
                 kind: 3,
-                hash: path.as_ptr() as usize as u64,
+                hash: hash_bytes(path.as_bytes()),
                 len: path.len() as u64,
             },
         }
@@ -1158,17 +1162,18 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geom::Size;
+    use std::rc::Rc;
 
     #[test]
-    fn image_load_state_signal_tracks_transitions() {
+    fn image_load_state_tracks_transitions() {
         let source = ImageSource::File(Arc::from("state-test-image.png"));
-        let state = image_load_state(&source);
-        assert_eq!(state.get_untracked(), ImageLoadState::Loading);
+        assert_eq!(image_load_state(&source), ImageLoadState::Loading);
         assert!(set_image_load_state(&source, ImageLoadState::Loaded));
-        assert_eq!(state.get_untracked(), ImageLoadState::Loaded);
+        assert_eq!(image_load_state(&source), ImageLoadState::Loaded);
         assert!(!set_image_load_state(&source, ImageLoadState::Loaded));
         assert!(set_image_load_state(&source, ImageLoadState::Failed));
-        assert_eq!(state.get_untracked(), ImageLoadState::Failed);
+        assert_eq!(image_load_state(&source), ImageLoadState::Failed);
     }
 
     fn image_state_count() -> usize {
@@ -1185,34 +1190,200 @@ mod tests {
         assert_eq!(image_state_count(), 1);
     }
 
+    struct NullLayout {
+        next: u64,
+    }
+
+    impl crate::traits::LayoutEngine for NullLayout {
+        fn create_node(&mut self, _style: &rui_style::ComputedStyle) -> crate::traits::LayoutId {
+            self.next += 1;
+            crate::traits::LayoutId(self.next)
+        }
+
+        fn update_node(&mut self, _id: crate::traits::LayoutId, _style: &rui_style::ComputedStyle) {
+        }
+
+        fn remove_node(&mut self, _id: crate::traits::LayoutId) {}
+
+        fn set_children(
+            &mut self,
+            _parent: crate::traits::LayoutId,
+            _children: &[crate::traits::LayoutId],
+        ) {
+        }
+
+        fn mark_dirty(&mut self, _id: crate::traits::LayoutId) {}
+
+        fn mark_measured(&mut self, _id: crate::traits::LayoutId, _measured: bool) {}
+
+        fn compute(
+            &mut self,
+            _root: crate::traits::LayoutId,
+            available: Size,
+            _scale: f32,
+            _measure: &mut dyn FnMut(crate::traits::MeasureInput) -> Size,
+        ) -> crate::traits::LayoutOutput {
+            crate::traits::LayoutOutput::new(available)
+        }
+    }
+
+    struct NullText;
+
+    impl crate::traits::TextSystem for NullText {
+        fn register_font(
+            &mut self,
+            _name: &str,
+            _data: Vec<u8>,
+        ) -> Result<crate::traits::FontId, crate::traits::TextError> {
+            Err(crate::traits::TextError::Unsupported(String::from("null")))
+        }
+
+        fn layout(
+            &mut self,
+            _spans: &[crate::traits::TextSpan],
+            _paragraph: &crate::traits::ParagraphStyle,
+            _max_width: Option<f32>,
+            _scale: f32,
+        ) -> Result<Rc<dyn crate::traits::TextLayout>, crate::traits::TextError> {
+            Err(crate::traits::TextError::Unsupported(String::from("null")))
+        }
+
+        fn rasterize_glyph(
+            &mut self,
+            _request: &crate::traits::GlyphRasterRequest<'_>,
+        ) -> Option<crate::traits::GlyphBitmap> {
+            None
+        }
+
+        fn create_editor(&mut self) -> Box<dyn crate::traits::TextEditor> {
+            unimplemented!("null text system creates no editors")
+        }
+    }
+
+    fn run_frame(tree: &mut crate::tree::UiTree) {
+        let mut layout = NullLayout { next: 0 };
+        let mut text = NullText;
+        let mut services = crate::FrameServices::new(&mut layout, &mut text);
+        tree.frame(
+            &mut services,
+            Size::new(100.0, 100.0),
+            1.0,
+            std::time::Instant::now(),
+        );
+    }
+
     #[test]
-    fn load_state_registry_prunes_unused_entries() {
+    fn image_state_reads_outside_effect_do_not_panic() {
+        let x = ImageSource::File(Arc::from("outside-read-x.png"));
+        let y = ImageSource::File(Arc::from("outside-read-y.png"));
+        assert_eq!(image_load_state(&x), ImageLoadState::Loading);
+        assert_eq!(image_load_state(&y), ImageLoadState::Loading);
+        assert!(set_image_load_state(&x, ImageLoadState::Loaded));
+        assert_eq!(image_load_state(&x), ImageLoadState::Loaded);
+    }
+
+    #[test]
+    fn image_state_two_reads_in_one_effect_both_update() {
         use crate::reactive::{effect, signal};
+
+        let x = ImageSource::File(Arc::from("effect-read-x.png"));
+        let y = ImageSource::File(Arc::from("effect-read-y.png"));
+        let seen = signal((ImageLoadState::Loading, ImageLoadState::Loading));
+        let (effect_x, effect_y) = (x.clone(), y.clone());
+        let _handle = effect(move || {
+            seen.set((image_load_state(&effect_x), image_load_state(&effect_y)));
+        });
+        assert!(set_image_load_state(&x, ImageLoadState::Loaded));
+        assert_eq!(
+            seen.get_untracked(),
+            (ImageLoadState::Loaded, ImageLoadState::Loading)
+        );
+        assert!(set_image_load_state(&y, ImageLoadState::Failed));
+        assert_eq!(
+            seen.get_untracked(),
+            (ImageLoadState::Loaded, ImageLoadState::Failed)
+        );
+    }
+
+    #[test]
+    fn image_state_registry_is_bounded_across_frames() {
+        use crate::reactive::{effect, signal};
+        use crate::tree::UiTree;
 
         let index = signal(0_u32);
         let handle = effect(move || {
             let value = index.get();
             let source = ImageSource::Encoded(EncodedImage::new(value.to_le_bytes().to_vec()));
-            let _ = image_load_state(&source).get();
+            let _ = image_load_state(&source);
         });
-        for value in 1..50 {
+        let mut tree = UiTree::new();
+        for value in 1..=1000_u32 {
             index.set(value);
+            run_frame(&mut tree);
+            assert!(
+                image_state_count() <= 2,
+                "registry stays bounded at frame {value}, got {}",
+                image_state_count()
+            );
         }
-        let count = image_state_count();
-        assert!(count <= 4, "unused entries are released, got {count}");
         handle.dispose();
+        run_frame(&mut tree);
+        assert_eq!(image_state_count(), 0);
     }
 
     #[test]
-    fn text_source_ids_follow_allocation_not_content() {
+    fn image_state_live_reader_survives_many_frames() {
+        use crate::reactive::{effect, signal};
+        use crate::tree::UiTree;
+
+        let source = ImageSource::File(Arc::from("live-reader.png"));
+        let read_source = source.clone();
+        let seen = signal(ImageLoadState::Loading);
+        let handle = effect(move || {
+            seen.set(image_load_state(&read_source));
+        });
+        let mut tree = UiTree::new();
+        for _ in 0..50 {
+            run_frame(&mut tree);
+        }
+        assert_eq!(image_state_count(), 1);
+        assert!(set_image_load_state(&source, ImageLoadState::Loaded));
+        assert_eq!(seen.get_untracked(), ImageLoadState::Loaded);
+        for _ in 0..50 {
+            run_frame(&mut tree);
+        }
+        assert_eq!(image_state_count(), 1);
+        handle.dispose();
+        run_frame(&mut tree);
+        assert_eq!(image_state_count(), 0);
+    }
+
+    #[test]
+    fn untracked_image_state_read_is_pruned_at_frame_end() {
+        use crate::tree::UiTree;
+
+        let source = ImageSource::File(Arc::from("untracked-read.png"));
+        assert_eq!(image_load_state(&source), ImageLoadState::Loading);
+        assert_eq!(image_state_count(), 1);
+        let mut tree = UiTree::new();
+        run_frame(&mut tree);
+        assert_eq!(image_state_count(), 0);
+    }
+
+    #[test]
+    fn text_source_ids_use_content() {
         let a: Arc<str> = Arc::from("same long path or svg text");
         let b: Arc<str> = Arc::from(String::from(&*a));
-        assert!(!Arc::ptr_eq(&a, &b));
-        assert_ne!(
+        assert_eq!(
             ImageSource::File(Arc::clone(&a)).id(),
             ImageSource::File(b.clone()).id()
         );
-        assert_ne!(ImageSource::Svg(a).id(), ImageSource::Svg(b).id());
+        assert_eq!(ImageSource::Svg(a).id(), ImageSource::Svg(b).id());
+        let different: Arc<str> = Arc::from("different path or svg text");
+        assert_ne!(
+            ImageSource::File(Arc::from("same long path or svg text")).id(),
+            ImageSource::File(different).id()
+        );
     }
 
     #[test]
@@ -1236,15 +1407,9 @@ mod tests {
     #[test]
     fn inline_and_decoded_sources_start_loaded() {
         let svg = ImageSource::Svg(Arc::from("<svg/>"));
-        assert_eq!(
-            image_load_state(&svg).get_untracked(),
-            ImageLoadState::Loaded
-        );
+        assert_eq!(image_load_state(&svg), ImageLoadState::Loaded);
         let rgba = ImageSource::Rgba(Arc::new(Image::new(1, 1, vec![0; 4])));
-        assert_eq!(
-            image_load_state(&rgba).get_untracked(),
-            ImageLoadState::Loaded
-        );
+        assert_eq!(image_load_state(&rgba), ImageLoadState::Loaded);
     }
 
     #[test]

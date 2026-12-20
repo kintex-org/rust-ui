@@ -6246,6 +6246,7 @@ impl UiTree {
         let output = crate::pipeline::run_frame(self, services, size, scale, now);
         self.refresh_hover_after_frame();
         self.finish_selection_frame();
+        crate::scene::prune_image_load_states();
         output
     }
 
@@ -6275,6 +6276,7 @@ impl UiTree {
         let output = crate::pipeline::run_frame_root(self, Some(root), services, size, scale, now);
         self.refresh_hover_after_frame();
         self.finish_selection_frame();
+        crate::scene::prune_image_load_states();
         output
     }
 
