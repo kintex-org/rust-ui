@@ -1172,7 +1172,13 @@ other modules use safe wrappers.
   Pointer capture
   redirects move/release to the capture node and is implicitly released after `Up` and `Cancel`;
   `PointerPhase::Leave` only clears hover and ends neither press
-  nor drag. Click sequences yield `Click`, `DoubleClick` and `TripleClick` with a
+  nor drag. Window focus loss does not end a press or drag because the platform keeps
+  delivering moves and the release while the button is held; instead, a mouse `Move`
+  that reports no pressed buttons ends an active press, capture, or drag before it is
+  dispatched: `Release` goes to the captured or pressed target without a `Click`,
+  pressed/active state is cleared, and the engine's drag, text-selection drag, and
+  window-drag-press states are reset. Touch and pen moves carry no mouse buttons and
+  never trigger this rule. Click sequences yield `Click`, `DoubleClick` and `TripleClick` with a
   window of 500 ms (after that the count starts over; after the third click the
   next begins at 1). `Click` goes to the nearest common ancestor of press
   and release target (fragments are skipped where possible); on press, the

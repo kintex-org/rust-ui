@@ -10,8 +10,8 @@ use rui_core::FrameServices;
 use rui_core::access::AccessNode;
 use rui_core::dialog::{DialogQueueGuard, DialogRequest, take_dialog_requests};
 use rui_core::events::{
-    InputEvent, Key, KeyEvent, KeyState, Modifiers, MouseButton, PointerEvent, PointerKind,
-    PointerPhase, ScrollEvent, WindowEvent,
+    InputEvent, Key, KeyEvent, KeyState, Modifiers, MouseButton, MouseButtons, PointerEvent,
+    PointerKind, PointerPhase, ScrollEvent, WindowEvent,
 };
 use rui_core::geom::{Point, Rect, Size};
 use rui_core::reactive::run_ready_tasks;
@@ -146,6 +146,7 @@ pub struct HeadlessApp {
     initialized: bool,
     dialogs: VecDeque<DialogRequest>,
     _dialog_guard: DialogQueueGuard,
+    buttons: MouseButtons,
 }
 
 impl HeadlessApp {
@@ -299,6 +300,7 @@ impl HeadlessApp {
             initialized: false,
             dialogs: VecDeque::new(),
             _dialog_guard: dialog_guard,
+            buttons: MouseButtons::default(),
         };
         if dark {
             let now = app.now();
@@ -1095,8 +1097,26 @@ impl HeadlessApp {
                 point.x, point.y
             )));
         }
+        if kind == PointerKind::Mouse {
+            match phase {
+                PointerPhase::Down => {
+                    if let Some(button) = button {
+                        set_mouse_button(&mut self.buttons, button, true);
+                    }
+                }
+                PointerPhase::Up | PointerPhase::Cancel => {
+                    if let Some(button) = button {
+                        set_mouse_button(&mut self.buttons, button, false);
+                    } else {
+                        self.buttons = MouseButtons::default();
+                    }
+                }
+                PointerPhase::Move | PointerPhase::Enter | PointerPhase::Leave => {}
+            }
+        }
         let mut event = PointerEvent::new(phase, point);
         event.button = button;
+        event.buttons = self.buttons;
         event.kind = kind;
         self.tree
             .handle_event_at(InputEvent::Pointer(event), self.now());
@@ -1365,8 +1385,17 @@ impl HeadlessApp {
     }
 
     fn dispatch_pointer(&mut self, phase: PointerPhase, point: Point) {
-        let event = InputEvent::Pointer(PointerEvent::new(phase, point));
-        self.tree.handle_event_at(event, self.now());
+        match phase {
+            PointerPhase::Down => self.buttons.left = true,
+            PointerPhase::Up | PointerPhase::Cancel => {
+                self.buttons = MouseButtons::default();
+            }
+            PointerPhase::Move | PointerPhase::Enter | PointerPhase::Leave => {}
+        }
+        let mut event = PointerEvent::new(phase, point);
+        event.buttons = self.buttons;
+        self.tree
+            .handle_event_at(InputEvent::Pointer(event), self.now());
     }
 
     fn dispatch_character(&mut self, character: &str, modifiers: Modifiers) {
@@ -1403,6 +1432,17 @@ impl HeadlessApp {
         };
         self.tree
             .handle_event_at(InputEvent::Key(event), self.now());
+    }
+}
+
+fn set_mouse_button(buttons: &mut MouseButtons, button: MouseButton, pressed: bool) {
+    match button {
+        MouseButton::Left => buttons.left = pressed,
+        MouseButton::Right => buttons.right = pressed,
+        MouseButton::Middle => buttons.middle = pressed,
+        MouseButton::Back => buttons.back = pressed,
+        MouseButton::Forward => buttons.forward = pressed,
+        MouseButton::Other(_) => {}
     }
 }
 
