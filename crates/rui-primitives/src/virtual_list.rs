@@ -81,6 +81,15 @@
 //! at the end (including content that fits the viewport) follows again,
 //! because no scroll gesture could get it there.
 //!
+//! # Text selection
+//!
+//! With `select-text` on the list or an ancestor, text can be selected across
+//! rows. The selection names its end rows by key, so it stays in place when a
+//! row is recycled and mounted again. Copied text includes rows that are not
+//! mounted only when [`crate::virtual_list::VirtualList::copy_text`] supplies
+//! their text; otherwise they are skipped. In a list nested inside a row of
+//! another list, only mounted rows count.
+//!
 //! # Scroll cost
 //!
 //! A scroll step with unchanged items is independent of the item count: no
@@ -91,6 +100,7 @@
 //! example when the last message of a chat grows, that work is cloning the
 //! items and comparing the keys; the key map and height index are kept.
 
+use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -100,6 +110,7 @@ use rui_core::access::AccessRole;
 use rui_core::geom::Point;
 use rui_core::reactive::{IntoProp, Memo, Prop, Signal, effect, memo, on_cleanup, signal};
 use rui_core::scroll::ScrollMetrics;
+use rui_core::text_selection::TextRows;
 use rui_core::tree::{BuildCx, NodeId, TreeHandle};
 use rui_core::view::{AnyView, For, NodeRef, SourceLocation, View, component, div};
 use rui_style::{Class, InlineStyle, Length, Position, Prop as StyleProp};
@@ -1243,6 +1254,59 @@ impl<T: 'static, K: Eq + Hash + Clone + 'static> Positioner<T, K> {
     }
 }
 
+/// Supplies the text of a row that is not mounted.
+type RowText<T> = Rc<dyn Fn(&T) -> String>;
+
+/// Connects the rows of a list to static text selection.
+struct SelectableRows<T, K> {
+    snapshot: Signal<Rc<ItemSnapshot<T, K>>>,
+    mounted: Rc<RefCell<HashMap<NodeId, K>>>,
+    copy_text: Option<RowText<T>>,
+}
+
+impl<T: 'static, K: Eq + Hash + Clone + 'static> SelectableRows<T, K> {
+    fn with_snapshot<R>(&self, read: impl FnOnce(&ItemSnapshot<T, K>) -> R) -> Option<R> {
+        let snapshot = self.snapshot.try_get_untracked()?;
+        Some(read(&snapshot))
+    }
+}
+
+impl<T: 'static, K: Eq + Hash + Clone + 'static> TextRows for SelectableRows<T, K> {
+    fn row_count(&self) -> usize {
+        self.with_snapshot(|snapshot| snapshot.keys.len())
+            .unwrap_or(0)
+    }
+
+    fn mounted(&self) -> Vec<(usize, NodeId)> {
+        let mounted = self.mounted.borrow();
+        let mut rows: Vec<(usize, NodeId)> = self
+            .with_snapshot(|snapshot| {
+                mounted
+                    .iter()
+                    .filter_map(|(node, key)| Some((*snapshot.index_by_key.get(key)?, *node)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        rows.sort_unstable_by_key(|(index, _)| *index);
+        rows
+    }
+
+    fn key(&self, index: usize) -> Option<Rc<dyn Any>> {
+        let key = self.with_snapshot(|snapshot| snapshot.keys.get(index).cloned())??;
+        Some(Rc::new(key))
+    }
+
+    fn index_of(&self, key: &dyn Any) -> Option<usize> {
+        let key = key.downcast_ref::<K>()?;
+        self.with_snapshot(|snapshot| snapshot.index_by_key.get(key).copied())?
+    }
+
+    fn text(&self, index: usize) -> Option<String> {
+        let copy_text = self.copy_text.as_ref()?;
+        self.with_snapshot(|snapshot| snapshot.items.get(index).map(|item| copy_text(item)))?
+    }
+}
+
 /// Mounts a row subtree and tracks whether focus lies within it by reading the
 /// tree's focused node. Covers controls mounted later inside the subtree and
 /// keeps the row protected while focus moves between two of its controls.
@@ -1251,11 +1315,17 @@ struct FocusTrackedRow<V, K> {
     key: K,
     focused_key: Signal<Option<K>>,
     handle: TreeHandle,
+    mounted: Rc<RefCell<HashMap<NodeId, K>>>,
 }
 
 impl<V: View, K: Clone + Eq + 'static> View for FocusTrackedRow<V, K> {
     fn mount(self, cx: &mut BuildCx<'_>) -> NodeId {
         let root = self.inner.mount(cx);
+        self.mounted.borrow_mut().insert(root, self.key.clone());
+        let mounted = self.mounted;
+        on_cleanup(move || {
+            mounted.borrow_mut().remove(&root);
+        });
         let focused_node = self.handle.focused_node();
         let handle = self.handle;
         let key = self.key;
@@ -1290,6 +1360,7 @@ struct VirtualListInner<T, K, V> {
     label: Option<String>,
     handle_slot: Option<Rc<RefCell<Option<VirtualListHandle>>>>,
     follow_end: Prop<bool>,
+    copy_text: Option<RowText<T>>,
 }
 
 impl<T, K, V> View for VirtualListInner<T, K, V>
@@ -1509,6 +1580,8 @@ where
         let measure_signal_for_wrapper = measure_signal;
         let handle_for_wrapper = handle.clone();
         let row_role_for_wrapper = row_role;
+        let mounted_rows: Rc<RefCell<HashMap<NodeId, K>>> = Rc::new(RefCell::new(HashMap::new()));
+        let mounted_for_wrapper = Rc::clone(&mounted_rows);
         let measured_mode = matches!(mode, RowHeightMode::Measured { .. });
         let row_wrapper = move |entry: &WindowEntry<K>| {
             let key_for_component = entry.key.clone();
@@ -1522,6 +1595,7 @@ where
             let measure_signal_for_row = measure_signal_for_wrapper;
             let handle_for_row = handle_for_wrapper.clone();
             let row_kind_for_row = row_kind_for_wrapper.clone();
+            let mounted_for_row = Rc::clone(&mounted_for_wrapper);
             component(
                 "VirtualListRow",
                 SourceLocation::new(file!(), line!(), column!()),
@@ -1643,6 +1717,7 @@ where
                         key: key_for_focus,
                         focused_key: focused_for_row,
                         handle: handle_for_row,
+                        mounted: mounted_for_row,
                     })
                 },
             )
@@ -1720,6 +1795,14 @@ where
         }
 
         let container_id = container.mount(cx);
+        cx.tree_mut().set_text_rows(
+            container_id,
+            Rc::new(SelectableRows {
+                snapshot: items_snapshot,
+                mounted: mounted_rows,
+                copy_text: self.copy_text,
+            }),
+        );
 
         // --- Post-mount wiring ---
 
@@ -2049,6 +2132,7 @@ pub struct VirtualList<T, K, V> {
     label: Option<String>,
     handle_slot: Option<Rc<RefCell<Option<VirtualListHandle>>>>,
     follow_end: Prop<bool>,
+    copy_text: Option<RowText<T>>,
 }
 
 impl<T, K, V> VirtualList<T, K, V>
@@ -2106,6 +2190,7 @@ where
             label: None,
             handle_slot: None,
             follow_end: Prop::Value(false),
+            copy_text: None,
         }
     }
 
@@ -2171,6 +2256,7 @@ where
             label: None,
             handle_slot: None,
             follow_end: Prop::Value(false),
+            copy_text: None,
         }
     }
 
@@ -2261,6 +2347,31 @@ where
         self
     }
 
+    /// Supplies the text of selected rows that are not mounted.
+    ///
+    /// Static text selection works across the rows when the list or an ancestor
+    /// carries `select-text`. Rows outside the mounted window have no text
+    /// nodes, so copying asks this function for their text. Without it they are
+    /// missing from the copied text. Mounted rows always copy what they show.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::view::text;
+    /// use rui_primitives::virtual_list::VirtualList;
+    ///
+    /// let _ = VirtualList::new(
+    ///     vec![String::from("first"), String::from("second")],
+    ///     |message: &String| message.clone(),
+    ///     |message: &String, _index| text(message.clone()),
+    /// )
+    /// .copy_text(|message: &String| message.clone());
+    /// ```
+    pub fn copy_text(mut self, text: impl Fn(&T) -> String + 'static) -> Self {
+        self.copy_text = Some(Rc::new(text));
+        self
+    }
+
     /// Returns the key function.
     pub fn key_fn(&self) -> &Rc<dyn Fn(&T) -> K> {
         &self.key
@@ -2287,6 +2398,7 @@ where
             label: self.label,
             handle_slot: self.handle_slot,
             follow_end: self.follow_end,
+            copy_text: self.copy_text,
         };
         component(
             "VirtualList",
