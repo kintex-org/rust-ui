@@ -743,7 +743,7 @@ fn registry_build_preserves_features_and_schema_lists_them() {
         .iter()
         .filter_map(Json::as_str)
         .collect();
-    assert_eq!(allowed, ["icons", "code", "markdown"]);
+    assert_eq!(allowed, ["icons", "code", "code-all", "markdown"]);
 }
 
 #[test]

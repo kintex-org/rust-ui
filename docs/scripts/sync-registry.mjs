@@ -10,6 +10,7 @@ const indexPath = path.join(registryDir, 'index.json')
 
 const componentsOut = path.join(websiteRoot, 'content', '3.components')
 const blocksOut = path.join(websiteRoot, 'content', '4.blocks')
+const fragmentsDir = path.join(__dirname, 'fragments')
 
 fs.mkdirSync(componentsOut, { recursive: true })
 fs.mkdirSync(blocksOut, { recursive: true })
@@ -33,6 +34,7 @@ const GROUP_MAP = {
   collapsible: ['Components', 15],
   table: ['Components', 16],
   'window-controls': ['Components', 17],
+  'code-block': ['Components', 18],
   input: ['Form Controls', 1],
   textarea: ['Form Controls', 2],
   checkbox: ['Form Controls', 3],
@@ -73,6 +75,14 @@ function toTitle(slug) {
 
 function yamlStr(value) {
   return JSON.stringify(String(value ?? ''))
+}
+
+// Optional hand-written Markdown inserted between Installation and Ownership.
+function readFragment(name) {
+  const fragmentPath = path.join(fragmentsDir, `${name}.md`)
+  return fs.existsSync(fragmentPath)
+    ? fs.readFileSync(fragmentPath, 'utf8').trimEnd()
+    : null
 }
 
 function extractStories(rustSource) {
@@ -153,6 +163,10 @@ for (const entry of index.items) {
     lines.push('::', '')
     lines.push('## Installation', '')
     lines.push(`:cli-command{command="add ${entry.name}"}`, '')
+    const fragment = readFragment(entry.name)
+    if (fragment) {
+      lines.push(fragment, '')
+    }
     lines.push('## Ownership', '')
     lines.push(`Copies the component source to \`${target}\` and wires \`pub mod\` in \`src/ui/mod.rs\`.`)
     if (stories.length) {

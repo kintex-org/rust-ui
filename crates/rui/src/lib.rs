@@ -70,6 +70,12 @@
 //!   and `hot-reload` Cargo features
 //! - `icons`: the Lucide icons as constants, behind the `icons` Cargo feature;
 //!   `icons-lookup` adds the lookup by name
+//! - `code`: the syntax highlighter, behind the `code` Cargo feature. `code`
+//!   enables the crate without languages, `code-<language>` enables one lexer
+//!   (`code-rust`, `code-typescript`, `code-python`, `code-markdown`, ...),
+//!   and `code-all` enables every language; disabled or unknown names fall
+//!   back to plain text in `code::Language::from_name`. `code_view` adds the
+//!   incremental line model and the worker for large code blocks.
 //! - [`__rt`]: runtime support surface used by macro expansions
 
 pub use rui_core as core;
@@ -92,6 +98,8 @@ pub use rui_style::{
     UserSelect, WhiteSpace, auto, parse_class, percent, px, rem,
 };
 
+#[cfg(feature = "code")]
+pub use rui_code as code;
 #[cfg(feature = "icons")]
 pub use rui_icons as icons;
 pub use rui_layout as layout;
@@ -105,6 +113,8 @@ pub use rui_text as text_backend;
 pub mod app;
 /// Canvas drawing integration.
 pub mod canvas;
+#[cfg(feature = "code")]
+pub mod code_view;
 /// GPU types for applications sharing a wgpu device.
 pub mod gpu;
 /// Hot-reload integration hooks.

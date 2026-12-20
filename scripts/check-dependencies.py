@@ -26,8 +26,9 @@ FORBIDDEN_CRATES = {"rfd"}
 # every build.
 ALLOWED_OPTIONAL_INTERNAL_EDGES: dict[str, set[str]] = {
     # Facade -> template comparison, only with feature `hot-reload`;
-    # facade -> icon constants, only with feature `icons`.
-    "rui": {"rui-template", "rui-icons"},
+    # facade -> icon constants, only with feature `icons`;
+    # facade -> highlighter, only with feature `code`.
+    "rui": {"rui-template", "rui-icons", "rui-code"},
 }
 
 # Directly used external crates and the rui crates they belong to according to

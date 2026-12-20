@@ -88,7 +88,7 @@ rui-icons        no other rui crate (generated Lucide constants)
 rui-code         no other rui crate (syntax highlighter)
 rui-markdown     no other rui crate (+ pulldown-cmark)
 cargo-rui        -> rui-style (+ serde, toml, getrandom)
-rui              facade; wires all implementations (+ rui-template optional with feature hot-reload, rui-icons optional with feature icons)
+rui              facade; wires all implementations (+ rui-template optional with feature hot-reload, rui-icons optional with feature icons, rui-code optional with feature code)
 ```
 
 - `rui-test` is the documented exception to "one rui crate per direction": the
@@ -102,6 +102,11 @@ rui              facade; wires all implementations (+ rui-template optional with
 - `rui-icons` is optional in `rui` and otherwise only a dev-dependency of
   `rui-render`, whose test rasterizes every icon. `src/generated.rs` comes from
   `python3 -I scripts/generate-icons.py`; do not edit it by hand.
+
+- `rui-code` is optional in `rui` behind the feature `code`, which enables the
+  crate without languages. `code-<language>` enables one lexer (`code-rust`,
+  `code-markdown`, ...) and `code-all` enables all of them; the language
+  features forward to `rui-code`.
 
 - Each external crate knows exactly one rui crate. Exceptions: `raw-window-handle`,
   `serde`, `serde_json`, `getrandom` (in `rui-inspect` and `cargo-rui`), `toml`, `tiny-skia` (in

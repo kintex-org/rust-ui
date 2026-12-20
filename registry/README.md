@@ -70,7 +70,7 @@ against it and produces a hostable registry directory with inline contents.
   everything else fails with RUI0013 — a `rui-*` prefix alone is not
   sufficient because the crates are unpublished.
 - `features` lists facade features the item needs. The allow-list is fixed in
-  `cli/cargo-rui/src/project.rs` (`icons`, `code`, `markdown`); unknown
+  `cli/cargo-rui/src/project.rs` (`icons`, `code`, `code-all`, `markdown`); unknown
   features fail with RUI0013. `cargo rui add` enables missing features on the
   existing `rui` dependency in `Cargo.toml` for `rui = "x"`, inline tables
   and `[dependencies.rui]`, preserving everything else and never duplicating
@@ -87,7 +87,8 @@ against it and produces a hostable registry directory with inline contents.
   needed, Button, Badge and Input `destructive` (Button and Badge also
   `secondary`/`secondary-foreground`), Tabs `muted-foreground` and the
   settings-page block `destructive-text` — with the same values as
-  `destructive`, so the error text can be adjusted separately. Dialog and
+  `destructive`, so the error text can be adjusted separately. Code Block adds
+  the 22 `code-*` token colors in light and dark. Dialog and
   AlertDialog bring `overlay` (darkening, no text token) and
   `muted-foreground`, Popover, DropdownMenu, ContextMenu, Select, Combobox and
   Command `popover`, `popover-foreground` and `muted-foreground`, Toast
@@ -235,6 +236,17 @@ against it and produces a hostable registry directory with inline contents.
   - AlertDialog lacks the small size and the media area, Tabs the line
     variant and the vertical orientation, Combobox chips, groups and the
     remove button.
+  - Code Block has no new-york-v4 source; shadcn/ui has no code-block there.
+    Its bordered muted panel, rounded corner, header and content spacing follow
+    the docs code blocks and the existing items, and the copy/check feedback
+    follows the base code block. Line numbers are a `select-none` gutter
+    instead of CSS counters, diff rows keep the source `+`/`-` signs instead
+    of replacing them with pseudo-element markers, and the `code-*` token
+    colors are tuned here for 4.5:1 contrast on the muted background in both
+    themes. The language list is selected through facade features
+    (`code-rust`, `code-all`, ...), and the item requests `code-all` so adding
+    it works without manual feature edits; the line model and worker live in
+    `rui::code_view` so the copied file stays readable.
   - Window Controls has no shadcn/ui counterpart. It takes the base classes
     and `size-9` of the shadcn ghost icon button, adds explicit `active:`
     states and turns the close button destructive on hover, and follows
@@ -308,6 +320,15 @@ against it and produces a hostable registry directory with inline contents.
     with the numeric value, limited to `0..=max`).
   - Alert (variants `default` and `destructive`, `AlertTitle`,
     `AlertDescription`, `icon` with SVG markup, role `alert`).
+  - Code Block (`CodeBlock` with reactive `source`, `language`, `title`,
+    `line_numbers`, `copy` and `wrap`, a header with the language label and a
+    copy button that changes to a check mark for 1.5 seconds, horizontal
+    scrolling or wrapping, a `select-text` body with a `select-none` line
+    number gutter, per-token colors through `code-*` tokens, diff row tints
+    that keep the source signs, incremental line keys for streaming, and
+    off-thread highlighting above 16 KiB). It needs the facade features
+    `code`, `code-all` and `icons`; `cargo rui add` enables them, and
+    `code-all` can be replaced with individual `code-<language>` features.
   - Avatar (sizes `default`, `sm` and `lg`, `AvatarImage`, `AvatarFallback`,
     `AvatarBadge`, `AvatarGroup`, `AvatarGroupCount`).
   - Empty (`EmptyHeader`, `EmptyMedia` with the variants `default` and `icon`,
@@ -447,6 +468,6 @@ and `add` wires the copied modules. The fixture `apps/registry-fixture`
 compiles every registry item verbatim and checks mounting, basic interactions
 (Dialog, AlertDialog, Popover, menu, ContextMenu, Select, Combobox, Command,
 Checkbox, RadioGroup, Slider, Textarea, ScrollArea, Table, Resizable, Sheet,
-Toast, Tooltip, app shell) as well
+Sidebar, Toast, Tooltip, Window Controls, Code Block, app shell) as well
 as the text contrasts in light and dark; a CLI integration test runs `init` +
 `add` of every registry item in a fresh temp project and builds offline.

@@ -344,6 +344,14 @@
       "version": "0.1.0",
       "categories": ["action"],
       "item": "items/window-controls.json"
+    },
+    {
+      "name": "code-block",
+      "type": "component",
+      "description": "Syntax-highlighted code block with language label, copy button, line numbers, wrapping, diff rows, and off-thread highlighting for large or streaming sources",
+      "version": "0.1.0",
+      "categories": ["display"],
+      "item": "items/code-block.json"
     }
   ]
 }

@@ -431,6 +431,30 @@ fn resizable_snapshots() {
 }
 
 #[test]
+fn code_block_snapshots() {
+    let stories: &[Story] = &[
+        ("code-block", Size::new(560., 240.), || {
+            AnyView::new(items::code_block::default())
+        }),
+        ("code-block-line-numbers", Size::new(560., 240.), || {
+            AnyView::new(items::code_block::line_numbers())
+        }),
+        ("code-block-diff", Size::new(560., 360.), || {
+            AnyView::new(items::code_block::diff())
+        }),
+    ];
+    for (name, size, build) in stories {
+        let Some(mut app) = app(
+            *size,
+            view! { <div class="flex h-full w-full items-center justify-center bg-background p-6 text-foreground">{build()}</div> },
+        ) else {
+            return;
+        };
+        assert_themes(&mut app, name);
+    }
+}
+
+#[test]
 fn sheet_snapshots() {
     let Some(mut app) = app(
         Size::new(640., 420.),

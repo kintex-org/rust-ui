@@ -52,6 +52,7 @@ registry_item!(input_group, "input-group.rs");
 registry_item!(table, "table.rs");
 registry_item!(resizable, "resizable.rs");
 registry_item!(sheet, "sheet.rs");
+registry_item!(code_block, "code-block.rs");
 registry_item!(sidebar, "sidebar.rs");
 registry_item!(window_controls, "window-controls.rs");
 
