@@ -57,6 +57,7 @@ registry_item!(empty, "empty.rs");
 registry_item!(icon, "icon.rs");
 registry_item!(collapsible, "collapsible.rs");
 registry_item!(toggle, "toggle.rs");
+registry_item!(toggle_group, "toggle-group.rs");
 
 #[cfg(test)]
 mod tests {
@@ -77,7 +78,7 @@ mod tests {
         alert, alert_dialog, app_shell, avatar, badge, button, card, checkbox, collapsible,
         combobox, context_menu, dialog, dropdown_menu, empty, icon, input, kbd, label, popover,
         progress, radio_group, scroll_area, select, separator, settings_page, skeleton, slider,
-        spinner, switch, tabs, textarea, toast, toggle, tooltip,
+        spinner, switch, tabs, textarea, toast, toggle, toggle_group, tooltip,
     };
 
     fn headless_app(root: impl View) -> Option<HeadlessApp> {
@@ -3550,5 +3551,98 @@ mod tests {
         app.click(bold.clone()).expect("click");
         let node = app.query_one(&bold).expect("toggle").node_id();
         assert_eq!(attr(&app, node, "data-state").as_deref(), Some("on"));
+    }
+
+    fn days(props: toggle_group::ToggleGroupProps) -> impl View {
+        view! { <div class="flex">{toggle_group::ToggleGroup(props)}</div> }
+    }
+
+    fn day_items() -> rui::Children {
+        ["Day", "Week", "Month"]
+            .into_iter()
+            .fold(rui::Children::new(), |items, day| {
+                items.child(view! {
+                    <toggle_group::ToggleGroupItem value={day}>{day}</toggle_group::ToggleGroupItem>
+                })
+            })
+    }
+
+    #[test]
+    fn registry_toggle_group_selects_one_or_several_with_the_keyboard() {
+        for (multiple, role, expected) in [
+            (false, AccessRole::Radio, vec!["Month"]),
+            (true, AccessRole::Button, vec!["Day", "Month"]),
+        ] {
+            let value = signal(vec![String::from("Day")]);
+            let Some(mut app) = headless_app(days(
+                toggle_group::ToggleGroupProps::builder()
+                    .label("Range")
+                    .multiple(multiple)
+                    .value(value)
+                    .on_change(Callback::new(move |next: Vec<String>| value.set(next)))
+                    .children(day_items())
+                    .build(),
+            )) else {
+                return;
+            };
+            app.query_one(&Query::by_role(AccessRole::Group).name("Range"))
+                .expect("named group");
+            for (key, name) in [("Tab", "Day"), ("ArrowRight", "Week"), ("End", "Month")] {
+                app.key(key).expect(key);
+                let element = focused(&mut app).expect("focus");
+                assert_eq!((element.role, element.name.as_deref()), (role, Some(name)));
+            }
+            app.key("Space").expect("press");
+            assert_eq!(value.get(), expected);
+        }
+    }
+
+    #[test]
+    fn registry_toggle_group_joins_or_spaces_its_items() {
+        use toggle_group::Orientation::{Horizontal, Vertical};
+        for (orientation, spacing, gap) in [
+            (Horizontal, 0, 0.0),
+            (Horizontal, 2, 8.0),
+            (Vertical, 0, 0.0),
+        ] {
+            let Some(mut app) = headless_app(days(
+                toggle_group::ToggleGroupProps::builder()
+                    .variant(toggle::Variant::Outline)
+                    .orientation(orientation)
+                    .spacing(spacing)
+                    .children(day_items())
+                    .build(),
+            )) else {
+                return;
+            };
+            let [day, week, month] = ["Day", "Week", "Month"].map(|name| {
+                let item = app
+                    .query_one(&Query::by_role(AccessRole::Radio).name(name))
+                    .expect(name);
+                let node = app.tree().node(item.node_id()).expect("node");
+                (item.bounds, node.computed_style().clone())
+            });
+            let distance = match orientation {
+                Horizontal => week.0.origin.x - day.0.origin.x - day.0.size.width,
+                Vertical => week.0.origin.y - day.0.origin.y - day.0.size.height,
+            };
+            // Corners at the start and the end of the group's axis.
+            let radii = [&day, &week, &month].map(|(_, style)| {
+                let start = style.border_top_left_radius;
+                match orientation {
+                    Horizontal => (start, style.border_top_right_radius),
+                    Vertical => (start, style.border_bottom_left_radius),
+                }
+            });
+            assert!((distance - gap).abs() < 0.01, "{distance}");
+            let round = radii[0].0;
+            let none = rui::Length::Px(0.0);
+            assert_ne!(round, none);
+            if spacing == 0 {
+                assert_eq!(radii, [(round, none), (none, none), (none, round)]);
+            } else {
+                assert_eq!(radii, [(round, round); 3]);
+            }
+        }
     }
 }

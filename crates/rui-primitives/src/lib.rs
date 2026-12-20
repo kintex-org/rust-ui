@@ -23,8 +23,8 @@
 //! Implemented: `pressable`, `checkbox`, `switch`, `radio_group`, `slider`,
 //! `tabs`, `menu`, `context_menu`, `select`, `combobox`, the overlay primitives
 //! `dialog`, `alert_dialog`, `popover`, `tooltip`, and `toast`, and the shared
-//! `roving` navigation (M3), plus `collapsible` and `toggle`. The remaining
-//! modules are placeholders for later milestones.
+//! `roving` navigation (M3), plus `collapsible`, `toggle`, and `toggle_group`.
+//! The remaining modules are placeholders for later milestones.
 
 #[allow(unused_extern_crates)]
 // kept for macro expansions in primitive modules; exercised by tests today
@@ -87,6 +87,9 @@ pub mod collapsible;
 
 /// Toggle: role `button` with a pressed state, Enter and Space toggle.
 pub mod toggle;
+
+/// ToggleGroup: role `group`, arrow keys move, single or multiple selection.
+pub mod toggle_group;
 
 /// TextInput: single-line text field with cursor, selection, undo, and IME.
 pub mod text_input;

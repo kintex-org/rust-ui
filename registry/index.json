@@ -272,6 +272,14 @@
       "version": "0.1.0",
       "categories": ["form", "action"],
       "item": "items/toggle.json"
+    },
+    {
+      "name": "toggle-group",
+      "type": "component",
+      "description": "Set of toggles with single or multiple selection, arrow keys, and joined or spaced items",
+      "version": "0.1.0",
+      "categories": ["form", "action"],
+      "item": "items/toggle-group.json"
     }
   ]
 }

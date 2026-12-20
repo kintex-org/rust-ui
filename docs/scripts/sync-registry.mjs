@@ -40,6 +40,7 @@ const GROUP_MAP = {
   select: ['Form Controls', 7],
   combobox: ['Form Controls', 8],
   toggle: ['Form Controls', 9],
+  'toggle-group': ['Form Controls', 10],
   dialog: ['Overlays', 1],
   'alert-dialog': ['Overlays', 2],
   popover: ['Overlays', 3],

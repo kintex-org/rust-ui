@@ -136,6 +136,8 @@ against it and produces a hostable registry directory with inline contents.
     engine cannot animate the height, and its trigger has the focus ring of
     the other components.
   - Toggle has no invalid state.
+  - Toggle Group takes `multiple` instead of `type`, always uses a list as
+    value, and also joins the items of a vertical group.
   - AlertDialog lacks the small size and the media area, Tabs the line
     variant and the vertical orientation, Combobox chips, groups and the
     remove button.
@@ -186,6 +188,8 @@ against it and produces a hostable registry directory with inline contents.
     focus.
   - Toggle (variants `default` and `outline`, sizes `md` as default, `sm` and
     `lg`, reactive `pressed` and `disabled`).
+  - Toggle Group (`ToggleGroupItem`; `multiple`, `orientation`, `spacing` in
+    steps of 4 px, and `variant` and `size` of Toggle for all items).
 - Overlay components: Dialog (Root, Trigger, Overlay, Content, Header, Title,
   Description, Body, Footer, Close; Body scrolls between a fixed header and
   footer; close cross in the corner, can be disabled via

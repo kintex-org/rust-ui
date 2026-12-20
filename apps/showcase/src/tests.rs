@@ -342,6 +342,12 @@ fn display_and_feedback_snapshots() {
         ("toggle", Size::new(400., 180.), || {
             AnyView::new(items::toggle::variants())
         }),
+        ("toggle-group", Size::new(560., 220.), || {
+            AnyView::new(items::toggle_group::variants())
+        }),
+        ("toggle-group-icons", Size::new(240., 100.), || {
+            AnyView::new(items::toggle_group::default())
+        }),
     ];
     for (name, size, build) in stories {
         let Some(mut app) = app(
