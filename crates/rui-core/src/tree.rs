@@ -2007,6 +2007,7 @@ pub struct UiTree {
     pub(crate) modifiers: Modifiers,
     pub(crate) last_pointer: Option<Point>,
     pub(crate) shared: Rc<RefCell<TreeShared>>,
+    pub(crate) shortcut_registry: Rc<RefCell<crate::shortcut::ShortcutRegistry>>,
     pub(crate) clipboard: Rc<dyn Clipboard>,
     pub(crate) editor_factory: Option<Rc<dyn EditorFactory>>,
     pub(crate) image_sizer: Option<ImageSizer>,
@@ -2024,7 +2025,7 @@ pub struct UiTree {
     /// Whether the last press or key input came from the pointer. Programmatic
     /// focus shows `focus-visible` only while this is false.
     pointer_modality: bool,
-    ime_composition: Option<NodeId>,
+    pub(crate) ime_composition: Option<NodeId>,
     pub(crate) dark_mode: bool,
     /// Latest platform-reported dark flag, before the app override.
     pub(crate) system_dark_mode: bool,
@@ -2043,7 +2044,7 @@ pub struct UiTree {
     sticky_node_count: usize,
     /// Timestamp of the input event currently being dispatched; handed to
     /// every `EventCtx` built while dispatching it.
-    event_now: Instant,
+    pub(crate) event_now: Instant,
     /// Latent root of all portal layers, framed after the document roots.
     pub(crate) overlay_root: Option<NodeId>,
     /// Open overlay layers in stacking order from bottom to top.
@@ -2077,6 +2078,12 @@ impl UiTree {
         let owner = Owner::new();
         let shared = Rc::new(RefCell::new(TreeShared::default()));
         shared.borrow_mut().owner = Some(owner.clone());
+        let shortcut_registry = Rc::new(RefCell::new(crate::shortcut::ShortcutRegistry::default()));
+        owner.with(|| {
+            crate::reactive::provide_context(crate::shortcut::ShortcutHost::new(Rc::clone(
+                &shortcut_registry,
+            )));
+        });
         Self {
             nodes: Vec::new(),
             node_generations: Vec::new(),
@@ -2087,6 +2094,7 @@ impl UiTree {
             modifiers: Modifiers::NONE,
             last_pointer: None,
             shared,
+            shortcut_registry,
             clipboard: Rc::new(MemoryClipboard::new()),
             editor_factory: None,
             image_sizer: None,
@@ -3149,6 +3157,7 @@ impl UiTree {
         self.focus_dispatch_depth = 0;
         self.overlay_root = None;
         self.overlay_entries.clear();
+        self.shortcut_registry.borrow_mut().clear();
         self.overlay_next_id = 0;
         self.explicit_scroll_locks = 0;
         self.scroll_lock_count = 0;
@@ -4876,6 +4885,23 @@ impl UiTree {
                 }
                 if !default_prevented
                     && !key.is_composing
+                    && matches!(key.key, Key::Named(NamedKey::Escape))
+                {
+                    let had_overlay = self.top_dismissable_index().is_some();
+                    if self.dismiss_top_overlay(DismissReason::Escape) || had_overlay {
+                        handled = true;
+                        default_prevented = true;
+                    }
+                }
+                if !default_prevented
+                    && !key.is_composing
+                    && crate::shortcut::handle_key_shortcut(self, key, input)
+                {
+                    handled = true;
+                    default_prevented = true;
+                }
+                if !default_prevented
+                    && !key.is_composing
                     && !key.repeat
                     && matches!(key.key, Key::Named(NamedKey::Enter))
                     && let Some(target) = self.focus.focused().filter(|id| {
@@ -4891,14 +4917,6 @@ impl UiTree {
                     self.last_pointer = Some(center);
                     let result = self.dispatch_event(Event::Click, &click_input, target, true);
                     handled |= result.handled;
-                }
-                if !default_prevented
-                    && !key.is_composing
-                    && matches!(key.key, Key::Named(NamedKey::Escape))
-                    && self.dismiss_top_overlay(DismissReason::Escape)
-                {
-                    handled = true;
-                    default_prevented = true;
                 }
                 if !default_prevented && !key.is_composing && self.static_text_key(key) {
                     handled = true;
@@ -6569,7 +6587,7 @@ impl UiTree {
         (matched, false)
     }
 
-    fn apply_event_actions(
+    pub(crate) fn apply_event_actions(
         &mut self,
         actions: &Rc<RefCell<EventActions>>,
         input: &InputEvent,
@@ -7597,7 +7615,7 @@ impl UiTree {
         handled
     }
 
-    fn is_within(&self, node: NodeId, ancestor: NodeId) -> bool {
+    pub(crate) fn is_within(&self, node: NodeId, ancestor: NodeId) -> bool {
         let mut current = Some(node);
         let mut guard = 0_usize;
         while let Some(id) = current {

@@ -1591,6 +1591,97 @@ presence, select popover with VirtualList, anchor clip under `overflow-hidden`,
 quiet text field with caret and `backdrop-blur` on the dialog layer):
 `crates/rui/tests/overlay.rs`.
 
+### Application Shortcuts (`rui_core::shortcut`)
+
+`Shortcut` is a `Copy` value parsed from the native menu accelerator syntax:
+modifiers (`Ctrl`/`Control`, `Alt`/`Option`, `Shift`, `Cmd`/`Command`/`Meta`/
+`Super`, `CmdOrCtrl` and aliases), named keys (`Escape`, `Enter`, `Tab`,
+`Space`, arrows, `F1`–`F12`, navigation and lock keys), code names (`KeyK`,
+`Digit1`) and single ASCII characters. `ShortcutError` names the bad part
+(`Empty`, `EmptyToken { input }`, `UnknownModifier { token }`,
+`UnknownKey { token }`). `Shortcut::parse` uses the target platform;
+`Shortcut::parse_for(input, platform)` takes the shared
+`TextPlatform` (`MacOs`, `Linux`, `Windows`, default target), moved to
+`rui-core` so text fields and shortcuts use one convention type; the text
+field modules re-export it at their existing paths. `CmdOrCtrl` becomes
+Command (Meta) on macOS and Control elsewhere. `Shortcut::menu_shortcut()`
+returns the resolved accelerator string accepted by
+`MenuEntry::Item { shortcut }` and `muda`; tests in `rui-platform` compare
+the parsed `muda::accelerator::Accelerator` with the direct menu string.
+
+Labels are platform-aware: `label()`/`label_for(platform)` produce Apple's
+modifier order with symbols on macOS (`⌃⌥⇧⌘K`, `↩`, `⎋`, `↑`) and `+`-joined
+names elsewhere (`Ctrl+Alt+Shift+K`, `Enter`, `Esc`, `↑`);
+`parts()`/`parts_for(platform)` yield the individual keys for `KbdGroup`;
+`spoken_label()`/`spoken_label_for(platform)` yield accessibility text such
+as `Command K` or `Control K`. `Display` uses the target-platform label.
+
+`use_shortcut(shortcut, handler) -> ShortcutHandle` registers in the
+current reactive `Owner` while a view of a `UiTree` is mounted (the tree
+installs a private `ShortcutHost` context on its owner; the registry lives in
+the tree and is cleared on `reset_tree`). The handler is
+`FnMut(&mut ShortcutCtx<'_>) -> bool`; `true` handles and `false` declines to
+the next older registration. `ShortcutHandle` is cloneable and offers
+`enabled(IntoProp<bool>)` (reactive), `allow_in_modal(bool)`, `repeat(bool)`
+and `remove()`. `on_cleanup` removes the entry when the component's owner is
+disposed, so removed components take their shortcuts with them. The registry
+never borrows itself across a handler call: dispatch snapshots matching
+candidates with an active flag and an `Rc<RefCell<handler>>`, drops the
+borrow, evaluates `enabled` and invokes handlers inside the registration's
+weak owner context. Handlers may therefore register or remove shortcuts,
+including their own, or remove their own component without panicking or
+double-borrowing. The registry is only read on key presses, never per frame;
+a key press scans at most the registered shortcuts from newest to oldest.
+
+`ShortcutCtx` mirrors the target-free part of `EventCtx`: `key_event()`,
+`input()`, `modifiers()`, `now()`, `clipboard()`, `focus(NodeId)`,
+`request_frame()`, `window_command()`, `open_url()`, `schedule_at()` and
+`cancel_timer()`. It shares `EventActions`; after a handling handler returns,
+the tree applies them with the same `apply_event_actions` path as event
+handlers. Shortcuts have no target or bubble path; there is no synthetic
+target node.
+
+`UiTree::handle_key` order for a pressed key: focused `KeyDown` handlers run
+first and `prevent_default` suppresses shortcuts; Escape first calls
+`dismiss_top_overlay` (an open normal overlay, dismissable or not, owns Escape
+and blocks the shortcut); then `shortcut::handle_key_shortcut` runs, before
+link activation, static text selection, Tab focus, keyboard scrolling and
+text input. If a shortcut fires, it counts as handled and the remaining
+defaults do not run. Shortcut dispatch ignores active IME compositions
+(`KeyEvent::is_composing` or `tree.ime_composition`) and AltGr (`Ctrl+Alt`
+with non-empty produced text). Repeats are skipped unless the registration
+sets `repeat(true)`. A focused editable text field (`pipeline::is_text_field`)
+blocks shortcuts without Command/Control/Alt (`is_typing_text`), while
+Command/Control/Alt shortcuts still fire; text field editing keys are kept by
+their `KeyDown` `prevent_default`. Matching compares Control/Alt/Meta exactly
+and Shift explicitly, ignores Caps Lock, compares characters case-insensitively,
+maps shifted symbols (`CmdOrCtrl+Shift+/` arriving as `"?"`), and uses
+`physical_key` only when the logical key is not a single ASCII character or
+named key, so Latin layouts (Dvorak, QWERTZ) match the logical label while
+Cyrillic layouts match ASCII shortcuts through the physical key; Alt+T on
+macOS matches through the physical key even when Option produces `"†"` text.
+
+**Modal layers:** while `top_modal_index()` is open, dispatch skips
+registrations unless `allow_in_modal` is set or the registration is inside
+the top modal content. The registration records the closest `OverlayContext`
+id at registration time; it is inside when that id is the modal's own layer or
+its placeholder is logically within the modal content (`UiTree::is_within`).
+This reuses the tree's existing modal overlay entries and focus-trap stack
+(no second modal mechanism). Escape dismissal of overlays runs before
+shortcuts, so an open overlay wins over app-wide Escape.
+
+**Native menu interaction:** On macOS the operating system normally consumes
+a key event matching a menu accelerator before the window receives it (Windows
+menu accelerators can consume it too). A `MenuEntry::Item` shortcut and a
+`use_shortcut` registration for the same combination can therefore double
+trigger on platforms where the menu does not consume the key; use one source
+or keep the action idempotent. Construct the menu string with
+`Shortcut::menu_shortcut()` so both paths agree. Tests:
+`crates/rui-core/tests/shortcuts.rs` (both platform conventions, ordering,
+text fields, AltGr/IME, repeats, overlays, modal filtering, matching layouts,
+cleanup, dynamic handlers), unit tests in `rui-core::shortcut`, and the
+accelerator agreement test in `rui-platform::menus`.
+
 ### Scroll, Signal Channels and Paint Culling (M1)
 
 - **Metric and size signals:** `TreeHandle::scroll_metrics(node)` yields a
@@ -2462,7 +2553,7 @@ running process.
 | Crate | Functional in M0 | `todo!()` / Stub (Task) |
 | --- | --- | --- |
 | `rui-style` | All types, `const` construction, `resolve` with collision-free variant order, `merge`, `Theme` defaults, diagnostics, split transform/gradient/transition/shadow/grid fields, `parse_class` (all v0.1 utility groups, variants, arbitrary values, tokens), `Theme::from_toml`/`from_toml_file`, `import_css_theme` (incl. `ThemeImport`/`ThemeWarning`), `utility_catalog`, contrast computation | – |
-| `rui-core` | `geom`, `reactive` (incl. `flush_effects`, local `spawn_local`/`resource` executor with waker/`SignalSender`, `IntoProp`, `IntoCallback`), `view`/`tree` (incl. `TreeHandle`, `ComponentView`, `For`/`Show`/`Switch` with reactive rebuild (Switch additionally with keep-alive branches, focus change and live region announcement), `ColorScheme` with override and reactive signal, `Fn() -> V` views with own owner per evaluation, untracked component/child mounts, one `UiTree` per window with multiple document roots, generation-bearing `NodeId`s with slot reuse, `needs_frame`/frame callback, `handle_event_at`, `ElementPatch`, bindings, owner, `hot_patch` with override table, patch application and mount overrides), `events` (incl. `EventCtx` services, capture/bubble, `TripleClick`), `focus` (tab order, `focus-visible`, scopes, focus preservation across window focus loss), `access` (incl. `AccessAction`, incremental `AccessUpdate`, `access_actions`/`access_action`, hiding of hidden subtrees), `scene` types, anim/scene types, `scroll`, `list`, `overlay` (portal layers, positioning with anchor AABB and size limiting, dismiss stack, `OverlayPriority`, focus scope/modal locks, focus merge via `AccessUpdate::focus_cleared`, cleanup of the overlay root in the frame), traits (`LayoutEngine`, `TextSystem`, `TextEditor`, `Renderer`, `Platform`, `AppHandler`, `Clipboard`, `MemoryClipboard`), incremental frame pipeline (`Style`/layout dirty/access update, layout/text/paint caches, layer/transform/clip/opacity, padding box clip, ring/outline geometry, final text layout, editor nodes (measurement, paint, caret blinking via `next_wakeup`, auto scroll, placeholder), hit test, canvas/surface nodes (`NodeKind::Canvas` with command recording and signal-driven redrawing, `NodeKind::Surface` for viewports), intrinsic image sizes via `set_image_sizer`, `ImageSrc` in-memory view sources and image load-state signals) | – |
+| `rui-core` | `geom`, `reactive` (incl. `flush_effects`, local `spawn_local`/`resource` executor with waker/`SignalSender`, `IntoProp`, `IntoCallback`), `view`/`tree` (incl. `TreeHandle`, `ComponentView`, `For`/`Show`/`Switch` with reactive rebuild (Switch additionally with keep-alive branches, focus change and live region announcement), `ColorScheme` with override and reactive signal, `Fn() -> V` views with own owner per evaluation, untracked component/child mounts, one `UiTree` per window with multiple document roots, generation-bearing `NodeId`s with slot reuse, `needs_frame`/frame callback, `handle_event_at`, `ElementPatch`, bindings, owner, `hot_patch` with override table, patch application and mount overrides), `events` (incl. `EventCtx` services, capture/bubble, `TripleClick`), `shortcut` (`Shortcut` parsing/labels/parts/spoken text/`menu_shortcut`, scoped `use_shortcut`, `ShortcutCtx`, modal filtering, platform `TextPlatform`), `focus` (tab order, `focus-visible`, scopes, focus preservation across window focus loss), `access` (incl. `AccessAction`, incremental `AccessUpdate`, `access_actions`/`access_action`, hiding of hidden subtrees), `scene` types, anim/scene types, `scroll`, `list`, `overlay` (portal layers, positioning with anchor AABB and size limiting, dismiss stack, `OverlayPriority`, focus scope/modal locks, focus merge via `AccessUpdate::focus_cleared`, cleanup of the overlay root in the frame), traits (`LayoutEngine`, `TextSystem`, `TextEditor`, `Renderer`, `Platform`, `AppHandler`, `Clipboard`, `MemoryClipboard`), incremental frame pipeline (`Style`/layout dirty/access update, layout/text/paint caches, layer/transform/clip/opacity, padding box clip, ring/outline geometry, final text layout, editor nodes (measurement, paint, caret blinking via `next_wakeup`, auto scroll, placeholder), hit test, canvas/surface nodes (`NodeKind::Canvas` with command recording and signal-driven redrawing, `NodeKind::Surface` for viewports), intrinsic image sizes via `set_image_sizer`, `ImageSrc` in-memory view sources and image load-state signals) | – |
 | `rui-macros` | `view!`, `tw!`, `variants!`, `#[component]`, `#[story]`, `#[derive(Store)]`, theme checking and template/story registration | – |
 | `rui-template` | Shared `view!` parser, file scan (`scan_file`) and template comparison (`diff_source`) with syn-free patch, rebuild and syntax error types; classes are not checked | – |
 | `rui-layout` | `TaffyLayoutEngine`: style mapping (block, flex, grid, inline approximation), node management, targeted dirty marking, measure callback, content size, pixel rounding, benchmark with 10,000 nodes | – |
