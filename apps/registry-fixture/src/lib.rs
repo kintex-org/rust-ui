@@ -5479,6 +5479,18 @@ mod tests {
         let Some(mut app) = headless_app(command_dialog_view(open, Rc::clone(&selected))) else {
             return;
         };
+        assert!(
+            app.query(&Query::by_role(AccessRole::Heading).name("Command Palette"))
+                .expect("headings")
+                .is_empty(),
+            "the title is not in the accessibility tree while closed"
+        );
+        assert!(
+            app.query(&Query::by_text("Search for a command to run..."))
+                .expect("text")
+                .is_empty(),
+            "the description is not in the accessibility tree while closed"
+        );
         let trigger = Query::by_role(AccessRole::Button).name("Open command palette");
         app.click(trigger.clone()).expect("open the palette");
         app.advance_time(Duration::ZERO).expect("open frame");
@@ -5519,6 +5531,18 @@ mod tests {
                 .expect("query")
                 .is_empty()
         );
+        assert!(
+            app.query(&Query::by_role(AccessRole::Heading).name("Command Palette"))
+                .expect("headings")
+                .is_empty(),
+            "the title leaves the accessibility tree after close"
+        );
+        assert!(
+            app.query(&Query::by_text("Search for a command to run..."))
+                .expect("text")
+                .is_empty(),
+            "the description leaves the accessibility tree after close"
+        );
         assert_eq!(
             focused(&mut app).and_then(|element| element.name),
             Some(String::from("Open command palette")),
@@ -5553,6 +5577,150 @@ mod tests {
     }
 
     #[test]
+    fn registry_command_dialog_forwards_controlled_search_and_filtering() {
+        let open = signal(true);
+        let search = signal(String::from("zzz"));
+        let Some(mut app) = headless_app(view! {
+            <div class="h-full w-full bg-background text-foreground">
+                <command::CommandDialog
+                    open={open}
+                    on_open_change={move |next: bool| open.set(next)}
+                    value={search}
+                    on_value_change={move |next: String| search.set(next)}
+                    filtering={false}
+                    content={move || view! {
+                        <>
+                            <command::CommandInput label="Search commands" />
+                            <command::CommandList label="Commands">
+                                <command::CommandGroup heading="Results">
+                                    <command::CommandItem value="alpha">"Alpha"</command::CommandItem>
+                                    <command::CommandItem value="beta">"Beta"</command::CommandItem>
+                                    <command::CommandItem value="gamma">"Gamma"</command::CommandItem>
+                                </command::CommandGroup>
+                            </command::CommandList>
+                        </>
+                    }}
+                />
+            </div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("open frame");
+        let input = app
+            .query_one(&Query::by_role(AccessRole::ComboBox))
+            .expect("command input");
+        assert_eq!(input.value.as_deref(), Some("zzz"));
+        assert!(
+            command_option_named(&mut app, "Alpha")
+                && command_option_named(&mut app, "Beta")
+                && command_option_named(&mut app, "Gamma"),
+            "filtering(false) keeps every entry visible in the dialog"
+        );
+        focus_command_input(&mut app);
+        app.type_text("alp").expect("edit controlled search");
+        app.advance_time(Duration::ZERO).expect("frame");
+        assert_eq!(search.get(), "zzzalp");
+        let input = app
+            .query_one(&Query::by_role(AccessRole::ComboBox))
+            .expect("command input");
+        assert_eq!(input.value.as_deref(), Some("zzzalp"));
+        assert!(
+            command_option_named(&mut app, "Gamma"),
+            "asynchronous results stay visible under the controlled search"
+        );
+        search.set(String::from("beta"));
+        app.advance_time(Duration::from_millis(16)).expect("frame");
+        let input = app
+            .query_one(&Query::by_role(AccessRole::ComboBox))
+            .expect("command input");
+        assert_eq!(input.value.as_deref(), Some("beta"));
+        assert!(command_option_named(&mut app, "Alpha"));
+    }
+
+    #[test]
+    fn registry_command_dialog_uncontrolled_search_resets_on_reopen() {
+        let open = signal(false);
+        let selected = Rc::new(RefCell::new(Vec::new()));
+        let Some(mut app) = headless_app(command_dialog_view(open, Rc::clone(&selected))) else {
+            return;
+        };
+        let trigger = Query::by_role(AccessRole::Button).name("Open command palette");
+        app.click(trigger.clone()).expect("open the palette");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        app.type_text("settings").expect("type a search");
+        app.advance_time(Duration::ZERO).expect("frame");
+        let input = app
+            .query_one(&Query::by_role(AccessRole::ComboBox))
+            .expect("command input");
+        assert_eq!(input.value.as_deref(), Some("settings"));
+        app.key("Escape").expect("close");
+        app.advance_time(Duration::from_millis(500))
+            .expect("settle close");
+        app.click(trigger).expect("reopen the palette");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        let input = app
+            .query_one(&Query::by_role(AccessRole::ComboBox))
+            .expect("command input");
+        assert!(
+            input.value.as_deref().unwrap_or_default().is_empty(),
+            "the uncontrolled search starts again from its initial value: {:?}",
+            input.value
+        );
+        assert!(command_option_named(&mut app, "Copy link"));
+        assert!(command_option_named(&mut app, "Settings"));
+    }
+
+    #[test]
+    fn registry_command_dialog_custom_filter_and_loops() {
+        let open = signal(true);
+        let filter: command::FilterFn =
+            Rc::new(|value: &str, search: &str, _keywords: &[String]| {
+                if search == "special" && value == "tea" {
+                    1.0
+                } else {
+                    0.0
+                }
+            });
+        let Some(mut app) = headless_app(view! {
+            <div class="h-full w-full bg-background text-foreground">
+                <command::CommandDialog
+                    open={open}
+                    filter={filter}
+                    loops={true}
+                    content={move || view! {
+                        <>
+                            <command::CommandInput label="Search commands" />
+                            <command::CommandList label="Commands">
+                                <command::CommandGroup heading="Drinks">
+                                    <command::CommandItem value="apple">"Apple"</command::CommandItem>
+                                    <command::CommandItem value="tea">"Tea"</command::CommandItem>
+                                </command::CommandGroup>
+                            </command::CommandList>
+                        </>
+                    }}
+                />
+            </div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("open frame");
+        focus_command_input(&mut app);
+        app.key("ArrowUp").expect("wrap to the last entry");
+        assert_eq!(
+            highlighted_command_option(&mut app)
+                .and_then(|option| option.name)
+                .as_deref(),
+            Some("Tea"),
+            "loops wraps inside the dialog"
+        );
+        app.type_text("special")
+            .expect("type a custom-filter search");
+        app.advance_time(Duration::ZERO).expect("frame");
+        assert!(!command_option_named(&mut app, "Apple"));
+        assert!(command_option_named(&mut app, "Tea"));
+    }
+
+    #[test]
     fn registry_command_dialog_can_hide_the_close_button() {
         let Some(mut app) = headless_app(view! {
             <div class="bg-background p-4 text-foreground">
@@ -5576,6 +5744,94 @@ mod tests {
                 .is_empty(),
             "show_close_button=false removes the corner close"
         );
+    }
+
+    #[test]
+    fn registry_command_dialog_list_shrinks_in_a_low_window() {
+        let Some(mut app) = low_window_command_app() else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("open frame");
+        let box_id = node_with_class(&app, "max-w-lg");
+        let dialog_box = app.tree().node(box_id).expect("dialog box").bounds();
+        let list = app
+            .query_one(&Query::by_role(AccessRole::ListBox).name("Commands"))
+            .expect("list");
+        let list_bounds = list.bounds;
+        assert!(
+            list_bounds.size.height < 300.0,
+            "the list shrinks in a low window: {list_bounds:?}"
+        );
+        assert!(
+            list_bounds.origin.y + list_bounds.size.height
+                <= dialog_box.origin.y + dialog_box.size.height + 0.5,
+            "the list stays inside the dialog box: list {list_bounds:?}, box {dialog_box:?}"
+        );
+        focus_command_input(&mut app);
+        for step in 0..5 {
+            app.key("ArrowDown").expect("next entry");
+            app.advance_time(Duration::from_millis(16)).expect("frame");
+            assert!(
+                highlighted_command_option(&mut app).is_some(),
+                "an entry is highlighted at step {step}"
+            );
+        }
+        let last = app
+            .query_one(&Query::by_role(AccessRole::Option).name("Entry six"))
+            .expect("the last entry");
+        let last_bounds = last.bounds;
+        assert!(
+            last_bounds.origin.y >= list_bounds.origin.y - 0.5
+                && last_bounds.origin.y + last_bounds.size.height
+                    <= list_bounds.origin.y + list_bounds.size.height + 0.5,
+            "the last entry is fully visible in the list: {last_bounds:?} in {list_bounds:?}"
+        );
+        assert!(
+            last_bounds.origin.y + last_bounds.size.height
+                <= dialog_box.origin.y + dialog_box.size.height + 0.5,
+            "the last entry stays inside the dialog box: {last_bounds:?} in {dialog_box:?}"
+        );
+        assert!(
+            app.tree().scroll_offset(list.node_id()).y > 0.0,
+            "the list scrolled to reach the last entry"
+        );
+    }
+
+    fn low_window_command_app() -> Option<HeadlessApp> {
+        let open = signal(true);
+        let view = view! {
+            <div class="h-full w-full bg-background">
+                <command::CommandDialog
+                    open={open}
+                    content={move || view! {
+                        <>
+                            <command::CommandInput label="Search commands" />
+                            <command::CommandList label="Commands">
+                                <command::CommandGroup heading="Actions">
+                                    <command::CommandItem value="one">"Entry one"</command::CommandItem>
+                                    <command::CommandItem value="two">"Entry two"</command::CommandItem>
+                                    <command::CommandItem value="three">"Entry three"</command::CommandItem>
+                                    <command::CommandItem value="four">"Entry four"</command::CommandItem>
+                                    <command::CommandItem value="five">"Entry five"</command::CommandItem>
+                                    <command::CommandItem value="six">"Entry six"</command::CommandItem>
+                                </command::CommandGroup>
+                            </command::CommandList>
+                        </>
+                    }}
+                />
+            </div>
+        };
+        match HeadlessApp::new(rui::Size::new(640.0, 260.0), 1.0, view) {
+            Ok(app) => Some(app),
+            Err(error) => {
+                if std::env::var_os("CI").is_some() || std::env::var_os("RUI_REQUIRE_GPU").is_some()
+                {
+                    panic!("registry fixture headless test requires a wgpu adapter: {error}");
+                }
+                eprintln!("skipping headless test: {error}");
+                None
+            }
+        }
     }
 
     #[test]

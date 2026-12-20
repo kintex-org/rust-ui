@@ -25,12 +25,17 @@ stories: ["default","empty","async_loading","dialog"]
 //   `icon` of an item carries its size and muted color itself; icons placed in
 //   the children are not styled.
 // - `sr-only` does not exist; the dialog header uses an absolute, 1 px,
-//   transparent box that stays in the accessibility tree.
+//   transparent box that stays in the accessibility tree and is mounted inside
+//   the content, so it exists only while the dialog is open.
 // - `CommandDialog` rebuilds its body through a `content` factory like the
 //   registry dialog item, because the primitive unmounts the layer on close.
 //   The dialog-specific sizes that shadcn/ui expresses with child selectors
 //   are applied by the parts through a context; the group spacing between
-//   sibling groups (`… ~ [cmdk-group]:pt-0`) has no counterpart.
+//   sibling groups (`… ~ [cmdk-group]:pt-0`) has no counterpart. It forwards
+//   the command settings (`value`, callbacks, highlight, `filter`,
+//   `filtering`, `loops`); an uncontrolled search starts again from its
+//   initial value after close and reopen, while a controlled value stays with
+//   the app.
 // - `placeholder:text-muted-foreground` and `scroll-py-1` are missing from the
 //   style engine and are omitted, and `border-b` gets the explicit
 //   `border-border` color. `CommandLoading` has no shadcn/ui counterpart and
@@ -158,6 +163,13 @@ pub struct CommandDialogProps {
     show_close_button: bool,
     class: Prop<Class>,
     on_open_change: rui::Callback<bool>,
+    value: Prop<String>,
+    on_value_change: rui::Callback<String>,
+    highlighted_value: Prop<Option<String>>,
+    on_highlighted_value_change: rui::Callback<Option<String>>,
+    filter: Option<FilterFn>,
+    filtering: Prop<bool>,
+    loops: bool,
     content: std::rc::Rc<dyn Fn() -> AnyView>,
 }
 
@@ -170,6 +182,13 @@ pub struct CommandDialogPropsBuilder {
     show_close_button: Option<bool>,
     class: Option<Prop<Class>>,
     on_open_change: Option<rui::Callback<bool>>,
+    value: Option<Prop<String>>,
+    on_value_change: Option<rui::Callback<String>>,
+    highlighted_value: Option<Prop<Option<String>>>,
+    on_highlighted_value_change: Option<rui::Callback<Option<String>>>,
+    filter: Option<FilterFn>,
+    filtering: Option<Prop<bool>>,
+    loops: Option<bool>,
     content: Option<std::rc::Rc<dyn Fn() -> AnyView>>,
 }
 
@@ -219,6 +238,59 @@ impl CommandDialogPropsBuilder {
         self
     }
 
+    /// Sets the controlled search text, or the initial text of an uncontrolled
+    /// palette for a plain string. An uncontrolled palette starts again from
+    /// this value each time the dialog opens; a controlled value stays with
+    /// the app.
+    pub fn value<M>(mut self, value: impl IntoProp<String, M>) -> Self {
+        self.value = Some(value.into_prop());
+        self
+    }
+
+    /// Sets the callback fired with the changed search text.
+    pub fn on_value_change<M>(mut self, callback: impl IntoCallback<String, M>) -> Self {
+        self.on_value_change = Some(callback.into_callback());
+        self
+    }
+
+    /// Sets the controlled highlighted item value, or its initial value for an
+    /// uncontrolled palette for a plain option.
+    pub fn highlighted_value<M>(
+        mut self,
+        highlighted_value: impl IntoProp<Option<String>, M>,
+    ) -> Self {
+        self.highlighted_value = Some(highlighted_value.into_prop());
+        self
+    }
+
+    /// Sets the callback fired with the requested highlighted value.
+    pub fn on_highlighted_value_change<M>(
+        mut self,
+        callback: impl IntoCallback<Option<String>, M>,
+    ) -> Self {
+        self.on_highlighted_value_change = Some(callback.into_callback());
+        self
+    }
+
+    /// Sets a custom filter replacing `rui::primitives::command::default_filter`.
+    pub fn filter(mut self, filter: impl Into<Option<FilterFn>>) -> Self {
+        self.filter = filter.into();
+        self
+    }
+
+    /// Sets whether items are filtered by the search text (default `true`);
+    /// disable it when results arrive asynchronously.
+    pub fn filtering<M>(mut self, filtering: impl IntoProp<bool, M>) -> Self {
+        self.filtering = Some(filtering.into_prop());
+        self
+    }
+
+    /// Sets whether arrow navigation wraps past the first and last entry.
+    pub fn loops(mut self, loops: bool) -> Self {
+        self.loops = Some(loops);
+        self
+    }
+
     /// Sets the command body factory. It runs on every open, because the
     /// dialog primitive unmounts the layer on close and static children cannot
     /// be mounted twice.
@@ -242,6 +314,17 @@ impl CommandDialogPropsBuilder {
             on_open_change: self
                 .on_open_change
                 .unwrap_or_else(|| rui::Callback::new(|_| {})),
+            value: self.value.unwrap_or(Prop::Value(String::new())),
+            on_value_change: self
+                .on_value_change
+                .unwrap_or_else(|| rui::Callback::new(|_: String| {})),
+            highlighted_value: self.highlighted_value.unwrap_or(Prop::Value(None)),
+            on_highlighted_value_change: self
+                .on_highlighted_value_change
+                .unwrap_or_else(|| rui::Callback::new(|_: Option<String>| {})),
+            filter: self.filter,
+            filtering: self.filtering.unwrap_or(Prop::Value(true)),
+            loops: self.loops.unwrap_or(false),
             content: self
                 .content
                 .unwrap_or_else(|| std::rc::Rc::new(|| AnyView::new(()))),
@@ -251,13 +334,21 @@ impl CommandDialogPropsBuilder {
 
 /// A command palette inside a modal dialog.
 ///
-/// The dialog title and description are rendered first for assistive
-/// technology and hidden visually. The first focusable part, the
-/// [`CommandInput`], receives focus on open; focus returns to the element that
-/// was focused before opening when the dialog closes on Escape, on the close
-/// button, or through a controlled `open`. Choosing an item closes the dialog
-/// when its `on_select` clears the controlled `open` signal. `class` is
-/// reactive and merges over the dialog content style.
+/// The dialog title and description are mounted inside the content while the
+/// dialog is open, hidden visually for assistive technology, so they name and
+/// describe the modal without staying in the accessibility tree while it is
+/// closed. The first focusable part, the [`CommandInput`], receives focus on
+/// open; focus returns to the element that was focused before opening when the
+/// dialog closes on Escape, on the close button, or through a controlled
+/// `open`. Choosing an item closes the dialog when its `on_select` clears the
+/// controlled `open` signal.
+///
+/// The command settings `value`, `on_value_change`, `highlighted_value`,
+/// `on_highlighted_value_change`, `filter`, `filtering`, and `loops` have the
+/// same meaning as on [`Command`]. The command body mounts with the dialog
+/// layer: an uncontrolled search and highlight start again from their initial
+/// values after close and reopen, while a controlled value keeps the state the
+/// app holds. `class` is reactive and merges over the dialog content style.
 #[allow(non_snake_case)]
 pub fn CommandDialog(props: CommandDialogProps) -> impl View {
     let CommandDialogProps {
@@ -267,22 +358,34 @@ pub fn CommandDialog(props: CommandDialogProps) -> impl View {
         show_close_button,
         class: user,
         on_open_change,
+        value,
+        on_value_change,
+        highlighted_value,
+        on_highlighted_value_change,
+        filter,
+        filtering,
+        loops,
         content,
     } = props;
     let content_class = {
         let user = user;
         move || DIALOG_CONTENT_CLASS.merge(user.get())
     };
+    let title_for_content = title;
+    let description_for_content = description;
     let content_for_palette = std::rc::Rc::clone(&content);
+    let value_for_palette = value;
+    let on_value_change_for_palette = on_value_change;
+    let highlighted_for_palette = highlighted_value;
+    let on_highlighted_change_for_palette = on_highlighted_value_change;
+    let filter_for_palette = filter;
+    let filtering_for_palette = filtering;
+    let loops_for_palette = loops;
     view! {
         <Dialog
             open={open}
             on_open_change={move |next: bool| on_open_change.call(next)}
         >
-            <DialogHeader class={SR_ONLY_CLASS}>
-                <DialogTitle>{text(title.clone())}</DialogTitle>
-                <DialogDescription>{text(description.clone())}</DialogDescription>
-            </DialogHeader>
             <DialogOverlay />
             <DialogContent
                 class={content_class}
@@ -290,15 +393,36 @@ pub fn CommandDialog(props: CommandDialogProps) -> impl View {
                 content={move || {
                     provide_context(InCommandDialog);
                     let body = content_for_palette();
-                    let palette = view! { <Command>{body}</Command> };
-                    FocusScope(
+                    let palette = view! {
+                        <Command
+                            value={value_for_palette.clone()}
+                            on_value_change={on_value_change_for_palette.clone()}
+                            highlighted_value={highlighted_for_palette.clone()}
+                            on_highlighted_value_change={on_highlighted_change_for_palette.clone()}
+                            filter={filter_for_palette.clone()}
+                            filtering={filtering_for_palette.clone()}
+                            loops={loops_for_palette}
+                        >
+                            {body}
+                        </Command>
+                    };
+                    let scope = FocusScope(
                         FocusScopeProps::builder()
                             .trapped(false)
                             .auto_focus(false)
                             .restore(true)
                             .child(palette)
                             .build(),
-                    )
+                    );
+                    view! {
+                        <>
+                            <DialogHeader class={SR_ONLY_CLASS}>
+                                <DialogTitle>{text(title_for_content.clone())}</DialogTitle>
+                                <DialogDescription>{text(description_for_content.clone())}</DialogDescription>
+                            </DialogHeader>
+                            {scope}
+                        </>
+                    }
                 }}
             />
         </Dialog>
