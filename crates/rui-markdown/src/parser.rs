@@ -1011,93 +1011,15 @@ fn push_text(text: &str, autolink: bool, out: &mut Vec<Inline>) {
     }
 }
 
-fn repair_one_trailing_link(core: &str) -> String {
-    let bytes = core.as_bytes();
-    if let Some(stripped) = core.strip_suffix('!') {
-        let mut before = stripped.len();
-        let mut backslashes = 0usize;
-        while before > 0 && bytes[before - 1] == b'\\' {
-            backslashes += 1;
-            before -= 1;
-        }
-        if backslashes.is_multiple_of(2) {
-            return stripped.to_string();
-        }
-    }
-    let mut open = None;
-    for index in (0..bytes.len()).rev() {
-        if bytes[index] == b'[' {
-            let mut backslashes = 0usize;
-            let mut before = index;
-            while before > 0 && bytes[before - 1] == b'\\' {
-                backslashes += 1;
-                before -= 1;
-            }
-            if backslashes.is_multiple_of(2) {
-                open = Some(index);
-                break;
-            }
-        }
-    }
-    let Some(open) = open else {
-        return core.to_string();
-    };
-    let mut image_start = None;
-    if open > 0 && bytes[open - 1] == b'!' {
-        let mut before = open - 1;
-        let mut backslashes = 0usize;
-        while before > 0 && bytes[before - 1] == b'\\' {
-            backslashes += 1;
-            before -= 1;
-        }
-        if backslashes.is_multiple_of(2) {
-            image_start = Some(open - 1);
-        }
-    }
-    let after_open = &core[open + 1..];
-    let Some(close_rel) = after_open.find(']') else {
-        if let Some(start) = image_start {
-            return core[..start].to_string();
-        }
-        let mut out = String::with_capacity(core.len() - 1);
-        out.push_str(&core[..open]);
-        out.push_str(after_open);
-        return out;
-    };
-    let close = open + 1 + close_rel;
-    let after_close = &core[close + 1..];
-    if after_close.is_empty() {
-        if let Some(start) = image_start {
-            return core[..start].to_string();
-        }
-        let mut out = String::with_capacity(core.len() - 2);
-        out.push_str(&core[..open]);
-        out.push_str(&core[open + 1..close]);
-        return out;
-    }
-    if let Some(rest) = after_close.strip_prefix('(')
-        && !rest.contains(')')
-    {
-        if let Some(start) = image_start {
-            return core[..start].to_string();
-        }
-        let mut out = String::with_capacity(close);
-        out.push_str(&core[..open]);
-        out.push_str(&core[open + 1..close]);
-        return out;
-    }
-    core.to_string()
+struct Bracket {
+    open: usize,
+    image_start: Option<usize>,
+    close: Option<usize>,
 }
 
-fn repair_trailing_link(core: &str) -> String {
-    let mut current = repair_one_trailing_link(core);
-    loop {
-        let next = repair_one_trailing_link(&current);
-        if next == current {
-            return current;
-        }
-        current = next;
-    }
+struct IncompleteLink {
+    bracket: Bracket,
+    close: usize,
 }
 
 struct OpenDelimiter {
@@ -1115,62 +1037,185 @@ fn is_punct(value: Option<char>) -> bool {
     value.is_some_and(|c| c.is_ascii_punctuation())
 }
 
+fn find_closing_backticks(
+    core: &str,
+    start: usize,
+    run: usize,
+    scanned: &mut usize,
+) -> Option<usize> {
+    let bytes = core.as_bytes();
+    let mut index = start;
+    while index < bytes.len() {
+        *scanned += 1;
+        if bytes[index] == b'`' {
+            let count = bytes[index..].iter().take_while(|b| **b == b'`').count();
+            *scanned += count;
+            if count == run {
+                return Some(index + count);
+            }
+            index += count;
+        } else {
+            let len = core[index..].chars().next().map_or(1, char::len_utf8);
+            index += len;
+            *scanned += len.saturating_sub(1);
+        }
+    }
+    None
+}
+
+fn scan_link_target(core: &str, open: usize, scanned: &mut usize) -> Option<usize> {
+    let bytes = core.as_bytes();
+    let mut depth = 0usize;
+    let mut index = open;
+    while index < bytes.len() {
+        *scanned += 1;
+        match bytes[index] {
+            b'\\' => {
+                index += 1;
+                if index < bytes.len() {
+                    let len = core[index..].chars().next().map_or(1, char::len_utf8);
+                    index += len;
+                }
+            }
+            b'(' => {
+                depth += 1;
+                index += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                index += 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {
+                let len = core[index..].chars().next().map_or(1, char::len_utf8);
+                index += len;
+                *scanned += len.saturating_sub(1);
+            }
+        }
+    }
+    None
+}
+
 fn repair_inline(core: &str) -> String {
-    let mut core = repair_trailing_link(core);
-    let mut stack: Vec<OpenDelimiter> = Vec::new();
+    let mut scanned = 0usize;
+    repair_inline_impl(core, &mut scanned)
+}
+
+#[cfg(test)]
+pub(crate) fn repair_inline_measured(core: &str) -> (String, usize) {
+    let mut scanned = 0usize;
+    let repaired = repair_inline_impl(core, &mut scanned);
+    (repaired, scanned)
+}
+
+fn map_without_deletions(merged: &[Range<usize>], prefix: &[usize], pos: usize) -> (bool, usize) {
+    let index = merged.partition_point(|range| range.end <= pos);
+    let mut removed = prefix[index];
+    let mut deleted = false;
+    if let Some(range) = merged.get(index)
+        && range.start <= pos
+        && pos < range.end
+    {
+        deleted = true;
+        removed += pos - range.start;
+    }
+    (deleted, pos - removed)
+}
+
+fn repair_inline_impl(core: &str, scanned: &mut usize) -> String {
+    let bytes = core.as_bytes();
+    let mut brackets: Vec<Bracket> = Vec::new();
+    let mut delimiters: Vec<OpenDelimiter> = Vec::new();
+    let mut edits: Vec<Range<usize>> = Vec::new();
+    let mut incomplete: Option<IncompleteLink> = None;
+    let mut trailing_closed: Option<Bracket> = None;
+    let mut last_escaped: Option<usize> = None;
     let mut index = 0usize;
     while index < core.len() {
+        *scanned += 1;
         let Some(ch) = core[index..].chars().next() else {
             break;
         };
         if ch == '\\' {
             index += 1;
             if index < core.len() {
-                index += core[index..].chars().next().map_or(1, char::len_utf8);
+                let escaped = index;
+                let len = core[index..].chars().next().map_or(1, char::len_utf8);
+                index += len;
+                last_escaped = Some(escaped);
             }
             continue;
         }
         if ch == '`' {
-            let run = core[index..].bytes().take_while(|b| *b == b'`').count();
-            let mut search = index + run;
-            let mut found = None;
-            while search < core.len() {
-                if core.as_bytes()[search] == b'`' {
-                    let count = core.as_bytes()[search..]
-                        .iter()
-                        .take_while(|b| **b == b'`')
-                        .count();
-                    if count == run {
-                        found = Some(search + count);
-                        break;
-                    }
-                    search += count;
-                } else {
-                    search += core[search..].chars().next().map_or(1, char::len_utf8);
-                }
-            }
-            if let Some(end) = found {
+            let run = bytes[index..].iter().take_while(|b| **b == b'`').count();
+            *scanned += run;
+            let after = index + run;
+            if let Some(end) = find_closing_backticks(core, after, run, scanned) {
                 index = end;
                 continue;
             }
-            stack.push(OpenDelimiter {
+            delimiters.push(OpenDelimiter {
                 ch: '`',
                 remaining: run,
                 start: index,
-                content_start: index + run,
+                content_start: after,
             });
             break;
         }
+        if ch == '[' {
+            let image_start =
+                if index > 0 && bytes[index - 1] == b'!' && last_escaped != Some(index - 1) {
+                    Some(index - 1)
+                } else {
+                    None
+                };
+            brackets.push(Bracket {
+                open: index,
+                image_start,
+                close: None,
+            });
+            index += 1;
+            continue;
+        }
+        if ch == ']' {
+            if let Some(mut bracket) = brackets.pop() {
+                bracket.close = Some(index);
+                let next = index + 1;
+                if bytes.get(next) == Some(&b'(') {
+                    if let Some(end) = scan_link_target(core, next, scanned) {
+                        index = end;
+                        continue;
+                    }
+                    incomplete = Some(IncompleteLink {
+                        bracket,
+                        close: index,
+                    });
+                    break;
+                }
+                if next == core.len() {
+                    trailing_closed = Some(bracket);
+                }
+            }
+            index += 1;
+            continue;
+        }
+        if ch == '!' {
+            if index + 1 == core.len() && last_escaped != Some(index) {
+                edits.push(index..index + 1);
+            }
+            index += 1;
+            continue;
+        }
         if ch == '*' || ch == '_' || ch == '~' {
-            let run = core[index..]
-                .chars()
-                .take_while(|c| *c == ch)
-                .map(char::len_utf8)
-                .sum::<usize>()
-                / ch.len_utf8();
-            let length = run * ch.len_utf8();
+            let run = bytes[index..]
+                .iter()
+                .take_while(|b| **b == ch as u8)
+                .count();
+            *scanned += run;
             let prev = core[..index].chars().next_back();
-            let next = core[index + length..].chars().next();
+            let next = core[index + run..].chars().next();
             let left = !is_space(next) && (!is_punct(next) || is_space(prev) || is_punct(prev));
             let right = !is_space(prev) && (!is_punct(prev) || is_space(next) || is_punct(next));
             let (can_open, can_close) = if ch == '_' {
@@ -1183,47 +1228,147 @@ fn repair_inline(core: &str) -> String {
             };
             let mut remaining = if can_close { run } else { 0 };
             while remaining > 0 {
-                let Some(position) = stack.iter().rposition(|open| open.ch == ch) else {
+                let Some(position) = delimiters
+                    .iter()
+                    .rposition(|open| open.ch == ch && open.remaining > 0)
+                else {
                     break;
                 };
-                if remaining >= stack[position].remaining {
-                    remaining -= stack[position].remaining;
-                    stack.remove(position);
+                if remaining >= delimiters[position].remaining {
+                    remaining -= delimiters[position].remaining;
+                    delimiters[position].remaining = 0;
                 } else {
-                    stack[position].remaining -= remaining;
+                    delimiters[position].remaining -= remaining;
                     remaining = 0;
                 }
             }
             let open_len = if can_close { remaining } else { run };
-            if (index + length == core.len() || can_open) && open_len > 0 {
-                stack.push(OpenDelimiter {
+            if (index + run == core.len() || can_open) && open_len > 0 {
+                delimiters.push(OpenDelimiter {
                     ch,
                     remaining: open_len,
                     start: index,
-                    content_start: index + length,
+                    content_start: index + run,
                 });
             }
-            index += length;
+            index += run;
             continue;
         }
         index += ch.len_utf8();
     }
-    let mut len = core.len();
-    while let Some(top) = stack.last() {
+
+    let add_open = |bracket: &Bracket, edits: &mut Vec<Range<usize>>| {
+        if let Some(start) = bracket.image_start {
+            edits.push(start..core.len());
+        } else {
+            edits.push(bracket.open..bracket.open + 1);
+        }
+    };
+    if let Some(incomplete) = incomplete {
+        for bracket in &brackets {
+            add_open(bracket, &mut edits);
+        }
+        let bracket = incomplete.bracket;
+        if let Some(start) = bracket.image_start {
+            edits.push(start..core.len());
+        } else {
+            edits.push(bracket.open..bracket.open + 1);
+            edits.push(incomplete.close..core.len());
+        }
+    } else if let Some(bracket) = trailing_closed {
+        for outer in &brackets {
+            add_open(outer, &mut edits);
+        }
+        if let Some(start) = bracket.image_start {
+            edits.push(start..core.len());
+        } else {
+            edits.push(bracket.open..bracket.open + 1);
+            if let Some(close) = bracket.close {
+                edits.push(close..close + 1);
+            }
+        }
+    } else {
+        for bracket in &brackets {
+            if let Some(start) = bracket.image_start {
+                edits.push(start..core.len());
+                break;
+            }
+            edits.push(bracket.open..bracket.open + 1);
+        }
+    }
+
+    edits.retain(|range| range.start < range.end && range.start < core.len());
+    for range in &mut edits {
+        range.end = range.end.min(core.len());
+    }
+    edits.sort_unstable_by_key(|range| range.start);
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(edits.len());
+    for range in edits {
+        if let Some(last) = merged.last_mut()
+            && range.start <= last.end
+        {
+            last.end = last.end.max(range.end);
+        } else {
+            merged.push(range);
+        }
+    }
+    let mut prefix = Vec::with_capacity(merged.len() + 1);
+    prefix.push(0usize);
+    for range in &merged {
+        prefix.push(prefix.last().copied().unwrap_or(0) + (range.end - range.start));
+    }
+    let mut edited = String::with_capacity(core.len());
+    let mut cursor = 0usize;
+    for range in &merged {
+        if range.start > cursor {
+            edited.push_str(&core[cursor..range.start]);
+        }
+        cursor = range.end;
+    }
+    if cursor < core.len() {
+        edited.push_str(&core[cursor..]);
+    }
+    *scanned += core.len();
+
+    delimiters.retain(|open| open.remaining > 0);
+    let mut mapped: Vec<OpenDelimiter> = Vec::with_capacity(delimiters.len());
+    for open in delimiters {
+        let (deleted, start) = map_without_deletions(&merged, &prefix, open.start);
+        if deleted {
+            continue;
+        }
+        let (_, content_start) = map_without_deletions(&merged, &prefix, open.content_start);
+        let content_start = content_start.clamp(start, edited.len());
+        if start <= edited.len()
+            && edited.is_char_boundary(start)
+            && edited.is_char_boundary(content_start)
+        {
+            mapped.push(OpenDelimiter {
+                ch: open.ch,
+                remaining: open.remaining,
+                start,
+                content_start,
+            });
+        }
+    }
+    *scanned += mapped.len();
+
+    let mut len = edited.len();
+    while let Some(top) = mapped.last() {
         if top.content_start >= len {
             len = top.start;
-            core.truncate(top.start);
-            stack.pop();
+            edited.truncate(top.start);
+            mapped.pop();
         } else {
             break;
         }
     }
-    for open in stack.iter().rev() {
+    for open in mapped.iter().rev() {
         for _ in 0..open.remaining {
-            core.push(open.ch);
+            edited.push(open.ch);
         }
     }
-    core
+    edited
 }
 
 fn strip_partial_fence_line(source: &str) -> Option<&str> {
@@ -1304,6 +1449,10 @@ fn trailing_line_start(source: &str) -> Option<usize> {
     Some(content.rfind('\n').map_or(0, |p| p + 1))
 }
 
+fn is_incomplete_task_marker(text: &str) -> bool {
+    matches!(text.trim(), "[" | "[x" | "[X" | "[ ]" | "[x]" | "[X]")
+}
+
 fn is_partial_block_marker(line: &str) -> bool {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -1327,8 +1476,52 @@ fn is_partial_block_marker(line: &str) -> bool {
     false
 }
 
+fn looks_like_delimiter_prefix(line: &str) -> bool {
+    !line.trim().is_empty()
+        && line
+            .chars()
+            .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+}
+
+fn pipe_lines_decided_not_table(source: &str) -> bool {
+    let lines: Vec<&str> = source.split('\n').collect();
+    for pair in lines.windows(2) {
+        let line = pair[0];
+        let next = pair[1];
+        let rest = line.trim_start_matches(' ');
+        let leading = line.len() - rest.len();
+        if leading <= 3 && rest.starts_with('|') {
+            if next.trim().is_empty() {
+                continue;
+            }
+            if !looks_like_delimiter_prefix(next) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn tail_is_closing(tail: &str) -> bool {
+    let mut pipes = 0usize;
+    for ch in tail.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if ch == '|' {
+            pipes += 1;
+            if pipes > 1 {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
 fn strip_unfinished_block_lines(mut source: &str, allow_pipes: bool, allow_partial: bool) -> &str {
-    if allow_pipes {
+    if allow_pipes && !pipe_lines_decided_not_table(source) {
         while let Some(line_start) = trailing_line_start(source) {
             let content = source.trim_end_matches(['\n', '\r']);
             let line = &content[line_start..];
@@ -1401,6 +1594,16 @@ pub(crate) fn repair_open_source(
     let RepairLeaf::Inline(leaf_range) = leaf else {
         return Some(working.to_string());
     };
+    let original_start = leaf_range.start.saturating_sub(base);
+    let original_end = leaf_range.end.saturating_sub(base).min(slice.len());
+    if original_start < original_end
+        && original_start <= slice.len()
+        && slice.is_char_boundary(original_start)
+        && slice.is_char_boundary(original_end)
+        && !tail_is_closing(&slice[original_end..])
+    {
+        return Some(working.to_string());
+    }
     let start = leaf_range.start.saturating_sub(base);
     let end = leaf_range.end.saturating_sub(base).min(working.len());
     if start >= end || start > working.len() {
@@ -1412,6 +1615,9 @@ pub(crate) fn repair_open_source(
     }
     let (head, rest) = working.split_at(start);
     let (leaf_slice, tail) = rest.split_at(end - start);
+    if !tail_is_closing(tail) {
+        return Some(working.to_string());
+    }
     let leaf_working = if allow_structural {
         strip_unfinished_block_lines(leaf_slice, true, true)
     } else {
@@ -1419,7 +1625,11 @@ pub(crate) fn repair_open_source(
     };
     let leaf_end = leaf_working.trim_end().len();
     let (leaf_core, leaf_tail) = leaf_working.split_at(leaf_end);
-    let mut repaired_leaf = repair_inline(leaf_core);
+    let mut repaired_leaf = if is_incomplete_task_marker(leaf_core) {
+        String::new()
+    } else {
+        repair_inline(leaf_core)
+    };
     repaired_leaf.push_str(leaf_tail);
     let mut result = String::with_capacity(head.len() + repaired_leaf.len() + tail.len());
     result.push_str(head);
@@ -1565,6 +1775,29 @@ mod tests {
                 streamed_chunks(&source, 5),
                 expected,
                 "chunked generated case {case}: {source:?}"
+            );
+        }
+    }
+    #[test]
+    fn repair_inline_scan_cost_is_linear() {
+        let mut growing = String::new();
+        for len in 1..=199 {
+            growing.push_str(&"`".repeat(len));
+            growing.push('x');
+        }
+        let cases = [
+            ("brackets", "[".repeat(20_000)),
+            ("stars", "*".repeat(20_000)),
+            ("underscores", "_".repeat(20_000)),
+            ("backticks", growing),
+            ("images", "![".repeat(10_000)),
+        ];
+        for (name, input) in cases {
+            let (_, scanned) = repair_inline_measured(&input);
+            assert!(
+                scanned <= input.len() * 12,
+                "{name}: scanned {scanned} bytes for {} input bytes",
+                input.len()
             );
         }
     }

@@ -41,10 +41,11 @@ fn block_text(block: &Block) -> String {
             .join(" "),
         Block::CodeBlock { text, .. } => text.clone(),
         Block::Table(table) => table
-            .rows
+            .head
             .iter()
-            .flatten()
+            .chain(table.rows.iter().flatten())
             .map(|cell| inline_text(cell))
+            .filter(|text| !text.is_empty())
             .collect::<Vec<_>>()
             .join(" "),
         Block::ThematicBreak => String::new(),
@@ -191,7 +192,7 @@ fn repair_uses_only_the_last_inline_leaf() {
     let table = "| a |\n| --- |\n| 5*3 |\n| next |";
     let mut stream = MarkdownStream::new();
     stream.append(table);
-    assert_eq!(block_text(&stream.blocks()[0].block), "5*3 next");
+    assert_eq!(block_text(&stream.blocks()[0].block), "a 5*3 next");
 
     let quote = "> 5*3\n>\n> next";
     let mut stream = MarkdownStream::new();
@@ -364,6 +365,8 @@ Here are the steps:
 
 See https://example.com/path and _another_ emphasis.
 
+Inline code like `vec[0]`, `&[u8]`, `#[derive(Debug)]`, and `a_b * c !` stays literal.
+
 Task:
 - [ ] open item
 - [x] done item
@@ -375,13 +378,6 @@ Task:
         stream.finish();
         visible(stream.blocks())
     };
-    let marker_chars = "*_~`[]()#|>!-";
-    for ch in marker_chars.chars() {
-        assert!(
-            !final_visible.contains(ch),
-            "test answer final text contains marker {ch:?}: {final_visible:?}"
-        );
-    }
 
     let mut stream = MarkdownStream::new();
     let mut seen_kinds: std::collections::HashMap<u64, &'static str> =
@@ -390,13 +386,11 @@ Task:
     for (index, ch) in answer.char_indices() {
         stream.append(&answer[index..index + ch.len_utf8()]);
         let text = visible(stream.blocks());
-        for marker in marker_chars.chars() {
-            assert!(
-                !text.contains(marker),
-                "prefix {:?} leaked marker {marker:?} in {text:?}",
-                &answer[..index + ch.len_utf8()]
-            );
-        }
+        assert!(
+            final_visible.starts_with(&text),
+            "prefix {:?} showed {text:?}, final {final_visible:?}",
+            &answer[..index + ch.len_utf8()]
+        );
         for block in stream.blocks() {
             let kind = kind_name(&block.block);
             if let Some(previous) = seen_kinds.insert(block.id.value(), kind)
@@ -414,6 +408,112 @@ Task:
         );
     }
     assert!(!final_visible.is_empty());
+}
+
+/// New review point 1: code spans are opaque to bracket and delimiter repair.
+#[test]
+fn inline_code_is_opaque_to_repair() {
+    for source in [
+        "use `vec[0]` here",
+        "use `&[u8]` here",
+        "use `#[derive(Debug)]` here",
+    ] {
+        let final_visible = {
+            let mut stream = MarkdownStream::new();
+            stream.append(source);
+            stream.finish();
+            visible(stream.blocks())
+        };
+        let mut stream = MarkdownStream::new();
+        for (index, ch) in source.char_indices() {
+            stream.append(&source[index..index + ch.len_utf8()]);
+            let text = visible(stream.blocks());
+            assert!(
+                final_visible.starts_with(&text),
+                "prefix {:?} of {source:?} showed {text:?}, final {final_visible:?}",
+                &source[..index + ch.len_utf8()]
+            );
+        }
+    }
+
+    let closed = "the `[` key and more text";
+    let mut stream = MarkdownStream::new();
+    stream.append(closed);
+    let expected = {
+        let mut full = MarkdownStream::new();
+        full.append(closed);
+        full.finish();
+        visible(full.blocks())
+    };
+    assert_eq!(visible(stream.blocks()), expected);
+
+    let open = "`foo!";
+    let mut stream = MarkdownStream::new();
+    stream.append(open);
+    assert_eq!(visible(stream.blocks()), "foo!");
+
+    let in_link = "[`a[0]`](https://exa";
+    let mut stream = MarkdownStream::new();
+    stream.append(in_link);
+    let text = visible(stream.blocks());
+    assert_eq!(text, "a[0]");
+    assert!(!text.contains("]("));
+}
+
+/// New review point 3: nested brackets and balanced destination parentheses.
+#[test]
+fn nested_and_parenthesised_links_hold_markers() {
+    let nested = "[a [b] c](https://exa";
+    let mut stream = MarkdownStream::new();
+    stream.append(nested);
+    let text = visible(stream.blocks());
+    assert!(!text.contains("]("), "leaked link marker in {text:?}");
+    assert_eq!(text, "a [b] c");
+
+    let parens = "[a](https://x.test/y_(z)";
+    let mut stream = MarkdownStream::new();
+    stream.append(parens);
+    let text = visible(stream.blocks());
+    assert!(!text.contains("]("), "leaked link marker in {text:?}");
+    assert_eq!(text, "a");
+
+    let complete = "[a](https://x.test/y_(z))";
+    let mut stream = MarkdownStream::new();
+    stream.append(complete);
+    assert_eq!(visible(stream.blocks()), "a");
+}
+
+/// New review point 4: only repair a leaf that is really at the end.
+#[test]
+fn repair_skips_finished_leaf_before_empty_row() {
+    let list = "- a *b\n- ";
+    let mut stream = MarkdownStream::new();
+    stream.append(list);
+    let Block::List(list) = &stream.blocks()[0].block else {
+        panic!("expected list");
+    };
+    assert_eq!(block_text(&list.items[0].blocks[0]), "a *b");
+
+    let quote = "> a *b\n>\n> ";
+    let mut stream = MarkdownStream::new();
+    stream.append(quote);
+    assert_eq!(block_text(&stream.blocks()[0].block), "a *b");
+
+    let table = "| a | b |\n| --- | --- |\n| *c | |";
+    let mut stream = MarkdownStream::new();
+    stream.append(table);
+    assert_eq!(block_text(&stream.blocks()[0].block), "a b *c");
+}
+
+/// New review point 4: pipe lines show once the second line is not a delimiter.
+#[test]
+fn pipe_lines_show_when_second_line_is_not_a_delimiter() {
+    let mut stream = MarkdownStream::new();
+    stream.append("| foo\n| bar\n");
+    assert_eq!(visible(stream.blocks()), "| foo | bar");
+
+    stream.append("| baz\n");
+    assert_eq!(visible(stream.blocks()), "| foo | bar | baz");
 }
 
 fn kind_name(block: &Block) -> &'static str {
