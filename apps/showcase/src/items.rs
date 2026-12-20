@@ -49,6 +49,7 @@ registry_item!(toggle_group, "toggle-group.rs");
 registry_item!(field, "field.rs");
 registry_item!(input_group, "input-group.rs");
 registry_item!(table, "table.rs");
+registry_item!(resizable, "resizable.rs");
 
 use rui::prelude::*;
 

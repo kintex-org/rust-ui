@@ -1,0 +1,17 @@
+{
+  "name": "resizable",
+  "type": "component",
+  "description": "Resizable panel group with panels and draggable handles, controlled sizes, constraints, collapsible panels, and keyboard resizing",
+  "version": "0.1.0",
+  "crates": [],
+  "registry_dependencies": [],
+  "files": [
+    {
+      "path": "resizable.rs",
+      "target": "src/ui/resizable.rs"
+    }
+  ],
+  "categories": [
+    "layout"
+  ]
+}

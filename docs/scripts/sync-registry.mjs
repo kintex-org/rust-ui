@@ -52,6 +52,7 @@ const GROUP_MAP = {
   tooltip: ['Overlays', 6],
   toast: ['Overlays', 7],
   'scroll-area': ['Layout', 1],
+  resizable: ['Layout', 2],
 }
 
 const BLOCK_ORDER = {

@@ -408,3 +408,24 @@ fn table_snapshots() {
         assert_themes(&mut app, name);
     }
 }
+
+#[test]
+fn resizable_snapshots() {
+    let stories: &[Story] = &[
+        ("resizable", Size::new(640., 360.), || {
+            AnyView::new(items::resizable::default())
+        }),
+        ("resizable-nested", Size::new(640., 360.), || {
+            AnyView::new(items::resizable::nested_and_collapsible())
+        }),
+    ];
+    for (name, size, build) in stories {
+        let Some(mut app) = app(
+            *size,
+            view! { <div class="flex h-full w-full items-center justify-center bg-background p-6 text-foreground">{build()}</div> },
+        ) else {
+            return;
+        };
+        assert_themes(&mut app, name);
+    }
+}

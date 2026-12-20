@@ -61,6 +61,7 @@ registry_item!(toggle_group, "toggle-group.rs");
 registry_item!(field, "field.rs");
 registry_item!(input_group, "input-group.rs");
 registry_item!(table, "table.rs");
+registry_item!(resizable, "resizable.rs");
 
 #[cfg(test)]
 mod tests {
@@ -80,9 +81,9 @@ mod tests {
     use super::{
         alert, alert_dialog, app_shell, avatar, badge, button, card, checkbox, collapsible,
         combobox, context_menu, dialog, dropdown_menu, empty, field, icon, input, input_group, kbd,
-        label, popover, progress, radio_group, scroll_area, select, separator, settings_page,
-        skeleton, slider, spinner, switch, table, tabs, textarea, toast, toggle, toggle_group,
-        tooltip,
+        label, popover, progress, radio_group, resizable, scroll_area, select, separator,
+        settings_page, skeleton, slider, spinner, switch, table, tabs, textarea, toast, toggle,
+        toggle_group, tooltip,
     };
 
     fn headless_app(root: impl View) -> Option<HeadlessApp> {
@@ -4121,5 +4122,235 @@ mod tests {
         app.scroll(center, 80.0, 0.0).expect("scroll table");
         settle(&mut app);
         assert!(app.tree().scroll_offset(container).x > 0.0);
+    }
+
+    fn resizable_group(sizes: Signal<Vec<f64>>) -> impl View {
+        view! {
+            <div class="h-40 w-[640px] bg-background text-foreground">
+                <resizable::ResizablePanelGroup
+                    label="Layout"
+                    sizes={sizes}
+                    on_sizes_change={move |next: Vec<f64>| sizes.set(next)}
+                >
+                    <resizable::ResizablePanel default_size=50.0 min_size=20.0 max_size=80.0 collapsible=true>
+                        <div class="h-full">"Left"</div>
+                    </resizable::ResizablePanel>
+                    <resizable::ResizableHandle with_handle=true label="Resize panel" />
+                    <resizable::ResizablePanel default_size=50.0 min_size=20.0>
+                        <div class="h-full">"Right"</div>
+                    </resizable::ResizablePanel>
+                </resizable::ResizablePanelGroup>
+            </div>
+        }
+    }
+
+    fn splitter_node(app: &mut HeadlessApp) -> NodeId {
+        app.query_one(&Query::by_role(AccessRole::Splitter).name("Resize panel"))
+            .expect("splitter")
+            .node_id()
+    }
+
+    #[test]
+    fn registry_resizable_drags_with_capture_clamps_and_resizes_with_keys() {
+        let sizes = signal(vec![50.0, 50.0]);
+        let Some(mut app) = headless_app(resizable_group(sizes)) else {
+            return;
+        };
+        let handle = splitter_node(&mut app);
+        assert_eq!(app.access_map()[&handle].numeric_value, Some(50.0));
+        assert_eq!(app.access_map()[&handle].min_numeric_value, Some(0.0));
+        assert_eq!(app.access_map()[&handle].max_numeric_value, Some(80.0));
+        let style = app.tree().node(handle).expect("handle").computed_style();
+        assert_eq!(style.cursor, rui::CursorStyle::ResizeHorizontal);
+        assert_eq!(
+            attr(&app, handle, "aria-orientation").as_deref(),
+            Some("vertical")
+        );
+
+        // Dragging captures the pointer and updates both adjacent panels.
+        let center = app.tree().node(handle).expect("handle").bounds().center();
+        app.pointer_event(
+            PointerPhase::Down,
+            center,
+            Some(rui::events::MouseButton::Left),
+            PointerKind::Mouse,
+        )
+        .expect("press");
+        assert_eq!(app.tree().pointer_capture(), Some(handle));
+        let moved = Point::new(center.x + 64.0, center.y);
+        app.pointer_event(PointerPhase::Move, moved, None, PointerKind::Mouse)
+            .expect("move");
+        app.pointer_event(
+            PointerPhase::Up,
+            moved,
+            Some(rui::events::MouseButton::Left),
+            PointerKind::Mouse,
+        )
+        .expect("release");
+        settle(&mut app);
+        assert_eq!(app.tree().pointer_capture(), None);
+        let left = sizes.get()[0];
+        assert!(left > 50.0 && left < 80.0, "dragged left size {left}");
+        assert!((sizes.get()[0] + sizes.get()[1] - 100.0).abs() < 1e-6);
+        let left_bounds = app
+            .tree()
+            .nodes()
+            .find(|node| {
+                node.classes()
+                    .iter()
+                    .any(|class| class.source().contains("resizable-panel-size"))
+            })
+            .expect("left panel")
+            .bounds();
+        let right_bounds = app
+            .tree()
+            .nodes()
+            .filter(|node| {
+                node.classes()
+                    .iter()
+                    .any(|class| class.source().contains("resizable-panel-size"))
+            })
+            .nth(1)
+            .expect("right panel")
+            .bounds();
+        assert!((left_bounds.size.width - 640.0 * sizes.get()[0] as f32 / 100.0).abs() < 6.0);
+        assert!(right_bounds.origin.x > left_bounds.origin.x);
+
+        // Clamping never goes past max/min, and NaN/negative input is projected.
+        app.click(Query::by_role(AccessRole::Splitter).name("Resize panel"))
+            .expect("focus handle");
+        app.key("End").expect("end");
+        settle(&mut app);
+        assert!((sizes.get()[0] - 80.0).abs() < 1e-6, "{:?}", sizes.get());
+        app.key("Home").expect("home");
+        settle(&mut app);
+        assert!(
+            (sizes.get()[0] - 0.0).abs() < 1e-6,
+            "collapsible min: {:?}",
+            sizes.get()
+        );
+        app.key("ArrowRight").expect("step");
+        settle(&mut app);
+        assert!(
+            (sizes.get()[0] - 20.0).abs() < 1e-6,
+            "expands to min: {:?}",
+            sizes.get()
+        );
+
+        // Enter collapses and expands the adjacent collapsible panel.
+        app.key("Enter").expect("collapse");
+        settle(&mut app);
+        assert!(sizes.get()[0].abs() < 1e-6, "{:?}", sizes.get());
+        let handle = splitter_node(&mut app);
+        assert_eq!(app.access_map()[&handle].numeric_value, Some(0.0));
+        app.key("Enter").expect("expand");
+        settle(&mut app);
+        assert!((sizes.get()[0] - 20.0).abs() < 1e-6, "{:?}", sizes.get());
+
+        sizes.set(vec![f64::NAN, -10.0, 50.0]);
+        settle(&mut app);
+        let handle = splitter_node(&mut app);
+        let value = app.access_map()[&handle]
+            .numeric_value
+            .expect("finite value");
+        assert!(
+            value.is_finite() && (0.0..=100.0).contains(&value),
+            "{value}"
+        );
+        for bounds in app
+            .tree()
+            .nodes()
+            .filter(|node| {
+                node.classes()
+                    .iter()
+                    .any(|class| class.source().contains("resizable-panel-size"))
+            })
+            .map(|node| node.bounds())
+        {
+            assert!(bounds.size.width.is_finite() && bounds.size.width >= 0.0);
+        }
+    }
+
+    #[test]
+    fn registry_resizable_vertical_nested_and_window_resize() {
+        let Some(mut app) = headless_app(view! {
+            <div class="h-60 w-72 bg-background text-foreground">
+                {resizable::nested_and_collapsible()}
+            </div>
+        }) else {
+            return;
+        };
+        // The vertical group has top/bottom panels and a horizontal handle.
+        let outer = app
+            .query_one(&Query::by_role(AccessRole::Splitter).name("Resize header"))
+            .expect("outer handle");
+        let outer_id = outer.node_id();
+        assert_eq!(
+            attr(&app, outer_id, "aria-orientation").as_deref(),
+            Some("horizontal")
+        );
+        let style = app.tree().node(outer_id).expect("handle").computed_style();
+        assert_eq!(style.cursor, rui::CursorStyle::ResizeVertical);
+        let before = app.access_map()[&outer_id].numeric_value.expect("value");
+        let center = app.tree().node(outer_id).expect("handle").bounds().center();
+        app.drag(center, Point::new(center.x, center.y + 18.0))
+            .expect("drag down");
+        settle(&mut app);
+        let after = app.access_map()[&outer_id].numeric_value.expect("value");
+        assert!(after > before, "{before} -> {after}");
+
+        // The nested horizontal group keeps its own sizes.
+        let inner = app
+            .query_one(&Query::by_role(AccessRole::Splitter).name("Resize columns"))
+            .expect("inner handle");
+        let inner_id = inner.node_id();
+        assert_eq!(
+            attr(&app, inner_id, "aria-orientation").as_deref(),
+            Some("vertical")
+        );
+        assert_eq!(app.access_map()[&inner_id].numeric_value, Some(50.0));
+
+        // Sizes are percentages, so a larger window keeps the ratio.
+        use rui::core::FrameServices;
+        use rui::test::Harness;
+        let sizes = signal(vec![30.0, 70.0]);
+        let mut harness = Harness::new();
+        harness.mount(view! {
+            <div class="h-40 w-full bg-background text-foreground">
+                <resizable::ResizablePanelGroup
+                    sizes={sizes}
+                    on_sizes_change={move |next: Vec<f64>| sizes.set(next)}
+                >
+                    <resizable::ResizablePanel default_size=30.0><div>"A"</div></resizable::ResizablePanel>
+                    <resizable::ResizableHandle label="Resize" />
+                    <resizable::ResizablePanel default_size=70.0><div>"B"</div></resizable::ResizablePanel>
+                </resizable::ResizablePanelGroup>
+            </div>
+        });
+        let mut layout = rui::backend::TaffyLayoutEngine::new();
+        let mut text = rui::text_backend::ParleyTextSystem::without_system_fonts();
+        for width in [400.0_f32, 800.0] {
+            let mut services = FrameServices::new(&mut layout, &mut text);
+            harness.frame(
+                &mut services,
+                Size::new(width, 200.0),
+                1.0,
+                std::time::Instant::now(),
+            );
+            let widths: Vec<f32> = harness
+                .tree()
+                .nodes()
+                .filter(|node| {
+                    node.classes()
+                        .iter()
+                        .any(|class| class.source().contains("resizable-panel-size"))
+                })
+                .map(|node| node.bounds().size.width)
+                .collect();
+            assert_eq!(widths.len(), 2);
+            let ratio = widths[0] / (widths[0] + widths[1]);
+            assert!((ratio - 0.30).abs() < 0.02, "{width}: {widths:?}");
+            assert!(widths.iter().all(|width| width.is_finite() && *width > 0.0));
+        }
     }
 }

@@ -151,6 +151,13 @@ against it and produces a hostable registry directory with inline contents.
     last body row, expanded rows and checkbox cells are missing (cells truncate
     by default instead of widening the table), and `selected` drives the
     selected row state.
+  - Resizable keeps panel sizes as percentages with `flex-grow`, so they
+    survive window resize and are projected to finite non-negative values
+    summing to 100. It uses `data-[orientation=…]:` instead of
+    `aria-[orientation=…]:`, an absolute hit-area child instead of the `after:`
+    pseudo element, and rotates the grip with the handle because child
+    selectors do not exist. Sizes, minimum, maximum and collapsed sizes are
+    percentages; Enter toggles the adjacent collapsible panel.
   - AlertDialog lacks the small size and the media area, Tabs the line
     variant and the vertical orientation, Combobox chips, groups and the
     remove button.
@@ -180,7 +187,9 @@ against it and produces a hostable registry directory with inline contents.
   `w-fit` list, trigger, content with `data-[state=active]:`), ScrollArea
   (viewport with rounded scrollbar thumb), Table (shared grid columns,
   header/body/footer, selected rows, hover, horizontal scrolling, truncating
-  cells).
+  cells) and Resizable (panel group, panels, handle with grip, horizontal,
+  vertical and nested groups, controlled sizes, min/max, collapsible panels,
+  pointer capture, keyboard resizing and the `splitter` role).
 - Display and feedback components:
   - Kbd (`Kbd` for one key, `KbdGroup` for a combination). It only shows its
     children and registers no shortcut.
@@ -318,7 +327,7 @@ shadcn/ui-styled components and blocks; `init` creates `src/ui/mod.rs`
 and `add` wires the copied modules. The fixture `apps/registry-fixture`
 compiles every registry item verbatim and checks mounting, basic interactions
 (Dialog, AlertDialog, Popover, menu, ContextMenu, Select, Combobox, Checkbox,
-RadioGroup, Slider, Textarea, ScrollArea, Table, Toast,
+RadioGroup, Slider, Textarea, ScrollArea, Table, Resizable, Toast,
 Tooltip, app shell) as well
 as the text contrasts in light and dark; a CLI integration test runs `init` +
 `add` of every registry item in a fresh temp project and builds offline.
