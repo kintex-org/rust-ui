@@ -203,6 +203,58 @@ fn filtering_hides_items_groups_and_separators() {
 }
 
 #[test]
+fn group_heading_uses_its_own_class_and_hides_with_the_group() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let view = command::Root(
+        command::RootProps::builder()
+            .class(class("flex flex-col w-[360px]"))
+            .children(
+                Children::new().child(input()).child(command::List(
+                    command::ListProps::builder()
+                        .class(class("flex flex-col w-[320px]"))
+                        .children(
+                            Children::new()
+                                .child(command::Group(
+                                    command::GroupProps::builder()
+                                        .heading("Fruit")
+                                        .heading_class(class("text-xs text-muted-foreground"))
+                                        .class(class("flex flex-col w-[320px]"))
+                                        .children(
+                                            Children::new()
+                                                .child(item(&log, "apple", "apple", false)),
+                                        )
+                                        .build(),
+                                ))
+                                .child(command::Empty(
+                                    command::PartProps::builder().test_id("empty").build(),
+                                )),
+                        )
+                        .build(),
+                )),
+            )
+            .build(),
+    );
+    let Some(mut app) = app_with(view) else {
+        return;
+    };
+    focus_input(&mut app);
+    let heading = app
+        .query_one(&Query::by_role(AccessRole::Heading).name("Fruit"))
+        .expect("heading");
+    let node = app.tree().node(heading.node_id()).expect("heading node");
+    assert!(
+        node.classes()
+            .iter()
+            .any(|class| class.source().contains("text-muted-foreground")),
+        "the heading carries its own class"
+    );
+
+    app.type_text("zzz").expect("hide all items");
+    assert!(app.query(&Query::by_text("Fruit")).unwrap().is_empty());
+    assert!(app.query_one(&Query::by_test_id("empty")).is_ok());
+}
+
+#[test]
 fn force_mount_keeps_item_and_group_visible() {
     let log = Rc::new(RefCell::new(Vec::new()));
     let view = command::Root(

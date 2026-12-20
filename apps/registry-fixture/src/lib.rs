@@ -46,6 +46,7 @@ registry_item!(alert_dialog, "alert-dialog.rs");
 registry_item!(popover, "popover.rs");
 registry_item!(context_menu, "context-menu.rs");
 registry_item!(combobox, "combobox.rs");
+registry_item!(command, "command.rs");
 registry_item!(scroll_area, "scroll-area.rs");
 registry_item!(kbd, "kbd.rs");
 registry_item!(spinner, "spinner.rs");
@@ -81,10 +82,10 @@ mod tests {
 
     use super::{
         alert, alert_dialog, app_shell, avatar, badge, button, card, checkbox, collapsible,
-        combobox, context_menu, dialog, dropdown_menu, empty, field, icon, input, input_group, kbd,
-        label, popover, progress, radio_group, resizable, scroll_area, select, separator,
-        settings_page, sheet, skeleton, slider, spinner, switch, table, tabs, textarea, toast,
-        toggle, toggle_group, tooltip,
+        combobox, command, context_menu, dialog, dropdown_menu, empty, field, icon, input,
+        input_group, kbd, label, popover, progress, radio_group, resizable, scroll_area, select,
+        separator, settings_page, sheet, skeleton, slider, spinner, switch, table, tabs, textarea,
+        toast, toggle, toggle_group, tooltip,
     };
 
     fn headless_app(root: impl View) -> Option<HeadlessApp> {
@@ -4943,5 +4944,1043 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn command_sample(log: Rc<RefCell<Vec<String>>>) -> impl View {
+        let log_open = Rc::clone(&log);
+        let log_delete = Rc::clone(&log);
+        let log_copy = Rc::clone(&log);
+        let log_settings = Rc::clone(&log);
+        let log_theme = Rc::clone(&log);
+        view! {
+            <div class="bg-background p-4 text-foreground">
+                <command::Command class="w-[440px]">
+                    <command::CommandInput
+                        label="Search commands"
+                        placeholder="Type a command or search..."
+                    />
+                    <command::CommandList label="Commands">
+                        <command::CommandEmpty>"No commands found."</command::CommandEmpty>
+                        <command::CommandGroup heading="Suggestions">
+                            <command::CommandItem
+                                value="open"
+                                keywords={vec![String::from("file"), String::from("recent")]}
+                                icon={rui::icons::FOLDER}
+                                on_select={move |value: String| log_open.borrow_mut().push(value)}
+                            >
+                                "Open project"
+                                <command::CommandShortcut>"⌘O"</command::CommandShortcut>
+                            </command::CommandItem>
+                            <command::CommandItem
+                                value="delete"
+                                keywords={vec![String::from("remove")]}
+                                icon={rui::icons::TRASH_2}
+                                disabled=true
+                                on_select={move |value: String| log_delete.borrow_mut().push(value)}
+                            >
+                                "Delete project"
+                            </command::CommandItem>
+                            <command::CommandItem
+                                value="copy"
+                                keywords={vec![String::from("clipboard"), String::from("url")]}
+                                icon={rui::icons::COPY}
+                                on_select={move |value: String| log_copy.borrow_mut().push(value)}
+                            >
+                                "Copy link"
+                                <command::CommandShortcut>"⌘C"</command::CommandShortcut>
+                            </command::CommandItem>
+                        </command::CommandGroup>
+                        <command::CommandSeparator />
+                        <command::CommandGroup heading="Settings">
+                            <command::CommandItem
+                                value="settings"
+                                icon={rui::icons::SETTINGS}
+                                on_select={move |value: String| log_settings.borrow_mut().push(value)}
+                            >
+                                "Settings"
+                                <command::CommandShortcut>"⌘,"</command::CommandShortcut>
+                            </command::CommandItem>
+                            <command::CommandItem
+                                value="theme"
+                                keywords={vec![String::from("dark"), String::from("light")]}
+                                icon={rui::icons::MOON}
+                                on_select={move |value: String| log_theme.borrow_mut().push(value)}
+                            >
+                                "Toggle theme"
+                            </command::CommandItem>
+                        </command::CommandGroup>
+                    </command::CommandList>
+                </command::Command>
+            </div>
+        }
+    }
+
+    fn command_options(app: &mut HeadlessApp) -> Vec<rui::test::Element> {
+        app.advance_time(Duration::ZERO).expect("frame");
+        app.query(&Query::by_role(AccessRole::Option))
+            .expect("options")
+    }
+
+    fn command_option_named(app: &mut HeadlessApp, needle: &str) -> bool {
+        command_options(app).iter().any(|option| {
+            option
+                .name
+                .as_deref()
+                .is_some_and(|name| name.contains(needle))
+        })
+    }
+
+    fn highlighted_command_option(app: &mut HeadlessApp) -> Option<rui::test::Element> {
+        let options = command_options(app);
+        let selected: Vec<_> = options
+            .into_iter()
+            .filter(|option| {
+                attr(app, option.node_id(), "aria-selected").as_deref() == Some("true")
+            })
+            .collect();
+        assert!(selected.len() <= 1, "at most one highlighted option");
+        selected.into_iter().next()
+    }
+
+    fn focus_command_input(app: &mut HeadlessApp) {
+        app.click(Query::by_role(AccessRole::ComboBox))
+            .expect("focus command input");
+        app.advance_time(Duration::ZERO).expect("frame");
+        let input = app
+            .query_one(&Query::by_role(AccessRole::ComboBox))
+            .expect("combobox input");
+        assert!(input.focused, "the command input has focus");
+    }
+
+    fn clear_command_input(app: &mut HeadlessApp) {
+        loop {
+            let value = app
+                .query_one(&Query::by_role(AccessRole::ComboBox))
+                .expect("combobox input")
+                .value
+                .unwrap_or_default();
+            if value.is_empty() {
+                break;
+            }
+            app.key("Backspace").expect("backspace");
+        }
+    }
+
+    #[test]
+    fn registry_command_filters_highlights_and_selects() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let Some(mut app) = headless_app(command_sample(Rc::clone(&log))) else {
+            return;
+        };
+        focus_command_input(&mut app);
+        assert!(command_option_named(&mut app, "Open project"));
+        assert!(command_option_named(&mut app, "Delete project"));
+        assert!(command_option_named(&mut app, "Copy link"));
+        assert!(command_option_named(&mut app, "Settings"));
+        assert!(command_option_named(&mut app, "Toggle theme"));
+        assert_eq!(
+            highlighted_command_option(&mut app)
+                .and_then(|option| option.name)
+                .as_deref(),
+            Some("Open project ⌘O")
+        );
+
+        app.type_text("cop").expect("type a search");
+        app.advance_time(Duration::ZERO).expect("frame");
+        let options = command_options(&mut app);
+        assert_eq!(options.len(), 1, "only the copy command matches");
+        assert!(
+            options[0]
+                .name
+                .as_deref()
+                .is_some_and(|name| name.contains("Copy link"))
+        );
+        let highlighted = highlighted_command_option(&mut app).expect("highlighted option");
+        let combo = app
+            .query_one(&Query::by_role(AccessRole::ComboBox))
+            .expect("combobox input");
+        assert_eq!(
+            attr(&app, combo.node_id(), "aria-activedescendant"),
+            attr(&app, highlighted.node_id(), "id"),
+            "typing highlights the first match and points at it"
+        );
+        app.query_one(&Query::by_text("⌘C"))
+            .expect("the shortcut is visible");
+        app.key("Enter").expect("select");
+        assert_eq!(log.borrow().as_slice(), ["copy"]);
+    }
+
+    #[test]
+    fn registry_command_arrows_skip_disabled_and_enter_selects() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let Some(mut app) = headless_app(command_sample(Rc::clone(&log))) else {
+            return;
+        };
+        focus_command_input(&mut app);
+        assert!(
+            highlighted_command_option(&mut app)
+                .and_then(|option| option.name)
+                .as_deref()
+                == Some("Open project ⌘O")
+        );
+        app.key("ArrowDown").expect("down to copy");
+        assert_eq!(
+            highlighted_command_option(&mut app)
+                .and_then(|option| option.name)
+                .as_deref(),
+            Some("Copy link ⌘C"),
+            "the disabled delete entry is skipped"
+        );
+        app.key("ArrowDown").expect("down to settings");
+        assert_eq!(
+            highlighted_command_option(&mut app)
+                .and_then(|option| option.name)
+                .as_deref(),
+            Some("Settings ⌘,")
+        );
+        app.key("ArrowUp").expect("up to copy");
+        app.key("Enter").expect("select copy");
+        assert_eq!(log.borrow().as_slice(), ["copy"]);
+    }
+
+    #[test]
+    fn registry_command_empty_hides_groups_and_matches_keywords() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let Some(mut app) = headless_app(command_sample(Rc::clone(&log))) else {
+            return;
+        };
+        focus_command_input(&mut app);
+        app.type_text("clipboard").expect("search a keyword");
+        app.advance_time(Duration::ZERO).expect("frame");
+        assert_eq!(command_options(&mut app).len(), 1);
+        assert!(command_option_named(&mut app, "Copy link"));
+
+        clear_command_input(&mut app);
+        app.type_text("zzz").expect("search without matches");
+        app.advance_time(Duration::ZERO).expect("frame");
+        assert!(command_options(&mut app).is_empty());
+        app.query_one(&Query::by_text("No commands found."))
+            .expect("the empty message appears");
+        assert!(
+            app.query(&Query::by_role(AccessRole::Heading).name("Suggestions"))
+                .expect("headings")
+                .is_empty(),
+            "a hidden group hides its heading"
+        );
+        assert!(
+            app.query(&Query::by_role(AccessRole::Heading).name("Settings"))
+                .expect("headings")
+                .is_empty()
+        );
+        assert!(
+            app.query(&Query::by_role(AccessRole::Separator))
+                .expect("separators")
+                .is_empty()
+        );
+
+        clear_command_input(&mut app);
+        app.type_text("set").expect("search settings");
+        app.advance_time(Duration::ZERO).expect("frame");
+        assert!(command_option_named(&mut app, "Settings"));
+        assert!(!command_option_named(&mut app, "Open project"));
+        assert!(
+            app.query(&Query::by_role(AccessRole::Heading).name("Settings"))
+                .expect("headings")
+                .len()
+                == 1
+        );
+        assert!(
+            app.query(&Query::by_role(AccessRole::Heading).name("Suggestions"))
+                .expect("headings")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn registry_command_force_mount_keeps_items_and_groups() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let log_apple = Rc::clone(&log);
+        let log_pinned = Rc::clone(&log);
+        let log_hidden = Rc::clone(&log);
+        let Some(mut app) = headless_app(view! {
+            <div class="bg-background p-4 text-foreground">
+                <command::Command class="w-[440px]">
+                    <command::CommandInput label="Search commands" />
+                    <command::CommandList label="Commands">
+                        <command::CommandGroup heading="Fruit">
+                            <command::CommandItem
+                                value="apple"
+                                on_select={move |value: String| log_apple.borrow_mut().push(value)}
+                            >
+                                "Apple"
+                            </command::CommandItem>
+                            <command::CommandItem
+                                value="pinned"
+                                force_mount=true
+                                on_select={move |value: String| log_pinned.borrow_mut().push(value)}
+                            >
+                                "Pinned"
+                            </command::CommandItem>
+                        </command::CommandGroup>
+                        <command::CommandGroup heading="Pinned group" force_mount=true>
+                            <command::CommandItem
+                                value="hidden"
+                                on_select={move |value: String| log_hidden.borrow_mut().push(value)}
+                            >
+                                "Hidden"
+                            </command::CommandItem>
+                        </command::CommandGroup>
+                    </command::CommandList>
+                </command::Command>
+            </div>
+        }) else {
+            return;
+        };
+        focus_command_input(&mut app);
+        app.type_text("zzz").expect("search without matches");
+        app.advance_time(Duration::ZERO).expect("frame");
+        assert!(command_option_named(&mut app, "Pinned"));
+        assert!(!command_option_named(&mut app, "Apple"));
+        assert!(!command_option_named(&mut app, "Hidden"));
+        app.query_one(&Query::by_role(AccessRole::Heading).name("Pinned group"))
+            .expect("a force-mounted group keeps its heading");
+    }
+
+    #[test]
+    fn registry_command_custom_filter_and_controlled_state() {
+        let custom: command::FilterFn =
+            Rc::new(|value: &str, search: &str, _keywords: &[String]| {
+                if search == "special" && value == "tea" {
+                    1.0
+                } else {
+                    0.0
+                }
+            });
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let log_apple = Rc::clone(&log);
+        let log_tea = Rc::clone(&log);
+        let Some(mut app) = headless_app(view! {
+            <div class="bg-background p-4 text-foreground">
+                <command::Command class="w-[440px]" filter={custom}>
+                    <command::CommandInput label="Search commands" />
+                    <command::CommandList label="Commands">
+                        <command::CommandItem
+                            value="apple"
+                            on_select={move |value: String| log_apple.borrow_mut().push(value)}
+                        >
+                            "Apple"
+                        </command::CommandItem>
+                        <command::CommandItem
+                            value="tea"
+                            on_select={move |value: String| log_tea.borrow_mut().push(value)}
+                        >
+                            "Tea"
+                        </command::CommandItem>
+                    </command::CommandList>
+                </command::Command>
+            </div>
+        }) else {
+            return;
+        };
+        focus_command_input(&mut app);
+        assert!(command_option_named(&mut app, "Apple"));
+        assert!(command_option_named(&mut app, "Tea"));
+        app.type_text("special").expect("search with custom filter");
+        app.advance_time(Duration::ZERO).expect("frame");
+        assert!(!command_option_named(&mut app, "Apple"));
+        assert!(command_option_named(&mut app, "Tea"));
+
+        let search = signal(String::new());
+        let highlight = signal(Some(String::from("beta")));
+        let Some(mut app) = headless_app(view! {
+            <div class="bg-background p-4 text-foreground">
+                <command::Command
+                    class="w-[440px]"
+                    value={search}
+                    on_value_change={move |next: String| search.set(next)}
+                    highlighted_value={highlight}
+                    on_highlighted_value_change={move |next: Option<String>| highlight.set(next)}
+                >
+                    <command::CommandInput label="Search commands" />
+                    <command::CommandList label="Commands list">
+                        <command::CommandItem value="alpha">"Alpha"</command::CommandItem>
+                        <command::CommandItem value="beta">"Beta"</command::CommandItem>
+                        <command::CommandItem value="gamma">"Gamma"</command::CommandItem>
+                    </command::CommandList>
+                </command::Command>
+            </div>
+        }) else {
+            return;
+        };
+        focus_command_input(&mut app);
+        assert!(
+            highlighted_command_option(&mut app)
+                .and_then(|option| option.name)
+                .as_deref()
+                == Some("Beta")
+        );
+        let list = app
+            .query_one(&Query::by_role(AccessRole::ListBox))
+            .expect("listbox");
+        assert_eq!(list.name.as_deref(), Some("Commands list"));
+        app.type_text("g").expect("type into controlled search");
+        app.advance_time(Duration::ZERO).expect("frame");
+        assert_eq!(search.get(), "g");
+        assert_eq!(highlight.get().as_deref(), Some("gamma"));
+        assert!(command_option_named(&mut app, "Gamma"));
+        search.set(String::from("b"));
+        app.advance_time(Duration::from_millis(16)).expect("frame");
+        assert_eq!(
+            app.query_one(&Query::by_role(AccessRole::ComboBox))
+                .expect("combobox")
+                .value
+                .as_deref(),
+            Some("b")
+        );
+        assert!(command_option_named(&mut app, "Beta"));
+        assert_eq!(highlight.get().as_deref(), Some("beta"));
+    }
+
+    fn async_command_item(
+        value: String,
+        label: String,
+        log: Rc<RefCell<Vec<String>>>,
+    ) -> impl View {
+        view! {
+            <command::CommandItem
+                value={value}
+                on_select={move |selected: String| log.borrow_mut().push(selected)}
+            >
+                {label}
+            </command::CommandItem>
+        }
+    }
+
+    #[test]
+    fn registry_command_async_items_loading_and_filtering_off() {
+        let loading = signal(true);
+        let items = signal(Vec::<String>::new());
+        let search = signal(String::new());
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let log_for_items = Rc::clone(&log);
+        let Some(mut app) = headless_app(view! {
+            <div class="bg-background p-4 text-foreground">
+                <command::Command
+                    class="w-[440px]"
+                    value={search}
+                    on_value_change={move |next: String| search.set(next)}
+                    filtering={false}
+                >
+                    <command::CommandInput label="Search commands" placeholder="Search..." />
+                    <command::CommandList label="Commands">
+                        <Show when={move || loading.get()}>
+                            <command::CommandLoading>"Searching..."</command::CommandLoading>
+                        </Show>
+                        <Show when={move || !loading.get() && items.with(|values| values.is_empty())}>
+                            <command::CommandEmpty>"No results."</command::CommandEmpty>
+                        </Show>
+                        <For each={move || items.get()} key={|value: &String| value.clone()}>
+                            {async_command_item(
+                                item.clone(),
+                                format!("Result {}", item),
+                                Rc::clone(&log_for_items),
+                            )}
+                        </For>
+                    </command::CommandList>
+                </command::Command>
+            </div>
+        }) else {
+            return;
+        };
+        focus_command_input(&mut app);
+        app.query_one(&Query::by_text("Searching..."))
+            .expect("the loading state appears");
+        assert!(command_options(&mut app).is_empty());
+        app.type_text("alp").expect("type while loading");
+        assert_eq!(search.get(), "alp");
+        loading.set(false);
+        app.advance_time(Duration::from_millis(16)).expect("frame");
+        app.query_one(&Query::by_text("No results."))
+            .expect("the empty state appears without results");
+        items.set(vec![String::from("alpha"), String::from("beta")]);
+        app.advance_time(Duration::from_millis(32)).expect("frames");
+        assert!(command_option_named(&mut app, "Result alpha"));
+        assert!(
+            command_option_named(&mut app, "Result beta"),
+            "filtering(false) keeps async results visible under a search"
+        );
+        assert!(
+            app.query(&Query::by_text("No results."))
+                .expect("query")
+                .is_empty()
+        );
+        assert!(
+            app.query(&Query::by_text("Searching..."))
+                .expect("query")
+                .is_empty()
+        );
+        app.key("Enter").expect("select the first result");
+        assert_eq!(log.borrow().as_slice(), ["alpha"]);
+    }
+
+    fn command_dialog_view(open: Signal<bool>, selected: Rc<RefCell<Vec<String>>>) -> impl View {
+        view! {
+            <div class="bg-background p-4 text-foreground">
+                <button::Button on_press={move || open.set(true)}>
+                    "Open command palette"
+                </button::Button>
+                <command::CommandDialog
+                    open={open}
+                    on_open_change={move |next: bool| open.set(next)}
+                    content={move || {
+                        let selected_copy = Rc::clone(&selected);
+                        let selected_settings = Rc::clone(&selected);
+                        view! {
+                            <>
+                                <command::CommandInput
+                                    label="Search commands"
+                                    placeholder="Type a command..."
+                                />
+                                <command::CommandList label="Commands">
+                                    <command::CommandEmpty>"No commands found."</command::CommandEmpty>
+                                    <command::CommandGroup heading="Actions">
+                                        <command::CommandItem
+                                            value="copy"
+                                            on_select={move |value: String| {
+                                                selected_copy.borrow_mut().push(value);
+                                                open.set(false);
+                                            }}
+                                        >
+                                            "Copy link"
+                                        </command::CommandItem>
+                                        <command::CommandItem
+                                            value="settings"
+                                            on_select={move |value: String| {
+                                                selected_settings.borrow_mut().push(value);
+                                                open.set(false);
+                                            }}
+                                        >
+                                            "Settings"
+                                        </command::CommandItem>
+                                    </command::CommandGroup>
+                                </command::CommandList>
+                            </>
+                        }
+                    }}
+                />
+            </div>
+        }
+    }
+
+    #[test]
+    fn registry_command_dialog_focuses_escapes_and_closes_on_select() {
+        let open = signal(false);
+        let selected = Rc::new(RefCell::new(Vec::new()));
+        let Some(mut app) = headless_app(command_dialog_view(open, Rc::clone(&selected))) else {
+            return;
+        };
+        assert!(
+            app.query(&Query::by_role(AccessRole::Heading).name("Command Palette"))
+                .expect("headings")
+                .is_empty(),
+            "the title is not in the accessibility tree while closed"
+        );
+        assert!(
+            app.query(&Query::by_text("Search for a command to run..."))
+                .expect("text")
+                .is_empty(),
+            "the description is not in the accessibility tree while closed"
+        );
+        let trigger = Query::by_role(AccessRole::Button).name("Open command palette");
+        app.click(trigger.clone()).expect("open the palette");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        let dialog = app
+            .query_one(&Query::by_role(AccessRole::Dialog).name("Command Palette"))
+            .expect("the dialog has its accessible title");
+        let id = dialog.node_id();
+        assert_eq!(attr(&app, id, "aria-modal").as_deref(), Some("true"));
+        assert!(
+            attr(&app, id, "aria-describedby").is_some(),
+            "the description is linked"
+        );
+        assert_eq!(
+            app.access_map()
+                .get(&id)
+                .and_then(|node| node.description.as_deref()),
+            Some("Search for a command to run..."),
+            "the hidden description names the dialog"
+        );
+        assert!(
+            app_class_sources(&app)
+                .iter()
+                .any(|source| source.contains("h-12")),
+            "the dialog applies its input and item sizes"
+        );
+        let input = app
+            .query_one(&Query::by_role(AccessRole::ComboBox))
+            .expect("command input");
+        assert!(input.focused, "focus goes to the search field on open");
+        app.query_one(&Query::by_role(AccessRole::Button).name("Close"))
+            .expect("the corner close button is shown");
+
+        app.key("Escape").expect("escape");
+        app.advance_time(Duration::from_millis(500))
+            .expect("settle close");
+        assert!(
+            app.query(&Query::by_role(AccessRole::Dialog))
+                .expect("query")
+                .is_empty()
+        );
+        assert!(
+            app.query(&Query::by_role(AccessRole::Heading).name("Command Palette"))
+                .expect("headings")
+                .is_empty(),
+            "the title leaves the accessibility tree after close"
+        );
+        assert!(
+            app.query(&Query::by_text("Search for a command to run..."))
+                .expect("text")
+                .is_empty(),
+            "the description leaves the accessibility tree after close"
+        );
+        assert_eq!(
+            focused(&mut app).and_then(|element| element.name),
+            Some(String::from("Open command palette")),
+            "Escape returns focus to the trigger"
+        );
+
+        app.click(trigger.clone()).expect("reopen the palette");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        assert!(
+            app.query_one(&Query::by_role(AccessRole::ComboBox))
+                .expect("command input")
+                .focused
+        );
+        app.type_text("settings").expect("filter");
+        app.advance_time(Duration::ZERO).expect("frame");
+        assert_eq!(command_options(&mut app).len(), 1);
+        app.key("Enter").expect("select settings");
+        app.advance_time(Duration::from_millis(500))
+            .expect("settle close");
+        assert_eq!(selected.borrow().as_slice(), ["settings"]);
+        assert!(
+            app.query(&Query::by_role(AccessRole::Dialog))
+                .expect("query")
+                .is_empty(),
+            "selecting an item closes the dialog through controlled open"
+        );
+        assert_eq!(
+            focused(&mut app).and_then(|element| element.name),
+            Some(String::from("Open command palette")),
+            "selection also returns focus to the trigger"
+        );
+    }
+
+    #[test]
+    fn registry_command_dialog_forwards_controlled_search_and_filtering() {
+        let open = signal(true);
+        let search = signal(String::from("zzz"));
+        let Some(mut app) = headless_app(view! {
+            <div class="h-full w-full bg-background text-foreground">
+                <command::CommandDialog
+                    open={open}
+                    on_open_change={move |next: bool| open.set(next)}
+                    value={search}
+                    on_value_change={move |next: String| search.set(next)}
+                    filtering={false}
+                    content={move || view! {
+                        <>
+                            <command::CommandInput label="Search commands" />
+                            <command::CommandList label="Commands">
+                                <command::CommandGroup heading="Results">
+                                    <command::CommandItem value="alpha">"Alpha"</command::CommandItem>
+                                    <command::CommandItem value="beta">"Beta"</command::CommandItem>
+                                    <command::CommandItem value="gamma">"Gamma"</command::CommandItem>
+                                </command::CommandGroup>
+                            </command::CommandList>
+                        </>
+                    }}
+                />
+            </div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("open frame");
+        let input = app
+            .query_one(&Query::by_role(AccessRole::ComboBox))
+            .expect("command input");
+        assert_eq!(input.value.as_deref(), Some("zzz"));
+        assert!(
+            command_option_named(&mut app, "Alpha")
+                && command_option_named(&mut app, "Beta")
+                && command_option_named(&mut app, "Gamma"),
+            "filtering(false) keeps every entry visible in the dialog"
+        );
+        focus_command_input(&mut app);
+        app.type_text("alp").expect("edit controlled search");
+        app.advance_time(Duration::ZERO).expect("frame");
+        assert_eq!(search.get(), "zzzalp");
+        let input = app
+            .query_one(&Query::by_role(AccessRole::ComboBox))
+            .expect("command input");
+        assert_eq!(input.value.as_deref(), Some("zzzalp"));
+        assert!(
+            command_option_named(&mut app, "Gamma"),
+            "asynchronous results stay visible under the controlled search"
+        );
+        search.set(String::from("beta"));
+        app.advance_time(Duration::from_millis(16)).expect("frame");
+        let input = app
+            .query_one(&Query::by_role(AccessRole::ComboBox))
+            .expect("command input");
+        assert_eq!(input.value.as_deref(), Some("beta"));
+        assert!(command_option_named(&mut app, "Alpha"));
+    }
+
+    #[test]
+    fn registry_command_dialog_uncontrolled_search_resets_on_reopen() {
+        let open = signal(false);
+        let selected = Rc::new(RefCell::new(Vec::new()));
+        let Some(mut app) = headless_app(command_dialog_view(open, Rc::clone(&selected))) else {
+            return;
+        };
+        let trigger = Query::by_role(AccessRole::Button).name("Open command palette");
+        app.click(trigger.clone()).expect("open the palette");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        app.type_text("settings").expect("type a search");
+        app.advance_time(Duration::ZERO).expect("frame");
+        let input = app
+            .query_one(&Query::by_role(AccessRole::ComboBox))
+            .expect("command input");
+        assert_eq!(input.value.as_deref(), Some("settings"));
+        app.key("Escape").expect("close");
+        app.advance_time(Duration::from_millis(500))
+            .expect("settle close");
+        app.click(trigger).expect("reopen the palette");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        let input = app
+            .query_one(&Query::by_role(AccessRole::ComboBox))
+            .expect("command input");
+        assert!(
+            input.value.as_deref().unwrap_or_default().is_empty(),
+            "the uncontrolled search starts again from its initial value: {:?}",
+            input.value
+        );
+        assert!(command_option_named(&mut app, "Copy link"));
+        assert!(command_option_named(&mut app, "Settings"));
+    }
+
+    #[test]
+    fn registry_command_dialog_custom_filter_and_loops() {
+        let open = signal(true);
+        let filter: command::FilterFn =
+            Rc::new(|value: &str, search: &str, _keywords: &[String]| {
+                if search == "special" && value == "tea" {
+                    1.0
+                } else {
+                    0.0
+                }
+            });
+        let Some(mut app) = headless_app(view! {
+            <div class="h-full w-full bg-background text-foreground">
+                <command::CommandDialog
+                    open={open}
+                    filter={filter}
+                    loops={true}
+                    content={move || view! {
+                        <>
+                            <command::CommandInput label="Search commands" />
+                            <command::CommandList label="Commands">
+                                <command::CommandGroup heading="Drinks">
+                                    <command::CommandItem value="apple">"Apple"</command::CommandItem>
+                                    <command::CommandItem value="tea">"Tea"</command::CommandItem>
+                                </command::CommandGroup>
+                            </command::CommandList>
+                        </>
+                    }}
+                />
+            </div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("open frame");
+        focus_command_input(&mut app);
+        app.key("ArrowUp").expect("wrap to the last entry");
+        assert_eq!(
+            highlighted_command_option(&mut app)
+                .and_then(|option| option.name)
+                .as_deref(),
+            Some("Tea"),
+            "loops wraps inside the dialog"
+        );
+        app.type_text("special")
+            .expect("type a custom-filter search");
+        app.advance_time(Duration::ZERO).expect("frame");
+        assert!(!command_option_named(&mut app, "Apple"));
+        assert!(command_option_named(&mut app, "Tea"));
+    }
+
+    #[test]
+    fn registry_command_dialog_can_hide_the_close_button() {
+        let Some(mut app) = headless_app(view! {
+            <div class="bg-background p-4 text-foreground">
+                <command::CommandDialog
+                    open={true}
+                    show_close_button={false}
+                    content={move || view! {
+                        <command::CommandInput label="Search commands" />
+                    }}
+                />
+            </div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("frame");
+        app.query_one(&Query::by_role(AccessRole::Dialog))
+            .expect("the palette opens");
+        assert!(
+            app.query(&Query::by_role(AccessRole::Button).name("Close"))
+                .expect("buttons")
+                .is_empty(),
+            "show_close_button=false removes the corner close"
+        );
+    }
+
+    #[test]
+    fn registry_command_dialog_list_shrinks_in_a_low_window() {
+        let Some(mut app) = low_window_command_app() else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("open frame");
+        let box_id = node_with_class(&app, "max-w-lg");
+        let dialog_box = app.tree().node(box_id).expect("dialog box").bounds();
+        let list = app
+            .query_one(&Query::by_role(AccessRole::ListBox).name("Commands"))
+            .expect("list");
+        let list_bounds = list.bounds;
+        assert!(
+            list_bounds.size.height < 300.0,
+            "the list shrinks in a low window: {list_bounds:?}"
+        );
+        assert!(
+            list_bounds.origin.y + list_bounds.size.height
+                <= dialog_box.origin.y + dialog_box.size.height + 0.5,
+            "the list stays inside the dialog box: list {list_bounds:?}, box {dialog_box:?}"
+        );
+        focus_command_input(&mut app);
+        for step in 0..5 {
+            app.key("ArrowDown").expect("next entry");
+            app.advance_time(Duration::from_millis(16)).expect("frame");
+            assert!(
+                highlighted_command_option(&mut app).is_some(),
+                "an entry is highlighted at step {step}"
+            );
+        }
+        let last = app
+            .query_one(&Query::by_role(AccessRole::Option).name("Entry six"))
+            .expect("the last entry");
+        let last_bounds = last.bounds;
+        assert!(
+            last_bounds.origin.y >= list_bounds.origin.y - 0.5
+                && last_bounds.origin.y + last_bounds.size.height
+                    <= list_bounds.origin.y + list_bounds.size.height + 0.5,
+            "the last entry is fully visible in the list: {last_bounds:?} in {list_bounds:?}"
+        );
+        assert!(
+            last_bounds.origin.y + last_bounds.size.height
+                <= dialog_box.origin.y + dialog_box.size.height + 0.5,
+            "the last entry stays inside the dialog box: {last_bounds:?} in {dialog_box:?}"
+        );
+        assert!(
+            app.tree().scroll_offset(list.node_id()).y > 0.0,
+            "the list scrolled to reach the last entry"
+        );
+    }
+
+    fn low_window_command_app() -> Option<HeadlessApp> {
+        let open = signal(true);
+        let view = view! {
+            <div class="h-full w-full bg-background">
+                <command::CommandDialog
+                    open={open}
+                    content={move || view! {
+                        <>
+                            <command::CommandInput label="Search commands" />
+                            <command::CommandList label="Commands">
+                                <command::CommandGroup heading="Actions">
+                                    <command::CommandItem value="one">"Entry one"</command::CommandItem>
+                                    <command::CommandItem value="two">"Entry two"</command::CommandItem>
+                                    <command::CommandItem value="three">"Entry three"</command::CommandItem>
+                                    <command::CommandItem value="four">"Entry four"</command::CommandItem>
+                                    <command::CommandItem value="five">"Entry five"</command::CommandItem>
+                                    <command::CommandItem value="six">"Entry six"</command::CommandItem>
+                                </command::CommandGroup>
+                            </command::CommandList>
+                        </>
+                    }}
+                />
+            </div>
+        };
+        match HeadlessApp::new(rui::Size::new(640.0, 260.0), 1.0, view) {
+            Ok(app) => Some(app),
+            Err(error) => {
+                if std::env::var_os("CI").is_some() || std::env::var_os("RUI_REQUIRE_GPU").is_some()
+                {
+                    panic!("registry fixture headless test requires a wgpu adapter: {error}");
+                }
+                eprintln!("skipping headless test: {error}");
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn registry_command_accessibility_roles() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let Some(mut app) = headless_app(command_sample(Rc::clone(&log))) else {
+            return;
+        };
+        focus_command_input(&mut app);
+        let combo = app
+            .query_one(&Query::by_role(AccessRole::ComboBox))
+            .expect("combobox");
+        assert_eq!(
+            attr(&app, combo.node_id(), "aria-haspopup").as_deref(),
+            Some("listbox")
+        );
+        assert_eq!(
+            attr(&app, combo.node_id(), "aria-expanded").as_deref(),
+            Some("true")
+        );
+        let list = app
+            .query_one(&Query::by_role(AccessRole::ListBox))
+            .expect("listbox");
+        assert_eq!(list.name.as_deref(), Some("Commands"));
+        assert_eq!(
+            attr(&app, combo.node_id(), "aria-controls"),
+            attr(&app, list.node_id(), "id")
+        );
+        let highlighted = highlighted_command_option(&mut app).expect("highlighted option");
+        assert_eq!(
+            attr(&app, combo.node_id(), "aria-activedescendant"),
+            attr(&app, highlighted.node_id(), "id")
+        );
+        let disabled = app
+            .query_one(&Query::by_role(AccessRole::Option).name("Delete project"))
+            .expect("disabled option");
+        assert_eq!(
+            attr(&app, disabled.node_id(), "aria-disabled").as_deref(),
+            Some("true")
+        );
+        let group = app
+            .query(&Query::by_role(AccessRole::Group))
+            .expect("groups");
+        assert!(group.len() >= 2);
+    }
+
+    #[test]
+    fn registry_command_text_meets_contrast_in_light_and_dark() {
+        let mut failures = Vec::new();
+        for dark in [false, true] {
+            let mode = if dark { "dark" } else { "light" };
+            let Some(mut app) = headless_app(view! {
+                <div class="bg-background p-4 text-foreground">
+                    <command::Command class="w-[440px]">
+                        <command::CommandInput label="Search commands" placeholder="Search..." />
+                        <command::CommandList label="Commands">
+                            <command::CommandEmpty>"No commands found."</command::CommandEmpty>
+                            <command::CommandGroup heading="Suggestions">
+                                <command::CommandItem value="copy" icon={rui::icons::COPY}>
+                                    "Copy link"
+                                </command::CommandItem>
+                                <command::CommandItem value="settings" icon={rui::icons::SETTINGS}>
+                                    "Settings"
+                                    <command::CommandShortcut>"⌘,"</command::CommandShortcut>
+                                </command::CommandItem>
+                            </command::CommandGroup>
+                            <command::CommandLoading>"Loading commands..."</command::CommandLoading>
+                        </command::CommandList>
+                    </command::Command>
+                </div>
+            }) else {
+                return;
+            };
+            if dark {
+                app.set_dark_mode(true).expect("dark mode");
+                app.advance_time(Duration::ZERO).expect("frame");
+            }
+            let page = token_color("background", dark);
+            let popover = token_color("popover", dark);
+            let accent = token_color("accent", dark);
+            let style_of = |app: &HeadlessApp, id: NodeId| {
+                app.tree().node(id).expect("node").computed_style().clone()
+            };
+            let text_style = |app: &mut HeadlessApp, text: &str| {
+                let node = app
+                    .query_one(&Query::by_text(text))
+                    .unwrap_or_else(|error| panic!("{mode} {text}: {error}"))
+                    .node_id();
+                style_of(app, node)
+            };
+            let selected = text_style(&mut app, "Copy link");
+            check(
+                &format!("{mode} command selected item"),
+                selected.foreground,
+                accent,
+                page,
+                &mut failures,
+            );
+            let item = text_style(&mut app, "Settings");
+            check(
+                &format!("{mode} command item"),
+                item.foreground,
+                popover,
+                page,
+                &mut failures,
+            );
+            let shortcut = text_style(&mut app, "⌘,");
+            check(
+                &format!("{mode} command shortcut"),
+                shortcut.foreground,
+                popover,
+                page,
+                &mut failures,
+            );
+            let heading = app
+                .query_one(&Query::by_role(AccessRole::Heading).name("Suggestions"))
+                .expect("group heading");
+            let heading_style = style_of(&app, heading.node_id());
+            check(
+                &format!("{mode} command group heading"),
+                heading_style.foreground,
+                popover,
+                page,
+                &mut failures,
+            );
+            let loading = text_style(&mut app, "Loading commands...");
+            check(
+                &format!("{mode} command loading"),
+                loading.foreground,
+                popover,
+                page,
+                &mut failures,
+            );
+            focus_command_input(&mut app);
+            app.type_text("zzz").expect("show empty state");
+            app.advance_time(Duration::ZERO).expect("frame");
+            let empty = text_style(&mut app, "No commands found.");
+            check(
+                &format!("{mode} command empty"),
+                empty.foreground,
+                popover,
+                page,
+                &mut failures,
+            );
+        }
+        assert!(
+            failures.is_empty(),
+            "contrast below 4.5:1:\n{}",
+            failures.join("\n")
+        );
     }
 }
