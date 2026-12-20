@@ -30,7 +30,7 @@ use crate::overlay::{
 };
 use crate::pipeline::{FrameOutput, FrameServices, PipelineState};
 use crate::reactive::{Effect, Owner, Prop, Signal, batch, effect, flush_effects, untrack};
-use crate::scene::{ImageSource, SurfaceId};
+use crate::scene::{ImageSource, ImageSrc, SurfaceId};
 use crate::scroll::{ScrollAxis, apply_scroll_delta, scroll_into_view_delta};
 use crate::text_selection::TextSelectionState;
 use crate::traits::{Clipboard, EditorFactory, EditorHandle, MemoryClipboard, WindowCommand};
@@ -103,8 +103,8 @@ pub enum NodeKind {
     RichText,
     /// Image element.
     Image {
-        /// Image source URL or data URI.
-        src: Prop<String>,
+        /// Image source: a path or inline SVG string, decoded RGBA, or encoded bytes.
+        src: Prop<ImageSrc>,
         /// Alternative text.
         alt: Prop<String>,
     },
@@ -741,6 +741,8 @@ impl Node {
                 | AccessRole::Tab
                 | AccessRole::ComboBox
                 | AccessRole::Option
+                | AccessRole::Splitter
+                | AccessRole::TreeItem
         ) {
             return true;
         }
@@ -2619,6 +2621,49 @@ impl UiTree {
     /// ```
     pub fn set_image_sizer(&mut self, sizer: ImageSizer) {
         self.image_sizer = Some(sizer);
+    }
+
+    /// Marks image nodes using any of `sources` dirty for layout and paint.
+    ///
+    /// Called when a late file load or retry changes the intrinsic size of a
+    /// source, so an image without explicit dimensions is measured again.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use std::sync::Arc;
+    /// use rui_core::scene::ImageSource;
+    /// use rui_core::tree::UiTree;
+    ///
+    /// let mut tree = UiTree::new();
+    /// tree.invalidate_images(&[ImageSource::File(Arc::from("photo.png"))]);
+    /// ```
+    pub fn invalidate_images(&mut self, sources: &[ImageSource]) {
+        if sources.is_empty() {
+            return;
+        }
+        let matched: Vec<NodeId> = self
+            .nodes
+            .iter()
+            .flatten()
+            .filter_map(|node| match &node.kind {
+                NodeKind::Image { src, .. } => {
+                    let src = untrack(|| src.get());
+                    let source = ImageSource::from(src);
+                    sources
+                        .iter()
+                        .any(|changed| changed == &source)
+                        .then_some(node.id)
+                }
+                _ => None,
+            })
+            .collect();
+        for id in matched {
+            self.mark_node_dirty(
+                id,
+                DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::ACCESS,
+            );
+        }
     }
 
     /// Returns the editor factory, if one was installed.
@@ -6203,6 +6248,7 @@ impl UiTree {
         let output = crate::pipeline::run_frame(self, services, size, scale, now);
         self.refresh_hover_after_frame();
         self.finish_selection_frame();
+        crate::scene::prune_image_load_states();
         output
     }
 
@@ -6232,6 +6278,7 @@ impl UiTree {
         let output = crate::pipeline::run_frame_root(self, Some(root), services, size, scale, now);
         self.refresh_hover_after_frame();
         self.finish_selection_frame();
+        crate::scene::prune_image_load_states();
         output
     }
 
@@ -7451,7 +7498,7 @@ fn merge_inline_style(base: &InlineStyle, patch: &InlineStyle) -> InlineStyle {
 struct BindingSnapshot {
     text: Option<String>,
     markup: Option<String>,
-    src: Option<String>,
+    src: Option<ImageSrc>,
     alt: Option<String>,
     surface: Option<SurfaceId>,
     classes: Vec<Class>,
@@ -7544,6 +7591,13 @@ pub(crate) fn role_from_name(name: &str) -> Option<AccessRole> {
         "img" | "image" => AccessRole::Image,
         "list" => AccessRole::List,
         "listitem" => AccessRole::ListItem,
+        "table" => AccessRole::Table,
+        "row" => AccessRole::Row,
+        "cell" => AccessRole::Cell,
+        "columnheader" | "column-header" => AccessRole::ColumnHeader,
+        "rowheader" | "row-header" => AccessRole::RowHeader,
+        "tree" => AccessRole::Tree,
+        "treeitem" | "tree-item" => AccessRole::TreeItem,
         "menu" => AccessRole::Menu,
         "menubar" => AccessRole::MenuBar,
         "menuitem" => AccessRole::MenuItem,
@@ -7560,6 +7614,7 @@ pub(crate) fn role_from_name(name: &str) -> Option<AccessRole> {
         "option" => AccessRole::Option,
         "progressbar" => AccessRole::ProgressIndicator,
         "separator" => AccessRole::Separator,
+        "splitter" => AccessRole::Splitter,
         "group" => AccessRole::Group,
         "region" => AccessRole::Region,
         "status" => AccessRole::Status,

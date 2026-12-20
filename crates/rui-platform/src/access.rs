@@ -586,6 +586,13 @@ fn translate_role(role: AccessRole) -> Role {
         AccessRole::Heading => Role::Heading,
         AccessRole::List => Role::List,
         AccessRole::ListItem => Role::ListItem,
+        AccessRole::Table => Role::Table,
+        AccessRole::Row => Role::Row,
+        AccessRole::Cell => Role::Cell,
+        AccessRole::ColumnHeader => Role::ColumnHeader,
+        AccessRole::RowHeader => Role::RowHeader,
+        AccessRole::Tree => Role::Tree,
+        AccessRole::TreeItem => Role::TreeItem,
         AccessRole::Menu => Role::Menu,
         AccessRole::MenuBar => Role::MenuBar,
         AccessRole::MenuItem => Role::MenuItem,
@@ -602,7 +609,8 @@ fn translate_role(role: AccessRole) -> Role {
         AccessRole::Option => Role::ListBoxOption,
         AccessRole::ProgressIndicator => Role::ProgressIndicator,
         AccessRole::ScrollBar => Role::ScrollBar,
-        AccessRole::Separator => Role::Splitter,
+        // AccessKit has no separate Separator role; both map to Splitter.
+        AccessRole::Separator | AccessRole::Splitter => Role::Splitter,
         AccessRole::Group => Role::Group,
         AccessRole::Region => Role::Region,
         AccessRole::Status => Role::Status,
@@ -860,6 +868,19 @@ mod tests {
             target_node: AccessKitNodeId(7),
             data,
         }
+    }
+
+    #[test]
+    fn table_tree_and_splitter_roles_translate_to_accesskit() {
+        assert_eq!(translate_role(AccessRole::Table), Role::Table);
+        assert_eq!(translate_role(AccessRole::Row), Role::Row);
+        assert_eq!(translate_role(AccessRole::Cell), Role::Cell);
+        assert_eq!(translate_role(AccessRole::ColumnHeader), Role::ColumnHeader);
+        assert_eq!(translate_role(AccessRole::RowHeader), Role::RowHeader);
+        assert_eq!(translate_role(AccessRole::Tree), Role::Tree);
+        assert_eq!(translate_role(AccessRole::TreeItem), Role::TreeItem);
+        assert_eq!(translate_role(AccessRole::Separator), Role::Splitter);
+        assert_eq!(translate_role(AccessRole::Splitter), Role::Splitter);
     }
 
     #[test]

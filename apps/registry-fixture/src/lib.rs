@@ -60,6 +60,9 @@ registry_item!(toggle, "toggle.rs");
 registry_item!(toggle_group, "toggle-group.rs");
 registry_item!(field, "field.rs");
 registry_item!(input_group, "input-group.rs");
+registry_item!(table, "table.rs");
+registry_item!(resizable, "resizable.rs");
+registry_item!(sheet, "sheet.rs");
 
 #[cfg(test)]
 mod tests {
@@ -79,8 +82,9 @@ mod tests {
     use super::{
         alert, alert_dialog, app_shell, avatar, badge, button, card, checkbox, collapsible,
         combobox, context_menu, dialog, dropdown_menu, empty, field, icon, input, input_group, kbd,
-        label, popover, progress, radio_group, scroll_area, select, separator, settings_page,
-        skeleton, slider, spinner, switch, tabs, textarea, toast, toggle, toggle_group, tooltip,
+        label, popover, progress, radio_group, resizable, scroll_area, select, separator,
+        settings_page, sheet, skeleton, slider, spinner, switch, table, tabs, textarea, toast,
+        toggle, toggle_group, tooltip,
     };
 
     fn headless_app(root: impl View) -> Option<HeadlessApp> {
@@ -3964,6 +3968,980 @@ mod tests {
             disabled.set(true);
             settle(&mut app);
             assert!(app.query_one(&field).expect("field").disabled);
+        }
+    }
+    #[test]
+    fn registry_table_aligns_columns_and_tracks_selection_hover_and_scroll() {
+        let selected = signal(true);
+        let long = "A very long workspace description that should truncate inside its column";
+        let Some(mut app) = headless_app(view! {
+            <div class="w-80 bg-background text-foreground">
+                <table::Table
+                    label="Invoices"
+                    columns={tw!("grid-cols-[10rem_6rem_6rem]")}
+                    class="rounded-lg border border-border"
+                >
+                    <table::TableHeader>
+                        <table::TableRow>
+                            <table::TableHead>"Invoice"</table::TableHead>
+                            <table::TableHead>"Status"</table::TableHead>
+                            <table::TableHead>"Method"</table::TableHead>
+                        </table::TableRow>
+                    </table::TableHeader>
+                    <table::TableBody>
+                        <table::TableRow selected={selected}>
+                            <table::TableCell>"INV001"</table::TableCell>
+                            <table::TableCell>{long}</table::TableCell>
+                            <table::TableCell>"Card"</table::TableCell>
+                        </table::TableRow>
+                        <table::TableRow>
+                            <table::TableCell>"INV002"</table::TableCell>
+                            <table::TableCell>"Pending"</table::TableCell>
+                            <table::TableCell>"PayPal"</table::TableCell>
+                        </table::TableRow>
+                    </table::TableBody>
+                    <table::TableFooter>
+                        <table::TableRow>
+                            <table::TableCell class="col-span-2">"Total"</table::TableCell>
+                            <table::TableCell>"$1.00"</table::TableCell>
+                        </table::TableRow>
+                    </table::TableFooter>
+                    <table::TableCaption>"Invoices from this month."</table::TableCaption>
+                </table::Table>
+            </div>
+        }) else {
+            return;
+        };
+
+        // Roles: table, column headers, rows, and cells.
+        let table = Query::by_role(AccessRole::Table).name("Invoices");
+        let table_id = app
+            .query_one(&table)
+            .expect("table role and label")
+            .node_id();
+        assert_eq!(app.access_map()[&table_id].role, AccessRole::Table);
+        let headers = app
+            .query(&Query::by_role(AccessRole::ColumnHeader))
+            .expect("headers");
+        assert_eq!(headers.len(), 3);
+        assert_eq!(headers[0].name.as_deref(), Some("Invoice"));
+        assert_eq!(
+            app.access_map()[&headers[0].node_id()].role,
+            AccessRole::ColumnHeader
+        );
+        let rows = app.query(&Query::by_role(AccessRole::Row)).expect("rows");
+        assert_eq!(rows.len(), 4);
+        for row in &rows {
+            assert_eq!(app.access_map()[&row.node_id()].role, AccessRole::Row);
+        }
+        let row_for = |app: &mut HeadlessApp, bounds: Rect| {
+            app.query(&Query::by_role(AccessRole::Row))
+                .expect("rows")
+                .into_iter()
+                .find(|row| {
+                    row.bounds.origin.y <= bounds.origin.y
+                        && row.bounds.origin.y + row.bounds.size.height
+                            >= bounds.origin.y + bounds.size.height
+                })
+                .expect("row containing bounds")
+                .node_id()
+        };
+        let cell = Query::by_role(AccessRole::Cell).name("INV001");
+        let first_cell_id = app
+            .query_one(&cell)
+            .expect("cell role and contents")
+            .node_id();
+        assert_eq!(app.access_map()[&first_cell_id].role, AccessRole::Cell);
+
+        // The header and body cells of a column share the same grid tracks.
+        let header = app
+            .query_one(&Query::by_role(AccessRole::ColumnHeader).name("Invoice"))
+            .expect("first header")
+            .bounds;
+        let first = app.query_one(&cell).expect("first cell").bounds;
+        let status_header = app
+            .query_one(&Query::by_role(AccessRole::ColumnHeader).name("Status"))
+            .expect("second header")
+            .bounds;
+        let second = app
+            .query_one(&Query::by_role(AccessRole::Cell).name(long))
+            .expect("long cell")
+            .bounds;
+        assert!(
+            (header.origin.x - first.origin.x).abs() < 0.5,
+            "{header:?} {first:?}"
+        );
+        assert!((status_header.origin.x - second.origin.x).abs() < 0.5);
+        assert!((header.size.width - first.size.width).abs() < 0.5);
+        assert!((status_header.size.width - second.size.width).abs() < 0.5);
+
+        // Rows without `selected` publish no selection state.
+        let header_row = row_for(&mut app, header);
+        assert_eq!(attr(&app, header_row, "aria-selected"), None);
+        assert_eq!(attr(&app, header_row, "data-state"), None);
+        assert_eq!(app.access_map()[&header_row].selected, None);
+        let footer_bounds = app
+            .query_one(&Query::by_role(AccessRole::Cell).name("$1.00"))
+            .expect("footer cell")
+            .bounds;
+        let footer_row = row_for(&mut app, footer_bounds);
+        assert_eq!(attr(&app, footer_row, "aria-selected"), None);
+        assert_eq!(app.access_map()[&footer_row].selected, None);
+        // The footer row omits its bottom border so it does not double the table border.
+        let footer_style = app
+            .tree()
+            .node(footer_row)
+            .expect("footer row")
+            .computed_style();
+        assert_eq!(
+            footer_style.border_bottom_width, 0.0,
+            "footer row has no bottom border"
+        );
+        let body_row = row_for(&mut app, first);
+        let body_style = app
+            .tree()
+            .node(body_row)
+            .expect("body row")
+            .computed_style();
+        assert_eq!(body_style.border_bottom_width, 1.0);
+
+        // Long text truncates inside its column instead of widening the grid.
+        assert!(second.size.width <= 96.5, "{second:?}");
+        let long_node = app
+            .query_one(&Query::by_role(AccessRole::Cell).name(long))
+            .expect("long")
+            .node_id();
+        let style = app.tree().node(long_node).expect("cell").computed_style();
+        assert_eq!(style.text_overflow, rui::style::TextOverflow::Ellipsis);
+        assert_eq!(style.overflow_x, rui::style::Overflow::Hidden);
+
+        // Selected row state drives data-state and aria-selected.
+        let row_bounds = app.query_one(&cell).expect("cell").bounds;
+        let row = row_for(&mut app, row_bounds);
+        assert_eq!(attr(&app, row, "data-state").as_deref(), Some("selected"));
+        assert_eq!(attr(&app, row, "aria-selected").as_deref(), Some("true"));
+        assert_eq!(app.access_map()[&row].selected, Some(true));
+        assert_eq!(
+            background(&app, row).to_u8(),
+            token_rgba("muted", false),
+            "selected row uses bg-muted"
+        );
+        selected.set(false);
+        settle(&mut app);
+        assert_eq!(attr(&app, row, "data-state"), None);
+        assert_eq!(attr(&app, row, "aria-selected").as_deref(), Some("false"));
+        assert_eq!(app.access_map()[&row].selected, Some(false));
+        assert_eq!(background(&app, row).a, 0.0);
+
+        // Hover highlights an unselected row.
+        let second_bounds = app
+            .query_one(&Query::by_role(AccessRole::Cell).name("INV002"))
+            .expect("second")
+            .bounds;
+        let second_row = row_for(&mut app, second_bounds);
+        assert_eq!(attr(&app, second_row, "aria-selected"), None);
+        assert_eq!(attr(&app, second_row, "data-state"), None);
+        assert_eq!(app.access_map()[&second_row].selected, None);
+        let center = app.tree().node(second_row).expect("row").bounds().center();
+        move_to(&mut app, center);
+        app.advance_time(Duration::from_millis(300))
+            .expect("hover settle");
+        let hover = background(&app, second_row);
+        assert!(hover.a > 0.0, "hovered row gets a background");
+
+        // The outer container scrolls horizontally when the tracks overflow.
+        let container = node_with_class(&app, "overflow-x-auto");
+        assert_eq!(
+            app.tree()
+                .node(container)
+                .expect("container")
+                .computed_style()
+                .overflow_x,
+            rui::style::Overflow::Auto
+        );
+        let center = app.query_one(&table).expect("table").center();
+        app.scroll(center, 80.0, 0.0).expect("scroll table");
+        settle(&mut app);
+        assert!(app.tree().scroll_offset(container).x > 0.0);
+    }
+
+    #[test]
+    fn registry_table_header_centers_text_and_keeps_right_alignment() {
+        let Some(mut app) = headless_app(view! {
+            <div class="w-80 bg-background text-foreground">
+                <table::Table
+                    label="Centered headers"
+                    columns={tw!("grid-cols-[10rem_6rem_6rem]")}
+                >
+                    <table::TableHeader>
+                        <table::TableRow>
+                            <table::TableHead>"Invoice"</table::TableHead>
+                            <table::TableHead class="text-right">"Amount"</table::TableHead>
+                            <table::TableHead>"A very long header that should truncate inside its column"</table::TableHead>
+                        </table::TableRow>
+                    </table::TableHeader>
+                    <table::TableBody>
+                        <table::TableRow>
+                            <table::TableCell>"INV001"</table::TableCell>
+                            <table::TableCell class="text-right">"$5.00"</table::TableCell>
+                            <table::TableCell>"Value"</table::TableCell>
+                        </table::TableRow>
+                    </table::TableBody>
+                </table::Table>
+            </div>
+        }) else {
+            return;
+        };
+        for (label, right_aligned) in [("Invoice", false), ("Amount", true)] {
+            let cell = app
+                .query_one(&Query::by_role(AccessRole::ColumnHeader).name(label))
+                .expect("header cell")
+                .bounds;
+            let text = app
+                .query_one(&Query::by_text(label))
+                .expect("header text")
+                .bounds;
+            let cell_center = cell.origin.y + cell.size.height * 0.5;
+            let text_center = text.origin.y + text.size.height * 0.5;
+            assert!(
+                (cell_center - text_center).abs() <= 1.0,
+                "{label}: text center {text_center} vs cell center {cell_center} ({cell:?} {text:?})"
+            );
+            if right_aligned {
+                let right_gap = cell.origin.x + cell.size.width - (text.origin.x + text.size.width);
+                assert!(
+                    (right_gap - 8.0).abs() <= 1.5,
+                    "{label}: text stays right aligned with px-2 padding, gap {right_gap}"
+                );
+            }
+        }
+        // Header and body columns still share the same grid tracks.
+        let header = app
+            .query_one(&Query::by_role(AccessRole::ColumnHeader).name("Amount"))
+            .expect("second header")
+            .bounds;
+        let body = app
+            .query_one(&Query::by_role(AccessRole::Cell).name("$5.00"))
+            .expect("second cell")
+            .bounds;
+        assert!((header.origin.x - body.origin.x).abs() < 0.5);
+        assert!((header.size.width - body.size.width).abs() < 0.5);
+
+        // Long header text still truncates inside its column.
+        let long = "A very long header that should truncate inside its column";
+        let long_cell = app
+            .query_one(&Query::by_role(AccessRole::ColumnHeader).name(long))
+            .expect("long header")
+            .node_id();
+        let long_bounds = app.tree().node(long_cell).expect("long header").bounds();
+        assert!(long_bounds.size.width <= 96.5, "{long_bounds:?}");
+        let style = app
+            .tree()
+            .node(long_cell)
+            .expect("long header")
+            .computed_style();
+        assert_eq!(style.text_overflow, rui::style::TextOverflow::Ellipsis);
+        assert_eq!(style.overflow_x, rui::style::Overflow::Hidden);
+    }
+
+    fn resizable_group(sizes: Signal<Vec<f64>>) -> impl View {
+        view! {
+            <div class="h-40 w-[640px] bg-background text-foreground">
+                <resizable::ResizablePanelGroup
+                    label="Layout"
+                    sizes={sizes}
+                    on_sizes_change={move |next: Vec<f64>| sizes.set(next)}
+                >
+                    <resizable::ResizablePanel default_size=50.0 min_size=20.0 max_size=80.0 collapsible=true>
+                        <div class="h-full">"Left"</div>
+                    </resizable::ResizablePanel>
+                    <resizable::ResizableHandle with_handle=true label="Resize panel" />
+                    <resizable::ResizablePanel default_size=50.0 min_size=20.0>
+                        <div class="h-full">"Right"</div>
+                    </resizable::ResizablePanel>
+                </resizable::ResizablePanelGroup>
+            </div>
+        }
+    }
+
+    fn splitter_node(app: &mut HeadlessApp) -> NodeId {
+        app.query_one(&Query::by_role(AccessRole::Separator).name("Resize panel"))
+            .expect("separator")
+            .node_id()
+    }
+
+    #[test]
+    fn registry_resizable_drags_with_capture_clamps_and_resizes_with_keys() {
+        let sizes = signal(vec![50.0, 50.0]);
+        let Some(mut app) = headless_app(resizable_group(sizes)) else {
+            return;
+        };
+        let handle = splitter_node(&mut app);
+        let access = &app.access_map()[&handle];
+        assert_eq!(access.role, AccessRole::Separator);
+        assert_eq!(access.value.as_deref(), Some("50"));
+        assert_eq!(access.numeric_value, Some(50.0));
+        assert_eq!(access.min_numeric_value, Some(0.0));
+        assert_eq!(access.max_numeric_value, Some(80.0));
+        let style = app.tree().node(handle).expect("handle").computed_style();
+        assert_eq!(style.cursor, rui::CursorStyle::ResizeHorizontal);
+        assert_eq!(
+            attr(&app, handle, "aria-orientation").as_deref(),
+            Some("vertical")
+        );
+
+        // Dragging captures the pointer and updates both adjacent panels.
+        let center = app.tree().node(handle).expect("handle").bounds().center();
+        app.pointer_event(
+            PointerPhase::Down,
+            center,
+            Some(rui::events::MouseButton::Left),
+            PointerKind::Mouse,
+        )
+        .expect("press");
+        assert_eq!(app.tree().pointer_capture(), Some(handle));
+        let moved = Point::new(center.x + 64.0, center.y);
+        app.pointer_event(PointerPhase::Move, moved, None, PointerKind::Mouse)
+            .expect("move");
+        app.pointer_event(
+            PointerPhase::Up,
+            moved,
+            Some(rui::events::MouseButton::Left),
+            PointerKind::Mouse,
+        )
+        .expect("release");
+        settle(&mut app);
+        assert_eq!(app.tree().pointer_capture(), None);
+        let left = sizes.get()[0];
+        assert!(left > 50.0 && left < 80.0, "dragged left size {left}");
+        assert!((sizes.get()[0] + sizes.get()[1] - 100.0).abs() < 1e-6);
+        let left_bounds = app
+            .tree()
+            .nodes()
+            .find(|node| {
+                node.classes()
+                    .iter()
+                    .any(|class| class.source().contains("resizable-panel-size"))
+            })
+            .expect("left panel")
+            .bounds();
+        let right_bounds = app
+            .tree()
+            .nodes()
+            .filter(|node| {
+                node.classes()
+                    .iter()
+                    .any(|class| class.source().contains("resizable-panel-size"))
+            })
+            .nth(1)
+            .expect("right panel")
+            .bounds();
+        assert!((left_bounds.size.width - 640.0 * sizes.get()[0] as f32 / 100.0).abs() < 6.0);
+        assert!(right_bounds.origin.x > left_bounds.origin.x);
+
+        // Clamping never goes past max/min, and NaN/negative input is projected.
+        app.click(Query::by_role(AccessRole::Separator).name("Resize panel"))
+            .expect("focus handle");
+        app.key("End").expect("end");
+        settle(&mut app);
+        assert!((sizes.get()[0] - 80.0).abs() < 1e-6, "{:?}", sizes.get());
+        app.key("Home").expect("home");
+        settle(&mut app);
+        assert!(
+            (sizes.get()[0] - 0.0).abs() < 1e-6,
+            "collapsible min: {:?}",
+            sizes.get()
+        );
+        app.key("ArrowRight").expect("step");
+        settle(&mut app);
+        assert!(
+            (sizes.get()[0] - 20.0).abs() < 1e-6,
+            "expands to min: {:?}",
+            sizes.get()
+        );
+
+        // Enter collapses and expands the adjacent collapsible panel.
+        app.key("Enter").expect("collapse");
+        settle(&mut app);
+        assert!(sizes.get()[0].abs() < 1e-6, "{:?}", sizes.get());
+        let handle = splitter_node(&mut app);
+        assert_eq!(app.access_map()[&handle].numeric_value, Some(0.0));
+        app.key("Enter").expect("expand");
+        settle(&mut app);
+        assert!((sizes.get()[0] - 20.0).abs() < 1e-6, "{:?}", sizes.get());
+
+        sizes.set(vec![f64::NAN, -10.0, 50.0]);
+        settle(&mut app);
+        let handle = splitter_node(&mut app);
+        let value = app.access_map()[&handle]
+            .numeric_value
+            .expect("finite value");
+        assert!(
+            value.is_finite() && (0.0..=100.0).contains(&value),
+            "{value}"
+        );
+        for bounds in app
+            .tree()
+            .nodes()
+            .filter(|node| {
+                node.classes()
+                    .iter()
+                    .any(|class| class.source().contains("resizable-panel-size"))
+            })
+            .map(|node| node.bounds())
+        {
+            assert!(bounds.size.width.is_finite() && bounds.size.width >= 0.0);
+        }
+    }
+
+    #[test]
+    fn registry_resizable_enter_restores_collapsed_panel_without_default_size() {
+        let last = signal(vec![50.0, 50.0]);
+        let Some(mut app) = headless_app(view! {
+            <div class="h-40 w-[640px] bg-background text-foreground">
+                <resizable::ResizablePanelGroup
+                    label="No defaults"
+                    on_sizes_change={move |next: Vec<f64>| last.set(next)}
+                >
+                    <resizable::ResizablePanel min_size=0.0 collapsible=true>
+                        <div class="h-full">"Left"</div>
+                    </resizable::ResizablePanel>
+                    <resizable::ResizableHandle label="Resize no defaults" />
+                    <resizable::ResizablePanel min_size=0.0>
+                        <div class="h-full">"Right"</div>
+                    </resizable::ResizablePanel>
+                </resizable::ResizablePanelGroup>
+            </div>
+        }) else {
+            return;
+        };
+        let query = Query::by_role(AccessRole::Separator).name("Resize no defaults");
+        let handle = app.query_one(&query).expect("separator").node_id();
+        let center = app.tree().node(handle).expect("handle").bounds().center();
+        app.drag(center, Point::new(center.x - 320.0, center.y))
+            .expect("drag collapse");
+        settle(&mut app);
+        assert!(last.get()[0] < 0.5, "dragged collapsed: {:?}", last.get());
+        app.click(query.clone()).expect("focus separator");
+        app.key("Enter").expect("restore after drag");
+        settle(&mut app);
+        assert!(
+            last.get()[0] > 10.0,
+            "Enter expands to a visible size after drag collapse: {:?}",
+            last.get()
+        );
+
+        // Arrow keys also remember the last expanded size before collapsing.
+        let Some(mut app) = headless_app(view! {
+            <div class="h-40 w-[640px] bg-background text-foreground">
+                <resizable::ResizablePanelGroup
+                    label="Arrow memory"
+                    on_sizes_change={move |next: Vec<f64>| last.set(next)}
+                >
+                    <resizable::ResizablePanel min_size=0.0 collapsible=true>
+                        <div class="h-full">"Left"</div>
+                    </resizable::ResizablePanel>
+                    <resizable::ResizableHandle label="Resize arrow memory" />
+                    <resizable::ResizablePanel min_size=0.0>
+                        <div class="h-full">"Right"</div>
+                    </resizable::ResizablePanel>
+                </resizable::ResizablePanelGroup>
+            </div>
+        }) else {
+            return;
+        };
+        let query = Query::by_role(AccessRole::Separator).name("Resize arrow memory");
+        app.click(query.clone()).expect("focus separator");
+        for _ in 0..5 {
+            app.key("ArrowLeft").expect("arrow left");
+            settle(&mut app);
+        }
+        let expanded = last.get()[0];
+        assert!((expanded - 45.0).abs() < 1.0, "{:?}", last.get());
+        app.key("Home").expect("home collapse");
+        settle(&mut app);
+        assert!(last.get()[0] < 0.5, "Home collapses: {:?}", last.get());
+        app.key("Enter").expect("restore after arrow collapse");
+        settle(&mut app);
+        assert!(
+            (last.get()[0] - expanded).abs() < 1.0,
+            "Enter restores the last arrow-expanded size {expanded}: {:?}",
+            last.get()
+        );
+    }
+
+    #[test]
+    fn registry_resizable_separator_formats_values_with_two_decimals() {
+        let sizes = signal(vec![1.0, 2.0]);
+        let Some(mut app) = headless_app(view! {
+            <div class="h-40 w-[640px] bg-background text-foreground">
+                <resizable::ResizablePanelGroup
+                    label="Fractional"
+                    sizes={sizes}
+                    on_sizes_change={move |next: Vec<f64>| sizes.set(next)}
+                >
+                    <resizable::ResizablePanel min_size=0.0>
+                        <div class="h-full">"Left"</div>
+                    </resizable::ResizablePanel>
+                    <resizable::ResizableHandle label="Resize fractional" />
+                    <resizable::ResizablePanel min_size=0.0>
+                        <div class="h-full">"Right"</div>
+                    </resizable::ResizablePanel>
+                </resizable::ResizablePanelGroup>
+            </div>
+        }) else {
+            return;
+        };
+        let handle = app
+            .query_one(&Query::by_role(AccessRole::Separator).name("Resize fractional"))
+            .expect("separator")
+            .node_id();
+        assert_eq!(
+            attr(&app, handle, "aria-valuenow").as_deref(),
+            Some("33.33")
+        );
+        assert_eq!(attr(&app, handle, "aria-valuemin").as_deref(), Some("0"));
+        assert_eq!(attr(&app, handle, "aria-valuemax").as_deref(), Some("100"));
+
+        let Some(mut app) = headless_app(view! {
+            <div class="h-40 w-[640px] bg-background text-foreground">
+                <resizable::ResizablePanelGroup label="Decimal bounds">
+                    <resizable::ResizablePanel default_size=50.0 min_size=33.333333 max_size=66.666666>
+                        <div class="h-full">"Left"</div>
+                    </resizable::ResizablePanel>
+                    <resizable::ResizableHandle label="Resize decimal bounds" />
+                    <resizable::ResizablePanel default_size=50.0 min_size=33.333333 max_size=66.666666>
+                        <div class="h-full">"Right"</div>
+                    </resizable::ResizablePanel>
+                </resizable::ResizablePanelGroup>
+            </div>
+        }) else {
+            return;
+        };
+        let handle = app
+            .query_one(&Query::by_role(AccessRole::Separator).name("Resize decimal bounds"))
+            .expect("separator")
+            .node_id();
+        assert_eq!(attr(&app, handle, "aria-valuenow").as_deref(), Some("50"));
+        assert_eq!(
+            attr(&app, handle, "aria-valuemin").as_deref(),
+            Some("33.33")
+        );
+        assert_eq!(
+            attr(&app, handle, "aria-valuemax").as_deref(),
+            Some("66.67")
+        );
+    }
+
+    #[test]
+    fn registry_resizable_limits_and_separator_accessibility() {
+        let sizes = signal(vec![50.0, 50.0]);
+        let Some(mut app) = headless_app(view! {
+            <div class="h-40 w-[640px] bg-background text-foreground">
+                <resizable::ResizablePanelGroup
+                    sizes={sizes}
+                    on_sizes_change={move |next: Vec<f64>| sizes.set(next)}
+                >
+                    <resizable::ResizablePanel default_size=50.0 min_size=20.0 max_size=70.0>
+                        <div class="h-full">"Left"</div>
+                    </resizable::ResizablePanel>
+                    <resizable::ResizableHandle label="Resize limits" />
+                    <resizable::ResizablePanel default_size=50.0 min_size=20.0>
+                        <div class="h-full">"Right"</div>
+                    </resizable::ResizablePanel>
+                </resizable::ResizablePanelGroup>
+            </div>
+        }) else {
+            return;
+        };
+        let handle = app
+            .query_one(&Query::by_role(AccessRole::Separator).name("Resize limits"))
+            .expect("separator")
+            .node_id();
+        let access = &app.access_map()[&handle];
+        assert_eq!(access.role, AccessRole::Separator);
+        assert_eq!(access.value.as_deref(), Some("50"));
+        assert_eq!(access.numeric_value, Some(50.0));
+        assert_eq!(access.min_numeric_value, Some(20.0));
+        assert_eq!(access.max_numeric_value, Some(70.0));
+
+        // Dragging past either bound stops at the panel's min and max.
+        let center = app.tree().node(handle).expect("handle").bounds().center();
+        app.drag(center, Point::new(center.x - 320.0, center.y))
+            .expect("drag left");
+        settle(&mut app);
+        assert!((sizes.get()[0] - 20.0).abs() < 1e-6, "{:?}", sizes.get());
+        let center = app.tree().node(handle).expect("handle").bounds().center();
+        app.drag(center, Point::new(center.x + 320.0, center.y))
+            .expect("drag right");
+        settle(&mut app);
+        assert!((sizes.get()[0] - 70.0).abs() < 1e-6, "{:?}", sizes.get());
+
+        // Keyboard limits: Home/End reach the bounds and arrows stop there.
+        app.click(Query::by_role(AccessRole::Separator).name("Resize limits"))
+            .expect("focus separator");
+        app.key("Home").expect("home");
+        settle(&mut app);
+        assert!((sizes.get()[0] - 20.0).abs() < 1e-6, "{:?}", sizes.get());
+        app.key("ArrowLeft").expect("arrow at min");
+        settle(&mut app);
+        assert!((sizes.get()[0] - 20.0).abs() < 1e-6, "{:?}", sizes.get());
+        app.key("ArrowRight").expect("arrow right");
+        settle(&mut app);
+        assert!((sizes.get()[0] - 21.0).abs() < 1e-6, "{:?}", sizes.get());
+        app.key("End").expect("end");
+        settle(&mut app);
+        assert!((sizes.get()[0] - 70.0).abs() < 1e-6, "{:?}", sizes.get());
+        app.key("ArrowRight").expect("arrow at max");
+        settle(&mut app);
+        assert!((sizes.get()[0] - 70.0).abs() < 1e-6, "{:?}", sizes.get());
+        let access = &app.access_map()[&handle];
+        assert_eq!(access.value.as_deref(), Some("70"));
+        assert_eq!(access.numeric_value, Some(70.0));
+    }
+
+    #[test]
+    fn registry_resizable_vertical_nested_and_window_resize() {
+        let Some(mut app) = headless_app(view! {
+            <div class="h-60 w-72 bg-background text-foreground">
+                {resizable::nested_and_collapsible()}
+            </div>
+        }) else {
+            return;
+        };
+        // The vertical group has top/bottom panels and a horizontal handle.
+        let outer = app
+            .query_one(&Query::by_role(AccessRole::Separator).name("Resize header"))
+            .expect("outer handle");
+        let outer_id = outer.node_id();
+        assert_eq!(
+            attr(&app, outer_id, "aria-orientation").as_deref(),
+            Some("horizontal")
+        );
+        let style = app.tree().node(outer_id).expect("handle").computed_style();
+        assert_eq!(style.cursor, rui::CursorStyle::ResizeVertical);
+        let before = app.access_map()[&outer_id].numeric_value.expect("value");
+        let center = app.tree().node(outer_id).expect("handle").bounds().center();
+        app.drag(center, Point::new(center.x, center.y + 18.0))
+            .expect("drag down");
+        settle(&mut app);
+        let after = app.access_map()[&outer_id].numeric_value.expect("value");
+        assert!(after > before, "{before} -> {after}");
+
+        // The nested horizontal group keeps its own sizes.
+        let inner = app
+            .query_one(&Query::by_role(AccessRole::Separator).name("Resize columns"))
+            .expect("inner handle");
+        let inner_id = inner.node_id();
+        assert_eq!(
+            attr(&app, inner_id, "aria-orientation").as_deref(),
+            Some("vertical")
+        );
+        assert_eq!(app.access_map()[&inner_id].numeric_value, Some(50.0));
+
+        // Sizes are percentages, so a larger window keeps the ratio.
+        use rui::core::FrameServices;
+        use rui::test::Harness;
+        let sizes = signal(vec![30.0, 70.0]);
+        let mut harness = Harness::new();
+        harness.mount(view! {
+            <div class="h-40 w-full bg-background text-foreground">
+                <resizable::ResizablePanelGroup
+                    sizes={sizes}
+                    on_sizes_change={move |next: Vec<f64>| sizes.set(next)}
+                >
+                    <resizable::ResizablePanel default_size=30.0><div>"A"</div></resizable::ResizablePanel>
+                    <resizable::ResizableHandle label="Resize" />
+                    <resizable::ResizablePanel default_size=70.0><div>"B"</div></resizable::ResizablePanel>
+                </resizable::ResizablePanelGroup>
+            </div>
+        });
+        let mut layout = rui::backend::TaffyLayoutEngine::new();
+        let mut text = rui::text_backend::ParleyTextSystem::without_system_fonts();
+        for width in [400.0_f32, 800.0] {
+            let mut services = FrameServices::new(&mut layout, &mut text);
+            harness.frame(
+                &mut services,
+                Size::new(width, 200.0),
+                1.0,
+                std::time::Instant::now(),
+            );
+            let widths: Vec<f32> = harness
+                .tree()
+                .nodes()
+                .filter(|node| {
+                    node.classes()
+                        .iter()
+                        .any(|class| class.source().contains("resizable-panel-size"))
+                })
+                .map(|node| node.bounds().size.width)
+                .collect();
+            assert_eq!(widths.len(), 2);
+            let ratio = widths[0] / (widths[0] + widths[1]);
+            assert!((ratio - 0.30).abs() < 0.02, "{width}: {widths:?}");
+            assert!(widths.iter().all(|width| width.is_finite() && *width > 0.0));
+        }
+    }
+
+    fn sheet_app(open: Signal<bool>) -> impl View {
+        view! {
+            <div class="p-4">
+                <sheet::Sheet open={open} on_open_change={move |next: bool| open.set(next)}>
+                    <sheet::SheetTrigger label="Open sheet">"Open sheet"</sheet::SheetTrigger>
+                    <sheet::SheetOverlay />
+                    <sheet::SheetContent content={move || view! {
+                        <>
+                            <sheet::SheetHeader>
+                                <sheet::SheetTitle>"Edit profile"</sheet::SheetTitle>
+                                <sheet::SheetDescription>"Update your details."</sheet::SheetDescription>
+                            </sheet::SheetHeader>
+                            <sheet::SheetBody label="Sheet content">
+                                <For each={(1..=14).collect::<Vec<u32>>()} key={|item: &u32| *item}>
+                                    <p class="mb-4 text-sm leading-normal">
+                                        {format!("Line {item}: Some sheet body content that needs to scroll.")}
+                                    </p>
+                                </For>
+                            </sheet::SheetBody>
+                            <sheet::SheetFooter>
+                                <sheet::SheetClose label="Cancel">"Cancel"</sheet::SheetClose>
+                            </sheet::SheetFooter>
+                        </>
+                    }} />
+                </sheet::Sheet>
+            </div>
+        }
+    }
+
+    #[test]
+    fn registry_sheet_opens_from_all_sides_scrolls_and_closes() {
+        let open = signal(false);
+        let Some(mut app) = headless_app(sheet_app(open)) else {
+            return;
+        };
+        app.click(Query::by_role(AccessRole::Button).name("Open sheet"))
+            .expect("open");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        settle(&mut app);
+        let dialog = app
+            .query_one(&Query::by_role(AccessRole::Dialog))
+            .expect("sheet panel");
+        let id = dialog.node_id();
+        assert_eq!(attr(&app, id, "aria-modal").as_deref(), Some("true"));
+        assert_eq!(attr(&app, id, "data-state").as_deref(), Some("open"));
+        let labelled = attr(&app, id, "aria-labelledby").expect("labelledby");
+        let described = attr(&app, id, "aria-describedby").expect("describedby");
+        assert!(!labelled.is_empty() && !described.is_empty());
+        let sources = app_class_sources(&app);
+        assert!(
+            sources.iter().any(|source| {
+                source.contains("slide-in-from-right")
+                    && source.contains("slide-out-to-right")
+                    && source.contains("data-[state=open]:duration-500")
+                    && source.contains("motion-reduce:animate-none")
+            }),
+            "side animation and motion-reduce: {sources:?}"
+        );
+
+        // Focus stays inside the sheet while tabbing.
+        let dialog_id = id;
+        for step in 0..12 {
+            app.key("Tab").expect("tab within sheet");
+            let focused_node = app
+                .tree()
+                .focus()
+                .focused()
+                .unwrap_or_else(|| panic!("focus stays in sheet at tab {step}"));
+            let mut current = Some(focused_node);
+            let mut inside = false;
+            while let Some(node) = current {
+                if node == dialog_id {
+                    inside = true;
+                    break;
+                }
+                current = app.tree().node(node).and_then(|node| node.parent());
+            }
+            assert!(
+                inside,
+                "focus escaped the sheet at tab {step}: {focused_node:?}"
+            );
+        }
+
+        // Right side: the panel is flush to the right edge and capped by sm:max-w-sm.
+        let panel = dialog.bounds;
+        assert!(
+            (panel.origin.x + panel.size.width - 640.0).abs() < 1.0,
+            "{panel:?}"
+        );
+        assert!(
+            panel.size.width > 100.0 && panel.size.width <= 384.5,
+            "{panel:?}"
+        );
+        assert_eq!(panel.origin.y, 0.0);
+        assert!((panel.size.height - 480.0).abs() < 1.0);
+
+        // The body scrolls between a fixed header and footer.
+        let title = app
+            .query_one(&Query::by_role(AccessRole::Heading).name("Edit profile"))
+            .expect("title")
+            .bounds;
+        let footer = app
+            .query_one(&Query::by_role(AccessRole::Button).name("Cancel"))
+            .expect("footer")
+            .bounds;
+        assert!(title.origin.y >= panel.origin.y);
+        assert!(footer.origin.y + footer.size.height <= panel.origin.y + panel.size.height);
+        let viewport_id = app
+            .tree()
+            .nodes()
+            .find(|node| attr(&app, node.id(), "data-scroll-area-viewport").is_some())
+            .expect("body viewport")
+            .id();
+        let viewport_bounds = app.tree().node(viewport_id).expect("viewport").bounds();
+        assert!(viewport_bounds.size.height >= 64.0, "{viewport_bounds:?}");
+        for _ in 0..8 {
+            if focused(&mut app)
+                .and_then(|element| element.name)
+                .as_deref()
+                == Some("Sheet content")
+            {
+                break;
+            }
+            app.key("Tab").expect("tab");
+        }
+        assert_eq!(
+            focused(&mut app).and_then(|element| element.name),
+            Some(String::from("Sheet content"))
+        );
+        app.key("PageDown").expect("scroll body");
+        settle(&mut app);
+        assert!(app.tree().scroll_offset(viewport_id).y > 0.0);
+
+        // Escape closes and returns focus to the trigger.
+        app.key("Escape").expect("escape");
+        app.advance_time(Duration::from_millis(500))
+            .expect("settle");
+        assert!(
+            app.query(&Query::by_role(AccessRole::Dialog))
+                .expect("query")
+                .is_empty()
+        );
+        assert_eq!(
+            focused(&mut app).and_then(|element| element.name),
+            Some(String::from("Open sheet"))
+        );
+
+        // The corner close button closes too.
+        app.click(Query::by_role(AccessRole::Button).name("Open sheet"))
+            .expect("reopen");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        app.click(Query::by_role(AccessRole::Button).name("Close"))
+            .expect("close");
+        app.advance_time(Duration::from_millis(500))
+            .expect("settle");
+        assert!(
+            app.query(&Query::by_role(AccessRole::Dialog))
+                .expect("query")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn registry_sheet_reduced_motion_opens_at_the_end_state() {
+        let open = signal(false);
+        let Some(mut app) = headless_app(sheet_app(open)) else {
+            return;
+        };
+        app.tree_mut().set_reduced_motion(true);
+        app.click(Query::by_role(AccessRole::Button).name("Open sheet"))
+            .expect("open");
+        app.advance_time(Duration::ZERO).expect("open frame");
+        assert!(
+            app.animations_idle(),
+            "sheet must skip animations under reduced motion"
+        );
+        let panel = app
+            .query_one(&Query::by_role(AccessRole::Dialog))
+            .expect("panel")
+            .bounds;
+        assert!(
+            (panel.origin.x + panel.size.width - 640.0).abs() < 1.0,
+            "panel starts at its final position: {panel:?}"
+        );
+        let first = app.screenshot().expect("first");
+        app.advance_time(Duration::from_millis(200)).expect("wait");
+        let second = app.screenshot().expect("second");
+        assert_eq!(first.data, second.data);
+
+        app.key("Escape").expect("escape");
+        app.advance_time(Duration::ZERO).expect("close frame");
+        assert!(
+            app.query(&Query::by_role(AccessRole::Dialog))
+                .expect("query")
+                .is_empty(),
+            "sheet closes without an exit animation under reduced motion"
+        );
+    }
+
+    #[test]
+    fn registry_sheet_sides_anchor_to_the_four_edges() {
+        for (side, class_needle) in [
+            (sheet::Side::Top, "slide-in-from-top"),
+            (sheet::Side::Bottom, "slide-in-from-bottom"),
+            (sheet::Side::Left, "slide-in-from-left"),
+            (sheet::Side::Right, "slide-in-from-right"),
+        ] {
+            let Some(mut app) = headless_app(view! {
+                <div class="h-full w-full bg-background">
+                    <sheet::Sheet open={true}>
+                        <sheet::SheetOverlay />
+                        <sheet::SheetContent side={side} content={move || view! {
+                            <>
+                                <sheet::SheetHeader>
+                                    <sheet::SheetTitle>"Panel"</sheet::SheetTitle>
+                                    <sheet::SheetDescription>"Side panel"</sheet::SheetDescription>
+                                </sheet::SheetHeader>
+                            </>
+                        }} />
+                    </sheet::Sheet>
+                </div>
+            }) else {
+                return;
+            };
+            app.advance_time(Duration::ZERO).expect("frame");
+            let panel = app
+                .query_one(&Query::by_role(AccessRole::Dialog))
+                .expect("panel")
+                .bounds;
+            assert!(
+                app_class_sources(&app)
+                    .iter()
+                    .any(|source| source.contains(class_needle)),
+                "{side:?}: {class_needle}"
+            );
+            match side {
+                sheet::Side::Top => {
+                    assert_eq!(panel.origin.y, 0.0);
+                    assert_eq!(panel.size.width, 640.0);
+                }
+                sheet::Side::Bottom => {
+                    assert!(
+                        (panel.origin.y + panel.size.height - 480.0).abs() < 1.0,
+                        "{panel:?}"
+                    );
+                    assert_eq!(panel.size.width, 640.0);
+                }
+                sheet::Side::Left => {
+                    assert_eq!(panel.origin.x, 0.0);
+                    assert_eq!(panel.origin.y, 0.0);
+                }
+                sheet::Side::Right => {
+                    assert!(
+                        (panel.origin.x + panel.size.width - 640.0).abs() < 1.0,
+                        "{panel:?}"
+                    );
+                    assert_eq!(panel.origin.y, 0.0);
+                }
+            }
         }
     }
 }

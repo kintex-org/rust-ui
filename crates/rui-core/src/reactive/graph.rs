@@ -131,6 +131,13 @@ impl Subscribers {
             }
         }
     }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Small(vec) => vec.len(),
+            Self::Large(set) => set.len(),
+        }
+    }
 }
 
 pub(crate) struct SignalNode {
@@ -1108,6 +1115,13 @@ fn signal_lookup(id: EntityId) -> Option<(CellAny, u64)> {
 
 pub(crate) fn signal_cell(id: EntityId) -> Option<CellAny> {
     signal_lookup(id).map(|(cell, _)| cell)
+}
+
+pub(crate) fn signal_subscriber_count(id: EntityId) -> usize {
+    RT.with(|rt| {
+        let rt = rt.borrow();
+        rt.nodes.get(id).map_or(0, |node| node.subscribers.len())
+    })
 }
 
 fn stale_signal(id: EntityId) -> ! {

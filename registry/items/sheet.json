@@ -1,0 +1,21 @@
+{
+  "name": "sheet",
+  "type": "component",
+  "description": "Side sheet sliding from any of four edges with overlay, header, scrolling body, footer, and close button",
+  "version": "0.1.0",
+  "crates": [],
+  "features": ["icons"],
+  "registry_dependencies": [],
+  "files": [{ "path": "sheet.rs", "target": "src/ui/sheet.rs" }],
+  "tokens": {
+    "light": {
+      "overlay": "oklch(0 0 0 / 0.5)",
+      "muted-foreground": "oklch(0.552 0.016 285.938)"
+    },
+    "dark": {
+      "overlay": "oklch(0 0 0 / 0.5)",
+      "muted-foreground": "oklch(0.705 0.015 286.067)"
+    }
+  },
+  "categories": ["overlay"]
+}

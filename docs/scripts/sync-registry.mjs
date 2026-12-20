@@ -31,6 +31,7 @@ const GROUP_MAP = {
   empty: ['Components', 13],
   icon: ['Components', 14],
   collapsible: ['Components', 15],
+  table: ['Components', 16],
   input: ['Form Controls', 1],
   textarea: ['Form Controls', 2],
   checkbox: ['Form Controls', 3],
@@ -50,7 +51,9 @@ const GROUP_MAP = {
   'context-menu': ['Overlays', 5],
   tooltip: ['Overlays', 6],
   toast: ['Overlays', 7],
+  sheet: ['Overlays', 8],
   'scroll-area': ['Layout', 1],
+  resizable: ['Layout', 2],
 }
 
 const BLOCK_ORDER = {
