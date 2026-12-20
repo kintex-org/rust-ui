@@ -3135,7 +3135,7 @@ fn build_canvas_items(
 
 /// Synchronizes an editor node with its computed style and content width,
 /// scrolls the editor's own content minimally so the caret stays visible,
-/// centers a single line vertically in a taller field, and returns whether the
+/// centers a single line vertically in the field, and returns whether the
 /// field is empty plus the editor scroll offset.
 fn sync_editor_parts(node: &Node, editor_handle: &EditorHandle) -> (bool, Point) {
     let single_line = is_single_line(node);
@@ -3187,12 +3187,14 @@ fn sync_editor_parts(node: &Node, editor_handle: &EditorHandle) -> (bool, Point)
         let max_y = (layout.size().height - content_height).max(0.0);
         offset.x = offset.x.clamp(min_x, max_x);
         offset.y = offset.y.clamp(0.0, max_y);
-        // A single line sits in the vertical middle of a taller field, like a
-        // native input. The negative offset moves text, placeholder, caret,
-        // selection, IME area and pointer mapping together; whole pixels keep
-        // the glyphs on the pixel grid.
+        // A single line sits in the vertical middle of the field, like a native
+        // input. The offset is negative in a taller field and positive when
+        // the padding leaves less than a line, so the caret never shifts the
+        // text off center. It moves text, placeholder, caret, selection, IME
+        // area and pointer mapping together; whole pixels keep the glyphs on
+        // the pixel grid.
         let slack = content_height - layout.size().height;
-        if single_line && slack > 0.0 {
+        if single_line {
             offset.y = -(slack / 2.0).round();
         }
     } else {

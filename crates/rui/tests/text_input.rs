@@ -1918,6 +1918,41 @@ fn single_line_content_is_centered_in_a_taller_field() {
     }
 }
 
+/// The padding of the palette field leaves less height than one line. The text
+/// stays centered before, while, and after the caret is in the field.
+#[test]
+fn single_line_content_stays_centered_when_padding_is_larger_than_the_field() {
+    let theme = rui::style::Theme::default();
+    let natural = parse_class("leading-[20px]", &theme).expect("class");
+    let tight = parse_class("leading-[20px] h-10 py-3", &theme).expect("class");
+    let Some(reference) = app(wrapped(view! {
+        <TextInput test_id="field" class={natural} placeholder="Name" />
+    })) else {
+        return;
+    };
+    let Some(mut app) = app(wrapped(view! {
+        <TextInput test_id="field" class={tight} placeholder="Name" />
+    })) else {
+        return;
+    };
+    // A 20px line in a 40px field leaves 10px above and below.
+    let expected = glyph_baselines(&reference)[0] + 10.0;
+    let assert_centered = |app: &HeadlessApp, step: &str| {
+        let baselines = glyph_baselines(app);
+        assert!(!baselines.is_empty(), "{step}: nothing is painted");
+        for y in baselines {
+            assert!((y - expected).abs() < 0.01, "{step}: {y}, not {expected}");
+        }
+    };
+    assert_centered(&app, "mounted");
+    app.set_dark_mode(true).unwrap();
+    assert_centered(&app, "after a theme change");
+    app.click(Query::by_test_id("field")).unwrap();
+    assert_centered(&app, "focused");
+    app.type_text("Name").unwrap();
+    assert_centered(&app, "typed");
+}
+
 #[test]
 fn multi_line_content_stays_at_the_top_of_a_taller_field() {
     let theme = rui::style::Theme::default();
