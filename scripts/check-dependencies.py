@@ -49,6 +49,7 @@ ALLOWED_EXTERNAL_OWNERS: dict[str, set[str]] = {
     "winit": {"rui-platform"},
     "zbus": {"rui-platform"},
     # rui-render
+    "image": {"rui-render"},
     "kurbo": {"rui-render"},
     "resvg": {"rui-render"},
     "wgpu": {"rui-render"},

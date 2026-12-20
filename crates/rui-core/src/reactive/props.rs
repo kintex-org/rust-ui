@@ -4,6 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use super::graph::{Memo, Signal, untrack};
+use crate::scene::{EncodedImage, Image, ImageSrc};
 
 /// A property that is either a static value, a signal, a memo, or a closure.
 ///
@@ -360,6 +361,28 @@ pub struct ClosureTag;
 /// ```
 pub struct StrTag;
 
+/// Marker type selecting plain and string conversions to [`ImageSrc`].
+///
+/// # Example
+///
+/// ```rust
+/// use rui_core::reactive::ImageSrcTag;
+///
+/// let _ = ImageSrcTag;
+/// ```
+pub struct ImageSrcTag;
+
+/// Marker type selecting closure conversions returning a string to [`ImageSrc`].
+///
+/// # Example
+///
+/// ```rust
+/// use rui_core::reactive::ImageClosureTag;
+///
+/// let _ = ImageClosureTag;
+/// ```
+pub struct ImageClosureTag;
+
 /// Marker type selecting attribute conversions from plain values.
 ///
 /// # Example
@@ -472,6 +495,75 @@ impl<T: 'static, F: Fn() -> T + 'static> IntoProp<T, ClosureTag> for F {
 impl IntoProp<String, StrTag> for &'static str {
     fn into_prop(self) -> Prop<String> {
         Prop::Value(String::from(self))
+    }
+}
+
+impl IntoProp<ImageSrc, ImageSrcTag> for &'static str {
+    fn into_prop(self) -> Prop<ImageSrc> {
+        Prop::Value(ImageSrc::from(self))
+    }
+}
+
+impl IntoProp<ImageSrc, ImageSrcTag> for String {
+    fn into_prop(self) -> Prop<ImageSrc> {
+        Prop::Value(ImageSrc::from(self))
+    }
+}
+
+impl IntoProp<ImageSrc, ImageSrcTag> for Arc<str> {
+    fn into_prop(self) -> Prop<ImageSrc> {
+        Prop::Value(ImageSrc::from(self))
+    }
+}
+
+impl IntoProp<ImageSrc, ImageSrcTag> for Image {
+    fn into_prop(self) -> Prop<ImageSrc> {
+        Prop::Value(ImageSrc::from(self))
+    }
+}
+
+impl IntoProp<ImageSrc, ImageSrcTag> for Arc<Image> {
+    fn into_prop(self) -> Prop<ImageSrc> {
+        Prop::Value(ImageSrc::from(self))
+    }
+}
+
+impl IntoProp<ImageSrc, ImageSrcTag> for Arc<[u8]> {
+    fn into_prop(self) -> Prop<ImageSrc> {
+        Prop::Value(ImageSrc::from(self))
+    }
+}
+
+impl IntoProp<ImageSrc, ImageSrcTag> for EncodedImage {
+    fn into_prop(self) -> Prop<ImageSrc> {
+        Prop::Value(ImageSrc::from(self))
+    }
+}
+
+impl IntoProp<ImageSrc, ImageSrcTag> for Signal<String> {
+    fn into_prop(self) -> Prop<ImageSrc> {
+        Prop::closure(move || ImageSrc::from(self.get()))
+    }
+}
+
+impl IntoProp<ImageSrc, ImageSrcTag> for Memo<String> {
+    fn into_prop(self) -> Prop<ImageSrc> {
+        Prop::closure(move || ImageSrc::from(self.get()))
+    }
+}
+
+impl IntoProp<ImageSrc, ImageSrcTag> for Prop<String> {
+    fn into_prop(self) -> Prop<ImageSrc> {
+        Prop::closure(move || ImageSrc::from(self.get()))
+    }
+}
+
+impl<F> IntoProp<ImageSrc, ImageClosureTag> for F
+where
+    F: Fn() -> String + 'static,
+{
+    fn into_prop(self) -> Prop<ImageSrc> {
+        Prop::closure(move || ImageSrc::from(self()))
     }
 }
 

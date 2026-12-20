@@ -8,6 +8,7 @@
 
 use rui::Image;
 use rui::prelude::*;
+use rui::scene::ImageSource;
 use rui::test::{HeadlessApp, Query};
 
 const WIDTH: f32 = 200.0;
@@ -262,4 +263,142 @@ fn image_inside_scrolled_container_paints_clips_and_hit_tests() {
         Some(image_id),
         "hit test finds the image again after scrolling back"
     );
+}
+
+#[test]
+fn image_accepts_in_memory_rgba_and_encoded_bytes() {
+    let rgba = std::sync::Arc::new(Image::new(2, 2, [0, 255, 0, 255].repeat(4)));
+    let pasted = Image::new(2, 2, [255, 255, 0, 255].repeat(4));
+    let encoded_image = Image::new(2, 2, [0, 0, 255, 255].repeat(4));
+    let bytes: std::sync::Arc<[u8]> = rui::render::image_to_png(&encoded_image)
+        .expect("encode PNG")
+        .into();
+    let Some(mut app) = app_with(view! {
+        <div class="flex items-start">
+            <img src={rgba.clone()} alt="rgba" test_id="rgba" />
+            <img src={pasted} alt="pasted" test_id="pasted" />
+            <img src={bytes.clone()} alt="bytes" test_id="bytes" />
+        </div>
+    }) else {
+        return;
+    };
+    assert_eq!(bounds(&mut app, "rgba").size, Size::new(2.0, 2.0));
+    assert_eq!(bounds(&mut app, "pasted").size, Size::new(2.0, 2.0));
+    assert_eq!(bounds(&mut app, "bytes").size, Size::new(2.0, 2.0));
+    let image = app.screenshot().expect("screenshot");
+    assert_eq!(pixel(&image, 1, 1), [0, 255, 0, 255], "RGBA source draws");
+    assert_eq!(pixel(&image, 3, 1), [255, 255, 0, 255], "Image value draws");
+    assert_eq!(pixel(&image, 5, 1), [0, 0, 255, 255], "encoded bytes draw");
+}
+
+#[test]
+fn late_file_load_marks_image_layout_dirty() {
+    let path = std::env::temp_dir().join(format!(
+        "rui_test_late_layout_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let src = path.to_string_lossy().into_owned();
+    let Some(mut app) = app_with(view! {
+        <div>
+            <img src={src} alt="late" test_id="img" />
+        </div>
+    }) else {
+        std::fs::remove_file(&path).ok();
+        return;
+    };
+    assert_eq!(bounds(&mut app, "img").size, Size::ZERO);
+    let png = rui::render::image_to_png(&Image::new(4, 4, [255, 0, 0, 255].repeat(16)))
+        .expect("encode PNG");
+    std::fs::write(&path, png).expect("write late file");
+    app.tree_mut().handle().request_frame();
+    app.advance_time(std::time::Duration::ZERO)
+        .expect("pump frame");
+    assert_eq!(
+        bounds(&mut app, "img").size,
+        Size::new(4.0, 4.0),
+        "late file appears and layout re-measures"
+    );
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn view_image_load_state_matches_file_content_identity() {
+    let existing = std::env::temp_dir().join(format!(
+        "rui_test_state_existing_{}_{}.png",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let png = rui::render::image_to_png(&Image::new(2, 2, [255, 0, 0, 255].repeat(4)))
+        .expect("encode PNG");
+    std::fs::write(&existing, png).expect("write PNG");
+    let missing = std::env::temp_dir().join(format!(
+        "rui_test_state_missing_{}_{}.png",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    for (path, expected) in [
+        (existing.to_string_lossy().into_owned(), "Loaded"),
+        (missing.to_string_lossy().into_owned(), "Failed"),
+    ] {
+        let img_src = path.clone();
+        let state_source = path.clone();
+        let state_text = move || {
+            let source = ImageSource::File(std::sync::Arc::from(state_source.clone()));
+            format!("{:?}", rui::scene::image_load_state(&source))
+        };
+        let Some(mut app) = app_with(view! {
+            <div>
+                <img src={img_src} alt="content" test_id="img" />
+                <span>{rui::text(state_text)}</span>
+            </div>
+        }) else {
+            std::fs::remove_file(&existing).ok();
+            return;
+        };
+        let found = app
+            .query(&Query::by_text(expected))
+            .map(|matches| !matches.is_empty())
+            .unwrap_or(false);
+        assert!(found, "expected image state {expected} for {path}");
+    }
+    std::fs::remove_file(&existing).ok();
+}
+
+#[test]
+fn view_image_load_state_matches_equal_encoded_bytes() {
+    let png = rui::render::image_to_png(&Image::new(2, 2, [0, 0, 255, 255].repeat(4)))
+        .expect("encode PNG");
+    let bytes: std::sync::Arc<[u8]> = png.into();
+    let img_bytes = std::sync::Arc::clone(&bytes);
+    let state_bytes = std::sync::Arc::clone(&bytes);
+    let state_text = move || {
+        let source = ImageSource::Encoded(rui::scene::EncodedImage::new(std::sync::Arc::clone(
+            &state_bytes,
+        )));
+        format!("{:?}", rui::scene::image_load_state(&source))
+    };
+    let img_source = rui::scene::EncodedImage::new(img_bytes);
+    let Some(mut app) = app_with(view! {
+        <div>
+            <img src={img_source} alt="encoded" test_id="img" />
+            <span>{rui::text(state_text)}</span>
+        </div>
+    }) else {
+        return;
+    };
+    let found = app
+        .query(&Query::by_text("Loaded"))
+        .map(|matches| !matches.is_empty())
+        .unwrap_or(false);
+    assert!(found, "equal encoded bytes share the load state entry");
 }

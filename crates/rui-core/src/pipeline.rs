@@ -2669,21 +2669,17 @@ fn compute_rich_text_geometry(
 /// Measures a replaced element (image or SVG) from its intrinsic size.
 ///
 /// Returns `None` for nodes that are not replaced elements. The source mapping
-/// mirrors the paint pass: markup starting with `<svg` is an inline SVG,
-/// any other non-empty image source is a file. The intrinsic size comes from
+/// mirrors the paint pass through [`ImageSource::from`]. The intrinsic size comes from
 /// the tree's image sizer service; without one, or when the source has no
 /// readable size, the node measures zero like before.
 fn measure_replaced(tree: &UiTree, node: &Node, input: &MeasureInput) -> Option<Size> {
     let source = match &node.kind {
         NodeKind::Image { src, .. } => {
             let src = untrack(|| src.get());
-            if src.trim_start().starts_with("<svg") {
-                ImageSource::Svg(Arc::from(src.as_str()))
-            } else if src.is_empty() {
+            if src.is_empty() {
                 return Some(Size::ZERO);
-            } else {
-                ImageSource::File(Arc::from(src.as_str()))
             }
+            ImageSource::from(src)
         }
         NodeKind::Svg { markup } => {
             let markup = untrack(|| markup.get());
@@ -4659,22 +4655,12 @@ fn paint_node(
                 }
             }
             NodeKind::Image { src, .. } => {
-                let source = untrack(|| src.get());
-                let trimmed = source.trim_start();
-                if trimmed.starts_with("<svg") {
+                let src = untrack(|| src.get());
+                if !src.is_empty() {
                     content_items.push(SceneItem::Image(ImagePrimitive {
                         rect: Rect::new(0.0, 0.0, size.width, size.height),
                         radii,
-                        source: ImageSource::Svg(Arc::from(source.as_str())),
-                        fit: style.object_fit,
-                        tint: Some(style.foreground),
-                    }));
-                } else if !source.is_empty() {
-                    // File path: the renderer loads and caches the decoded image.
-                    content_items.push(SceneItem::Image(ImagePrimitive {
-                        rect: Rect::new(0.0, 0.0, size.width, size.height),
-                        radii,
-                        source: ImageSource::File(Arc::from(source.as_str())),
+                        source: ImageSource::from(src),
                         fit: style.object_fit,
                         tint: Some(style.foreground),
                     }));

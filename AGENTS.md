@@ -79,7 +79,7 @@ rui-core         -> rui-style (+ raw-window-handle)
 rui-macros       -> rui-style, rui-template (+ syn, quote, proc-macro2)
 rui-layout       -> rui-core, rui-style (+ taffy)
 rui-text         -> rui-core, rui-style (+ parley, fontique, skrifa, tiny-skia)
-rui-render       -> rui-core, rui-style (+ wgpu, tiny-skia, resvg, kurbo, raw-window-handle)
+rui-render       -> rui-core, rui-style (+ wgpu, tiny-skia, resvg, kurbo, image, raw-window-handle)
 rui-platform     -> rui-core, rui-style (+ winit, accesskit, accesskit_winit, arboard, muda, tray-icon, raw-window-handle, objc2, objc2-app-kit, objc2-foundation, block2, windows, zbus, smithay-client-toolkit, png)
 rui-primitives   -> rui-core, rui-style
 rui-inspect      -> rui-core (+ serde, serde_json, getrandom)
@@ -92,6 +92,10 @@ rui              facade; wires all implementations (+ rui-template optional with
 - `rui-test` is the documented exception to "one rui crate per direction": the
   headless app deliberately drives the real implementations (Taffy, Parley, Wgpu),
   so snapshot and interaction tests exercise the same path as the window.
+
+- `image` is a direct dependency of `rui-render` with default features off and
+  only the `jpeg` and `webp` decoders enabled; it is already in the transitive
+  graph through `arboard` and `resvg`.
 
 - `rui-icons` is optional in `rui` and otherwise only a dev-dependency of
   `rui-render`, whose test rasterizes every icon. `src/generated.rs` comes from
@@ -119,7 +123,7 @@ rui              facade; wires all implementations (+ rui-template optional with
   `view`, `events`, `focus`, `pipeline`, `anim`, `scroll`, `list`, `overlay`,
   `access`, `scene`, `traits`, `hot_patch`, `hash`. `lib.rs` re-exports the core
   types and holds `__rt`.
-- `crates/rui-primitives/src/` has one file per primitive (29 files). New
+- `crates/rui-primitives/src/` has one file per primitive (30 files). New
   primitives need their own file and a `pub mod` line in `lib.rs`; do not split
   existing files.
 - `lib.rs` files and `mod` lines are kept complete so parallel tasks can work

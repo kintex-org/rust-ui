@@ -626,7 +626,8 @@ impl AppRunner {
             return false;
         };
         match join_pending_renderer(handle) {
-            Ok(renderer) => {
+            Ok(mut renderer) => {
+                renderer.set_image_waker(platform.waker());
                 self.renderer = Some(renderer);
                 true
             }
@@ -713,6 +714,9 @@ impl AppHandler for AppRunner {
         let waker = platform.waker();
         register_platform_waker(waker.clone());
         self.hot_reload.start(waker.clone());
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_image_waker(waker.clone());
+        }
         self.tree
             .set_frame_request_callback(Rc::new(move || waker.wake_by_ref()));
         match platform.create_window(options) {
@@ -805,10 +809,24 @@ impl AppHandler for AppRunner {
         if let Some(deadline) = output.next_wakeup {
             platform.schedule_wakeup(deadline);
         }
-        let render = match &mut self.renderer {
-            Some(renderer) => renderer.render(&output.scene, target, &mut self.text),
+        let (render, image_layout_changes) = match &mut self.renderer {
+            Some(renderer) => {
+                let result = renderer.render(&output.scene, target, &mut self.text);
+                if let Some(deadline) = renderer.next_image_wakeup() {
+                    platform.schedule_wakeup(deadline);
+                }
+                if renderer.take_image_wakeup() {
+                    self.tree.handle().request_frame();
+                }
+                let changes = renderer.take_image_layout_changes();
+                (result, changes)
+            }
             None => return,
         };
+        if !image_layout_changes.is_empty() {
+            self.tree.invalidate_images(&image_layout_changes);
+            self.tree.handle().request_frame();
+        }
         if let Err(error) = render {
             eprintln!("rust-ui: render failed: {error}");
         }
@@ -849,6 +867,14 @@ impl AppHandler for AppRunner {
 
     fn wakeup(&mut self, platform: &mut dyn Platform) {
         self.wakeups = self.wakeups.wrapping_add(1);
+        if let Some(renderer) = &self.renderer {
+            let retry_due = renderer
+                .next_image_wakeup()
+                .is_some_and(|deadline| deadline <= Instant::now());
+            if renderer.take_image_wakeup() || retry_due {
+                self.tree.handle().request_frame();
+            }
+        }
         // Hot-reload updates wait in a queue filled by the listener threads;
         // applying them here keeps the tree on the UI thread between frames.
         self.hot_reload.poll(&mut self.tree);

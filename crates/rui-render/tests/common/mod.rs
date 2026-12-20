@@ -12,7 +12,7 @@ use rui_core::traits::{
     FontId, GlyphBitmap, GlyphRasterRequest, ParagraphStyle, RenderError, TextEditor, TextError,
     TextLayout, TextSpan, TextSystem,
 };
-use rui_render::{GpuContext, WgpuRenderer};
+use rui_render::{GpuContext, ImageLoadingMode, WgpuRenderer};
 use rui_style::Rgba;
 
 /// Whether a missing GPU adapter must fail instead of skipping.
@@ -55,7 +55,10 @@ pub fn renderer() -> Option<WgpuRenderer> {
     let _guard = renderer_init_guard();
     let result = shared_gpu_context().map(WgpuRenderer::with_context);
     match result {
-        Ok(renderer) => Some(renderer),
+        Ok(mut renderer) => {
+            renderer.set_image_loading_mode(ImageLoadingMode::Sync);
+            Some(renderer)
+        }
         Err(error) => {
             if gpu_required() {
                 panic!("GPU adapter required but unavailable: {error}");
@@ -64,6 +67,14 @@ pub fn renderer() -> Option<WgpuRenderer> {
             None
         }
     }
+}
+
+/// Returns a renderer with asynchronous image loading for worker tests.
+pub fn async_renderer() -> Option<WgpuRenderer> {
+    renderer().map(|mut renderer| {
+        renderer.set_image_loading_mode(ImageLoadingMode::Async);
+        renderer
+    })
 }
 
 /// Read one RGBA pixel from an image.

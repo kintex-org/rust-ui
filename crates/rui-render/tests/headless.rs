@@ -6,17 +6,18 @@
 
 mod common;
 
+use std::io::Cursor;
 use std::sync::Arc;
 
 use common::{
-    DummyText, RasterCall, assert_pixel, background_layer, border, expect_ok, horizontal_gradient,
-    pixel, quad, renderer, rounded_quad, scene,
+    DummyText, RasterCall, assert_pixel, async_renderer, background_layer, border, expect_ok,
+    horizontal_gradient, pixel, quad, renderer, rounded_quad, scene,
 };
 use rui_core::geom::{Affine, Corners, Insets, Point, Rect, Size};
 use rui_core::scene::{
-    Blur, Border, Brush, Clip, GlyphRun, Gradient, GradientStop, Image, ImagePrimitive,
-    ImageSource, Layer, LayerId, PathCommand, PathPrimitive, PositionedGlyph, Quad, Scene,
-    SceneItem, Shadow, Surface, SurfaceId,
+    Blur, Border, Brush, Clip, EncodedImage, GlyphRun, Gradient, GradientStop, Image,
+    ImagePrimitive, ImageSource, Layer, LayerId, PathCommand, PathPrimitive, PositionedGlyph, Quad,
+    Scene, SceneItem, Shadow, Surface, SurfaceId,
 };
 use rui_core::traits::{FontId, GlyphBitmap, GlyphFormat, RenderError, Renderer};
 use rui_render::WgpuRenderer;
@@ -1465,4 +1466,155 @@ fn file_image_svg_loads_and_draws() {
     assert_pixel(pixel(&image, 4, 4), OPAQUE_BLUE, 10, "SVG file draws blue");
 
     std::fs::remove_file(&path).ok();
+}
+
+fn encode_test_jpeg(width: u32, height: u32, pixels: &[[u8; 4]]) -> Vec<u8> {
+    let mut data = Vec::with_capacity(pixels.len() * 3);
+    for pixel in pixels {
+        data.extend_from_slice(&pixel[..3]);
+    }
+    let image = image::RgbImage::from_raw(width, height, data).expect("valid image");
+    let mut bytes = Vec::new();
+    image
+        .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Jpeg)
+        .expect("encode JPEG");
+    bytes
+}
+
+fn encode_test_webp(width: u32, height: u32, pixels: &[[u8; 4]]) -> Vec<u8> {
+    let mut data = Vec::with_capacity(pixels.len() * 4);
+    for pixel in pixels {
+        data.extend_from_slice(pixel);
+    }
+    let image = image::RgbaImage::from_raw(width, height, data).expect("valid image");
+    let mut bytes = Vec::new();
+    image
+        .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::WebP)
+        .expect("encode WebP");
+    bytes
+}
+
+fn jpeg_with_orientation(mut jpeg: Vec<u8>, orientation: u16) -> Vec<u8> {
+    let mut tiff = Vec::new();
+    tiff.extend_from_slice(b"II");
+    tiff.extend_from_slice(&42_u16.to_le_bytes());
+    tiff.extend_from_slice(&8_u32.to_le_bytes());
+    tiff.extend_from_slice(&1_u16.to_le_bytes());
+    tiff.extend_from_slice(&0x0112_u16.to_le_bytes());
+    tiff.extend_from_slice(&3_u16.to_le_bytes());
+    tiff.extend_from_slice(&1_u32.to_le_bytes());
+    tiff.extend_from_slice(&orientation.to_le_bytes());
+    tiff.extend_from_slice(&[0, 0]);
+    tiff.extend_from_slice(&0_u32.to_le_bytes());
+    let mut payload = b"Exif\0\0".to_vec();
+    payload.extend_from_slice(&tiff);
+    let length = u16::try_from(payload.len() + 2).expect("small exif");
+    let mut segment = vec![0xFF, 0xE1];
+    segment.extend_from_slice(&length.to_be_bytes());
+    segment.extend_from_slice(&payload);
+    jpeg.splice(2..2, segment);
+    jpeg
+}
+
+#[test]
+fn encoded_alpha_webp_loads_and_draws_translucent_pixels() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let mut text = DummyText::new();
+    let webp = encode_test_webp(1, 1, &[[255, 0, 0, 128]]);
+    let scene = scene(vec![image_item(
+        Rect::new(0.0, 0.0, 4.0, 4.0),
+        Corners::ZERO,
+        ImageSource::Encoded(EncodedImage::new(webp)),
+        ObjectFit::Fill,
+    )]);
+    let image = capture(&mut renderer, &mut text, &scene, 4.0, 4.0);
+    let center = pixel(&image, 2, 2);
+    assert!(center[0] > 240 && center[1] < 15, "red WebP: {center:?}");
+    assert!(center[3] > 110 && center[3] < 145, "alpha kept: {center:?}");
+}
+
+#[test]
+fn jpeg_file_with_exif_orientation_draws_rotated() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let mut text = DummyText::new();
+    let jpeg = jpeg_with_orientation(
+        encode_test_jpeg(2, 1, &[[255, 0, 0, 255], [0, 255, 0, 255]]),
+        6,
+    );
+    let path = unique_temp_path("rotated_jpg");
+    std::fs::write(&path, jpeg).expect("write JPEG");
+    let scene = scene(vec![image_item(
+        Rect::new(0.0, 0.0, 4.0, 8.0),
+        Corners::ZERO,
+        ImageSource::File(Arc::from(path.to_str().unwrap())),
+        ObjectFit::Fill,
+    )]);
+    let image = capture(&mut renderer, &mut text, &scene, 4.0, 8.0);
+    let top = pixel(&image, 2, 2);
+    let bottom = pixel(&image, 2, 6);
+    assert!(top[0] > 180 && top[1] < 80, "rotated top is red: {top:?}");
+    assert!(
+        bottom[0] < 80 && bottom[1] > 180,
+        "rotated bottom is green: {bottom:?}"
+    );
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn async_file_image_is_pending_first_then_draws_on_worker_completion() {
+    let Some(mut renderer) = async_renderer() else {
+        return;
+    };
+    let mut text = DummyText::new();
+    let webp = encode_test_webp(1, 1, &[[0, 0, 255, 255]]);
+    let path = unique_temp_path("async_webp");
+    std::fs::write(&path, webp).expect("write WebP");
+    let scene = scene(vec![image_item(
+        Rect::new(0.0, 0.0, 4.0, 4.0),
+        Corners::ZERO,
+        ImageSource::File(Arc::from(path.to_str().unwrap())),
+        ObjectFit::Fill,
+    )]);
+    let first = capture(&mut renderer, &mut text, &scene, 4.0, 4.0);
+    assert_eq!(
+        pixel(&first, 2, 2),
+        TRANSPARENT,
+        "pending image is not painted while loading"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let result = loop {
+        let next = capture(&mut renderer, &mut text, &scene, 4.0, 4.0);
+        if pixel(&next, 2, 2) != TRANSPARENT {
+            break next;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "async image timed out"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    assert_pixel(pixel(&result, 2, 2), OPAQUE_BLUE, 10, "async WebP draws");
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn encoded_svg_uses_the_shared_svg_path_and_tint() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let mut text = DummyText::new();
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 8'><rect width='8' height='8' fill='currentColor'/></svg>";
+    let scene = scene(vec![SceneItem::Image(ImagePrimitive {
+        rect: Rect::new(0.0, 0.0, 8.0, 8.0),
+        radii: Corners::ZERO,
+        source: ImageSource::Encoded(EncodedImage::new(svg.as_bytes().to_vec())),
+        fit: ObjectFit::Fill,
+        tint: Some(rui_style::Rgba::new(0.0, 0.0, 1.0, 1.0)),
+    })]);
+    let image = capture(&mut renderer, &mut text, &scene, 8.0, 8.0);
+    assert_pixel(pixel(&image, 4, 4), OPAQUE_BLUE, 10, "encoded SVG tint");
 }

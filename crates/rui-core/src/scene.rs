@@ -1,5 +1,9 @@
 //! Display list produced by the frame pipeline and consumed by renderers.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use rui_style::Rgba;
@@ -47,6 +51,398 @@ impl Image {
     }
 }
 
+/// Identity of an image source used by renderer and layout caches.
+///
+/// In-memory sources derive their identity once from their content hash or
+/// allocation pointer, so repeated frames do not re-hash pixel data.
+///
+/// # Example
+///
+/// ```rust
+/// use rui_core::scene::{Image, ImageSource};
+///
+/// let source = ImageSource::Rgba(std::sync::Arc::new(Image::new(1, 1, vec![0; 4])));
+/// assert_eq!(source.id(), source.id());
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ImageId {
+    kind: u8,
+    hash: u64,
+    len: u64,
+}
+
+/// Encoded image bytes with a content identity computed once.
+///
+/// The bytes may be PNG, JPEG, WebP, or SVG; the renderer detects the format
+/// from the content rather than a file extension.
+///
+/// # Example
+///
+/// ```rust
+/// use rui_core::scene::EncodedImage;
+///
+/// let image = EncodedImage::new(vec![1_u8, 2, 3]);
+/// assert_eq!(image.bytes(), &[1, 2, 3]);
+/// assert_eq!(image.len(), 3);
+/// ```
+#[derive(Clone, Debug)]
+pub struct EncodedImage {
+    data: Arc<[u8]>,
+    hash: u64,
+}
+
+impl EncodedImage {
+    /// Creates encoded image bytes and hashes them once for identity.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::scene::EncodedImage;
+    ///
+    /// let image = EncodedImage::new(vec![0_u8; 8]);
+    /// assert!(!image.is_empty());
+    /// ```
+    pub fn new(data: impl Into<Arc<[u8]>>) -> Self {
+        let data: Arc<[u8]> = data.into();
+        let hash = hash_bytes(&data);
+        Self { data, hash }
+    }
+
+    /// Returns the encoded bytes.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::scene::EncodedImage;
+    ///
+    /// let image = EncodedImage::new(vec![7_u8]);
+    /// assert_eq!(image.bytes(), &[7]);
+    /// ```
+    pub fn bytes(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// Returns the encoded byte length.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::scene::EncodedImage;
+    ///
+    /// let image = EncodedImage::new(vec![1_u8, 2, 3]);
+    /// assert_eq!(image.len(), 3);
+    /// ```
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Returns whether the encoded data is empty.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::scene::EncodedImage;
+    ///
+    /// assert!(EncodedImage::new(Vec::<u8>::new()).is_empty());
+    /// ```
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    /// Returns the cache identity computed from the content hash and length.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::scene::EncodedImage;
+    ///
+    /// let image = EncodedImage::new(vec![1_u8, 2, 3]);
+    /// assert_eq!(image.id(), EncodedImage::new(vec![1_u8, 2, 3]).id());
+    /// ```
+    pub fn id(&self) -> ImageId {
+        ImageId {
+            kind: 1,
+            hash: self.hash,
+            len: self.data.len() as u64,
+        }
+    }
+
+    fn identity(&self) -> ImageId {
+        self.id()
+    }
+}
+
+impl PartialEq for EncodedImage {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.data, &other.data)
+            || (self.hash == other.hash
+                && self.data.len() == other.data.len()
+                && self.data == other.data)
+    }
+}
+
+impl Eq for EncodedImage {}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Source of an image in the view API.
+///
+/// A source is either a text path or inline SVG markup, pre-decoded RGBA
+/// pixels, or encoded image bytes. Existing string callers keep working through
+/// the `From` implementations.
+///
+/// # Example
+///
+/// ```rust
+/// use std::sync::Arc;
+/// use rui_core::scene::{Image, ImageSrc};
+///
+/// let path = ImageSrc::from("logo.svg");
+/// let rgba = ImageSrc::from(Image::new(1, 1, vec![255; 4]));
+/// let shared = ImageSrc::from(Arc::new(Image::new(1, 1, vec![255; 4])));
+/// let bytes = ImageSrc::from(Arc::<[u8]>::from(vec![0_u8, 1, 2]));
+/// assert!(!path.is_empty());
+/// assert!(!rgba.is_empty());
+/// assert!(!shared.is_empty());
+/// assert!(!bytes.is_empty());
+/// ```
+#[derive(Clone, Debug)]
+pub struct ImageSrc {
+    kind: ImageSrcKind,
+}
+
+#[derive(Clone, Debug)]
+enum ImageSrcKind {
+    Text(Arc<str>),
+    Rgba(Arc<Image>),
+    Encoded(EncodedImage),
+}
+
+impl ImageSrc {
+    /// Returns whether the source is empty text or empty bytes.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::scene::ImageSrc;
+    ///
+    /// assert!(ImageSrc::from("").is_empty());
+    /// assert!(!ImageSrc::from("logo.png").is_empty());
+    /// ```
+    pub fn is_empty(&self) -> bool {
+        match &self.kind {
+            ImageSrcKind::Text(text) => text.is_empty(),
+            ImageSrcKind::Rgba(_) => false,
+            ImageSrcKind::Encoded(bytes) => bytes.is_empty(),
+        }
+    }
+}
+
+impl PartialEq for ImageSrc {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.kind, &other.kind) {
+            (ImageSrcKind::Text(a), ImageSrcKind::Text(b)) => a == b,
+            (ImageSrcKind::Rgba(a), ImageSrcKind::Rgba(b)) => Arc::ptr_eq(a, b),
+            (ImageSrcKind::Encoded(a), ImageSrcKind::Encoded(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Default for ImageSrc {
+    /// Returns an empty path source.
+    fn default() -> Self {
+        Self::from("")
+    }
+}
+
+impl From<&str> for ImageSrc {
+    fn from(value: &str) -> Self {
+        Self {
+            kind: ImageSrcKind::Text(Arc::from(value)),
+        }
+    }
+}
+
+impl From<String> for ImageSrc {
+    fn from(value: String) -> Self {
+        Self {
+            kind: ImageSrcKind::Text(Arc::from(value)),
+        }
+    }
+}
+
+impl From<Arc<str>> for ImageSrc {
+    fn from(value: Arc<str>) -> Self {
+        Self {
+            kind: ImageSrcKind::Text(value),
+        }
+    }
+}
+
+impl From<Image> for ImageSrc {
+    fn from(value: Image) -> Self {
+        Self {
+            kind: ImageSrcKind::Rgba(Arc::new(value)),
+        }
+    }
+}
+
+impl From<Arc<Image>> for ImageSrc {
+    fn from(value: Arc<Image>) -> Self {
+        Self {
+            kind: ImageSrcKind::Rgba(value),
+        }
+    }
+}
+
+impl From<Arc<[u8]>> for ImageSrc {
+    fn from(value: Arc<[u8]>) -> Self {
+        Self {
+            kind: ImageSrcKind::Encoded(EncodedImage::new(value)),
+        }
+    }
+}
+
+impl From<EncodedImage> for ImageSrc {
+    fn from(value: EncodedImage) -> Self {
+        Self {
+            kind: ImageSrcKind::Encoded(value),
+        }
+    }
+}
+
+impl From<ImageSrc> for ImageSource {
+    fn from(src: ImageSrc) -> Self {
+        match src.kind {
+            ImageSrcKind::Text(text) if text.trim_start().starts_with("<svg") => Self::Svg(text),
+            ImageSrcKind::Text(text) => Self::File(text),
+            ImageSrcKind::Rgba(image) => Self::Rgba(image),
+            ImageSrcKind::Encoded(encoded) => Self::Encoded(encoded),
+        }
+    }
+}
+
+impl From<&ImageSrc> for ImageSource {
+    fn from(src: &ImageSrc) -> Self {
+        Self::from(src.clone())
+    }
+}
+
+/// Current load state of an image source for UI fallbacks.
+///
+/// # Example
+///
+/// ```rust
+/// use rui_core::scene::ImageLoadState;
+///
+/// assert_ne!(ImageLoadState::Loading, ImageLoadState::Loaded);
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImageLoadState {
+    /// The image is still being read or decoded.
+    #[default]
+    Loading,
+    /// The image is ready to draw.
+    Loaded,
+    /// The image could not be read, decoded, or rasterized.
+    Failed,
+}
+
+thread_local! {
+    static IMAGE_STATES: RefCell<
+        HashMap<
+            ImageId,
+            (
+                crate::reactive::Owner,
+                crate::reactive::Signal<ImageLoadState>,
+            ),
+        >,
+    > = RefCell::new(HashMap::new());
+}
+
+/// Removes load-state entries with no reactive readers.
+pub(crate) fn prune_image_load_states() {
+    IMAGE_STATES.with(|states| {
+        let mut states = states.borrow_mut();
+        states.retain(|_, (_, signal)| crate::reactive::signal_subscriber_count(signal.id) > 0);
+    });
+}
+
+/// Reads the current load state of an image source and tracks the read.
+///
+/// Inline SVG and pre-decoded RGBA sources start as [`ImageLoadState::Loaded`];
+/// file and encoded sources start as [`ImageLoadState::Loading`]. The renderer
+/// updates the state when a load completes or fails. Inside a reactive effect,
+/// memo, or view binding the read subscribes to future state changes; an
+/// untracked read keeps nothing alive. The state is known from the first frame
+/// that draws the image; entries without readers are pruned at the end of
+/// [`crate::tree::UiTree::frame`].
+///
+/// # Example
+///
+/// ```rust
+/// use rui_core::scene::{ImageSource, ImageLoadState, image_load_state, set_image_load_state};
+///
+/// let source = ImageSource::File(std::sync::Arc::from("portrait.png"));
+/// assert_eq!(image_load_state(&source), ImageLoadState::Loading);
+/// assert!(set_image_load_state(&source, ImageLoadState::Loaded));
+/// assert_eq!(image_load_state(&source), ImageLoadState::Loaded);
+/// ```
+pub fn image_load_state(source: &ImageSource) -> ImageLoadState {
+    let id = source.id();
+    let existing = IMAGE_STATES.with(|states| states.borrow().get(&id).map(|(_, signal)| *signal));
+    let signal = existing.unwrap_or_else(|| {
+        let initial = match source {
+            ImageSource::Rgba(_) | ImageSource::Svg(_) => ImageLoadState::Loaded,
+            ImageSource::File(_) | ImageSource::Encoded(_) => ImageLoadState::Loading,
+        };
+        let owner = crate::reactive::Owner::new();
+        let signal = owner.with(|| crate::reactive::signal(initial));
+        IMAGE_STATES.with(|states| {
+            states.borrow_mut().insert(id, (owner, signal));
+        });
+        signal
+    });
+    signal.get()
+}
+
+/// Updates the load state signal for an image source.
+///
+/// Returns whether the state changed. Call on the UI thread; the renderer calls
+/// this when a background decode completes or fails. Returns `false` without
+/// hashing the source while no load-state entry exists.
+///
+/// # Example
+///
+/// ```rust
+/// use rui_core::scene::{ImageLoadState, ImageSource, image_load_state, set_image_load_state};
+///
+/// let source = ImageSource::File(std::sync::Arc::from("photo.jpg"));
+/// assert_eq!(image_load_state(&source), ImageLoadState::Loading);
+/// assert!(set_image_load_state(&source, ImageLoadState::Loaded));
+/// assert_eq!(image_load_state(&source), ImageLoadState::Loaded);
+/// ```
+pub fn set_image_load_state(source: &ImageSource, state: ImageLoadState) -> bool {
+    if IMAGE_STATES.with(|states| states.borrow().is_empty()) {
+        return false;
+    }
+    let id = source.id();
+    let signal = IMAGE_STATES.with(|states| states.borrow().get(&id).map(|(_, signal)| *signal));
+    let Some(signal) = signal else {
+        return false;
+    };
+    if signal.get_untracked() == state {
+        return false;
+    }
+    signal.set(state);
+    true
+}
+
 /// Source of an image draw command.
 ///
 /// # Example
@@ -64,12 +460,51 @@ pub enum ImageSource {
     Rgba(Arc<Image>),
     /// SVG document source, rasterized by the renderer and cached.
     Svg(Arc<str>),
-    /// File path to a PNG or SVG image, loaded and cached by the renderer.
+    /// File path to an image, loaded and cached by the renderer.
     ///
-    /// The renderer reads the file on first use and caches the decoded pixels.
-    /// A missing or broken file is cached as a failure and never retried; the
-    /// image draws nothing and the alt text remains available to accessibility.
+    /// The format is detected from the file content (PNG, JPEG, WebP, or SVG).
+    /// Decoding runs on a bounded worker pool; while loading nothing is painted
+    /// and the alt text remains available to accessibility. Failed loads are
+    /// retried after a backoff or when the file changes.
     File(Arc<str>),
+    /// Encoded image bytes (PNG, JPEG, WebP, or SVG).
+    ///
+    /// Decoding runs on the renderer's worker pool and the content identity is
+    /// computed once, so repeated frames reuse the cached image.
+    Encoded(EncodedImage),
+}
+
+impl ImageSource {
+    /// Returns the cache identity of this source.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::scene::{EncodedImage, ImageSource};
+    ///
+    /// let source = ImageSource::Encoded(EncodedImage::new(vec![0_u8; 4]));
+    /// assert_eq!(source.id(), source.id());
+    /// ```
+    pub fn id(&self) -> ImageId {
+        match self {
+            Self::Rgba(image) => ImageId {
+                kind: 0,
+                hash: Arc::as_ptr(image) as usize as u64,
+                len: image.data.len() as u64,
+            },
+            Self::Encoded(image) => image.identity(),
+            Self::Svg(text) => ImageId {
+                kind: 2,
+                hash: hash_bytes(text.as_bytes()),
+                len: text.len() as u64,
+            },
+            Self::File(path) => ImageId {
+                kind: 3,
+                hash: hash_bytes(path.as_bytes()),
+                len: path.len() as u64,
+            },
+        }
+    }
 }
 
 impl PartialEq for ImageSource {
@@ -78,6 +513,7 @@ impl PartialEq for ImageSource {
             (Self::Rgba(a), Self::Rgba(b)) => a == b,
             (Self::Svg(a), Self::Svg(b)) => a == b,
             (Self::File(a), Self::File(b)) => a == b,
+            (Self::Encoded(a), Self::Encoded(b)) => a == b,
             _ => false,
         }
     }
@@ -720,5 +1156,268 @@ impl Scene {
     /// ```
     pub fn is_empty(&self) -> bool {
         self.layers.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::Size;
+    use std::rc::Rc;
+
+    #[test]
+    fn image_load_state_tracks_transitions() {
+        let source = ImageSource::File(Arc::from("state-test-image.png"));
+        assert_eq!(image_load_state(&source), ImageLoadState::Loading);
+        assert!(set_image_load_state(&source, ImageLoadState::Loaded));
+        assert_eq!(image_load_state(&source), ImageLoadState::Loaded);
+        assert!(!set_image_load_state(&source, ImageLoadState::Loaded));
+        assert!(set_image_load_state(&source, ImageLoadState::Failed));
+        assert_eq!(image_load_state(&source), ImageLoadState::Failed);
+    }
+
+    fn image_state_count() -> usize {
+        IMAGE_STATES.with(|states| states.borrow().len())
+    }
+
+    #[test]
+    fn load_state_registry_only_creates_on_demand() {
+        let unseen = ImageSource::File(Arc::from("state-unseen.png"));
+        assert!(!set_image_load_state(&unseen, ImageLoadState::Loaded));
+        assert_eq!(image_state_count(), 0, "setting state does not allocate");
+        let asked = ImageSource::File(Arc::from("state-asked.png"));
+        let _state = image_load_state(&asked);
+        assert_eq!(image_state_count(), 1);
+    }
+
+    struct NullLayout {
+        next: u64,
+    }
+
+    impl crate::traits::LayoutEngine for NullLayout {
+        fn create_node(&mut self, _style: &rui_style::ComputedStyle) -> crate::traits::LayoutId {
+            self.next += 1;
+            crate::traits::LayoutId(self.next)
+        }
+
+        fn update_node(&mut self, _id: crate::traits::LayoutId, _style: &rui_style::ComputedStyle) {
+        }
+
+        fn remove_node(&mut self, _id: crate::traits::LayoutId) {}
+
+        fn set_children(
+            &mut self,
+            _parent: crate::traits::LayoutId,
+            _children: &[crate::traits::LayoutId],
+        ) {
+        }
+
+        fn mark_dirty(&mut self, _id: crate::traits::LayoutId) {}
+
+        fn mark_measured(&mut self, _id: crate::traits::LayoutId, _measured: bool) {}
+
+        fn compute(
+            &mut self,
+            _root: crate::traits::LayoutId,
+            available: Size,
+            _scale: f32,
+            _measure: &mut dyn FnMut(crate::traits::MeasureInput) -> Size,
+        ) -> crate::traits::LayoutOutput {
+            crate::traits::LayoutOutput::new(available)
+        }
+    }
+
+    struct NullText;
+
+    impl crate::traits::TextSystem for NullText {
+        fn register_font(
+            &mut self,
+            _name: &str,
+            _data: Vec<u8>,
+        ) -> Result<crate::traits::FontId, crate::traits::TextError> {
+            Err(crate::traits::TextError::Unsupported(String::from("null")))
+        }
+
+        fn layout(
+            &mut self,
+            _spans: &[crate::traits::TextSpan],
+            _paragraph: &crate::traits::ParagraphStyle,
+            _max_width: Option<f32>,
+            _scale: f32,
+        ) -> Result<Rc<dyn crate::traits::TextLayout>, crate::traits::TextError> {
+            Err(crate::traits::TextError::Unsupported(String::from("null")))
+        }
+
+        fn rasterize_glyph(
+            &mut self,
+            _request: &crate::traits::GlyphRasterRequest<'_>,
+        ) -> Option<crate::traits::GlyphBitmap> {
+            None
+        }
+
+        fn create_editor(&mut self) -> Box<dyn crate::traits::TextEditor> {
+            unimplemented!("null text system creates no editors")
+        }
+    }
+
+    fn run_frame(tree: &mut crate::tree::UiTree) {
+        let mut layout = NullLayout { next: 0 };
+        let mut text = NullText;
+        let mut services = crate::FrameServices::new(&mut layout, &mut text);
+        tree.frame(
+            &mut services,
+            Size::new(100.0, 100.0),
+            1.0,
+            std::time::Instant::now(),
+        );
+    }
+
+    #[test]
+    fn image_state_reads_outside_effect_do_not_panic() {
+        let x = ImageSource::File(Arc::from("outside-read-x.png"));
+        let y = ImageSource::File(Arc::from("outside-read-y.png"));
+        assert_eq!(image_load_state(&x), ImageLoadState::Loading);
+        assert_eq!(image_load_state(&y), ImageLoadState::Loading);
+        assert!(set_image_load_state(&x, ImageLoadState::Loaded));
+        assert_eq!(image_load_state(&x), ImageLoadState::Loaded);
+    }
+
+    #[test]
+    fn image_state_two_reads_in_one_effect_both_update() {
+        use crate::reactive::{effect, signal};
+
+        let x = ImageSource::File(Arc::from("effect-read-x.png"));
+        let y = ImageSource::File(Arc::from("effect-read-y.png"));
+        let seen = signal((ImageLoadState::Loading, ImageLoadState::Loading));
+        let (effect_x, effect_y) = (x.clone(), y.clone());
+        let _handle = effect(move || {
+            seen.set((image_load_state(&effect_x), image_load_state(&effect_y)));
+        });
+        assert!(set_image_load_state(&x, ImageLoadState::Loaded));
+        assert_eq!(
+            seen.get_untracked(),
+            (ImageLoadState::Loaded, ImageLoadState::Loading)
+        );
+        assert!(set_image_load_state(&y, ImageLoadState::Failed));
+        assert_eq!(
+            seen.get_untracked(),
+            (ImageLoadState::Loaded, ImageLoadState::Failed)
+        );
+    }
+
+    #[test]
+    fn image_state_registry_is_bounded_across_frames() {
+        use crate::reactive::{effect, signal};
+        use crate::tree::UiTree;
+
+        let index = signal(0_u32);
+        let handle = effect(move || {
+            let value = index.get();
+            let source = ImageSource::Encoded(EncodedImage::new(value.to_le_bytes().to_vec()));
+            let _ = image_load_state(&source);
+        });
+        let mut tree = UiTree::new();
+        for value in 1..=1000_u32 {
+            index.set(value);
+            run_frame(&mut tree);
+            assert!(
+                image_state_count() <= 2,
+                "registry stays bounded at frame {value}, got {}",
+                image_state_count()
+            );
+        }
+        handle.dispose();
+        run_frame(&mut tree);
+        assert_eq!(image_state_count(), 0);
+    }
+
+    #[test]
+    fn image_state_live_reader_survives_many_frames() {
+        use crate::reactive::{effect, signal};
+        use crate::tree::UiTree;
+
+        let source = ImageSource::File(Arc::from("live-reader.png"));
+        let read_source = source.clone();
+        let seen = signal(ImageLoadState::Loading);
+        let handle = effect(move || {
+            seen.set(image_load_state(&read_source));
+        });
+        let mut tree = UiTree::new();
+        for _ in 0..50 {
+            run_frame(&mut tree);
+        }
+        assert_eq!(image_state_count(), 1);
+        assert!(set_image_load_state(&source, ImageLoadState::Loaded));
+        assert_eq!(seen.get_untracked(), ImageLoadState::Loaded);
+        for _ in 0..50 {
+            run_frame(&mut tree);
+        }
+        assert_eq!(image_state_count(), 1);
+        handle.dispose();
+        run_frame(&mut tree);
+        assert_eq!(image_state_count(), 0);
+    }
+
+    #[test]
+    fn untracked_image_state_read_is_pruned_at_frame_end() {
+        use crate::tree::UiTree;
+
+        let source = ImageSource::File(Arc::from("untracked-read.png"));
+        assert_eq!(image_load_state(&source), ImageLoadState::Loading);
+        assert_eq!(image_state_count(), 1);
+        let mut tree = UiTree::new();
+        run_frame(&mut tree);
+        assert_eq!(image_state_count(), 0);
+    }
+
+    #[test]
+    fn text_source_ids_use_content() {
+        let a: Arc<str> = Arc::from("same long path or svg text");
+        let b: Arc<str> = Arc::from(String::from(&*a));
+        assert_eq!(
+            ImageSource::File(Arc::clone(&a)).id(),
+            ImageSource::File(b.clone()).id()
+        );
+        assert_eq!(ImageSource::Svg(a).id(), ImageSource::Svg(b).id());
+        let different: Arc<str> = Arc::from("different path or svg text");
+        assert_ne!(
+            ImageSource::File(Arc::from("same long path or svg text")).id(),
+            ImageSource::File(different).id()
+        );
+    }
+
+    #[test]
+    fn encoded_image_equality_checks_bytes_on_hash_match() {
+        let a = EncodedImage {
+            data: Arc::from(&[1_u8, 2, 3][..]),
+            hash: 7,
+        };
+        let b = EncodedImage {
+            data: Arc::from(&[1_u8, 2, 4][..]),
+            hash: 7,
+        };
+        assert_ne!(a, b, "hash and length match but bytes differ");
+        let same_bytes = EncodedImage {
+            data: Arc::from(&[1_u8, 2, 3][..]),
+            hash: 7,
+        };
+        assert_eq!(a, same_bytes);
+    }
+
+    #[test]
+    fn inline_and_decoded_sources_start_loaded() {
+        let svg = ImageSource::Svg(Arc::from("<svg/>"));
+        assert_eq!(image_load_state(&svg), ImageLoadState::Loaded);
+        let rgba = ImageSource::Rgba(Arc::new(Image::new(1, 1, vec![0; 4])));
+        assert_eq!(image_load_state(&rgba), ImageLoadState::Loaded);
+    }
+
+    #[test]
+    fn encoded_image_identity_is_content_based() {
+        let a = EncodedImage::new(vec![1_u8, 2, 3]);
+        let b = EncodedImage::new(vec![1_u8, 2, 3]);
+        let c = EncodedImage::new(vec![1_u8, 2, 4]);
+        assert_eq!(a.id(), b.id());
+        assert_ne!(a.id(), c.id());
     }
 }

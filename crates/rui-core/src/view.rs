@@ -12,7 +12,7 @@ use crate::canvas::CanvasDraw;
 use crate::events::{Event, EventCtx, EventHandler};
 use crate::geom::Rect;
 use crate::reactive::{IntoProp, Memo, Owner, Prop, Signal, effect, untrack};
-use crate::scene::SurfaceId;
+use crate::scene::{ImageSrc, SurfaceId};
 use crate::tree::{
     AttributeBinding, BuildCx, ClassBinding, NodeId, NodeKind, PresenceExit, PresenceLifecycle,
     TreeHandle,
@@ -2080,7 +2080,7 @@ enum BuilderKind {
     RichText,
     Text(Prop<String>),
     Image {
-        src: Prop<String>,
+        src: Prop<ImageSrc>,
         alt: Prop<String>,
     },
     Svg(Prop<String>),
@@ -2190,12 +2190,21 @@ pub fn text<M>(content: impl IntoProp<String, M>) -> Element {
 
 /// Creates an image element builder.
 ///
+/// `src` accepts a file path or inline SVG string, pre-decoded RGBA pixels
+/// (`Image` or `Arc<Image>`), or encoded image bytes (`Arc<[u8]>`) through
+/// [`ImageSrc`]. String properties, signals, memos, and closures keep working.
+///
 /// ```rust
+/// use std::sync::Arc;
+/// use rui_core::scene::Image;
 /// use rui_core::view::img;
 ///
 /// let _image = img("logo.svg", "Logo");
+/// let _rgba = img(Image::new(1, 1, vec![255; 4]), "Pixel");
+/// let _shared = img(Arc::new(Image::new(1, 1, vec![255; 4])), "Shared");
+/// let _bytes = img(Arc::<[u8]>::from(vec![0_u8; 4]), "Bytes");
 /// ```
-pub fn img<SM, AM>(src: impl IntoProp<String, SM>, alt: impl IntoProp<String, AM>) -> Element {
+pub fn img<SM, AM>(src: impl IntoProp<ImageSrc, SM>, alt: impl IntoProp<String, AM>) -> Element {
     Element::new(BuilderKind::Image {
         src: src.into_prop(),
         alt: alt.into_prop(),
