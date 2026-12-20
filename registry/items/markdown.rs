@@ -89,7 +89,7 @@ const BLOCK_CLASS: Class = tw!("min-w-0");
 const PARAGRAPH_CLASS: Class = tw!("min-w-0 whitespace-pre-line leading-relaxed");
 const INLINE_FLOW_CLASS: Class = tw!("flex min-w-0 flex-col gap-2");
 const LIST_CLASS: Class = tw!("flex min-w-0 flex-col gap-1");
-const LIST_NESTED_CLASS: Class = tw!("mt-1 pl-4");
+const LIST_NESTED_CLASS: Class = tw!("mt-1");
 const LIST_ITEM_CLASS: Class = tw!("flex min-w-0 items-start gap-2");
 const LIST_MARKER_CLASS: Class =
     tw!("w-5 shrink-0 select-none text-right text-muted-foreground");
@@ -106,16 +106,18 @@ const STRONG_CLASS: Class = tw!("font-semibold");
 const EMPHASIS_CLASS: Class = tw!("italic");
 const STRIKETHROUGH_CLASS: Class = tw!("line-through");
 const INLINE_CODE_CLASS: Class =
-    tw!("rounded bg-muted px-1 py-0.5 font-mono text-[14px] text-foreground");
+    tw!("rounded bg-muted px-1 py-0.5 font-mono text-[13px] text-foreground");
 const IMAGE_CLASS: Class = tw!("max-w-full rounded-md");
 const IMAGE_FALLBACK_CLASS: Class = tw!("text-muted-foreground italic");
 const TABLE_CLASS: Class = tw!("rounded-lg border border-border");
+/// The table frame already closes the last row.
+const TABLE_LAST_ROW_CLASS: Class = tw!("border-b-0");
 const TABLE_CELL_CLASS: Class = tw!("text-left");
 const TABLE_CELL_CENTER_CLASS: Class = tw!("text-center");
 const TABLE_CELL_RIGHT_CLASS: Class = tw!("text-right");
 const TASK_MARKER_CLASS: Class = tw!("flex w-5 shrink-0 justify-end pt-0.5");
 const TASK_CHECKBOX_CLASS: Class = tw!(
-    "inline-flex size-4 shrink-0 items-center justify-center rounded-[4px] border border-input shadow-xs transition-shadow outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-input/30 data-[state=checked]:border-primary data-[state=checked]:bg-primary data-[state=checked]:text-primary-foreground motion-reduce:transition-none"
+    "inline-flex size-4 shrink-0 items-center justify-center rounded-[4px] border border-input shadow-xs transition-shadow outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-input/30 data-[state=checked]:border-primary data-[state=checked]:bg-primary data-[state=checked]:text-primary-foreground dark:data-[state=checked]:bg-primary motion-reduce:transition-none"
 );
 const TASK_INDICATOR_CLASS: Class = tw!(
     "flex items-center justify-center data-[state=unchecked]:hidden"
@@ -829,7 +831,10 @@ fn inline_children(inlines: &[Inline], ctx: &RenderContext) -> rui::Children {
                 );
             }
             Inline::Code(code) => {
-                children = children.child(text(code.clone()).class(INLINE_CODE_CLASS));
+                // Only inline elements paint a background inside rich text.
+                children = children.child(
+                    div().class(INLINE_CODE_CLASS).child(text(code.clone())),
+                );
             }
             Inline::Link { text, target, .. } => {
                 children = children.child(MarkdownLink(
@@ -864,6 +869,16 @@ fn inline_children(inlines: &[Inline], ctx: &RenderContext) -> rui::Children {
         }
     }
     children
+}
+
+/// Wraps the inlines of a table cell in one line of rich text, so mixed spans
+/// share a baseline and inline code keeps the width of its text.
+fn cell_children(inlines: &[Inline], ctx: &RenderContext) -> rui::Children {
+    rui::Children::new().child(
+        rich_text()
+            .class(tw!("min-w-0"))
+            .child(inline_children(inlines, ctx)),
+    )
 }
 
 fn supplied_image(images: &HashMap<String, String>, target: &str) -> Option<String> {
@@ -1099,7 +1114,7 @@ fn render_table(table: &Table, ctx: &RenderContext) -> AnyView {
         head_cells = head_cells.child(table::TableHead(
             table::TableHeadProps::builder()
                 .class(Prop::Value(cell_class(alignment)))
-                .children(inline_children(cell, ctx))
+                .children(cell_children(cell, ctx))
                 .build(),
         ));
     }
@@ -1115,7 +1130,7 @@ fn render_table(table: &Table, ctx: &RenderContext) -> AnyView {
     ));
     if !table.rows.is_empty() {
         let mut body_rows = rui::Children::new();
-        for row in &table.rows {
+        for (index, row) in table.rows.iter().enumerate() {
             let mut cells = rui::Children::new();
             for (column, cell) in row.iter().enumerate() {
                 let alignment = table
@@ -1126,12 +1141,19 @@ fn render_table(table: &Table, ctx: &RenderContext) -> AnyView {
                 cells = cells.child(table::TableCell(
                     table::TableCellProps::builder()
                         .class(Prop::Value(cell_class(alignment)))
-                        .children(inline_children(cell, ctx))
+                        .children(cell_children(cell, ctx))
                         .build(),
                 ));
             }
             body_rows = body_rows.child(table::TableRow(
-                table::TableRowProps::builder().children(cells).build(),
+                table::TableRowProps::builder()
+                    .class(Prop::Value(if index + 1 == table.rows.len() {
+                        TABLE_LAST_ROW_CLASS
+                    } else {
+                        Class::EMPTY
+                    }))
+                    .children(cells)
+                    .build(),
             ));
         }
         children = children.child(table::TableBody(

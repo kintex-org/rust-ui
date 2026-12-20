@@ -9118,10 +9118,10 @@ mod tests {
                     .expect("list node")
                     .classes()
                     .iter()
-                    .any(|class| class.source().contains("pl-4"))
+                    .any(|class| class.source().contains("mt-1"))
             })
             .collect();
-        assert_eq!(nested.len(), 3, "every nested list receives pl-4");
+        assert_eq!(nested.len(), 3, "every nested list receives mt-1");
         assert_eq!(lists.len() - nested.len(), 2, "two outer lists");
         let outer = lists
             .iter()
@@ -9135,6 +9135,12 @@ mod tests {
                 left > outer_left,
                 "nested list {id:?} at {left} must indent beyond outer {outer_left}"
             );
+            // The marker column of the parent item is the whole indentation, so
+            // a nested list starts where the text of its parent starts.
+            let item = app.tree().node(*id).expect("nested").parent();
+            let item = item.expect("item content");
+            let text = app.tree().node(item).expect("item content").bounds().left();
+            assert_eq!(left, text, "nested list {id:?} aligns with its parent text");
         }
     }
 
