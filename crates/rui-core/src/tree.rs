@@ -32,6 +32,7 @@ use crate::pipeline::{FrameOutput, FrameServices, PipelineState};
 use crate::reactive::{Effect, Owner, Prop, Signal, batch, effect, flush_effects, untrack};
 use crate::scene::{ImageSource, SurfaceId};
 use crate::scroll::{ScrollAxis, apply_scroll_delta, scroll_into_view_delta};
+use crate::text_selection::TextSelectionState;
 use crate::traits::{Clipboard, EditorFactory, EditorHandle, MemoryClipboard, WindowCommand};
 use crate::view::{AnyView, ElementPatch, NodeRef, SourceLocation, View};
 
@@ -906,7 +907,7 @@ impl BitOr for DirtyFlags {
 /// ```
 #[derive(Clone, Debug, Default)]
 pub struct TreeHandle {
-    shared: Weak<RefCell<TreeShared>>,
+    pub(crate) shared: Weak<RefCell<TreeShared>>,
 }
 
 impl TreeHandle {
@@ -1554,6 +1555,12 @@ pub(crate) struct TreeShared {
     /// node (inverse ancestor transform chain plus content origin minus scroll
     /// offset), published by the frame pipeline.
     pub(crate) layout_origins: FastMap<NodeId, Affine>,
+    /// Signal of the selected static text, created lazily.
+    pub(crate) selected_text_signal: Option<crate::reactive::Signal<Option<String>>>,
+    /// Set when the signal was just created and has no current value yet.
+    pub(crate) selected_text_requested: bool,
+    /// Set by `TreeHandle::clear_text_selection`, applied by `apply_requests`.
+    pub(crate) clear_text_selection: bool,
 }
 
 /// Geometry of one node published to `TreeHandle` readers after layout.
@@ -1843,6 +1850,7 @@ pub struct UiTree {
     event_active: bool,
     /// Hot-reload overrides applied to this tree (see [`crate::hot_patch`]).
     pub(crate) hot_overrides: HotOverrides,
+    pub(crate) text_selection: TextSelectionState,
 }
 
 impl Default for UiTree {
@@ -1905,6 +1913,7 @@ impl UiTree {
             event_dismissed: Vec::new(),
             event_active: false,
             hot_overrides: HotOverrides::new(),
+            text_selection: TextSelectionState::default(),
         }
     }
 
@@ -2830,6 +2839,7 @@ impl UiTree {
         self.click = None;
         self.file_drag = None;
         self.suspended_focus = None;
+        self.text_selection.reset();
         self.focus_dispatch_depth = 0;
         self.overlay_root = None;
         self.overlay_entries.clear();
@@ -3696,7 +3706,7 @@ impl UiTree {
         self.dismiss_overlay_at(index, DismissReason::OutsidePointer)
     }
 
-    fn scroll_allowed_for(&self, target: Option<NodeId>) -> bool {
+    pub(crate) fn scroll_allowed_for(&self, target: Option<NodeId>) -> bool {
         if self.explicit_scroll_locks > 0 {
             return false;
         }
@@ -4012,7 +4022,7 @@ impl UiTree {
         subtree
     }
 
-    fn root_ancestor(&self, id: NodeId) -> NodeId {
+    pub(crate) fn root_ancestor(&self, id: NodeId) -> NodeId {
         let mut current = id;
         while let Some(parent) = self.node(current).and_then(|node| node.parent) {
             current = parent;
@@ -4236,6 +4246,7 @@ impl UiTree {
         self.event_active = true;
         let handled = batch(|| self.handle_event_inner(&event, now));
         self.apply_requests();
+        self.yield_selection_to_editor();
         self.event_active = false;
         self.event_dismissed.clear();
         handled
@@ -4313,6 +4324,15 @@ impl UiTree {
                     let result = self.dispatch_event(Event::Drag, input, target, true);
                     handled |= result.handled;
                 }
+                let (passed, claimed) = self
+                    .drag
+                    .as_ref()
+                    .map_or((false, false), |drag| (drag.active, drag.started));
+                if self.drag_static_text(pointer.position, passed, claimed) {
+                    // The next press starts counting clicks anew.
+                    self.click = None;
+                    handled = true;
+                }
                 handled
             }
             PointerPhase::Down => {
@@ -4326,6 +4346,7 @@ impl UiTree {
                 {
                     handled = true;
                 }
+                let click_count = hit.map_or(1, |hit| self.click_count(hit, pointer.position, now));
                 let target = self.pointer_capture.or(hit);
                 let press_chain = target
                     .map(|target| self.chain_root_to_node(Some(target)))
@@ -4356,6 +4377,16 @@ impl UiTree {
                             active: false,
                             started: false,
                         });
+                        if result.default_prevented || self.pointer_capture.is_some() {
+                            self.text_selection.cancel_drag();
+                        } else {
+                            self.press_static_text(
+                                target,
+                                pointer.position,
+                                pointer.modifiers.shift,
+                                click_count,
+                            );
+                        }
                         self.request_frame_internal();
                     }
                 }
@@ -4374,6 +4405,7 @@ impl UiTree {
                     handled |= result.handled;
                 }
                 self.drag = None;
+                let selected_by_drag = self.release_static_text();
                 let down = self.pointer_down.take();
                 let down_target = down
                     .as_ref()
@@ -4392,6 +4424,7 @@ impl UiTree {
                     pointer.button.is_none() || matches!(pointer.button, Some(MouseButton::Left));
                 if primary
                     && !drag_started
+                    && !selected_by_drag
                     && !capture_blocks
                     && let Some(down_target) = down_target
                     && self.node(down_target).is_some()
@@ -4435,6 +4468,7 @@ impl UiTree {
                 }
                 self.pointer_down = None;
                 self.drag = None;
+                self.text_selection.cancel_drag();
                 self.pointer_capture = None;
                 self.shared.borrow_mut().pointer_capture = None;
                 if had_press {
@@ -4445,8 +4479,9 @@ impl UiTree {
         }
     }
 
-    fn next_click_count(&mut self, target: NodeId, position: Point, now: Instant) -> u8 {
-        let count = match &self.click {
+    /// Returns the click count a click on `target` would have now.
+    fn click_count(&self, target: NodeId, position: Point, now: Instant) -> u8 {
+        match &self.click {
             Some(click)
                 if click.target == target
                     && click.position.distance(position) <= 4.0
@@ -4459,7 +4494,11 @@ impl UiTree {
                 }
             }
             _ => 1,
-        };
+        }
+    }
+
+    fn next_click_count(&mut self, target: NodeId, position: Point, now: Instant) -> u8 {
+        let count = self.click_count(target, position, now);
         self.click = Some(ClickState {
             target,
             position,
@@ -4522,6 +4561,10 @@ impl UiTree {
                     && matches!(key.key, Key::Named(NamedKey::Escape))
                     && self.dismiss_top_overlay(DismissReason::Escape)
                 {
+                    handled = true;
+                    default_prevented = true;
+                }
+                if !default_prevented && !key.is_composing && self.static_text_key(key) {
                     handled = true;
                     default_prevented = true;
                 }
@@ -4832,7 +4875,7 @@ impl UiTree {
     /// stored on the node. Measured from the padding-box origin, including
     /// start padding, all in-flow and absolutely positioned children, and end
     /// padding.
-    fn scroll_content_size(&self, id: NodeId) -> Size {
+    pub(crate) fn scroll_content_size(&self, id: NodeId) -> Size {
         self.node(id)
             .map(|n| n.scroll_content_size)
             .unwrap_or(Size::ZERO)
@@ -4877,7 +4920,7 @@ impl UiTree {
 
     /// Returns the padding-box size of a node (bounds minus border). This is
     /// the viewport extent used for scroll range calculations.
-    fn scroll_viewport_size(&self, id: NodeId) -> Size {
+    pub(crate) fn scroll_viewport_size(&self, id: NodeId) -> Size {
         let Some(node) = self.node(id) else {
             return Size::ZERO;
         };
@@ -4890,7 +4933,7 @@ impl UiTree {
 
     /// Returns whether a node can scroll along an axis based on its overflow
     /// style and whether its content overflows its viewport.
-    fn node_can_scroll(&self, id: NodeId, axis: ScrollAxis) -> bool {
+    pub(crate) fn node_can_scroll(&self, id: NodeId, axis: ScrollAxis) -> bool {
         let Some(node) = self.node(id) else {
             return false;
         };
@@ -5362,6 +5405,7 @@ impl UiTree {
     fn handle_window(&mut self, window: &WindowEvent, input: &InputEvent) -> bool {
         match window {
             WindowEvent::Focused(false) => {
+                self.text_selection.cancel_drag();
                 if let Some(focused) = self.focus.focused() {
                     self.suspended_focus = Some((focused, self.focus.focus_visible()));
                 }
@@ -6100,6 +6144,7 @@ impl UiTree {
     ) -> FrameOutput {
         let output = crate::pipeline::run_frame(self, services, size, scale, now);
         self.refresh_hover_after_frame();
+        self.finish_selection_frame();
         output
     }
 
@@ -6128,6 +6173,7 @@ impl UiTree {
     ) -> FrameOutput {
         let output = crate::pipeline::run_frame_root(self, Some(root), services, size, scale, now);
         self.refresh_hover_after_frame();
+        self.finish_selection_frame();
         output
     }
 
@@ -6203,6 +6249,7 @@ impl UiTree {
                 let mut shared = self.shared.borrow_mut();
                 shared.scroll_metrics_signals.remove(&id);
                 shared.size_signals.remove(&id);
+                self.text_selection.remove_rows(id);
             }
             if let Some(generation) = self.node_generations.get_mut(index) {
                 *generation = generation.wrapping_add(1);
@@ -6259,6 +6306,9 @@ impl UiTree {
             if frame_requested {
                 self.force_frame = true;
             }
+            if std::mem::take(&mut self.shared.borrow_mut().clear_text_selection) {
+                self.clear_text_selection();
+            }
             for node in scroll_requests {
                 if self.node(node).is_some() {
                     self.scroll_into_view(node);
@@ -6308,6 +6358,7 @@ impl UiTree {
                     || !shared.scroll_to_requests.is_empty()
                     || !shared.child_updates.is_empty()
                     || !shared.color_scheme_requests.is_empty()
+                    || shared.clear_text_selection
             };
             if !more {
                 break;
