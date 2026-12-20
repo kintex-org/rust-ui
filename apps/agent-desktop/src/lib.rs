@@ -33,8 +33,31 @@
 //! ```
 
 mod chat;
+#[allow(dead_code)]
+mod code_block {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../registry/items/code-block.rs"
+    ));
+}
 mod icons;
+#[allow(dead_code)]
+mod markdown {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../registry/items/markdown.rs"
+    ));
+}
+#[allow(dead_code)]
+mod table {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../registry/items/table.rs"
+    ));
+}
+
 mod palette;
+pub mod scenario;
 mod settings;
 mod sidebar;
 pub mod state;
@@ -44,7 +67,7 @@ pub mod widgets;
 pub use state::{
     AppState, Author, Block, COMMANDS, Command, Message, Project, RenameState, STRESS_PROJECT_ID,
     STRESS_THREAD_COUNT, TEMPOS, Tempo, Thread, Typing, agent_reply_text, default_projects,
-    default_threads, stress_thread_title, stress_threads,
+    default_threads, message_markdown, stress_thread_title, stress_threads,
 };
 
 use rui::events::{InputEvent, Key, KeyState};
@@ -101,7 +124,7 @@ pub fn app_view(state: AppState) -> impl View {
     let content = view! {
         <toast::Provider queue={state.queue.clone()}>
             <tooltip::Provider>
-                {CaptureHandle::new(state.handle.clone(), view! {
+                {CaptureHandle::with_theme(state.handle.clone(), state.dark, view! {
                     <div
                         class={theme::APP.merged(dark, tw!("flex h-screen w-screen flex-col overflow-hidden"))}
                         tabindex="0"

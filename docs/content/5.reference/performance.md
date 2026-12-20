@@ -377,3 +377,68 @@ RUI_REQUIRE_GPU=1 cargo test -p perf
 - Windowed measurements require a visible window and a GPU adapter; the
   headless tests skip themselves without an adapter, unless `CI` or
   `RUI_REQUIRE_GPU` is set.
+
+
+## Streaming chat benchmark (agent-desktop scenario)
+
+The streaming-chat acceptance scenario lives in
+`apps/agent-desktop/src/scenario.rs` and is shared by the demo
+(`cargo run -p agent-desktop -- --scenario`), the headless contract tests
+(`apps/agent-desktop/tests/streaming_chat.rs`) and the offscreen benchmark
+binary `bench_chat`. The scenario has 1,000 messages with stable ids and a
+streamed Markdown answer with fenced code blocks; the long variant has 6,149
+words in 108 explicitly bounded chunks (seed `6840335469300290049`), the short
+variant 584 words in 11 chunks. `ScenarioSession` provides `append`, `finish`
+and `reset`; the benchmark drives the same `app_view` through Taffy, Parley
+and wgpu at 1200×800 scale 2 without presenting.
+
+Command: `cargo run --release -p agent-desktop --bin bench_chat` (or
+`cargo run --release -p agent-desktop --bin bench_chat -- long`). It prints one
+JSON line per measured chunk/finish plus a summary per scenario. Each chunk
+line contains scenario size, chunk index, shown words, frame count, mounted
+rows/nodes, event/tree/render/frame timings and follow/at-end/offset
+observations.
+
+### Measured results (current host, macOS, release, offscreen)
+
+Final run (2026-12-20, no visible window, no VSync/display claim):
+
+```json
+{"type":"summary","scenario":"short","seed":6840335469300290049,"messages":1000,"answer_words":584,"chunks":11,"initial_settle_frames":2,"early":{"from_chunk":0,"to_chunk":3,"frame_us_mean":1207.6,"tree_us_mean":766.6,"render_us_mean":415.8,"frame_us_p95":2960.6},"late":{"from_chunk":7,"to_chunk":10,"frame_us_mean":1165.3,"tree_us_mean":998.5,"render_us_mean":139.8,"frame_us_p95":2317.5},"late_over_early_frame":0.96}
+{"type":"summary","scenario":"long","seed":6840335469300290049,"messages":1000,"answer_words":6149,"chunks":108,"initial_settle_frames":2,"early":{"from_chunk":0,"to_chunk":3,"frame_us_mean":953.4,"tree_us_mean":629.7,"render_us_mean":308.2,"frame_us_p95":2577.0},"late":{"from_chunk":104,"to_chunk":107,"frame_us_mean":7407.5,"tree_us_mean":7014.1,"render_us_mean":141.1,"frame_us_p95":14250.0},"late_over_early_frame":7.77}
+```
+
+Representative chunk observations: early long chunk 0 (`shown_words` 56,
+9 mounted rows, 539 nodes, `frame_first_us` 1695.1, following/at_end true,
+offset = max_offset 95477.00) versus late long chunk 105 (`shown_words` 6075,
+4 mounted rows, 7914 nodes, `event_us` 526.4, `tree_us` 6861.7,
+`render_us` 132.0, `frame_first_us` 13628.9, offset = max_offset 119625.50).
+The mounted row window stays bounded (4–9 rows) while the tree grows only with
+the rendered blocks of the single answer row.
+
+### Found and fixed bottleneck (registry Markdown)
+
+The first run exposed growth in the reactive update path:
+`event_us` reached 15.5–16.7 ms on late long chunks and the late long summary
+was `frame_us_mean: 15651.7` (`tree_us_mean: 7306.8`). Cause: the copied
+registry Markdown item cloned the entire `Vec<TopBlock>` document for every
+block on each update (`blocks.get()` in the id list and per-block content and
+code-source bindings), and its source effect reset the block list even when
+source/streaming state had not changed. The block list is now read through
+`Signal::with` per touched block, code block source/language closures clone
+only their own code block, and unchanged effect runs return early
+(`registry/items/markdown.rs`). The same run after the fix had late long
+`event_us` around 0.45–0.53 ms and `frame_us_mean: 7407.5`, with
+`tree_us_mean: 7014.1` remaining.
+
+### Remaining scaling blocker
+
+The remaining late long-answer cost is tree layout/paint, not reactive
+cloning: the registry Markdown item documents that a changed block marks its
+ancestors and root layout dirty and the engine has no block-local layout or
+paint invalidation, so each append lays out the growing set of blocks in the
+answer row (8,013 nodes at 6,149 words, `frame_first_us` ≈ 13.6–13.9 ms late,
+`frame_us_p95` 14,250 µs). The mean across the append and follow-settle frames
+is 7.4 ms, but the append frame itself exceeds one 8.33 ms 120 Hz frame on
+this host. No 120 Hz visible-window claim is made; fixing this would require
+block-local layout/paint invalidation in the shared engine.

@@ -190,6 +190,57 @@ IME release follows focus).
   in every `cargo test --workspace` with.
 - Open: repetition on Linux and Windows (same commands).
 
+## 7. Streaming-chat acceptance (milestone)
+
+**Status: partially met — offscreen benchmark and headless contracts executed
+on macOS; visible-window 120 Hz, Linux/Windows, input and assistive checks
+open.**
+
+Implemented in the existing `agent-desktop` app (no parallel chat app):
+
+- Chat messages render through the registry Markdown item
+  (`registry/items/markdown.rs`) with its sibling `code_block` and `table`
+  modules included verbatim and only the existing `rui` features `markdown`,
+  `code`, `code-all` and `icons` enabled. The app also mirrors its dark signal
+  into the tree color scheme so semantic tokens in Markdown/code blocks follow
+  the settings switch.
+- The plain message `For`/anchor path was replaced by `VirtualList::reactive`
+  with stable `Message.id` keys, `RowHeightMode::Measured`, `follow_end` tied
+  to the auto-scroll setting and a `VirtualListHandle`. Growing answers stay
+  at the end, upward scrolling releases following without a jump on later
+  chunks, returning to the end resumes it, and the accessible follow status
+  plus "Jump to latest" action call `scroll_to_end`. Text selection and the
+  composer stay wired to the same state.
+- Deterministic scenario in `apps/agent-desktop/src/scenario.rs`: 1,000
+  messages with stable ids and a streamed Markdown answer of 6,149 words (long
+  variant; short 584 words) with fenced code blocks, fixed seed, explicit chunk
+  boundaries, and `append`/`finish`/`reset` operations driven by the demo
+  (`--scenario` / `RUI_SCENARIO=1`), tests and benchmark.
+- Headless contract tests in `apps/agent-desktop/tests/streaming_chat.rs`
+  cover scenario size/determinism, bounded mounted rows and tree size, stable
+  row and Markdown block node ids, append/finish/reset, follow_end growth,
+  scroll-up release without jumps, scroll-to-end resume and Jump to latest,
+  accessible follow/at_end status, Markdown/fenced-code rendering, text
+  selection and composer send. Existing interaction, virtual-list, sidebar,
+  palette, toast and snapshot tests remain green; light/dark goldens were
+  regenerated for the intentional Markdown/status UI change and inspected.
+- Offscreen benchmark `cargo run --release -p agent-desktop --bin bench_chat`
+  (Taffy/Parley/wgpu, 1200×800 scale 2) emitted JSON with scenario size, chunk
+  index, word/message counts, mounted rows/nodes, frame/work timings and
+  follow/offset observations. Final summary (current host, no visible window):
+  short early `frame_us_mean` 1207.6 / late 1165.3 (ratio 0.96); long early
+  953.4 / late 7407.5 (ratio 7.77), late `tree_us_mean` 7014.1,
+  `render_us_mean` 141.1, `frame_us_p95` 14250.0, mounted rows 4–9. The run
+  exposed and fixed an O(blocks × document) clone in registry Markdown
+  (late `event_us` dropped from ~15.5–16.7 ms to ~0.5 ms; details in
+  [performance](/reference/performance)).
+- Open/not met: no visible-window 120 Hz measurement was run, and the late
+  long-answer append frame in the offscreen release run is ~13.6–13.9 ms,
+  above one 8.33 ms frame, because registry Markdown relies on the engine's
+  documented root layout rebuild (no block-local layout/paint invalidation).
+  Real Linux/Windows, physical keyboard/layouts, screen readers, IME and
+  real GPU/window checks were not run in this milestone.
+
 ## Supplementary M5 checks (mandatory program from AGENTS.md)
 
 All actually executed on the measurement system (macOS), state after the

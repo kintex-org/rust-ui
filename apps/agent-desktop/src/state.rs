@@ -13,6 +13,7 @@ use rui::Memo;
 use rui::events::TimerId;
 use rui::prelude::*;
 use rui::primitives::toast::{Queue, ToastData};
+use rui::primitives::virtual_list::VirtualListHandle;
 use rui::tree::TreeHandle;
 
 /// Number of deterministically generated threads in the stress-test project.
@@ -393,6 +394,34 @@ fn seed_messages() -> Vec<Message> {
     ]
 }
 
+/// Renders the blocks of a message as Markdown source.
+///
+/// Text blocks are kept as Markdown; code blocks become fenced code blocks
+/// with their language label. The result feeds the registry Markdown item so
+/// messages share one parser and renderer.
+pub fn message_markdown(blocks: &[Block]) -> String {
+    let mut source = String::new();
+    for (index, block) in blocks.iter().enumerate() {
+        if index > 0 {
+            source.push_str("\n\n");
+        }
+        match block {
+            Block::Text(text) => source.push_str(text),
+            Block::Code { lang, code } => {
+                source.push_str("```");
+                source.push_str(lang);
+                source.push('\n');
+                source.push_str(code);
+                if !code.ends_with('\n') {
+                    source.push('\n');
+                }
+                source.push_str("```");
+            }
+        }
+    }
+    source
+}
+
 /// The deterministic reply of the simulated agent to a user message.
 ///
 /// The reply is a pure function of the input text: the template is chosen by
@@ -472,6 +501,8 @@ pub struct AppState {
     pub current_title: Memo<String>,
     /// The tree handle captured at mount, used to schedule reply ticks.
     pub handle: Rc<RefCell<Option<TreeHandle>>>,
+    /// The handle of the virtualized message list, filled at mount.
+    pub list_handle: Rc<RefCell<Option<VirtualListHandle>>>,
     /// The pending reply tick timer, if any.
     timer: Rc<Cell<Option<TimerId>>>,
     /// The next free message id.
@@ -548,6 +579,7 @@ impl AppState {
             current_messages,
             current_title,
             handle: Rc::new(RefCell::new(None)),
+            list_handle: Rc::new(RefCell::new(None)),
             timer: Rc::new(Cell::new(None)),
             next_message_id: Rc::new(Cell::new(3)),
             next_thread_id: Rc::new(Cell::new(7)),
@@ -560,27 +592,107 @@ impl AppState {
     /// message shows only the first `shown` characters.
     pub fn block_text(&self, message_id: u64, index: usize) -> String {
         let typing = self.typing.get();
-        let Some(message) = self
-            .messages
-            .get()
-            .iter()
-            .find(|message| message.id == message_id)
-            .cloned()
-        else {
-            return String::new();
-        };
-        let Some(block) = message.blocks.get(index) else {
-            return String::new();
-        };
-        match block {
-            Block::Text(full) => match typing {
-                Some(typing) if typing.message_id == message_id && index == 0 => {
-                    full.chars().take(typing.shown).collect()
-                }
-                _ => full.clone(),
-            },
-            Block::Code { code, .. } => code.clone(),
+        self.messages.with(|messages| {
+            let Some(message) = messages.iter().find(|message| message.id == message_id) else {
+                return String::new();
+            };
+            let Some(block) = message.blocks.get(index) else {
+                return String::new();
+            };
+            match block {
+                Block::Text(full) => match typing {
+                    Some(typing) if typing.message_id == message_id && index == 0 => {
+                        full.chars().take(typing.shown).collect()
+                    }
+                    _ => full.clone(),
+                },
+                Block::Code { code, .. } => code.clone(),
+            }
+        })
+    }
+
+    /// Returns the Markdown source of a message as displayed right now.
+    ///
+    /// Text and code blocks are converted with [`message_markdown`]. While the
+    /// message is streaming, only the first `shown` characters are returned,
+    /// so appended chunks grow the source by a prefix.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use agent_desktop::AppState;
+    ///
+    /// let state = AppState::new();
+    /// assert!(state.message_markdown(2).contains("```rust"));
+    /// ```
+    pub fn message_markdown(&self, message_id: u64) -> String {
+        let source = self.messages.with(|messages| {
+            messages
+                .iter()
+                .find(|message| message.id == message_id)
+                .map(|message| message_markdown(&message.blocks))
+                .unwrap_or_default()
+        });
+        match self.typing.get() {
+            Some(typing) if typing.message_id == message_id => {
+                source.chars().take(typing.shown).collect()
+            }
+            _ => source,
         }
+    }
+
+    /// Returns the plain text of a message for non-mounted selection copies.
+    ///
+    /// The text is read reactively like [`AppState::message_markdown`] and
+    /// contains the displayed text of the blocks without Markdown markup.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use agent_desktop::AppState;
+    ///
+    /// let state = AppState::new();
+    /// assert!(state.message_text(1).contains("virtual list"));
+    /// ```
+    pub fn message_text(&self, message_id: u64) -> String {
+        let source = self.messages.with(|messages| {
+            let Some(message) = messages.iter().find(|message| message.id == message_id) else {
+                return String::new();
+            };
+            let mut out = String::new();
+            for block in &message.blocks {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                match block {
+                    Block::Text(text) => out.push_str(text),
+                    Block::Code { code, .. } => out.push_str(code),
+                }
+            }
+            out
+        });
+        match self.typing.get() {
+            Some(typing) if typing.message_id == message_id => {
+                source.chars().take(typing.shown).collect()
+            }
+            _ => source,
+        }
+    }
+
+    /// Returns whether `message_id` is currently streaming.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use agent_desktop::AppState;
+    ///
+    /// let state = AppState::new();
+    /// assert!(!state.is_streaming_message(1));
+    /// ```
+    pub fn is_streaming_message(&self, message_id: u64) -> bool {
+        self.typing
+            .get()
+            .is_some_and(|typing| typing.message_id == message_id)
     }
 
     /// Returns the block structure of a message, read without tracking.
@@ -589,12 +701,37 @@ impl AppState {
     /// displayed text of a typing reply changes, which [`AppState::block_text`]
     /// reads reactively.
     pub fn message_blocks(&self, message_id: u64) -> Vec<Block> {
-        self.messages
-            .get_untracked()
+        self.messages.with_untracked(|messages| {
+            messages
+                .iter()
+                .find(|message| message.id == message_id)
+                .map(|message| message.blocks.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    /// Replaces all messages, for example when installing a deterministic
+    /// scenario, and advances the message id allocator past the loaded ids.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use agent_desktop::{AppState, Message};
+    ///
+    /// let state = AppState::new();
+    /// state.replace_messages(Vec::<Message>::new());
+    /// assert!(state.messages.get_untracked().is_empty());
+    /// ```
+    pub fn replace_messages(&self, messages: Vec<Message>) {
+        let next = messages
             .iter()
-            .find(|message| message.id == message_id)
-            .map(|message| message.blocks.clone())
-            .unwrap_or_default()
+            .map(|message| message.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+            .max(3);
+        self.next_message_id.set(next);
+        self.messages.set(messages);
     }
 
     /// Selects a project and the first of its threads.
