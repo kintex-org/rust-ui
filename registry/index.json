@@ -352,6 +352,14 @@
       "version": "0.1.0",
       "categories": ["display"],
       "item": "items/code-block.json"
+    },
+    {
+      "name": "markdown",
+      "type": "component",
+      "description": "Markdown renderer with CommonMark blocks and inline spans, tables, task lists, streaming updates, link and task callbacks, and restylable parts",
+      "version": "0.1.0",
+      "categories": ["display"],
+      "item": "items/markdown.json"
     }
   ]
 }

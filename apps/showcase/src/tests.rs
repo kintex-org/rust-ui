@@ -455,6 +455,30 @@ fn code_block_snapshots() {
 }
 
 #[test]
+fn markdown_snapshots() {
+    let stories: &[Story] = &[
+        ("markdown", Size::new(640., 1100.), || {
+            AnyView::new(items::markdown::default())
+        }),
+        ("markdown-blocks", Size::new(640., 1600.), || {
+            AnyView::new(items::markdown::blocks())
+        }),
+        ("markdown-callbacks", Size::new(600., 360.), || {
+            AnyView::new(items::markdown::callbacks())
+        }),
+    ];
+    for (name, size, build) in stories {
+        let Some(mut app) = app(
+            *size,
+            view! { <div class="flex h-full w-full items-start justify-center bg-background p-6 text-foreground">{build()}</div> },
+        ) else {
+            return;
+        };
+        assert_themes(&mut app, name);
+    }
+}
+
+#[test]
 fn sheet_snapshots() {
     let Some(mut app) = app(
         Size::new(640., 420.),

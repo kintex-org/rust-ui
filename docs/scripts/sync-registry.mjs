@@ -35,6 +35,7 @@ const GROUP_MAP = {
   table: ['Components', 16],
   'window-controls': ['Components', 17],
   'code-block': ['Components', 18],
+  markdown: ['Components', 19],
   input: ['Form Controls', 1],
   textarea: ['Form Controls', 2],
   checkbox: ['Form Controls', 3],
