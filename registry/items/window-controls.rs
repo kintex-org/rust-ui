@@ -44,6 +44,24 @@ variants! {
 ///
 /// `order` of the controls uses this enum to choose which buttons exist and
 /// in which direction; omit a variant to leave that button out.
+///
+/// # Example
+///
+/// ```rust,ignore
+/// // Inside the copied `src/ui/window_controls.rs` module:
+/// use rui::prelude::*;
+///
+/// let order = vec![
+///     WindowControl::Minimize,
+///     WindowControl::Maximize,
+///     WindowControl::Close,
+/// ];
+/// let view = view! { <WindowControls order={order} /> };
+/// ```
+///
+/// The example is ignored as a standalone doctest because the copied
+/// component lives in the application's `ui` module, where `WindowControls`
+/// and `WindowControl` are in scope together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WindowControl {
     /// Minimizes the window with `WindowCommand::Minimize`.
@@ -131,45 +149,72 @@ fn control_test_id(control: WindowControl) -> &'static str {
     }
 }
 
-fn control_button(
-    control: WindowControl,
-    maximized: Signal<bool>,
-    user_class: Prop<Class>,
-) -> impl View {
+fn control_button(control: WindowControl, maximized: Signal<bool>) -> impl View {
     let style = control_style(control);
-    let class = {
-        let user_class = user_class;
-        Prop::closure(move || style.merge(user_class.get()))
-    };
     let label = control_label(control, maximized);
     let icon = control_icon(control, maximized);
     let test_id = control_test_id(control);
     let click_command = control_command(control);
-    let key_command = control_command(control);
+    let enter_command = control_command(control);
+    let space_command = control_command(control);
+    let space_armed = signal(false);
     view! {
         <button
             role="button"
             label={label}
             test_id={test_id}
-            class={class}
+            class={style}
             on:click={move |cx: &mut EventCtx<'_>| {
+                if cx.is_default_prevented() {
+                    return;
+                }
                 cx.window_command(click_command.clone());
             }}
             on:key-down={move |cx: &mut EventCtx<'_>| {
-                let activate = match cx.input() {
-                    InputEvent::Key(key) if key.state == KeyState::Pressed && !key.repeat => {
-                        matches!(
-                            key.key,
-                            Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space)
-                        )
-                    }
-                    _ => false,
+                let InputEvent::Key(key) = cx.input() else {
+                    return;
                 };
-                if activate {
-                    cx.prevent_default();
-                    cx.window_command(key_command.clone());
+                if key.state != KeyState::Pressed
+                    || key.is_composing
+                    || cx.target() != cx.current_target()
+                {
+                    return;
+                }
+                match key.key {
+                    Key::Named(NamedKey::Enter) => {
+                        cx.prevent_default();
+                        space_armed.set(false);
+                        if !key.repeat {
+                            cx.window_command(enter_command.clone());
+                        }
+                    }
+                    Key::Named(NamedKey::Space) => {
+                        cx.prevent_default();
+                        if !key.repeat {
+                            space_armed.set(true);
+                        }
+                    }
+                    _ => {}
                 }
             }}
+            on:key-up={move |cx: &mut EventCtx<'_>| {
+                let InputEvent::Key(key) = cx.input() else {
+                    return;
+                };
+                if key.state != KeyState::Released || cx.target() != cx.current_target() {
+                    return;
+                }
+                if matches!(key.key, Key::Named(NamedKey::Space)) {
+                    cx.prevent_default();
+                    if key.is_composing {
+                        space_armed.set(false);
+                    } else if space_armed.get() {
+                        space_armed.set(false);
+                        cx.window_command(space_command.clone());
+                    }
+                }
+            }}
+            on:blur={move |_cx: &mut EventCtx<'_>| space_armed.set(false)}
         >
             <svg src={icon} class="size-4 shrink-0" />
         </button>
@@ -187,6 +232,29 @@ fn control_button(
 /// The item is for frameless windows, mainly on Linux and Windows. On macOS
 /// use the native traffic lights instead; nothing hides the buttons there
 /// automatically.
+///
+/// # Example
+///
+/// ```rust,ignore
+/// // Inside the copied `src/ui/window_controls.rs` module:
+/// use rui::prelude::*;
+///
+/// fn title_bar() -> impl View {
+///     view! {
+///         <div class="flex h-10 items-center justify-between px-3" data-rui-drag-region>
+///             <span>"Title"</span>
+///             <WindowControls order={vec![
+///                 WindowControl::Close,
+///                 WindowControl::Minimize,
+///             ]} />
+///         </div>
+///     }
+/// }
+/// ```
+///
+/// The example is ignored as a standalone doctest because the copied
+/// component lives in the application's `ui` module, where `WindowControls`
+/// and `WindowControl` are in scope together.
 #[component]
 pub fn WindowControls(
     #[prop(default = default_order())] order: Vec<WindowControl>,
@@ -199,11 +267,7 @@ pub fn WindowControls(
     WithMaximized(move |maximized| {
         let mut buttons: Vec<AnyView> = Vec::with_capacity(order.len());
         for control in order {
-            buttons.push(AnyView::new(control_button(
-                control,
-                maximized,
-                class.clone(),
-            )));
+            buttons.push(AnyView::new(control_button(control, maximized)));
         }
         view! {
             <div

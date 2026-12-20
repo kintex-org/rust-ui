@@ -74,7 +74,8 @@ mod tests {
     use std::time::Duration;
 
     use rui::core::events::{
-        InputEvent, MouseButton, MouseButtons, PointerEvent, PointerKind, PointerPhase,
+        InputEvent, Key, KeyEvent, KeyState, MouseButton, MouseButtons, NamedKey, PointerEvent,
+        PointerKind, PointerPhase,
     };
     use rui::core::geom::{Point, Rect};
     use rui::prelude::*;
@@ -7538,5 +7539,186 @@ mod tests {
             app.tree_mut().take_window_commands(),
             vec![rui::WindowCommand::Close]
         );
+    }
+    fn send_key_event(
+        app: &mut HeadlessApp,
+        key: Key,
+        state: KeyState,
+        repeat: bool,
+        is_composing: bool,
+    ) {
+        let mut event = KeyEvent::new(key, state);
+        event.repeat = repeat;
+        event.is_composing = is_composing;
+        app.input(InputEvent::Key(event)).unwrap();
+    }
+
+    #[test]
+    fn registry_window_controls_apply_class_only_to_the_panel() {
+        let panel_class = signal(tw!("gap-2"));
+        let Some(mut app) = headless_app(view! {
+            <div class="flex h-full w-full items-center bg-background">
+                <window_controls::WindowControls class={panel_class} />
+            </div>
+        }) else {
+            return;
+        };
+        let before = app
+            .query_one(&Query::by_name("Minimize"))
+            .expect("minimize")
+            .bounds;
+        let panel_before = app
+            .query_one(&Query::by_test_id("window-controls"))
+            .expect("panel")
+            .bounds;
+        panel_class.set(tw!("gap-4 p-4 w-80 h-20"));
+        app.advance_time(Duration::ZERO).unwrap();
+        let after = app
+            .query_one(&Query::by_name("Minimize"))
+            .expect("minimize")
+            .bounds;
+        assert_eq!(
+            (after.size.width, after.size.height),
+            (before.size.width, before.size.height),
+            "panel layout classes must not resize the control buttons"
+        );
+        let panel_after = app
+            .query_one(&Query::by_test_id("window-controls"))
+            .expect("panel")
+            .bounds;
+        assert!(
+            panel_after.size.width > panel_before.size.width
+                && panel_after.size.height > panel_before.size.height,
+            "the reactive class applies to the panel: {panel_before:?} -> {panel_after:?}"
+        );
+    }
+
+    #[test]
+    fn registry_window_controls_keyboard_activates_once_and_cancels_space() {
+        let Some(mut app) = headless_app(view! {
+            <div class="flex h-full w-full items-center bg-background">
+                <window_controls::WindowControls />
+            </div>
+        }) else {
+            return;
+        };
+        let minimize = Query::by_name("Minimize");
+        let maximize = Query::by_name("Maximize");
+        let close = Query::by_name("Close");
+
+        app.key("Tab").unwrap();
+        assert!(
+            app.query_one(&minimize).unwrap().focused,
+            "Tab focuses the first control"
+        );
+        app.key("Enter").unwrap();
+        assert_eq!(
+            app.tree_mut().take_window_commands(),
+            vec![rui::WindowCommand::Minimize]
+        );
+        send_key_event(
+            &mut app,
+            Key::Named(NamedKey::Enter),
+            KeyState::Pressed,
+            true,
+            false,
+        );
+        send_key_event(
+            &mut app,
+            Key::Named(NamedKey::Enter),
+            KeyState::Pressed,
+            false,
+            true,
+        );
+        assert!(
+            app.tree_mut().take_window_commands().is_empty(),
+            "repeat and composing Enters do nothing"
+        );
+
+        send_key_event(
+            &mut app,
+            Key::Named(NamedKey::Space),
+            KeyState::Pressed,
+            false,
+            false,
+        );
+        assert!(
+            app.tree_mut().take_window_commands().is_empty(),
+            "Space activates on release"
+        );
+        send_key_event(
+            &mut app,
+            Key::Named(NamedKey::Space),
+            KeyState::Pressed,
+            true,
+            false,
+        );
+        app.key("Tab").unwrap();
+        assert!(app.query_one(&maximize).unwrap().focused, "Tab moves on");
+        send_key_event(
+            &mut app,
+            Key::Named(NamedKey::Space),
+            KeyState::Released,
+            false,
+            false,
+        );
+        assert!(
+            app.tree_mut().take_window_commands().is_empty(),
+            "blur cancels an armed Space press"
+        );
+
+        app.key("Space").unwrap();
+        assert_eq!(
+            app.tree_mut().take_window_commands(),
+            vec![rui::WindowCommand::ToggleMaximize]
+        );
+        app.key("Tab").unwrap();
+        assert!(app.query_one(&close).unwrap().focused, "Tab reaches Close");
+        send_key_event(
+            &mut app,
+            Key::Named(NamedKey::Space),
+            KeyState::Pressed,
+            false,
+            false,
+        );
+        send_key_event(
+            &mut app,
+            Key::Named(NamedKey::Space),
+            KeyState::Pressed,
+            true,
+            false,
+        );
+        assert!(
+            app.tree_mut().take_window_commands().is_empty(),
+            "Space and its repeat do not close on key down"
+        );
+        send_key_event(
+            &mut app,
+            Key::Named(NamedKey::Space),
+            KeyState::Released,
+            false,
+            false,
+        );
+        assert_eq!(
+            app.tree_mut().take_window_commands(),
+            vec![rui::WindowCommand::Close]
+        );
+
+        // An IME-composed Space never arms and never closes.
+        send_key_event(
+            &mut app,
+            Key::Named(NamedKey::Space),
+            KeyState::Pressed,
+            false,
+            true,
+        );
+        send_key_event(
+            &mut app,
+            Key::Named(NamedKey::Space),
+            KeyState::Released,
+            false,
+            false,
+        );
+        assert!(app.tree_mut().take_window_commands().is_empty());
     }
 }
