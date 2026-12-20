@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rui_style::{
-    Class, ComputedStyle, CursorStyle, Display, GradientDirection, Length, LineHeight, ResolveCx,
-    Rgba, States, TextAlign, TextOverflow, WhiteSpace,
+    Class, ComputedStyle, CursorStyle, Display, GradientDirection, Length, LineHeight, Position,
+    ResolveCx, Rgba, States, TextAlign, TextOverflow, WhiteSpace,
 };
 
 use crate::access::{
@@ -34,9 +34,9 @@ use crate::traits::{
     TextStyle, TextSystem,
 };
 use crate::tree::{
-    DirtyFlags, Node, NodeId, NodeKind, PresenceExit, PresenceLifecycle, UiTree, shrink_corners,
-    style_clip_corners, style_has_clip, style_transform, transform_is_identity,
-    transform_to_affine,
+    DirtyFlags, Node, NodeId, NodeKind, PresenceExit, PresenceLifecycle, UiTree, VisualAccum,
+    child_visual_offset, root_visual_offset, shrink_corners, sort_paint_order, style_clip_corners,
+    style_has_clip, style_transform, transform_is_identity, transform_to_affine,
 };
 
 /// Backend services borrowed during [`UiTree::frame`].
@@ -1020,6 +1020,10 @@ fn frame_root_inner(
             tree.clamp_all_scroll_offsets();
         }
 
+        // Sticky offsets depend on the latest layout and clamped scroll
+        // offsets, and are recomputed even when only scrolling changed.
+        tree.update_sticky_offsets(root);
+
         if tree.overlay_root == Some(root)
             && tree.resolve_overlay_positions(size, &state.animations)
         {
@@ -1179,11 +1183,7 @@ fn frame_root_inner(
                 .into_iter()
                 .filter(|child| tree.node(*child).is_some())
                 .collect();
-            children.sort_by_key(|child| {
-                tree.node(*child)
-                    .map(|node| node.computed_style.z_index)
-                    .unwrap_or(0)
-            });
+            sort_paint_order(tree, &mut children);
             let root_foreground = tree
                 .node(root)
                 .map(|node| node.computed_style.foreground)
@@ -1191,7 +1191,7 @@ fn frame_root_inner(
             for child in children {
                 let offset = tree
                     .node(child)
-                    .map(|node| node.bounds.origin)
+                    .map(root_visual_offset)
                     .unwrap_or(Point::ZERO);
                 paint_node(
                     tree,
@@ -1211,7 +1211,7 @@ fn frame_root_inner(
         } else {
             let (offset, root_foreground) = tree
                 .node(root)
-                .map(|node| (node.bounds.origin, node.computed_style.foreground))
+                .map(|node| (root_visual_offset(node), node.computed_style.foreground))
                 .unwrap_or((Point::ZERO, Rgba::BLACK));
             paint_node(
                 tree,
@@ -1723,10 +1723,10 @@ fn update_access(
     let suppressed = suppressed_access_nodes(tree, root, &hidden);
     let stale = stale_access_nodes(tree, state, subtree_ids, &hidden, focused);
     let mut run_owners = FastSet::default();
-    // Ancestors of the current node with the scroll offset accumulated for
+    // Ancestors of the current node with the visual offsets accumulated for
     // their children. `subtree_ids` is in document order, so the parent of
     // every node is still on the stack when the node is reached.
-    let mut scrolled: Vec<(NodeId, Point)> = Vec::new();
+    let mut scrolled: Vec<(NodeId, VisualAccum)> = Vec::new();
     for id in subtree_ids {
         let Some(node) = tree.node(*id) else {
             continue;
@@ -1737,9 +1737,11 @@ fn update_access(
         {
             scrolled.pop();
         }
-        let offset = scrolled.last().map_or(Point::ZERO, |(_, offset)| *offset);
+        let offsets = scrolled
+            .last()
+            .map_or(VisualAccum::default(), |(_, offsets)| *offsets);
         if !node.children.is_empty() {
-            scrolled.push((*id, offset + node.scroll_offset));
+            scrolled.push((*id, offsets.descend(node)));
         }
         if hidden.contains(id) || suppressed.contains(id) {
             if state.access_nodes.remove(id).is_some() {
@@ -1747,7 +1749,7 @@ fn update_access(
             }
             continue;
         }
-        let bounds = Rect::from_origin_size(node.bounds.origin - offset, node.bounds.size);
+        let bounds = offsets.rect(node);
         if !stale.contains(id)
             && let Some(cached) = state.access_nodes.get_mut(id)
         {
@@ -1933,6 +1935,11 @@ fn resolve_style_tree(
         if new_style != *node.computed_style {
             let old_style = Rc::clone(&node.computed_style);
             let layout_changed = layout_styles_differ(&old_style, &new_style);
+            let was_sticky = old_style.position == Position::Sticky;
+            let is_sticky = new_style.position == Position::Sticky;
+            if was_sticky != is_sticky {
+                tree.track_sticky_transition(was_sticky, is_sticky);
+            }
             // C20: reset scroll offset on axes that become overflow:visible.
             let reset_x = old_style.overflow_x != rui_style::Overflow::Visible
                 && new_style.overflow_x == rui_style::Overflow::Visible;
@@ -1941,6 +1948,9 @@ fn resolve_style_tree(
             child_trigger = inheritable_changed(&old_style, &new_style);
             if let Some(node_mut) = tree.node_mut(id) {
                 node_mut.computed_style = Rc::new(new_style);
+                if was_sticky && !is_sticky {
+                    node_mut.sticky_offset = Point::ZERO;
+                }
                 if reset_x {
                     node_mut.scroll_offset.x = 0.0;
                 }
@@ -3872,7 +3882,7 @@ fn compute_paint_local_bounds(
         let child_size = child_node.bounds.size;
         let transform =
             effective_node_transform(state, child, &child_node.computed_style, child_size);
-        let offset = child_node.bounds.origin - node.bounds.origin - node.scroll_offset;
+        let offset = child_visual_offset(node, child_node);
         let map =
             transform_to_affine(&transform, child_size).then(Affine::translate(offset.x, offset.y));
         let child_bounds = transform_rect_affine(child_bounds, map);
@@ -3966,7 +3976,7 @@ fn node_incoming_clip(tree: &UiTree, state: &RootState, id: NodeId) -> Option<Op
             return None;
         }
         let child_node = tree.node(next)?;
-        let offset = child_node.bounds.origin - node.bounds.origin - node.scroll_offset;
+        let offset = child_visual_offset(node, child_node);
         let child_size = child_node.bounds.size;
         let transform =
             effective_node_transform(state, next, &child_node.computed_style, child_size);
@@ -4105,8 +4115,8 @@ fn resolve_rich_node_paint(
 
 fn inline_fragment_rect(node: &Node, rich: &Node, scroll_offset: Point, fragment: Rect) -> Rect {
     let base = Point::new(
-        node.bounds.origin.x - rich.bounds.origin.x - scroll_offset.x,
-        node.bounds.origin.y - rich.bounds.origin.y - scroll_offset.y,
+        node.bounds.origin.x - rich.bounds.origin.x - scroll_offset.x + node.sticky_offset.x,
+        node.bounds.origin.y - rich.bounds.origin.y - scroll_offset.y + node.sticky_offset.y,
     );
     fragment.translate(base)
 }
@@ -4488,7 +4498,6 @@ fn paint_node(
         return;
     }
     paint_bounds.painted_nodes = paint_bounds.painted_nodes.wrapping_add(1);
-    let node_bounds = node.bounds;
     let radii = style_clip_corners(style, size);
     let border_widths = node.layout_border;
     let needs_clip = style_has_clip(style);
@@ -4702,12 +4711,7 @@ fn paint_node(
             .filter(|child| tree.node(*child).is_some())
             .collect()
     };
-    children.sort_by_key(|child| {
-        tree.node(*child)
-            .map(|node| node.computed_style.z_index)
-            .unwrap_or(0)
-    });
-    let scroll_offset = node.scroll_offset;
+    sort_paint_order(tree, &mut children);
     let child_inherited = if foreground_animated {
         Some(effective_foreground)
     } else {
@@ -4739,7 +4743,7 @@ fn paint_node(
             let Some(child_node) = tree.node(child) else {
                 continue;
             };
-            let offset = child_node.bounds.origin - node_bounds.origin - scroll_offset;
+            let offset = child_visual_offset(node, child_node);
             let child_clip = children_clip.and_then(|parent_clip| {
                 let child_size = child_node.bounds.size;
                 let transform =
@@ -5692,7 +5696,7 @@ fn editor_ime_area(tree: &UiTree, id: NodeId) -> Option<Rect> {
         return None;
     }
     let Some(editor_handle) = node.editor() else {
-        return Some(node.bounds);
+        return tree.visual_bounds(id);
     };
     let caret = {
         let editor = editor_handle.borrow();
