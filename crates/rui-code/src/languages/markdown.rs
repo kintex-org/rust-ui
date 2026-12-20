@@ -137,13 +137,17 @@ impl State for MarkdownState {
                 while char_at(content, run_end) == Some(ch) {
                     run_end += ch.len_utf8();
                 }
+                if ch == '_' && is_intraword_underscore(content, i, run_end) {
+                    out.push(i, run_end, TokenKind::Plain);
+                    i = run_end;
+                    continue;
+                }
                 let run_len = run_end - i;
                 let delim_len = if run_len >= 2 { 2 } else { 1 };
                 let delim_end = i + delim_len;
-                let search = &content[delim_end..];
                 let delimiter: String = std::iter::repeat_n(ch, delim_len).collect();
-                if let Some(close_rel) = search.find(&delimiter) {
-                    let end = delim_end + close_rel + delim_len;
+                if let Some(close) = find_emphasis_close(content, delim_end, ch, &delimiter) {
+                    let end = close + delim_len;
                     out.push(i, end, TokenKind::Emphasis);
                     i = end;
                 } else {
@@ -197,6 +201,34 @@ impl State for MarkdownState {
             i = j;
         }
     }
+}
+
+fn is_intraword_underscore(content: &str, start: usize, end: usize) -> bool {
+    let prev = content[..start]
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_alphanumeric());
+    let next = char_at(content, end).is_some_and(|c| c.is_alphanumeric());
+    prev && next
+}
+
+fn find_emphasis_close(content: &str, start: usize, ch: char, delimiter: &str) -> Option<usize> {
+    let mut search_from = start;
+    while let Some(rel) = content[search_from..].find(delimiter) {
+        let pos = search_from + rel;
+        let after = pos + delimiter.len();
+        if ch != '_'
+            || !(content[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric())
+                && char_at(content, after).is_some_and(|c| c.is_alphanumeric()))
+        {
+            return Some(pos);
+        }
+        search_from = after;
+    }
+    None
 }
 
 fn leading_spaces(content: &str) -> usize {

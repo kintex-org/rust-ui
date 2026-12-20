@@ -26,6 +26,12 @@ struct CState {
     expect_type: bool,
 }
 
+impl CState {
+    fn clear_expect(&mut self) {
+        self.expect_type = false;
+    }
+}
+
 impl State for CState {
     fn lex(&mut self, content: &str, out: &mut Emitter<'_>) {
         let len = content.len();
@@ -48,6 +54,7 @@ impl State for CState {
                 }
                 Mode::StringContinuation => {
                     let (end, _closed, continued) = scan_c_quote(content, 0, '"');
+                    self.clear_expect();
                     out.push(0, end, TokenKind::String);
                     self.mode = if continued {
                         Mode::StringContinuation
@@ -77,6 +84,7 @@ impl State for CState {
             }
 
             if at_line_start && ch == '#' {
+                self.clear_expect();
                 let start = i;
                 let mut j = i + 1;
                 while let Some(c) = char_at(content, j) {
@@ -142,6 +150,7 @@ impl State for CState {
             }
 
             if let Some((quote_pos, quote)) = c_string_start(content, i) {
+                self.clear_expect();
                 let start = i;
                 let (end, _closed, continued) = scan_c_quote(content, quote_pos + 1, quote);
                 out.push(start, end, TokenKind::String);
@@ -155,6 +164,7 @@ impl State for CState {
             if ch.is_ascii_digit()
                 || (ch == '.' && byte_at(content, i + 1).is_some_and(|b| b.is_ascii_digit()))
             {
+                self.clear_expect();
                 let start = if ch == '.' { i + 1 } else { i };
                 let end = scan_number(content, start);
                 out.push(i, end, TokenKind::Number);
@@ -169,11 +179,12 @@ impl State for CState {
                 i = end;
                 if matches!(word, "true" | "false" | "nullptr" | "NULL") {
                     out.push(start, end, TokenKind::Constant);
-                    self.expect_type = false;
+                    self.clear_expect();
                     continue;
                 }
                 if is_c_keyword(word, self.cpp) {
                     out.push(start, end, TokenKind::Keyword);
+                    self.clear_expect();
                     if matches!(word, "struct" | "class" | "union" | "enum") {
                         self.expect_type = true;
                     }
@@ -208,6 +219,7 @@ impl State for CState {
                 continue;
             }
 
+            self.clear_expect();
             let kind = if matches!(
                 ch,
                 '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '.' | ':'

@@ -54,6 +54,13 @@ pub enum Language {
     Rust,
     /// TypeScript, including TSX.
     ///
+    /// Angle brackets are read as a generic parameter list when they close on
+    /// the same line and are followed by a parenthesized parameter list and
+    /// `=>`; otherwise a leading `<Tag>` is treated as JSX. This keeps
+    /// `<T>(x: T) => x` and `<T extends U>(x: T) => x` generic while real JSX
+    /// such as `<Foo>(text)</Foo>` still works. A generic arrow whose `=>` is
+    /// on a later line remains ambiguous and is read as JSX.
+    ///
     /// # Example
     ///
     /// ```rust
@@ -577,6 +584,13 @@ pub fn highlight(source: &str, language: Option<Language>) -> Vec<Token> {
 /// lines, so a caller can stream large blocks and inspect finished lines.
 /// The type is [`Send`] and can be moved to another thread.
 ///
+/// Nesting is capped at 256 levels. For JavaScript and TypeScript this bounds
+/// template, template-expression, JSX element, JSX tag, and JSX attribute
+/// string frames; openers beyond the cap are lexed in the current context
+/// without adding state. For Bash it bounds the queue of pending heredoc
+/// delimiters; extra heredoc operators and delimiters are still tokenized, but
+/// their bodies are not tracked as heredocs.
+///
 /// # Example
 ///
 /// ```rust
@@ -791,6 +805,63 @@ mod tests {
     fn highlighter_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<Highlighter>();
+    }
+
+    #[test]
+    fn hostile_lines_have_linear_work() {
+        let padding = |prefix: &str| {
+            let mut line = prefix.repeat(200);
+            line.push_str(&"x".repeat(100_000 - line.len()));
+            line
+        };
+        let patterns: &[(Option<Language>, String)] = &[
+            (Some(Language::Rust), padding("/*")),
+            (Some(Language::TypeScript), padding("/[")),
+            (Some(Language::TypeScript), padding("async (")),
+            (Some(Language::TypeScript), padding("<T>(")),
+            (Some(Language::JavaScript), padding("/[")),
+            (Some(Language::JavaScript), padding("async (")),
+            (Some(Language::Python), padding("\"\"")),
+            (Some(Language::Json), padding("\"")),
+            (Some(Language::Toml), padding("\"\"")),
+            (Some(Language::Yaml), padding("- ")),
+            (Some(Language::Html), padding("<div a=\"")),
+            (Some(Language::Css), padding(".x{")),
+            (Some(Language::Bash), padding("\"")),
+            (Some(Language::Sql), padding("/*")),
+            (Some(Language::Go), padding("`")),
+            (Some(Language::C), padding("/*")),
+            (Some(Language::Cpp), padding("/*")),
+            (Some(Language::Markdown), padding("[")),
+            (Some(Language::Diff), padding("+")),
+            (None, padding("x")),
+        ];
+        for (language, source) in patterns {
+            if language.is_some() && !language.unwrap().is_enabled() {
+                continue;
+            }
+            lex::reset_work();
+            let tokens = highlight(source, *language);
+            assert_invariants_internal(source, &tokens);
+            let work = lex::work_done();
+            assert!(
+                work <= source.len() as u64 * 80 + 10_000,
+                "too much work for {language:?}: {work} steps for {} bytes",
+                source.len()
+            );
+        }
+    }
+
+    fn assert_invariants_internal(source: &str, tokens: &[Token]) {
+        let mut end = 0;
+        for token in tokens {
+            assert_eq!(token.range.start, end);
+            assert!(token.range.start < token.range.end);
+            assert!(source.is_char_boundary(token.range.start));
+            assert!(source.is_char_boundary(token.range.end));
+            end = token.range.end;
+        }
+        assert_eq!(end, source.len());
     }
 
     #[test]

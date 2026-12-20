@@ -25,6 +25,13 @@ struct PythonState {
     expect_type: bool,
 }
 
+impl PythonState {
+    fn clear_expect(&mut self) {
+        self.expect_fn = false;
+        self.expect_type = false;
+    }
+}
+
 impl State for PythonState {
     fn lex(&mut self, content: &str, out: &mut Emitter<'_>) {
         let len = content.len();
@@ -35,6 +42,7 @@ impl State for PythonState {
                     let start = i;
                     let (end, closed) = scan_triple(content, start, quote);
                     out.push(start, end, TokenKind::String);
+                    self.clear_expect();
                     if closed {
                         self.mode = Mode::Normal;
                     }
@@ -65,6 +73,7 @@ impl State for PythonState {
                 break;
             }
             if let Some((quote_pos, quote, triple, _raw)) = string_start(content, i) {
+                self.clear_expect();
                 let start = i;
                 if triple {
                     let (end, closed) = scan_triple(content, quote_pos + 3, quote);
@@ -81,6 +90,7 @@ impl State for PythonState {
                 continue;
             }
             if ch == '@' {
+                self.clear_expect();
                 let end_ident = scan_ident(content, i + 1);
                 let end = if end_ident > i + 1 { end_ident } else { i + 1 };
                 out.push(i, end, TokenKind::Attribute);
@@ -92,47 +102,59 @@ impl State for PythonState {
                 let end = scan_ident(content, i);
                 let word = &content[start..end];
                 i = end;
-                if matches!(word, "True" | "False" | "None") {
-                    out.push(start, end, TokenKind::Constant);
-                    self.expect_fn = false;
-                    self.expect_type = false;
-                    continue;
-                }
-                if is_python_primitive(word) {
-                    out.push(start, end, TokenKind::Type);
-                    self.expect_fn = false;
-                    self.expect_type = false;
-                    continue;
-                }
-                if is_python_keyword(word) {
-                    out.push(start, end, TokenKind::Keyword);
-                    if word == "def" {
-                        self.expect_fn = true;
-                        self.expect_type = false;
-                    } else if word == "class" {
-                        self.expect_type = true;
-                        self.expect_fn = false;
-                    }
+                let next = next_non_space(content, end).map(|(_, c)| c);
+                let prev = prev_non_space(content, start).map(|(_, c)| c);
+                if prev == Some('.') {
+                    self.clear_expect();
+                    let kind = if next == Some('(') {
+                        TokenKind::Function
+                    } else {
+                        TokenKind::Property
+                    };
+                    out.push(start, end, kind);
                     continue;
                 }
                 if self.expect_fn {
-                    self.expect_fn = false;
-                    self.expect_type = false;
+                    self.clear_expect();
                     out.push(start, end, TokenKind::Function);
                     continue;
                 }
                 if self.expect_type {
-                    self.expect_type = false;
-                    self.expect_fn = false;
+                    self.clear_expect();
                     out.push(start, end, TokenKind::Type);
                     continue;
                 }
-                let next = next_non_space(content, end).map(|(_, c)| c);
-                let prev = prev_non_space(content, start).map(|(_, c)| c);
+                if matches!(word, "True" | "False" | "None") {
+                    self.clear_expect();
+                    out.push(start, end, TokenKind::Constant);
+                    continue;
+                }
+                if is_python_soft_keyword(word, content, start, end) {
+                    self.clear_expect();
+                    out.push(start, end, TokenKind::Keyword);
+                    if word == "type" {
+                        self.expect_type = true;
+                    }
+                    continue;
+                }
+                if is_python_primitive(word) {
+                    self.clear_expect();
+                    out.push(start, end, TokenKind::Type);
+                    continue;
+                }
+                if is_python_keyword(word) {
+                    self.clear_expect();
+                    out.push(start, end, TokenKind::Keyword);
+                    if word == "def" {
+                        self.expect_fn = true;
+                    } else if word == "class" {
+                        self.expect_type = true;
+                    }
+                    continue;
+                }
+                self.clear_expect();
                 if next == Some('(') {
                     out.push(start, end, TokenKind::Function);
-                } else if prev == Some('.') {
-                    out.push(start, end, TokenKind::Property);
                 } else if is_upper_snake(word) {
                     out.push(start, end, TokenKind::Constant);
                 } else if starts_uppercase(word) {
@@ -143,17 +165,20 @@ impl State for PythonState {
                 continue;
             }
             if ch.is_ascii_digit() {
+                self.clear_expect();
                 let end = scan_number(content, i);
                 out.push(i, end, TokenKind::Number);
                 i = end;
                 continue;
             }
             if ch == '.' && byte_at(content, i + 1).is_some_and(|b| b.is_ascii_digit()) {
+                self.clear_expect();
                 let end = scan_number(content, i + 1);
                 out.push(i, end, TokenKind::Number);
                 i = end;
                 continue;
             }
+            self.clear_expect();
             let kind = if is_python_punctuation(ch) {
                 TokenKind::Punctuation
             } else if is_python_operator(ch) {
@@ -253,6 +278,28 @@ fn scan_quoted(content: &str, start: usize, quote: char) -> (usize, bool) {
     (len, false)
 }
 
+fn is_python_soft_keyword(word: &str, content: &str, start: usize, end: usize) -> bool {
+    if !content[..start].chars().all(|c| c == ' ' || c == '\t') {
+        return false;
+    }
+    match word {
+        "match" | "case" => {
+            let rest = content[end..].trim_start();
+            !rest.is_empty()
+                && !rest.starts_with('=')
+                && !rest.starts_with('(')
+                && content.trim_end().ends_with(':')
+        }
+        "type" => {
+            let rest = content[end..].trim_start();
+            rest.chars().next().is_some_and(is_ident_start)
+                && rest.contains('=')
+                && !rest.starts_with('(')
+        }
+        _ => false,
+    }
+}
+
 fn is_python_keyword(word: &str) -> bool {
     matches!(
         word,
@@ -288,9 +335,6 @@ fn is_python_keyword(word: &str) -> bool {
             | "while"
             | "with"
             | "yield"
-            | "match"
-            | "case"
-            | "type"
     )
 }
 

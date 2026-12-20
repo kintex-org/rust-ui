@@ -38,26 +38,24 @@ impl State for YamlState {
                 self.mode = Mode::Normal;
             }
             Mode::DoubleQuoted => {
-                let (end, closed) = scan_yaml_quote(content, 0, '"');
+                let (end, closed) = scan_yaml_quote_body(content, 0, '"');
                 out.push(0, end, TokenKind::String);
                 if closed {
                     self.mode = Mode::Normal;
-                    if end >= len {
-                        return;
+                    if end < len {
+                        self.lex_normal(content, end, out);
                     }
-                    self.lex_normal(content, end, out);
                 }
                 return;
             }
             Mode::SingleQuoted => {
-                let (end, closed) = scan_yaml_quote(content, 0, '\'');
+                let (end, closed) = scan_yaml_quote_body(content, 0, '\'');
                 out.push(0, end, TokenKind::String);
                 if closed {
                     self.mode = Mode::Normal;
-                    if end >= len {
-                        return;
+                    if end < len {
+                        self.lex_normal(content, end, out);
                     }
-                    self.lex_normal(content, end, out);
                 }
                 return;
             }
@@ -73,6 +71,10 @@ impl YamlState {
         let mut i = start;
         let mut leading = start == 0;
         let mut expect_key = start == 0;
+        let mut at_value_start = false;
+        let mut in_plain = false;
+        let mut key_column: Option<usize> = None;
+        let mut flow_depth: u32 = 0;
 
         while i < len {
             let Some(ch) = char_at(content, i) else {
@@ -99,6 +101,37 @@ impl YamlState {
                 break;
             }
 
+            if in_plain {
+                let start_plain = i;
+                let mut j = i;
+                while j < len {
+                    let Some(c) = char_at(content, j) else {
+                        break;
+                    };
+                    if c == '#'
+                        && (j == 0 || char_at(content, j - 1).is_some_and(|p| p.is_whitespace()))
+                    {
+                        break;
+                    }
+                    if flow_depth > 0 && matches!(c, ',' | '}' | ']') {
+                        break;
+                    }
+                    j += c.len_utf8();
+                }
+                if j > start_plain {
+                    out.push(start_plain, j, TokenKind::Plain);
+                }
+                i = j;
+                if i == start_plain
+                    || (i < len
+                        && flow_depth > 0
+                        && matches!(char_at(content, i), Some(',' | '}' | ']')))
+                {
+                    in_plain = false;
+                }
+                continue;
+            }
+
             if leading
                 && ch == '-'
                 && matches!(char_at(content, i + 1), Some(' ') | Some('\t') | None)
@@ -117,13 +150,13 @@ impl YamlState {
             {
                 out.push(i, i + 3, TokenKind::Punctuation);
                 i += 3;
-                leading = false;
                 expect_key = false;
                 continue;
             }
 
             if expect_key && leading {
                 if let Some(colon) = find_key_colon(content, i) {
+                    key_column = Some(i);
                     let mut key_end = colon;
                     while key_end > i
                         && matches!(char_at(content, key_end - 1), Some(' ') | Some('\t'))
@@ -135,23 +168,155 @@ impl YamlState {
                     out.push(colon, colon + 1, TokenKind::Punctuation);
                     i = colon + 1;
                     expect_key = false;
+                    leading = false;
+                    at_value_start = true;
                     continue;
                 }
                 expect_key = false;
+                at_value_start = true;
             }
             leading = false;
 
-            if ch == '"' || ch == '\'' {
-                let (end, closed) = scan_yaml_quote(content, i, ch);
-                out.push(i, end, TokenKind::String);
-                if !closed {
-                    self.mode = if ch == '"' {
-                        Mode::DoubleQuoted
-                    } else {
-                        Mode::SingleQuoted
-                    };
+            if at_value_start {
+                if ch == '"' || ch == '\'' {
+                    let (end, closed) = scan_yaml_quote_body(content, i + 1, ch);
+                    out.push(i, end, TokenKind::String);
+                    if !closed {
+                        self.mode = if ch == '"' {
+                            Mode::DoubleQuoted
+                        } else {
+                            Mode::SingleQuoted
+                        };
+                    }
+                    i = end;
+                    at_value_start = false;
+                    in_plain = false;
+                    continue;
                 }
-                i = end;
+                if ch == '|' || ch == '>' {
+                    let mut end = i;
+                    while let Some(c) = char_at(content, end) {
+                        if matches!(c, '|' | '>' | '+' | '-') || c.is_ascii_digit() {
+                            end += c.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    out.push(i, end, TokenKind::Operator);
+                    self.mode = Mode::BlockScalar {
+                        parent_indent: key_column.unwrap_or_else(|| leading_spaces(content)),
+                    };
+                    i = end;
+                    if i < len {
+                        let rest = &content[i..];
+                        if rest.trim_start().starts_with('#') {
+                            out.push(i, len, TokenKind::Comment);
+                        } else {
+                            out.push(i, len, TokenKind::Plain);
+                        }
+                    }
+                    break;
+                }
+                if ch == '&' {
+                    let mut end = scan_ident(content, i + 1);
+                    if end == i + 1 {
+                        end = i + 1;
+                    }
+                    out.push(i, end, TokenKind::Attribute);
+                    i = end;
+                    at_value_start = false;
+                    in_plain = true;
+                    continue;
+                }
+                if ch == '!' {
+                    let mut end = i + 1;
+                    while let Some(c) = char_at(content, end) {
+                        if c.is_alphanumeric() || matches!(c, '!' | ':' | '.' | '-') {
+                            end += c.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    out.push(i, end, TokenKind::Attribute);
+                    i = end;
+                    at_value_start = false;
+                    in_plain = true;
+                    continue;
+                }
+                if ch == '*' {
+                    let end = scan_ident(content, i + 1);
+                    let end = if end > i + 1 { end } else { i + 1 };
+                    out.push(i, end, TokenKind::Constant);
+                    i = end;
+                    at_value_start = false;
+                    in_plain = true;
+                    continue;
+                }
+                if ch == '~' {
+                    out.push(i, i + 1, TokenKind::Constant);
+                    i += 1;
+                    at_value_start = false;
+                    in_plain = true;
+                    continue;
+                }
+                if ch == '-' && byte_at(content, i + 1).is_some_and(|b| b.is_ascii_digit()) {
+                    let end = scan_number(content, i + 1);
+                    out.push(i, end, TokenKind::Number);
+                    i = end;
+                    at_value_start = false;
+                    in_plain = true;
+                    continue;
+                }
+                if ch.is_ascii_digit() {
+                    let end = scan_number(content, i);
+                    out.push(i, end, TokenKind::Number);
+                    i = end;
+                    at_value_start = false;
+                    in_plain = true;
+                    continue;
+                }
+                if is_ident_start(ch) {
+                    let end = scan_ident(content, i);
+                    let word = &content[i..end];
+                    let lower = word.to_ascii_lowercase();
+                    if content[end..].trim_start().starts_with(':') {
+                        out.push(i, end, TokenKind::Plain);
+                        i = end;
+                        at_value_start = false;
+                        continue;
+                    }
+                    if matches!(
+                        lower.as_str(),
+                        "true" | "false" | "null" | "yes" | "no" | "on" | "off"
+                    ) {
+                        out.push(i, end, TokenKind::Constant);
+                    } else {
+                        out.push(i, end, TokenKind::Plain);
+                    }
+                    i = end;
+                    at_value_start = false;
+                    in_plain = true;
+                    continue;
+                }
+                if matches!(ch, '{' | '[' | ']' | '}' | ',') {
+                    out.push(i, i + 1, TokenKind::Punctuation);
+                    match ch {
+                        '{' | '[' => flow_depth = flow_depth.saturating_add(1),
+                        '}' | ']' => flow_depth = flow_depth.saturating_sub(1),
+                        _ => {}
+                    }
+                    at_value_start = matches!(ch, '[' | ',');
+                    i += 1;
+                    continue;
+                }
+                at_value_start = false;
+                in_plain = true;
+                continue;
+            }
+
+            if ch == '"' || ch == '\'' {
+                out.push(i, i + ch.len_utf8(), TokenKind::Plain);
+                i += ch.len_utf8();
                 continue;
             }
 
@@ -181,23 +346,6 @@ impl YamlState {
                 let end = scan_ident(content, i + 1);
                 let end = if end > i + 1 { end } else { i + 1 };
                 out.push(i, end, TokenKind::Constant);
-                i = end;
-                continue;
-            }
-
-            if ch == '|' || ch == '>' {
-                let mut end = i;
-                while let Some(c) = char_at(content, end) {
-                    if matches!(c, '|' | '>' | '+' | '-') || c.is_ascii_digit() {
-                        end += c.len_utf8();
-                    } else {
-                        break;
-                    }
-                }
-                out.push(i, end, TokenKind::Operator);
-                self.mode = Mode::BlockScalar {
-                    parent_indent: leading_spaces(content),
-                };
                 i = end;
                 continue;
             }
@@ -247,6 +395,14 @@ impl YamlState {
 
             if matches!(ch, '{' | '}' | '[' | ']' | ',' | ':' | '?') {
                 out.push(i, i + 1, TokenKind::Punctuation);
+                match ch {
+                    '{' | '[' => flow_depth = flow_depth.saturating_add(1),
+                    '}' | ']' => flow_depth = flow_depth.saturating_sub(1),
+                    _ => {}
+                }
+                if matches!(ch, '{' | '[' | ',' | ':') {
+                    at_value_start = true;
+                }
             } else if matches!(ch, '=' | '+' | '%' | '@') {
                 out.push(i, i + 1, TokenKind::Operator);
             } else {
@@ -267,12 +423,9 @@ fn leading_spaces(content: &str) -> usize {
         .count()
 }
 
-fn scan_yaml_quote(content: &str, start: usize, quote: char) -> (usize, bool) {
+fn scan_yaml_quote_body(content: &str, start: usize, quote: char) -> (usize, bool) {
     let len = content.len();
     let mut i = start.min(len);
-    if byte_at(content, i) == Some(quote as u8) {
-        i += 1;
-    }
     while i < len {
         let Some(ch) = char_at(content, i) else {
             break;

@@ -5,12 +5,17 @@ use crate::lex::{
     scan_ident, scan_number, starts_uppercase,
 };
 
+pub(crate) const MAX_FRAMES: usize = 256;
+
 pub(crate) fn lexer(typescript: bool) -> Box<dyn LineLexer> {
     boxed(JsState {
         typescript,
         frames: Vec::new(),
         block_comment: false,
         regex_ok: true,
+        regex_failed: false,
+        ts_angle_failed: false,
+        paren_failed: false,
         expect_fn: false,
         expect_type: false,
     })
@@ -22,6 +27,7 @@ enum Frame {
     Expr { braces: u32 },
     JsxElement,
     JsxTag { closing: bool, name_done: bool },
+    JsxString { quote: char },
 }
 
 #[derive(Clone)]
@@ -30,13 +36,34 @@ struct JsState {
     frames: Vec<Frame>,
     block_comment: bool,
     regex_ok: bool,
+    regex_failed: bool,
+    ts_angle_failed: bool,
+    paren_failed: bool,
     expect_fn: bool,
     expect_type: bool,
+}
+
+impl JsState {
+    fn clear_expect(&mut self) {
+        self.expect_fn = false;
+        self.expect_type = false;
+    }
+
+    fn push_frame(&mut self, frame: Frame) -> bool {
+        if self.frames.len() >= MAX_FRAMES {
+            return false;
+        }
+        self.frames.push(frame);
+        true
+    }
 }
 
 impl State for JsState {
     fn lex(&mut self, content: &str, out: &mut Emitter<'_>) {
         let len = content.len();
+        self.regex_failed = false;
+        self.ts_angle_failed = false;
+        self.paren_failed = false;
         let mut i = 0;
         while i < len {
             if self.block_comment {
@@ -62,6 +89,11 @@ impl State for JsState {
                 }
                 Some(Frame::JsxTag { .. }) => {
                     i = self.lex_jsx_tag(content, i, out);
+                    continue;
+                }
+                Some(Frame::JsxString { quote }) => {
+                    let quote = *quote;
+                    i = self.lex_jsx_string(content, i, quote, out);
                     continue;
                 }
                 Some(Frame::Expr { .. }) | None => {}
@@ -104,6 +136,7 @@ impl State for JsState {
             }
 
             if ch == '"' || ch == '\'' {
+                self.clear_expect();
                 let (end, _closed) = scan_escaped_string(content, i, ch);
                 out.push(i, end, TokenKind::String);
                 i = end;
@@ -112,16 +145,23 @@ impl State for JsState {
             }
 
             if ch == '`' {
-                out.push(i, i + 1, TokenKind::String);
-                self.frames.push(Frame::Template);
-                self.regex_ok = false;
-                i += 1;
+                self.clear_expect();
+                if self.push_frame(Frame::Template) {
+                    out.push(i, i + 1, TokenKind::String);
+                    self.regex_ok = false;
+                    i += 1;
+                } else {
+                    out.push(i, i + 1, TokenKind::Plain);
+                    self.regex_ok = false;
+                    i += 1;
+                }
                 continue;
             }
 
             if ch == '/' {
+                self.clear_expect();
                 let next = byte_at(content, i + 1);
-                if self.regex_ok && next != Some(b'=') {
+                if self.regex_ok && !self.regex_failed && next != Some(b'=') {
                     let (end, closed) = scan_regex(content, i);
                     if closed {
                         out.push(i, end, TokenKind::Regexp);
@@ -129,6 +169,7 @@ impl State for JsState {
                         self.regex_ok = false;
                         continue;
                     }
+                    self.regex_failed = true;
                     out.push(i, i + 1, TokenKind::Operator);
                     i += 1;
                     self.regex_ok = true;
@@ -141,17 +182,37 @@ impl State for JsState {
             }
 
             if ch == '<' {
+                self.clear_expect();
                 let next = char_at(content, i + 1);
+                if self.typescript && !self.ts_angle_failed {
+                    match probe_ts_generic(content, i) {
+                        GenericProbe::Generic => {
+                            out.push(i, i + 1, TokenKind::Operator);
+                            i += 1;
+                            self.regex_ok = true;
+                            continue;
+                        }
+                        GenericProbe::NoClose => {
+                            self.ts_angle_failed = true;
+                        }
+                        GenericProbe::NotGeneric => {}
+                    }
+                }
                 let looks_like_jsx =
                     self.regex_ok && next.is_some_and(|c| c == '>' || is_ident_start(c));
                 if looks_like_jsx {
-                    out.push(i, i + 1, TokenKind::Punctuation);
-                    self.frames.push(Frame::JsxTag {
+                    if self.push_frame(Frame::JsxTag {
                         closing: false,
                         name_done: false,
-                    });
-                    self.regex_ok = false;
-                    i += 1;
+                    }) {
+                        out.push(i, i + 1, TokenKind::Punctuation);
+                        self.regex_ok = false;
+                        i += 1;
+                    } else {
+                        out.push(i, i + 1, TokenKind::Plain);
+                        self.regex_ok = false;
+                        i += 1;
+                    }
                     continue;
                 }
                 out.push(i, i + 1, TokenKind::Operator);
@@ -161,6 +222,7 @@ impl State for JsState {
             }
 
             if ch == '@' {
+                self.clear_expect();
                 let end = scan_ident(content, i + 1);
                 let end = if end > i + 1 { end } else { i + 1 };
                 out.push(i, end, TokenKind::Attribute);
@@ -174,72 +236,93 @@ impl State for JsState {
                 let end = scan_ident(content, i);
                 let word = &content[start..end];
                 i = end;
+                let next = next_non_space(content, end).map(|(_, c)| c);
+                let next_index = next_non_space(content, end).map(|(index, _)| index);
 
-                if matches!(word, "true" | "false" | "null" | "undefined") {
-                    out.push(start, end, TokenKind::Constant);
+                if is_property_access(content, start) {
+                    self.clear_expect();
+                    let kind = if next == Some('(') {
+                        TokenKind::Function
+                    } else {
+                        TokenKind::Property
+                    };
+                    out.push(start, end, kind);
                     self.regex_ok = false;
-                    self.expect_fn = false;
-                    self.expect_type = false;
                     continue;
                 }
-                if is_js_primitive(word) {
-                    out.push(start, end, TokenKind::Type);
+                if next == Some(':')
+                    && prev_non_space(content, start).is_none_or(|(_, c)| c == '{' || c == ',')
+                {
+                    self.clear_expect();
+                    out.push(start, end, TokenKind::Property);
                     self.regex_ok = false;
-                    self.expect_fn = false;
-                    self.expect_type = false;
                     continue;
                 }
-                if is_js_keyword(word, self.typescript) {
-                    out.push(start, end, TokenKind::Keyword);
-                    if word == "function" || word == "get" || word == "set" {
-                        self.expect_fn = true;
-                        self.expect_type = false;
-                    } else if matches!(
-                        word,
-                        "class" | "interface" | "enum" | "namespace" | "module" | "type"
-                    ) {
-                        self.expect_type = true;
-                        self.expect_fn = false;
-                    }
-                    self.regex_ok = !matches!(word, "this" | "super");
-                    continue;
-                }
-
                 if self.expect_fn {
-                    self.expect_fn = false;
-                    self.expect_type = false;
+                    self.clear_expect();
                     out.push(start, end, TokenKind::Function);
                     self.regex_ok = false;
                     continue;
                 }
                 if self.expect_type {
-                    self.expect_type = false;
-                    self.expect_fn = false;
+                    self.clear_expect();
                     out.push(start, end, TokenKind::Type);
                     self.regex_ok = false;
                     continue;
                 }
-
-                let next = next_non_space(content, end).map(|(_, c)| c);
-                let prev = prev_non_space(content, start).map(|(_, c)| c);
-                if next == Some('(') {
-                    out.push(start, end, TokenKind::Function);
-                } else if prev == Some('.')
-                    || (next == Some(':') && prev.is_none_or(|c| c == '{' || c == ','))
-                {
-                    out.push(start, end, TokenKind::Property);
-                } else if is_upper_snake(word) {
+                if matches!(
+                    word,
+                    "true" | "false" | "null" | "undefined" | "NaN" | "Infinity"
+                ) {
+                    self.clear_expect();
                     out.push(start, end, TokenKind::Constant);
-                } else if starts_uppercase(word) {
-                    out.push(start, end, TokenKind::Type);
-                } else {
-                    out.push(start, end, TokenKind::Plain);
+                    self.regex_ok = false;
+                    continue;
                 }
+                if self.typescript && is_ts_primitive(word) {
+                    self.clear_expect();
+                    out.push(start, end, TokenKind::Type);
+                    self.regex_ok = false;
+                    continue;
+                }
+                let typescript = self.typescript;
+                if let Some((kind, set_fn, set_type)) = classify_js_keyword(
+                    word,
+                    content,
+                    start,
+                    end,
+                    next_index,
+                    typescript,
+                    &mut self.paren_failed,
+                ) {
+                    self.clear_expect();
+                    if set_fn {
+                        self.expect_fn = true;
+                    }
+                    if set_type {
+                        self.expect_type = true;
+                    }
+                    out.push(start, end, kind);
+                    self.regex_ok = !matches!(word, "this" | "super");
+                    continue;
+                }
+                self.clear_expect();
+                let kind = if next == Some('(') {
+                    TokenKind::Function
+                } else if is_upper_snake(word) {
+                    TokenKind::Constant
+                } else if starts_uppercase(word) {
+                    TokenKind::Type
+                } else {
+                    TokenKind::Plain
+                };
+                out.push(start, end, kind);
                 self.regex_ok = false;
                 continue;
             }
 
             if ch.is_ascii_digit() {
+                self.clear_expect();
                 let end = scan_number(content, i);
                 out.push(i, end, TokenKind::Number);
                 i = end;
@@ -248,6 +331,7 @@ impl State for JsState {
             }
 
             if ch == '.' && byte_at(content, i + 1).is_some_and(|b| b.is_ascii_digit()) {
+                self.clear_expect();
                 let end = scan_number(content, i + 1);
                 out.push(i, end, TokenKind::Number);
                 i = end;
@@ -256,7 +340,8 @@ impl State for JsState {
             }
 
             if ch == '{' {
-                if let Some(Frame::Expr { braces, .. }) = self.frames.last_mut() {
+                self.clear_expect();
+                if let Some(Frame::Expr { braces }) = self.frames.last_mut() {
                     *braces = braces.saturating_add(1);
                 }
                 out.push(i, i + 1, TokenKind::Punctuation);
@@ -266,8 +351,9 @@ impl State for JsState {
             }
 
             if ch == '}' {
-                let closes = matches!(self.frames.last(), Some(Frame::Expr { braces: 0, .. }));
-                if let Some(Frame::Expr { braces, .. }) = self.frames.last_mut()
+                self.clear_expect();
+                let closes = matches!(self.frames.last(), Some(Frame::Expr { braces: 0 }));
+                if let Some(Frame::Expr { braces }) = self.frames.last_mut()
                     && *braces > 0
                 {
                     *braces -= 1;
@@ -280,6 +366,9 @@ impl State for JsState {
                 continue;
             }
 
+            if !(ch == '*' && self.expect_fn) {
+                self.clear_expect();
+            }
             let kind = if is_js_punctuation(ch) {
                 TokenKind::Punctuation
             } else if is_js_operator(ch) {
@@ -335,8 +424,9 @@ impl JsState {
             return j + 1;
         }
         out.push(j, j + 2, TokenKind::Punctuation);
-        self.frames.push(Frame::Expr { braces: 0 });
-        self.regex_ok = true;
+        if self.push_frame(Frame::Expr { braces: 0 }) {
+            self.regex_ok = true;
+        }
         j + 2
     }
 
@@ -345,29 +435,53 @@ impl JsState {
         let ch = char_at(content, start);
         if ch == Some('{') {
             out.push(start, start + 1, TokenKind::Punctuation);
-            self.frames.push(Frame::Expr { braces: 0 });
-            self.regex_ok = true;
+            self.clear_expect();
+            if self.push_frame(Frame::Expr { braces: 0 }) {
+                self.regex_ok = true;
+            }
             return start + 1;
         }
         if ch == Some('<') {
             let next = char_at(content, start + 1);
             if next == Some('/') {
-                out.push(start, start + 2, TokenKind::Punctuation);
-                self.frames.push(Frame::JsxTag {
+                if self.push_frame(Frame::JsxTag {
                     closing: true,
                     name_done: false,
-                });
-                self.regex_ok = false;
-                return start + 2;
+                }) {
+                    out.push(start, start + 2, TokenKind::Punctuation);
+                    self.regex_ok = false;
+                    return start + 2;
+                }
+                let mut end = start + 1;
+                while let Some(c) = char_at(content, end) {
+                    if c == '>' {
+                        end += 1;
+                        break;
+                    }
+                    end += c.len_utf8();
+                }
+                out.push(start, end, TokenKind::Plain);
+                return end;
             }
             if next.is_some_and(|c| c == '>' || is_ident_start(c)) {
-                out.push(start, start + 1, TokenKind::Punctuation);
-                self.frames.push(Frame::JsxTag {
+                if self.push_frame(Frame::JsxTag {
                     closing: false,
                     name_done: false,
-                });
-                self.regex_ok = false;
-                return start + 1;
+                }) {
+                    out.push(start, start + 1, TokenKind::Punctuation);
+                    self.regex_ok = false;
+                    return start + 1;
+                }
+                let mut end = start + 1;
+                while let Some(c) = char_at(content, end) {
+                    if c == '>' {
+                        end += 1;
+                        break;
+                    }
+                    end += c.len_utf8();
+                }
+                out.push(start, end, TokenKind::Plain);
+                return end;
             }
             let end = advance_char(content, start);
             out.push(start, end, TokenKind::Plain);
@@ -419,20 +533,25 @@ impl JsState {
                 if matches!(self.frames.last(), Some(Frame::JsxElement)) {
                     self.frames.pop();
                 }
-            } else {
-                self.frames.push(Frame::JsxElement);
+            } else if !self.push_frame(Frame::JsxElement) {
+                // At the frame cap, the element body is lexed as plain text.
             }
             self.regex_ok = false;
             return start + 1;
         }
         if ch == '{' {
             out.push(start, start + 1, TokenKind::Punctuation);
-            self.frames.push(Frame::Expr { braces: 0 });
-            self.regex_ok = true;
+            if self.push_frame(Frame::Expr { braces: 0 }) {
+                self.regex_ok = true;
+            }
             return start + 1;
         }
         if ch == '"' || ch == '\'' {
-            let (end, _closed) = scan_escaped_string(content, start, ch);
+            if self.push_frame(Frame::JsxString { quote: ch }) {
+                out.push(start, start + 1, TokenKind::String);
+                return start + 1;
+            }
+            let (end, _closed) = scan_jsx_string_no_escape(content, start + 1, ch);
             out.push(start, end, TokenKind::String);
             return end;
         }
@@ -443,7 +562,7 @@ impl JsState {
         if is_ident_start(ch) || ch == '-' {
             let mut j = start;
             while let Some(c) = char_at(content, j) {
-                if is_ident_continue(c) || c == '-' || c == ':' || c == '.' {
+                if is_ident_continue(c) || matches!(c, '-' | ':' | '.') {
                     j += c.len_utf8();
                 } else {
                     break;
@@ -475,6 +594,54 @@ impl JsState {
         out.push(start, end, kind);
         end
     }
+
+    fn lex_jsx_string(
+        &mut self,
+        content: &str,
+        start: usize,
+        quote: char,
+        out: &mut Emitter<'_>,
+    ) -> usize {
+        let len = content.len();
+        let (end, closed) = scan_jsx_string_no_escape(content, start, quote);
+        let _ = len;
+        out.push(start, end, TokenKind::String);
+        if closed {
+            self.frames.pop();
+        }
+        end
+    }
+}
+
+fn scan_jsx_string_no_escape(content: &str, start: usize, quote: char) -> (usize, bool) {
+    let len = content.len();
+    let mut i = start.min(len);
+    while i < len {
+        let Some(ch) = char_at(content, i) else {
+            break;
+        };
+        if ch == quote {
+            return (i + 1, true);
+        }
+        i += ch.len_utf8();
+    }
+    (len, false)
+}
+
+fn is_property_access(content: &str, start: usize) -> bool {
+    let Some((index, ch)) = prev_non_space(content, start) else {
+        return false;
+    };
+    if ch != '.' {
+        return false;
+    }
+    if let Some((before_index, before)) = prev_non_space(content, index)
+        && before == '.'
+        && before_index + 1 == index
+    {
+        return false;
+    }
+    true
 }
 
 fn find_block_comment_end(content: &str, start: usize) -> Option<usize> {
@@ -521,32 +688,316 @@ fn scan_regex(content: &str, start: usize) -> (usize, bool) {
                 }
             }
             return (i, true);
-        } else if ch == '/' && in_class {
-            // A slash inside a character class does not end the regex.
         }
         i += ch.len_utf8();
     }
     (len, false)
 }
 
-fn is_js_primitive(word: &str) -> bool {
+enum GenericProbe {
+    Generic,
+    NotGeneric,
+    NoClose,
+}
+
+fn probe_ts_generic(content: &str, start: usize) -> GenericProbe {
+    let len = content.len();
+    let mut i = start + 1;
+    let mut depth = 1u32;
+    let mut close = None;
+    while i < len {
+        let Some(ch) = char_at(content, i) else {
+            break;
+        };
+        if ch == '<' {
+            depth = depth.saturating_add(1);
+        } else if ch == '>' {
+            if i > start + 1 && byte_at(content, i - 1) == Some(b'=') {
+                i += 1;
+                continue;
+            }
+            depth -= 1;
+            if depth == 0 {
+                close = Some(i + 1);
+                break;
+            }
+        }
+        i += ch.len_utf8();
+    }
+    let Some(close) = close else {
+        return GenericProbe::NoClose;
+    };
+    let Some((open_paren, ch)) = next_non_space(content, close) else {
+        return GenericProbe::NotGeneric;
+    };
+    if ch != '(' {
+        return GenericProbe::NotGeneric;
+    }
+    let Some(close_paren) = matching_paren(content, open_paren) else {
+        return GenericProbe::NoClose;
+    };
+    let Some((after_paren, _)) = next_non_space(content, close_paren) else {
+        return GenericProbe::NotGeneric;
+    };
+    if content[after_paren..].starts_with("=>") {
+        GenericProbe::Generic
+    } else {
+        GenericProbe::NotGeneric
+    }
+}
+
+fn matching_paren(content: &str, open: usize) -> Option<usize> {
+    let len = content.len();
+    let mut i = open + 1;
+    let mut depth = 1u32;
+    while i < len {
+        let Some(ch) = char_at(content, i) else {
+            break;
+        };
+        if ch == '(' {
+            depth = depth.saturating_add(1);
+        } else if ch == ')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i + 1);
+            }
+        }
+        i += ch.len_utf8();
+    }
+    None
+}
+
+fn prev_word(content: &str, start: usize) -> Option<&str> {
+    let (index, ch) = prev_non_space(content, start)?;
+    if !is_ident_continue(ch) {
+        return None;
+    }
+    let mut word_start = index;
+    while word_start > 0 {
+        let Some(prev) = char_at(content, word_start - 1) else {
+            break;
+        };
+        if is_ident_continue(prev) {
+            word_start -= prev.len_utf8();
+        } else {
+            break;
+        }
+    }
+    Some(&content[word_start..index + ch.len_utf8()])
+}
+
+fn at_statement_start(content: &str, start: usize) -> bool {
+    let Some((_, ch)) = prev_non_space(content, start) else {
+        return true;
+    };
+    if matches!(ch, ';' | '{' | '}' | ')') {
+        return true;
+    }
     matches!(
-        word,
-        "string"
-            | "number"
-            | "boolean"
-            | "any"
-            | "never"
-            | "unknown"
-            | "void"
-            | "object"
-            | "bigint"
-            | "symbol"
+        prev_word(content, start),
+        Some("export" | "declare" | "default" | "import")
     )
 }
 
-fn is_js_keyword(word: &str, typescript: bool) -> bool {
-    if matches!(
+fn next_ident_after(content: &str, index: usize) -> Option<usize> {
+    let ch = char_at(content, index)?;
+    if !is_ident_start(ch) {
+        return None;
+    }
+    let end = scan_ident(content, index);
+    Some(end)
+}
+
+fn modifier_position(content: &str, end: usize) -> bool {
+    let Some((index, ch)) = next_non_space(content, end) else {
+        return false;
+    };
+    is_ident_start(ch) || matches!(ch, '[' | '#' | '{') || index == end
+}
+
+fn word_at(content: &str, index: usize) -> Option<&str> {
+    let ch = char_at(content, index)?;
+    if !is_ident_start(ch) {
+        return None;
+    }
+    let end = scan_ident(content, index);
+    Some(&content[index..end])
+}
+
+fn classify_js_keyword(
+    word: &str,
+    content: &str,
+    start: usize,
+    end: usize,
+    next_index: Option<usize>,
+    typescript: bool,
+    paren_failed: &mut bool,
+) -> Option<(TokenKind, bool, bool)> {
+    if is_js_strict_keyword(word) {
+        let set_fn = word == "function";
+        let set_type = word == "class";
+        return Some((TokenKind::Keyword, set_fn, set_type));
+    }
+    match word {
+        "as" => {
+            let (_, ch) = next_non_space(content, end)?;
+            if (is_ident_start(ch) || ch == '{') && prev_non_space(content, start).is_some() {
+                return Some((TokenKind::Keyword, false, false));
+            }
+            return None;
+        }
+        "from" => {
+            let (_, ch) = next_non_space(content, end)?;
+            if ch == '"' || ch == '\'' {
+                return Some((TokenKind::Keyword, false, false));
+            }
+            return None;
+        }
+        "of" => {
+            let (_, next_ch) = next_non_space(content, end)?;
+            let prev = prev_non_space(content, start)?;
+            if !matches!(next_ch, '=' | ':' | ';' | ',' | ')' | '(' | ']' | '}' | '.')
+                && prev.1 != '?'
+                && (is_ident_continue(prev.1) || matches!(prev.1, ')' | ']' | '}'))
+            {
+                return Some((TokenKind::Keyword, false, false));
+            }
+            return None;
+        }
+        "async" => {
+            let (index, ch) = next_non_space(content, end)?;
+            if word_at(content, index) == Some("function") {
+                return Some((TokenKind::Keyword, false, false));
+            }
+            if ch == '(' {
+                if *paren_failed {
+                    return None;
+                }
+                let Some(close) = matching_paren(content, index) else {
+                    *paren_failed = true;
+                    return None;
+                };
+                if next_non_space(content, close)
+                    .is_some_and(|(i, _)| content[i..].starts_with("=>"))
+                {
+                    return Some((TokenKind::Keyword, false, false));
+                }
+            }
+            if is_ident_start(ch) {
+                let ident_end = scan_ident(content, index);
+                if next_non_space(content, ident_end)
+                    .is_some_and(|(i, _)| content[i..].starts_with("=>"))
+                {
+                    return Some((TokenKind::Keyword, false, false));
+                }
+            }
+            return None;
+        }
+        "static" => {
+            let (_, ch) = next_non_space(content, end)?;
+            if is_ident_start(ch) || matches!(ch, '{' | '[' | '#') {
+                return Some((TokenKind::Keyword, false, false));
+            }
+            return None;
+        }
+        "get" | "set" => {
+            let (index, ch) = next_non_space(content, end)?;
+            if !is_ident_start(ch) {
+                return None;
+            }
+            let name_end = scan_ident(content, index);
+            if next_non_space(content, name_end).is_some_and(|(_, c)| c == '(') {
+                return Some((TokenKind::Keyword, false, false));
+            }
+            return None;
+        }
+        _ => {}
+    }
+    if !typescript {
+        return None;
+    }
+    match word {
+        "enum" | "interface" => {
+            let next = next_index?;
+            let name_end = next_ident_after(content, next)?;
+            match word {
+                "enum" => {
+                    if matches!(
+                        next_non_space(content, name_end),
+                        Some((_, '{')) | Some((_, '<')) | Some((_, '='))
+                    ) {
+                        return Some((TokenKind::Keyword, false, true));
+                    }
+                }
+                _ => {
+                    if matches!(
+                        next_non_space(content, name_end),
+                        Some((_, '{')) | Some((_, '<'))
+                    ) || word_at(content, name_end) == Some("extends")
+                    {
+                        return Some((TokenKind::Keyword, false, true));
+                    }
+                }
+            }
+            None
+        }
+        "type" => {
+            if matches!(prev_word(content, start), Some("import" | "export"))
+                || matches!(prev_non_space(content, start), Some((_, '{' | ',' | '*')))
+            {
+                return Some((TokenKind::Keyword, false, false));
+            }
+            let next = next_index?;
+            let name_end = next_ident_after(content, next)?;
+            if matches!(
+                next_non_space(content, name_end),
+                Some((_, '=')) | Some((_, '<'))
+            ) {
+                return Some((TokenKind::Keyword, false, true));
+            }
+            None
+        }
+        "namespace" | "module" => {
+            if !at_statement_start(content, start) {
+                return None;
+            }
+            let (_, ch) = next_non_space(content, end)?;
+            if is_ident_start(ch) || ch == '"' || ch == '\'' {
+                return Some((TokenKind::Keyword, false, true));
+            }
+            None
+        }
+        "declare" => {
+            if !at_statement_start(content, start) {
+                return None;
+            }
+            let (_, ch) = next_non_space(content, end)?;
+            if is_ident_start(ch) {
+                return Some((TokenKind::Keyword, false, false));
+            }
+            None
+        }
+        "implements" | "readonly" | "public" | "private" | "protected" | "abstract"
+        | "override" | "accessor" | "keyof" | "infer" => {
+            if modifier_position(content, end) {
+                return Some((TokenKind::Keyword, false, false));
+            }
+            None
+        }
+        "asserts" | "satisfies" | "is" => {
+            let next = next_index?;
+            let ch = char_at(content, next)?;
+            if is_ident_start(ch) && prev_non_space(content, start).is_some() {
+                return Some((TokenKind::Keyword, false, false));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn is_js_strict_keyword(word: &str) -> bool {
+    matches!(
         word,
         "await"
             | "break"
@@ -571,7 +1022,6 @@ fn is_js_keyword(word: &str, typescript: bool) -> bool {
             | "instanceof"
             | "let"
             | "new"
-            | "of"
             | "return"
             | "super"
             | "switch"
@@ -580,41 +1030,27 @@ fn is_js_keyword(word: &str, typescript: bool) -> bool {
             | "try"
             | "typeof"
             | "var"
+            | "void"
             | "while"
             | "with"
             | "yield"
-            | "async"
-            | "from"
-            | "as"
-            | "get"
-            | "set"
-            | "static"
-    ) {
-        return true;
-    }
-    typescript
-        && matches!(
-            word,
-            "interface"
-                | "type"
-                | "enum"
-                | "namespace"
-                | "module"
-                | "declare"
-                | "abstract"
-                | "implements"
-                | "private"
-                | "protected"
-                | "public"
-                | "readonly"
-                | "override"
-                | "satisfies"
-                | "keyof"
-                | "infer"
-                | "is"
-                | "asserts"
-                | "accessor"
-        )
+    )
+}
+
+fn is_ts_primitive(word: &str) -> bool {
+    matches!(
+        word,
+        "string"
+            | "number"
+            | "boolean"
+            | "any"
+            | "never"
+            | "unknown"
+            | "void"
+            | "object"
+            | "bigint"
+            | "symbol"
+    )
 }
 
 fn is_js_punctuation(ch: char) -> bool {

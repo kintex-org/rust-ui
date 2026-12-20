@@ -1,14 +1,21 @@
 use crate::TokenKind;
 use crate::lex::{
     Emitter, LineLexer, State, advance_char, boxed, byte_at, char_at, is_ident_start,
-    is_upper_snake, next_non_space, prev_non_space, scan_number,
+    is_upper_snake, scan_number,
 };
+
+pub(crate) const MAX_HEREDOCS: usize = 256;
 
 pub(crate) fn lexer() -> Box<dyn LineLexer> {
     boxed(BashState {
         mode: Mode::Normal,
         heredocs: Vec::new(),
         expect_fn: false,
+        cmd_pos: true,
+        in_keyword_ok: false,
+        assignment_pending: false,
+        arith_depth: 0,
+        continue_line: false,
     })
 }
 
@@ -30,6 +37,25 @@ struct BashState {
     mode: Mode,
     heredocs: Vec<Heredoc>,
     expect_fn: bool,
+    cmd_pos: bool,
+    in_keyword_ok: bool,
+    assignment_pending: bool,
+    arith_depth: u32,
+    continue_line: bool,
+}
+
+impl BashState {
+    fn clear_expect(&mut self) {
+        self.expect_fn = false;
+    }
+
+    fn consume_word(&mut self) {
+        if self.assignment_pending {
+            self.assignment_pending = false;
+        } else if self.cmd_pos {
+            self.cmd_pos = false;
+        }
+    }
 }
 
 impl State for BashState {
@@ -63,8 +89,7 @@ impl State for BashState {
                 return;
             }
             Mode::Double => {
-                let (end, closed) = scan_shell_quote_body(content, 0, '"', true);
-                out.push(0, end, TokenKind::String);
+                let (end, closed) = self.lex_double_content(content, 0, out);
                 if closed {
                     self.mode = Mode::Normal;
                     if end < len {
@@ -75,6 +100,11 @@ impl State for BashState {
             }
             Mode::Normal => {}
         }
+
+        if !self.continue_line {
+            self.cmd_pos = true;
+        }
+        self.continue_line = false;
         self.lex_normal(content, 0, out);
     }
 }
@@ -100,37 +130,49 @@ impl BashState {
                 continue;
             }
             if ch == '#' {
-                let prev = prev_non_space(content, i).map(|(_, c)| c);
                 let at_word_start = i == 0
                     || char_at(content, i - 1).is_some_and(|c| {
                         c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>')
-                    })
-                    || prev.is_none();
+                    });
                 if at_word_start {
                     out.push(i, len, TokenKind::Comment);
                     break;
                 }
             }
             if ch == '$' && byte_at(content, i + 1) == Some(b'\'') {
+                self.clear_expect();
                 let (end, _closed) = scan_shell_quote(content, i + 1, '\'', true);
                 out.push(i, end, TokenKind::String);
+                self.consume_word();
                 i = end;
                 continue;
             }
-            if ch == '"' || ch == '\'' {
-                let (end, closed) = scan_shell_quote(content, i, ch, ch == '"');
+            if ch == '\'' {
+                self.clear_expect();
+                let (end, closed) = scan_shell_quote_body(content, i + 1, '\'', false);
                 out.push(i, end, TokenKind::String);
-                if !closed {
-                    self.mode = if ch == '"' {
-                        Mode::Double
-                    } else {
-                        Mode::Single
-                    };
+                self.consume_word();
+                if closed {
+                    i = end;
+                    continue;
                 }
-                i = end;
-                continue;
+                self.mode = Mode::Single;
+                return;
+            }
+            if ch == '"' {
+                self.clear_expect();
+                out.push(i, i + 1, TokenKind::String);
+                let (end, closed) = self.lex_double_content(content, i + 1, out);
+                self.consume_word();
+                if closed {
+                    i = end;
+                    continue;
+                }
+                self.mode = Mode::Double;
+                return;
             }
             if ch == '`' {
+                self.clear_expect();
                 let mut j = i + 1;
                 while j < len {
                     let Some(c) = char_at(content, j) else {
@@ -143,28 +185,38 @@ impl BashState {
                     j += c.len_utf8();
                 }
                 out.push(i, j, TokenKind::String);
+                self.consume_word();
                 i = j;
                 continue;
             }
             if ch == '$' {
+                self.clear_expect();
                 let end = scan_shell_variable(content, i);
                 out.push(i, end, TokenKind::Variable);
+                if !(byte_at(content, i + 1) == Some(b'(') && byte_at(content, i + 2) == Some(b'('))
+                {
+                    self.consume_word();
+                } else {
+                    self.assignment_pending = false;
+                }
                 i = end;
                 continue;
             }
-            if ch == '<' && byte_at(content, i + 1) == Some(b'<') {
+            if ch == '<' && byte_at(content, i + 1) == Some(b'<') && self.arith_depth == 0 {
                 if byte_at(content, i + 2) == Some(b'<') {
+                    self.clear_expect();
                     out.push(i, i + 3, TokenKind::Operator);
+                    self.consume_word();
                     i += 3;
                     continue;
                 }
-                let start_here = i;
+                self.clear_expect();
                 let mut j = i + 2;
                 let strip_tabs = byte_at(content, j) == Some(b'-');
                 if strip_tabs {
                     j += 1;
                 }
-                out.push(start_here, j, TokenKind::Operator);
+                out.push(i, j, TokenKind::Operator);
                 while let Some(c) = char_at(content, j) {
                     if c == ' ' || c == '\t' {
                         out.push(j, j + 1, TokenKind::Plain);
@@ -200,7 +252,7 @@ impl BashState {
                         out.push(delim_start, j, TokenKind::String);
                     }
                 }
-                if !delimiter.is_empty() {
+                if !delimiter.is_empty() && self.heredocs.len() < MAX_HEREDOCS {
                     self.heredocs.push(Heredoc {
                         delimiter,
                         strip_tabs,
@@ -210,19 +262,25 @@ impl BashState {
                 continue;
             }
             if ch == '\\' {
+                self.clear_expect();
                 if i + 1 < len {
                     let next = i + 1 + char_at(content, i + 1).map_or(1, char::len_utf8);
                     out.push(i, next.min(len), TokenKind::Plain);
+                    self.consume_word();
                     i = next.min(len);
                 } else {
                     out.push(i, i + 1, TokenKind::Plain);
+                    self.continue_line = true;
+                    self.assignment_pending = false;
                     i += 1;
                 }
                 continue;
             }
             if ch.is_ascii_digit() {
+                self.clear_expect();
                 let end = scan_number(content, i);
                 out.push(i, end, TokenKind::Number);
+                self.consume_word();
                 i = end;
                 continue;
             }
@@ -238,26 +296,62 @@ impl BashState {
                 }
                 let word = &content[start..j];
                 i = j;
+                if byte_at(content, j) == Some(b'=') && byte_at(content, j + 1) != Some(b'=') {
+                    self.clear_expect();
+                    out.push(start, j, TokenKind::Variable);
+                    out.push(j, j + 1, TokenKind::Operator);
+                    self.assignment_pending = true;
+                    i = j + 1;
+                    continue;
+                }
+                if self.assignment_pending {
+                    self.clear_expect();
+                    self.assignment_pending = false;
+                    out.push(start, j, TokenKind::Plain);
+                    continue;
+                }
                 if self.expect_fn {
-                    self.expect_fn = false;
+                    self.clear_expect();
                     out.push(start, j, TokenKind::Function);
+                    self.cmd_pos = false;
                     continue;
                 }
-                if matches!(word, "true" | "false") {
-                    out.push(start, j, TokenKind::Constant);
-                    continue;
-                }
-                if is_shell_keyword(word) {
+                let keyword = self.cmd_pos && is_shell_keyword(word);
+                if keyword {
+                    self.clear_expect();
                     out.push(start, j, TokenKind::Keyword);
-                    if word == "function" {
-                        self.expect_fn = true;
+                    match word {
+                        "function" => {
+                            self.expect_fn = true;
+                            self.cmd_pos = false;
+                        }
+                        "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "time"
+                        | "coproc" => {
+                            self.cmd_pos = true;
+                        }
+                        "for" | "select" | "case" => {
+                            self.cmd_pos = false;
+                            self.in_keyword_ok = true;
+                        }
+                        _ => {
+                            self.cmd_pos = false;
+                        }
                     }
                     continue;
                 }
-                let next = next_non_space(content, j).map(|(_, c)| c);
-                if next == Some('(') {
+                self.clear_expect();
+                if self.in_keyword_ok && word == "in" {
+                    self.in_keyword_ok = false;
+                    out.push(start, j, TokenKind::Keyword);
+                    self.cmd_pos = false;
+                    continue;
+                }
+                if self.cmd_pos {
                     out.push(start, j, TokenKind::Function);
-                } else if byte_at(content, j) == Some(b'=') || is_upper_snake(word) {
+                    self.cmd_pos = false;
+                } else if matches!(word, "true" | "false") {
+                    out.push(start, j, TokenKind::Constant);
+                } else if is_upper_snake(word) {
                     out.push(start, j, TokenKind::Variable);
                 } else {
                     out.push(start, j, TokenKind::Plain);
@@ -265,17 +359,198 @@ impl BashState {
                 continue;
             }
 
-            let next = advance_char(content, i);
-            if matches!(ch, '(' | ')' | '{' | '}' | '[' | ']' | ';') {
-                out.push(i, next, TokenKind::Punctuation);
-            } else if matches!(ch, '|' | '&' | '<' | '>' | '=' | '!' | '+') {
-                out.push(i, next, TokenKind::Operator);
-            } else {
-                out.push(i, next, TokenKind::Plain);
+            match ch {
+                '(' => {
+                    self.clear_expect();
+                    self.assignment_pending = false;
+                    if self.arith_depth > 0 {
+                        self.arith_depth = self.arith_depth.saturating_add(1);
+                        out.push(i, i + 1, TokenKind::Punctuation);
+                        i += 1;
+                    } else if byte_at(content, i + 1) == Some(b'(') {
+                        out.push(i, i + 2, TokenKind::Punctuation);
+                        self.arith_depth = 2;
+                        self.cmd_pos = false;
+                        i += 2;
+                    } else {
+                        out.push(i, i + 1, TokenKind::Punctuation);
+                        self.cmd_pos = true;
+                        i += 1;
+                    }
+                }
+                ')' => {
+                    self.clear_expect();
+                    self.assignment_pending = false;
+                    if self.arith_depth > 0 {
+                        self.arith_depth -= 1;
+                        out.push(i, i + 1, TokenKind::Punctuation);
+                        if self.arith_depth == 0 {
+                            self.cmd_pos = false;
+                        }
+                        i += 1;
+                    } else {
+                        out.push(i, i + 1, TokenKind::Punctuation);
+                        self.cmd_pos = false;
+                        i += 1;
+                    }
+                }
+                ';' => {
+                    self.clear_expect();
+                    self.assignment_pending = false;
+                    self.in_keyword_ok = false;
+                    out.push(i, i + 1, TokenKind::Punctuation);
+                    if self.arith_depth == 0 {
+                        self.cmd_pos = true;
+                    }
+                    i += 1;
+                }
+                '|' | '&' => {
+                    self.clear_expect();
+                    self.assignment_pending = false;
+                    self.in_keyword_ok = false;
+                    out.push(i, i + 1, TokenKind::Operator);
+                    if self.arith_depth == 0 {
+                        self.cmd_pos = true;
+                    }
+                    i += 1;
+                }
+                '<' | '>' | '=' | '!' | '+' => {
+                    self.clear_expect();
+                    self.assignment_pending = false;
+                    out.push(i, i + 1, TokenKind::Operator);
+                    if ch == '!' && self.cmd_pos && self.arith_depth == 0 {
+                        self.cmd_pos = true;
+                    }
+                    i += 1;
+                }
+                '{' => {
+                    self.clear_expect();
+                    self.assignment_pending = false;
+                    out.push(i, i + 1, TokenKind::Punctuation);
+                    if self.arith_depth == 0 {
+                        self.cmd_pos = true;
+                    }
+                    i += 1;
+                }
+                '}' | '[' | ']' => {
+                    self.clear_expect();
+                    self.assignment_pending = false;
+                    out.push(i, i + 1, TokenKind::Punctuation);
+                    if ch == '}' && self.arith_depth == 0 {
+                        self.cmd_pos = false;
+                    }
+                    i += 1;
+                }
+                _ => {
+                    self.clear_expect();
+                    self.assignment_pending = false;
+                    let next = advance_char(content, i);
+                    out.push(i, next, TokenKind::Plain);
+                    if self.cmd_pos && self.arith_depth == 0 {
+                        // A bare word at command position is still a command.
+                        self.cmd_pos = false;
+                    }
+                    i = next;
+                }
             }
-            i = next;
         }
     }
+
+    fn lex_double_content(
+        &mut self,
+        content: &str,
+        start: usize,
+        out: &mut Emitter<'_>,
+    ) -> (usize, bool) {
+        let len = content.len();
+        let mut i = start;
+        let mut chunk = start;
+        while i < len {
+            let Some(ch) = char_at(content, i) else {
+                break;
+            };
+            if ch == '\\' {
+                if i + 1 < len {
+                    let next = i + 1 + char_at(content, i + 1).map_or(1, char::len_utf8);
+                    i = next.min(len);
+                } else {
+                    i = len;
+                }
+                continue;
+            }
+            if ch == '"' {
+                out.push(chunk, i + 1, TokenKind::String);
+                return (i + 1, true);
+            }
+            if ch == '$'
+                && let Some(end) = scan_dollar_in_double(content, i)
+            {
+                out.push(chunk, i, TokenKind::String);
+                out.push(i, end, TokenKind::Variable);
+                i = end;
+                chunk = i;
+                continue;
+            }
+            i += ch.len_utf8();
+        }
+        out.push(chunk, len, TokenKind::String);
+        (len, false)
+    }
+}
+
+fn scan_dollar_in_double(content: &str, start: usize) -> Option<usize> {
+    let len = content.len();
+    let bytes = content.as_bytes();
+    let i = start + 1;
+    if i >= len {
+        return None;
+    }
+    if bytes[i] == b'{' {
+        let end = scan_shell_variable(content, start);
+        return (end > start + 1).then_some(end);
+    }
+    if bytes[i] == b'(' {
+        let mut depth = 1u32;
+        let mut j = i + 1;
+        while j < len {
+            let Some(ch) = char_at(content, j) else {
+                break;
+            };
+            if ch == '\\' {
+                if j + 1 >= len {
+                    break;
+                }
+                j += 1 + char_at(content, j + 1).map_or(1, char::len_utf8);
+                continue;
+            }
+            if ch == '(' {
+                depth = depth.saturating_add(1);
+            } else if ch == ')' {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(j + 1);
+                }
+            }
+            j += ch.len_utf8();
+        }
+        return Some(len);
+    }
+    if is_ident_start(char_at(content, i)?) {
+        let mut j = i;
+        while let Some(ch) = char_at(content, j) {
+            if ch.is_alphanumeric() || ch == '_' {
+                j += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        return Some(j);
+    }
+    let ch = char_at(content, i)?;
+    if matches!(ch, '?' | '!' | '#' | '@' | '*' | '$' | '-' | '0'..='9') {
+        return Some(i + ch.len_utf8());
+    }
+    None
 }
 
 fn scan_shell_quote(content: &str, start: usize, quote: char, escapes: bool) -> (usize, bool) {
@@ -390,5 +665,6 @@ fn is_shell_keyword(word: &str) -> bool {
             | "exec"
             | "command"
             | "builtin"
+            | "let"
     )
 }

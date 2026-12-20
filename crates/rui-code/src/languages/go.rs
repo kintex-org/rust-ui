@@ -26,6 +26,13 @@ struct GoState {
     expect_type: bool,
 }
 
+impl GoState {
+    fn clear_expect(&mut self) {
+        self.expect_fn = false;
+        self.expect_type = false;
+    }
+}
+
 impl State for GoState {
     fn lex(&mut self, content: &str, out: &mut Emitter<'_>) {
         let len = content.len();
@@ -47,6 +54,7 @@ impl State for GoState {
                 }
                 Mode::RawString => {
                     let start = i;
+                    self.clear_expect();
                     if let Some(pos) = content[i..].find('`') {
                         let end = i + pos + 1;
                         out.push(start, end, TokenKind::String);
@@ -94,6 +102,7 @@ impl State for GoState {
                 continue;
             }
             if ch == '`' {
+                self.clear_expect();
                 let start = i;
                 if let Some(pos) = content[i + 1..].find('`') {
                     let end = i + 1 + pos + 1;
@@ -107,6 +116,7 @@ impl State for GoState {
                 continue;
             }
             if ch == '"' || ch == '\'' {
+                self.clear_expect();
                 let (end, _closed) = scan_go_quote(content, i, ch);
                 out.push(i, end, TokenKind::String);
                 i = end;
@@ -115,6 +125,7 @@ impl State for GoState {
             if ch.is_ascii_digit()
                 || (ch == '.' && byte_at(content, i + 1).is_some_and(|b| b.is_ascii_digit()))
             {
+                self.clear_expect();
                 let start = if ch == '.' { i + 1 } else { i };
                 let end = scan_number(content, start);
                 out.push(i, end, TokenKind::Number);
@@ -128,25 +139,22 @@ impl State for GoState {
                 i = end;
                 if matches!(word, "true" | "false" | "iota" | "nil") {
                     out.push(start, end, TokenKind::Constant);
-                    self.expect_fn = false;
-                    self.expect_type = false;
+                    self.clear_expect();
                     continue;
                 }
                 if is_go_type(word) {
                     out.push(start, end, TokenKind::Type);
-                    self.expect_fn = false;
-                    self.expect_type = false;
+                    self.clear_expect();
                     continue;
                 }
                 if is_go_keyword(word) {
                     out.push(start, end, TokenKind::Keyword);
+                    self.clear_expect();
                     if word == "func" {
                         let next = next_non_space(content, end).map(|(_, c)| c);
                         self.expect_fn = next != Some('(');
-                        self.expect_type = false;
                     } else if word == "type" {
                         self.expect_type = true;
-                        self.expect_fn = false;
                     }
                     continue;
                 }
@@ -176,6 +184,9 @@ impl State for GoState {
                     out.push(start, end, TokenKind::Plain);
                 }
                 continue;
+            }
+            if !(ch == '(' && self.expect_type) {
+                self.clear_expect();
             }
             let kind = if matches!(
                 ch,

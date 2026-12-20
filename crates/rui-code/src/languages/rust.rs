@@ -1,7 +1,8 @@
 use crate::TokenKind;
 use crate::lex::{
     Emitter, LineLexer, State, advance_char, boxed, byte_at, char_at, is_ident_start,
-    is_upper_snake, next_non_space, scan_ident, scan_number, starts_uppercase, starts_with,
+    is_upper_snake, next_non_space, prev_non_space, scan_ident, scan_number, starts_uppercase,
+    starts_with,
 };
 
 pub(crate) fn lexer() -> Box<dyn LineLexer> {
@@ -18,7 +19,7 @@ enum Mode {
     Normal,
     BlockComment(u32),
     RawString(u32),
-    StringContinuation,
+    String,
 }
 
 #[derive(Clone)]
@@ -29,10 +30,16 @@ struct RustState {
     attr_depth: u32,
 }
 
+impl RustState {
+    fn clear_expect(&mut self) {
+        self.expect_fn = false;
+        self.expect_type = false;
+    }
+}
+
 impl State for RustState {
     fn lex(&mut self, content: &str, out: &mut Emitter<'_>) {
-        let bytes = content.as_bytes();
-        let len = bytes.len();
+        let len = content.len();
         let mut i = 0;
         while i < len {
             match self.mode {
@@ -51,21 +58,18 @@ impl State for RustState {
                     let start = i;
                     let (end, closed) = scan_raw_body(content, start, hashes);
                     out.push(start, end, TokenKind::String);
+                    self.clear_expect();
                     if closed {
                         self.mode = Mode::Normal;
                     }
                     i = end;
                     continue;
                 }
-                Mode::StringContinuation => {
-                    let start = i;
-                    let (end, _closed, continued) = scan_rust_string(content, start);
-                    out.push(start, end, TokenKind::String);
-                    self.mode = if continued {
-                        Mode::StringContinuation
-                    } else {
-                        Mode::Normal
-                    };
+                Mode::String => {
+                    let (end, closed) = scan_rust_string(content, i);
+                    out.push(i, end, TokenKind::String);
+                    self.clear_expect();
+                    self.mode = if closed { Mode::Normal } else { Mode::String };
                     i = end;
                     continue;
                 }
@@ -114,6 +118,7 @@ impl State for RustState {
                 let start = i;
                 let (end, closed) = scan_raw_body(content, body_start, hashes);
                 out.push(start, end, TokenKind::String);
+                self.clear_expect();
                 if !closed {
                     self.mode = Mode::RawString(hashes);
                 }
@@ -130,16 +135,18 @@ impl State for RustState {
             };
             if let Some(opening) = quote_start {
                 let start = i;
-                let (end, _closed, continued) = scan_rust_string(content, opening + 1);
+                let (end, closed) = scan_rust_string(content, opening + 1);
                 out.push(start, end, TokenKind::String);
-                if continued {
-                    self.mode = Mode::StringContinuation;
+                self.clear_expect();
+                if !closed {
+                    self.mode = Mode::String;
                 }
                 i = end;
                 continue;
             }
 
             if ch == '\'' || ((ch == 'b' || ch == 'c') && byte_at(content, i + 1) == Some(b'\'')) {
+                self.clear_expect();
                 let prefix = if ch == '\'' { 0 } else { 1 };
                 let quote_pos = i + prefix;
                 if let Some(end) = scan_char_literal(content, quote_pos) {
@@ -161,6 +168,7 @@ impl State for RustState {
             }
 
             if ch == '#' {
+                self.clear_expect();
                 let mut j = i + 1;
                 if byte_at(content, j) == Some(b'!') {
                     j += 1;
@@ -180,6 +188,46 @@ impl State for RustState {
                 continue;
             }
 
+            if raw_ident_start(content, i).is_some() && is_ident_start(ch) {
+                let start = i;
+                let word_start = i + 2;
+                let end = scan_ident(content, word_start);
+                let word = &content[word_start..end];
+                i = end;
+                if self.attr_depth > 0 {
+                    out.push(start, end, TokenKind::Attribute);
+                    continue;
+                }
+                let next = next_non_space(content, end).map(|(_, c)| c);
+                let prev = prev_dot_context(content, start);
+                if prev {
+                    if next == Some('(') {
+                        out.push(start, end, TokenKind::Function);
+                    } else {
+                        out.push(start, end, TokenKind::Property);
+                    }
+                    self.clear_expect();
+                    continue;
+                }
+                if self.expect_fn {
+                    self.clear_expect();
+                    out.push(start, end, TokenKind::Function);
+                    continue;
+                }
+                if self.expect_type {
+                    self.clear_expect();
+                    out.push(start, end, TokenKind::Type);
+                    continue;
+                }
+                let _ = word;
+                if byte_at(content, end) == Some(b'!') || next == Some('(') {
+                    out.push(start, end, TokenKind::Function);
+                } else {
+                    out.push(start, end, TokenKind::Plain);
+                }
+                continue;
+            }
+
             if is_ident_start(ch) {
                 let start = i;
                 let end = scan_ident(content, i);
@@ -191,60 +239,69 @@ impl State for RustState {
                     continue;
                 }
 
-                if matches!(word, "true" | "false") {
-                    out.push(start, end, TokenKind::Constant);
-                    self.expect_fn = false;
-                    self.expect_type = false;
-                    continue;
-                }
-                if word == "Self" || is_rust_primitive(word) {
-                    out.push(start, end, TokenKind::Type);
-                    self.expect_fn = false;
-                    self.expect_type = false;
-                    continue;
-                }
-                if is_rust_keyword(word) {
-                    out.push(start, end, TokenKind::Keyword);
-                    if word == "fn" {
-                        self.expect_fn = true;
-                        self.expect_type = false;
-                    } else if matches!(word, "struct" | "enum" | "trait" | "type" | "union") {
-                        self.expect_type = true;
-                        self.expect_fn = false;
+                let next = next_non_space(content, end).map(|(_, c)| c);
+                if prev_dot_context(content, start) {
+                    self.clear_expect();
+                    if word == "await" {
+                        out.push(start, end, TokenKind::Keyword);
+                    } else if next == Some('(') {
+                        out.push(start, end, TokenKind::Function);
+                    } else {
+                        out.push(start, end, TokenKind::Property);
                     }
                     continue;
                 }
 
                 if self.expect_fn {
-                    self.expect_fn = false;
-                    self.expect_type = false;
+                    self.clear_expect();
                     out.push(start, end, TokenKind::Function);
                     continue;
                 }
                 if self.expect_type {
-                    self.expect_type = false;
-                    self.expect_fn = false;
+                    self.clear_expect();
                     out.push(start, end, TokenKind::Type);
                     continue;
                 }
 
-                let next = next_non_space(content, end).map(|(_, c)| c);
-                let prev = crate::lex::prev_non_space(content, start).map(|(_, c)| c);
-                if byte_at(content, end) == Some(b'!') || next == Some('(') {
-                    out.push(start, end, TokenKind::Function);
-                } else if prev == Some('.') {
-                    out.push(start, end, TokenKind::Property);
-                } else if is_upper_snake(word) {
+                if matches!(word, "true" | "false") {
+                    self.clear_expect();
                     out.push(start, end, TokenKind::Constant);
-                } else if starts_uppercase(word) {
-                    out.push(start, end, TokenKind::Type);
-                } else {
-                    out.push(start, end, TokenKind::Plain);
+                    continue;
                 }
+                if word == "Self" || is_rust_primitive(word) {
+                    self.clear_expect();
+                    out.push(start, end, TokenKind::Type);
+                    continue;
+                }
+                if is_rust_strict_keyword(word) {
+                    self.clear_expect();
+                    out.push(start, end, TokenKind::Keyword);
+                    if word == "fn" {
+                        self.expect_fn = true;
+                    } else if matches!(word, "struct" | "enum" | "trait" | "type") {
+                        self.expect_type = true;
+                    }
+                    continue;
+                }
+                if is_rust_weak_word(word) {
+                    if rust_weak_keyword_here(word, content, start, end) {
+                        self.clear_expect();
+                        out.push(start, end, TokenKind::Keyword);
+                        if word == "union" || word == "macro" {
+                            self.expect_type = word == "union";
+                        }
+                        continue;
+                    }
+                    out.push(start, end, classify_rust_name(word, content, end));
+                    continue;
+                }
+
+                out.push(start, end, classify_rust_name(word, content, end));
                 continue;
             }
 
             if ch.is_ascii_digit() {
+                self.clear_expect();
                 let end = scan_number(content, i);
                 out.push(i, end, TokenKind::Number);
                 i = end;
@@ -266,6 +323,7 @@ impl State for RustState {
                 }
             }
 
+            self.clear_expect();
             let kind = if is_punctuation(ch) {
                 TokenKind::Punctuation
             } else if is_operator(ch) {
@@ -277,6 +335,97 @@ impl State for RustState {
             out.push(i, next, kind);
             i = next;
         }
+    }
+}
+
+fn classify_rust_name(word: &str, content: &str, end: usize) -> TokenKind {
+    let next = next_non_space(content, end).map(|(_, c)| c);
+    if byte_at(content, end) == Some(b'!') || next == Some('(') {
+        TokenKind::Function
+    } else if is_upper_snake(word) {
+        TokenKind::Constant
+    } else if starts_uppercase(word) {
+        TokenKind::Type
+    } else {
+        TokenKind::Plain
+    }
+}
+
+fn prev_dot_context(content: &str, start: usize) -> bool {
+    let Some((index, ch)) = prev_non_space(content, start) else {
+        return false;
+    };
+    if ch != '.' {
+        return false;
+    }
+    if let Some((before_index, before)) = prev_non_space(content, index)
+        && before == '.'
+        && before_index + 1 == index
+    {
+        return false;
+    }
+    true
+}
+
+fn raw_ident_start(content: &str, i: usize) -> Option<usize> {
+    let bytes = content.as_bytes();
+    if i + 2 >= bytes.len() || bytes[i] != b'r' || bytes[i + 1] != b'#' {
+        return None;
+    }
+    let ch = char_at(content, i + 2)?;
+    is_ident_start(ch).then_some(i + 2)
+}
+
+fn item_context(content: &str, start: usize) -> bool {
+    let Some((index, ch)) = prev_non_space(content, start) else {
+        return true;
+    };
+    if matches!(ch, ';' | '{' | '}') {
+        return true;
+    }
+    if ch == ')' {
+        return true;
+    }
+    if is_ident_start(ch) {
+        let mut word_start = index;
+        while word_start > 0 {
+            let Some(prev) = char_at(content, word_start - 1) else {
+                break;
+            };
+            if prev.is_alphanumeric() || prev == '_' {
+                word_start -= prev.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let prev_word = &content[word_start..index + ch.len_utf8()];
+        return matches!(prev_word, "pub" | "unsafe" | "async" | "default" | "const");
+    }
+    false
+}
+
+fn rust_weak_keyword_here(word: &str, content: &str, start: usize, end: usize) -> bool {
+    let next = next_non_space(content, end).map(|(_, c)| c);
+    let next_word = next_non_space(content, end).and_then(|(index, _)| {
+        if char_at(content, index).is_some_and(is_ident_start) {
+            let word_end = scan_ident(content, index);
+            Some(&content[index..word_end])
+        } else {
+            None
+        }
+    });
+    match word {
+        "union" | "macro" => item_context(content, start) && next.is_some_and(is_ident_start),
+        "gen" => {
+            next.is_some_and(|c| c == '{')
+                || matches!(next_word, Some("fn" | "move" | "async" | "unsafe"))
+        }
+        "try" | "do" => next == Some('{'),
+        "yield" => next.is_some_and(|c| !matches!(c, '=' | ':' | ',' | ')' | ';' | '}')),
+        "box" => next.is_some_and(|c| !matches!(c, '=' | ':' | ',' | ')' | ';' | '}')),
+        "final" | "override" | "priv" | "abstract" | "become" | "typeof" | "unsized"
+        | "virtual" => item_context(content, start) && next.is_some_and(is_ident_start),
+        _ => false,
     }
 }
 
@@ -341,7 +490,7 @@ fn scan_block_comment(content: &str, mut i: usize, depth: &mut u32) -> usize {
     i
 }
 
-fn scan_rust_string(content: &str, opening_after: usize) -> (usize, bool, bool) {
+fn scan_rust_string(content: &str, opening_after: usize) -> (usize, bool) {
     let len = content.len();
     let mut i = opening_after.min(len);
     while i < len {
@@ -349,11 +498,11 @@ fn scan_rust_string(content: &str, opening_after: usize) -> (usize, bool, bool) 
             break;
         };
         if ch == '"' {
-            return (i + 1, true, false);
+            return (i + 1, true);
         }
         if ch == '\\' {
             if i + 1 >= len {
-                return (len, false, true);
+                return (len, false);
             }
             let next = i + 1 + char_at(content, i + 1).map_or(1, char::len_utf8);
             i = next.min(len);
@@ -361,7 +510,7 @@ fn scan_rust_string(content: &str, opening_after: usize) -> (usize, bool, bool) 
         }
         i += ch.len_utf8();
     }
-    (len, false, false)
+    (len, false)
 }
 
 fn scan_char_literal(content: &str, quote: usize) -> Option<usize> {
@@ -411,7 +560,7 @@ fn scan_char_literal(content: &str, quote: usize) -> Option<usize> {
     }
 }
 
-fn is_rust_keyword(word: &str) -> bool {
+fn is_rust_strict_keyword(word: &str) -> bool {
     matches!(
         word,
         "as" | "async"
@@ -444,25 +593,31 @@ fn is_rust_keyword(word: &str) -> bool {
             | "super"
             | "trait"
             | "type"
-            | "union"
             | "unsafe"
             | "use"
             | "where"
             | "while"
-            | "abstract"
-            | "become"
-            | "box"
-            | "do"
-            | "final"
+    )
+}
+
+fn is_rust_weak_word(word: &str) -> bool {
+    matches!(
+        word,
+        "union"
             | "macro"
+            | "gen"
+            | "box"
+            | "final"
+            | "do"
+            | "try"
             | "override"
             | "priv"
-            | "try"
+            | "abstract"
+            | "become"
             | "typeof"
             | "unsized"
             | "virtual"
             | "yield"
-            | "gen"
     )
 }
 

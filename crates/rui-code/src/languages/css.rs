@@ -6,17 +6,54 @@ use crate::lex::{
 
 pub(crate) fn lexer() -> Box<dyn LineLexer> {
     boxed(CssState {
-        brace_depth: 0,
+        stack: Vec::new(),
         block_comment: false,
-        expect_prop: false,
+        at_stmt_start: false,
+        selector_prelude: false,
+        at_rule: None,
     })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockKind {
+    Rules,
+    Declarations,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AtRuleKind {
+    Grouping,
+    Keyframes,
+    Declarations,
 }
 
 #[derive(Clone)]
 struct CssState {
-    brace_depth: u32,
+    stack: Vec<BlockKind>,
     block_comment: bool,
-    expect_prop: bool,
+    at_stmt_start: bool,
+    selector_prelude: bool,
+    at_rule: Option<AtRuleKind>,
+}
+
+impl CssState {
+    fn in_declarations(&self) -> bool {
+        matches!(self.stack.last(), Some(BlockKind::Declarations))
+    }
+
+    fn push_block(&mut self, kind: BlockKind) {
+        self.stack.push(kind);
+        self.at_stmt_start = matches!(kind, BlockKind::Declarations);
+        self.selector_prelude = false;
+        self.at_rule = None;
+    }
+
+    fn pop_block(&mut self) {
+        self.stack.pop();
+        self.at_stmt_start = self.in_declarations();
+        self.selector_prelude = false;
+        self.at_rule = None;
+    }
 }
 
 impl State for CssState {
@@ -80,12 +117,47 @@ impl State for CssState {
                         break;
                     }
                 }
+                let name = content[i + 1..j].to_ascii_lowercase();
+                let kind = match name.as_str() {
+                    "media" | "supports" | "layer" | "container" | "scope" | "document"
+                    | "starting-style" => AtRuleKind::Grouping,
+                    "keyframes" | "-webkit-keyframes" => AtRuleKind::Keyframes,
+                    "font-face" | "page" | "property" | "counter-style" | "font-palette-values" => {
+                        AtRuleKind::Declarations
+                    }
+                    _ => AtRuleKind::Grouping,
+                };
+                self.at_rule = Some(kind);
+                self.at_stmt_start = false;
                 out.push(i, j, TokenKind::Keyword);
                 i = j;
                 continue;
             }
+
+            if self.in_declarations()
+                && self.at_stmt_start
+                && self.at_rule.is_none()
+                && !self.selector_prelude
+            {
+                if matches!(ch, '&' | '.' | '#' | ':' | '[' | '>' | '+' | '~' | '*') {
+                    self.selector_prelude = true;
+                    self.at_stmt_start = false;
+                } else if is_ident_start(ch) || ch == '-' {
+                    if statement_has_brace_before_semicolon(content, i) {
+                        self.selector_prelude = true;
+                        self.at_stmt_start = false;
+                    }
+                } else {
+                    self.at_stmt_start = false;
+                }
+            }
+
             if ch == '#' {
-                if self.brace_depth > 0 {
+                if self.in_declarations()
+                    && !self.selector_prelude
+                    && self.at_rule.is_none()
+                    && !self.at_stmt_start
+                {
                     let mut j = i + 1;
                     while let Some(c) = char_at(content, j) {
                         if c.is_alphanumeric() || matches!(c, '_' | '-') {
@@ -157,36 +229,44 @@ impl State for CssState {
                 let word = &content[start..j];
                 let next = next_non_space(content, j).map(|(_, c)| c);
                 let prev = prev_non_space(content, start).map(|(_, c)| c);
-                let kind = if self.brace_depth == 0 {
-                    if prev == Some(':') {
+                let kind =
+                    if self.in_declarations() && !self.selector_prelude && self.at_rule.is_none() {
+                        if self.at_stmt_start && next == Some(':') {
+                            self.at_stmt_start = false;
+                            TokenKind::Property
+                        } else if self.at_stmt_start {
+                            self.at_stmt_start = false;
+                            TokenKind::Plain
+                        } else if next == Some('(') {
+                            TokenKind::Function
+                        } else if word.starts_with("--") {
+                            TokenKind::Variable
+                        } else if matches!(
+                            word.to_ascii_lowercase().as_str(),
+                            "inherit"
+                                | "initial"
+                                | "unset"
+                                | "revert"
+                                | "none"
+                                | "auto"
+                                | "transparent"
+                                | "currentcolor"
+                        ) {
+                            TokenKind::Constant
+                        } else {
+                            TokenKind::Plain
+                        }
+                    } else if self.in_declarations() && self.selector_prelude {
+                        if prev == Some(':') {
+                            TokenKind::Keyword
+                        } else {
+                            TokenKind::Tag
+                        }
+                    } else if prev == Some(':') {
                         TokenKind::Keyword
                     } else {
                         TokenKind::Tag
-                    }
-                } else if (self.expect_prop && next == Some(':'))
-                    || (word.starts_with("--") && next == Some(':'))
-                {
-                    self.expect_prop = false;
-                    TokenKind::Property
-                } else if next == Some('(') {
-                    TokenKind::Function
-                } else if word.starts_with("--") {
-                    TokenKind::Variable
-                } else if matches!(
-                    word.to_ascii_lowercase().as_str(),
-                    "inherit"
-                        | "initial"
-                        | "unset"
-                        | "revert"
-                        | "none"
-                        | "auto"
-                        | "transparent"
-                        | "currentcolor"
-                ) {
-                    TokenKind::Constant
-                } else {
-                    TokenKind::Plain
-                };
+                    };
                 out.push(start, j, kind);
                 i = j;
                 continue;
@@ -195,31 +275,42 @@ impl State for CssState {
             match ch {
                 '{' => {
                     out.push(i, i + 1, TokenKind::Punctuation);
-                    self.brace_depth = self.brace_depth.saturating_add(1);
-                    self.expect_prop = true;
+                    let kind = match self.at_rule {
+                        Some(AtRuleKind::Declarations) => BlockKind::Declarations,
+                        Some(AtRuleKind::Keyframes) => BlockKind::Rules,
+                        Some(AtRuleKind::Grouping) => {
+                            if self.in_declarations() {
+                                BlockKind::Declarations
+                            } else {
+                                BlockKind::Rules
+                            }
+                        }
+                        None => BlockKind::Declarations,
+                    };
+                    self.push_block(kind);
                     i += 1;
                 }
                 '}' => {
                     out.push(i, i + 1, TokenKind::Punctuation);
-                    self.brace_depth = self.brace_depth.saturating_sub(1);
-                    self.expect_prop = false;
+                    self.pop_block();
                     i += 1;
                 }
                 ';' => {
                     out.push(i, i + 1, TokenKind::Punctuation);
-                    if self.brace_depth > 0 {
-                        self.expect_prop = true;
-                    }
+                    self.at_rule = None;
+                    self.selector_prelude = false;
+                    self.at_stmt_start = self.in_declarations();
                     i += 1;
                 }
                 ':' => {
                     out.push(i, i + 1, TokenKind::Punctuation);
-                    if self.brace_depth > 0 {
-                        self.expect_prop = false;
-                    }
                     i += 1;
                 }
-                '(' | ')' | '[' | ']' | ',' => {
+                '.' => {
+                    out.push(i, i + 1, TokenKind::Punctuation);
+                    i += 1;
+                }
+                '(' | ')' | '[' | ']' | ',' | '&' => {
                     out.push(i, i + 1, TokenKind::Punctuation);
                     i += 1;
                 }
@@ -235,6 +326,29 @@ impl State for CssState {
             }
         }
     }
+}
+
+fn statement_has_brace_before_semicolon(content: &str, start: usize) -> bool {
+    let len = content.len();
+    let mut i = start;
+    while i < len {
+        let Some(ch) = char_at(content, i) else {
+            break;
+        };
+        if ch == '{' {
+            return true;
+        }
+        if ch == ';' || ch == '}' {
+            return false;
+        }
+        if ch == '"' || ch == '\'' {
+            let (end, _closed) = scan_css_string(content, i, ch);
+            i = end;
+            continue;
+        }
+        i += ch.len_utf8();
+    }
+    false
 }
 
 fn scan_css_string(content: &str, start: usize, quote: char) -> (usize, bool) {

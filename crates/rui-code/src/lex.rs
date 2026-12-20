@@ -60,6 +60,18 @@ impl<'a> Emitter<'a> {
         });
     }
 
+    pub(crate) fn base(&self) -> usize {
+        self.base
+    }
+
+    pub(crate) fn extend_tokens(&mut self, tokens: &[Token]) {
+        for token in tokens {
+            let start = token.range.start.saturating_sub(self.base);
+            let end = token.range.end.saturating_sub(self.base);
+            self.push(start, end, token.kind);
+        }
+    }
+
     fn finish_eol(&mut self, content_len: usize, line_len: usize) {
         self.push(content_len, line_len, TokenKind::Plain);
     }
@@ -79,6 +91,7 @@ fn content_len(line: &str) -> usize {
 }
 
 pub(crate) fn char_at(s: &str, i: usize) -> Option<char> {
+    count_work(1);
     s.get(i..).and_then(|tail| tail.chars().next())
 }
 
@@ -97,6 +110,7 @@ pub(crate) fn is_ident_continue(c: char) -> bool {
 pub(crate) fn scan_ident(s: &str, i: usize) -> usize {
     let mut j = i;
     for ch in s[i..].chars() {
+        count_work(1);
         if (j == i && is_ident_start(ch)) || (j > i && is_ident_continue(ch)) {
             j += ch.len_utf8();
         } else {
@@ -111,6 +125,7 @@ pub(crate) fn starts_with(s: &str, i: usize, pat: &str) -> bool {
 }
 
 pub(crate) fn byte_at(s: &str, i: usize) -> Option<u8> {
+    count_work(1);
     s.as_bytes().get(i).copied()
 }
 
@@ -142,6 +157,7 @@ pub(crate) fn scan_number(s: &str, start: usize) -> usize {
     let bytes = s.as_bytes();
     let len = bytes.len();
     let mut i = start;
+    let begin = start;
     if i >= len || !bytes[i].is_ascii_digit() {
         return start;
     }
@@ -151,10 +167,12 @@ pub(crate) fn scan_number(s: &str, start: usize) -> usize {
     {
         i += 2;
         while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            count_work(1);
             i += 1;
         }
         // C++ digit separators (`1'000`) and .0 binary literals are rare;
         // stop at punctuation so `.` in `0x1f.foo` stays an operator.
+        count_work((i - begin) as u64);
         return i;
     }
     while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
@@ -180,8 +198,10 @@ pub(crate) fn scan_number(s: &str, start: usize) -> usize {
         }
     }
     while i < len && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+        count_work(1);
         i += 1;
     }
+    count_work((i - begin) as u64);
     i
 }
 
@@ -221,4 +241,44 @@ pub(crate) fn scan_escaped_string(s: &str, start: usize, quote: char) -> (usize,
         }
     }
     (i, false)
+}
+
+#[cfg(test)]
+pub(crate) fn count_work(n: u64) {
+    work::add(n);
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+pub(crate) fn count_work(_n: u64) {}
+
+#[cfg(test)]
+pub(crate) fn reset_work() {
+    work::reset();
+}
+
+#[cfg(test)]
+pub(crate) fn work_done() -> u64 {
+    work::get()
+}
+
+#[cfg(test)]
+mod work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static STEPS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn add(n: u64) {
+        STEPS.with(|steps| steps.set(steps.get().saturating_add(n)));
+    }
+
+    pub(crate) fn reset() {
+        STEPS.with(|steps| steps.set(0));
+    }
+
+    pub(crate) fn get() -> u64 {
+        STEPS.with(|steps| steps.get())
+    }
 }
