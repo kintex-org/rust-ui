@@ -91,8 +91,9 @@ against it and produces a hostable registry directory with inline contents.
   AlertDialog bring `overlay` (darkening, no text token) and
   `muted-foreground`, Popover, DropdownMenu, ContextMenu, Select and
   Combobox `popover`, `popover-foreground` and `muted-foreground`, Toast
-  `popover`, `popover-foreground` and `muted-foreground`; Tooltip uses the
-  init tokens `foreground`/`background` and brings no own tokens.
+  `popover`, `popover-foreground` and `muted-foreground`, Sheet `overlay` and
+  `muted-foreground`, Table `muted-foreground`; Tooltip and Resizable use the
+  init tokens and bring no own tokens.
 - **Contrast of the token pairs** (by WCAG relative luminance; measured in
   the fixture tests `registry_overlay_text_meets_contrast_in_light_and_dark`
   and `registry_contrast_for_button_variants_tabs_and_placeholder`, which fail
@@ -145,6 +146,41 @@ against it and produces a hostable registry directory with inline contents.
     as the next-to-last child.
   - In an Input Group a click on an addon also focuses a text area. A `Kbd` in
     an addon needs its radius and margin as a class.
+  - Table has no CSS table layout: rows are grids on a shared `columns`
+    template, so `Table` takes `columns` and `TableRow` adds `grid`. Child
+    selectors for header/body/footer borders (`[&_tr]:border-b`,
+    `[&_tr:last-child]:border-0`, `[&>tr]:last:border-b-0`), expanded-row
+    highlighting (`has-aria-expanded:`) and checkbox cells
+    (`[&:has([role=checkbox])]:pr-0`, `[&>[role=checkbox]]:translate-y-[2px]`)
+    do not exist; the last body row keeps its bottom border unless it overrides
+    it with `border-b-0`, and `selected` drives the selected row state.
+    `align-middle` and `caption-bottom` are unavailable (rows use
+    `items-center`, the table omits `caption-bottom`), the table uses
+    `w-[max-content] min-w-full` so the overflow container measures the
+    shared tracks, cells add `min-w-0 truncate` instead of widening, and
+    `border-border` and `motion-reduce:transition-none` are explicit.
+  - Resizable uses `data-[orientation=…]:` instead of `aria-[orientation=…]:`;
+    the `after:` hit area becomes an absolute child, and the grip rotates from
+    the orientation context instead of a child selector. `cursor-col-resize`
+    and `data-[orientation=horizontal]:cursor-row-resize` are added, the grip
+    adds `border-border`, and sizing, collapsing, keyboard and pointer behavior
+    are implemented here with percentage sizes instead of
+    `react-resizable-panels`; sizes survive window resize and are projected to
+    finite non-negative values summing to 100. Enter toggles the adjacent
+    collapsible panel, and the grip uses `rui::icons::GRIP_VERTICAL`
+    (`icons` feature).
+  - Sheet uses `bg-overlay` instead of `bg-black/50`, adds `max-h-full`,
+    `overflow-hidden` and `text-foreground` to the panel (scrolling body and no
+    document text color), adds `border-border` on side borders, and adds
+    `motion-reduce:animate-none`/`transition-none`. The corner close omits
+    `ring-offset-background` (unsupported), uses `focus-visible:` instead of
+    `focus:`, keeps `outline-hidden`, adds the reduced-motion transition
+    override and draws the X with `rui::icons::X` (`icons` feature).
+    `SheetOverlay` is a separate part before `SheetContent` (shadcn mounts the
+    portal and overlay inside the content), `SheetBody` has no shadcn
+    counterpart (like `DialogBody`), and `SheetTrigger`/`SheetClose` use the
+    ready-made outline button of `DialogTrigger`/`DialogClose` while shadcn
+    leaves them unstyled.
   - AlertDialog lacks the small size and the media area, Tabs the line
     variant and the vertical orientation, Combobox chips, groups and the
     remove button.
@@ -171,8 +207,12 @@ against it and produces a hostable registry directory with inline contents.
   Checkbox (tri-state with check/minus SVG), RadioGroup (exclusive options
   with dot indicator), Switch (`data-[state=…]:` incl. dark-mode thumb and
   `motion-reduce:`), Slider (single value and two-thumb range), Tabs (compact
-  `w-fit` list, trigger, content with `data-[state=active]:`) and ScrollArea
-  (viewport with rounded scrollbar thumb).
+  `w-fit` list, trigger, content with `data-[state=active]:`), ScrollArea
+  (viewport with rounded scrollbar thumb), Table (shared grid columns,
+  header/body/footer, selected rows, hover, horizontal scrolling, truncating
+  cells) and Resizable (panel group, panels, handle with grip, horizontal,
+  vertical and nested groups, controlled sizes, min/max, collapsible panels,
+  pointer capture, keyboard resizing and the `splitter` role).
 - Display and feedback components:
   - Kbd (`Kbd` for one key, `KbdGroup` for a combination). It only shows its
     children and registers no shortcut.
@@ -213,7 +253,9 @@ against it and produces a hostable registry directory with inline contents.
   footer; close cross in the corner, can be disabled via
   `show_close_button`; fading in and out via `animate-in`/`animate-out`;
   Content takes its content via a `content` factory because the primitive
-  rebuilds the layers on every opening), AlertDialog (confirmation modal with
+  rebuilds the layers on every opening), Sheet (the Dialog primitive in four
+  sides with header, scrolling body, footer, title, description, close and
+  slide-in/out from the chosen edge), AlertDialog (confirmation modal with
   safe cancel focus), Popover (non-modal floating panel with 4 px distance),
   DropdownMenu (Trigger, Content, Item, CheckboxItem, RadioGroup/RadioItem
   with dot SVG, Label, Separator, Shortcut, variant `destructive`,
@@ -310,6 +352,7 @@ shadcn/ui-styled components and blocks; `init` creates `src/ui/mod.rs`
 and `add` wires the copied modules. The fixture `apps/registry-fixture`
 compiles every registry item verbatim and checks mounting, basic interactions
 (Dialog, AlertDialog, Popover, menu, ContextMenu, Select, Combobox, Checkbox,
-RadioGroup, Slider, Textarea, ScrollArea, Toast, Tooltip, app shell) as well
+RadioGroup, Slider, Textarea, ScrollArea, Table, Resizable, Sheet, Toast,
+Tooltip, app shell) as well
 as the text contrasts in light and dark; a CLI integration test runs `init` +
 `add` of every registry item in a fresh temp project and builds offline.

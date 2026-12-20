@@ -64,6 +64,7 @@ catalog! {
         "empty", "Empty", "Placeholder for a view without content, with actions.", true, false, items::empty_demo;
         "icon", "Icon", "Lucide icon in the current text color with size, stroke width, and label.", true, false, items::icon::default;
         "collapsible", "Collapsible", "Section that a trigger shows and hides.", true, false, items::collapsible::default;
+        "table", "Table", "Table with shared grid columns, selected rows, hover, horizontal scrolling, and truncation.", true, true, items::table::default;
     ]
     "Form Controls" => [
         "input", "Input", "Single-line text field with placeholder, validation error, and disabled states.", true, false, items::inputs;
@@ -87,9 +88,11 @@ catalog! {
         "context-menu", "Context Menu", "Right-click action menu positioned at the pointer.", true, false, items::context_menu::default;
         "tooltip", "Tooltip", "Short popup hint opened on hover or keyboard focus.", true, false, items::tooltip::default;
         "toast", "Toast", "Queued notifications with kinds, action buttons, and updates in place.", true, false, items::toasts;
+        "sheet", "Sheet", "Side panel sliding from an edge with overlay, header, scrolling body, and footer.", true, false, items::sheet::default;
     ]
     "Layout" => [
         "scroll-area", "Scroll Area", "Scrollable viewport paired with a subtle draggable scrollbar thumb.", true, false, items::scroll_area::default;
+        "resizable", "Resizable", "Panel groups with draggable handles, collapsible panels, and keyboard resizing.", true, true, items::resizable::default;
         "virtual-list", "Virtual List", "Mounts only visible rows and a small overscan buffer across 10,000 items.", false, false, examples::list;
         "layout", "Flexbox and Grid", "Compare flexible rows with multi-column CSS Grid layouts.", false, true, examples::layout;
         "pressable", "Pressable", "Low-level press primitive handling pointer, Enter, and Space.", false, false, examples::press;

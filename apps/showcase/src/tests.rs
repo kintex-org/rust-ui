@@ -387,3 +387,57 @@ fn focused_input_group_snapshots() {
     app.click(Query::by_text("12 results")).unwrap();
     assert_themes(&mut app, "input-group-focused");
 }
+
+#[test]
+fn table_snapshots() {
+    let stories: &[Story] = &[
+        ("table", Size::new(620., 380.), || {
+            AnyView::new(items::table::default())
+        }),
+        ("table-scroll", Size::new(420., 260.), || {
+            AnyView::new(items::table::horizontal_scroll())
+        }),
+    ];
+    for (name, size, build) in stories {
+        let Some(mut app) = app(
+            *size,
+            view! { <div class="flex h-full w-full items-center justify-center bg-background p-6 text-foreground">{build()}</div> },
+        ) else {
+            return;
+        };
+        assert_themes(&mut app, name);
+    }
+}
+
+#[test]
+fn resizable_snapshots() {
+    let stories: &[Story] = &[
+        ("resizable", Size::new(640., 360.), || {
+            AnyView::new(items::resizable::default())
+        }),
+        ("resizable-nested", Size::new(640., 360.), || {
+            AnyView::new(items::resizable::nested_and_collapsible())
+        }),
+    ];
+    for (name, size, build) in stories {
+        let Some(mut app) = app(
+            *size,
+            view! { <div class="flex h-full w-full items-center justify-center bg-background p-6 text-foreground">{build()}</div> },
+        ) else {
+            return;
+        };
+        assert_themes(&mut app, name);
+    }
+}
+
+#[test]
+fn sheet_snapshots() {
+    let Some(mut app) = app(
+        Size::new(640., 420.),
+        view! { <div class="h-full w-full bg-background p-6 text-foreground">{items::sheet::default()}</div> },
+    ) else {
+        return;
+    };
+    app.click(Query::by_name("Open sheet")).unwrap();
+    assert_themes(&mut app, "sheet");
+}

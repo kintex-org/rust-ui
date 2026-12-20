@@ -296,6 +296,30 @@
       "version": "0.1.0",
       "categories": ["form"],
       "item": "items/input-group.json"
+    },
+    {
+      "name": "table",
+      "type": "component",
+      "description": "Table with shared grid columns, header, body, footer, caption, selected rows, hover, horizontal scrolling, and truncating cells",
+      "version": "0.1.0",
+      "categories": ["display", "layout"],
+      "item": "items/table.json"
+    },
+    {
+      "name": "resizable",
+      "type": "component",
+      "description": "Resizable panel group with panels and draggable handles, controlled sizes, constraints, collapsible panels, and keyboard resizing",
+      "version": "0.1.0",
+      "categories": ["layout"],
+      "item": "items/resizable.json"
+    },
+    {
+      "name": "sheet",
+      "type": "component",
+      "description": "Side sheet sliding from any of four edges with overlay, header, scrolling body, footer, and close button",
+      "version": "0.1.0",
+      "categories": ["overlay"],
+      "item": "items/sheet.json"
     }
   ]
 }
