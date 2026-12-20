@@ -1394,6 +1394,7 @@ impl HeadlessApp {
     ) {
         let event = KeyEvent {
             physical_key: key.clone(),
+            key_without_modifiers: key.clone(),
             key,
             state,
             modifiers,

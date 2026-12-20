@@ -407,7 +407,11 @@ impl Shortcut {
             parts.push(String::from(if mac { "⇧" } else { "Shift" }));
         }
         if self.meta {
-            parts.push(String::from(if mac { "⌘" } else { "Cmd" }));
+            parts.push(String::from(match platform {
+                TextPlatform::MacOs => "⌘",
+                TextPlatform::Windows => "Win",
+                TextPlatform::Linux => "Super",
+            }));
         }
         parts.push(match self.key {
             ShortcutKey::Named(named) => key_label(named, platform).to_string(),
@@ -462,9 +466,18 @@ impl Shortcut {
             parts.push(String::from("Shift"));
         }
         if self.meta {
-            parts.push(String::from("Command"));
+            parts.push(String::from(match platform {
+                TextPlatform::MacOs => "Command",
+                TextPlatform::Windows => "Windows",
+                TextPlatform::Linux => "Super",
+            }));
         }
         let key = match self.key {
+            ShortcutKey::Named(NamedKey::Meta) => match platform {
+                TextPlatform::MacOs => String::from("Command"),
+                TextPlatform::Windows => String::from("Windows"),
+                TextPlatform::Linux => String::from("Super"),
+            },
             ShortcutKey::Named(named) => spoken_key(named).to_string(),
             ShortcutKey::Character(character) => spoken_character(character),
         };
@@ -472,10 +485,33 @@ impl Shortcut {
         parts.join(" ")
     }
 
-    /// Returns whether the shortcut would type text without a Command/Control/Alt
-    /// modifier and must therefore stay out of the way of focused text fields.
-    pub(crate) fn is_typing_text(&self) -> bool {
-        !self.control && !self.alt && !self.meta
+    /// Returns whether an unmodified shortcut key belongs to a focused text
+    /// field: characters and Space type text, and the named editing/navigation
+    /// keys keep their field meaning. Function keys, Escape and other named
+    /// keys remain available to app-wide shortcuts.
+    pub(crate) fn belongs_to_text_field(&self) -> bool {
+        if self.control || self.alt || self.meta {
+            return false;
+        }
+        match self.key {
+            ShortcutKey::Character(_) => true,
+            ShortcutKey::Named(named) => matches!(
+                named,
+                NamedKey::Space
+                    | NamedKey::Enter
+                    | NamedKey::Tab
+                    | NamedKey::Backspace
+                    | NamedKey::Delete
+                    | NamedKey::ArrowUp
+                    | NamedKey::ArrowDown
+                    | NamedKey::ArrowLeft
+                    | NamedKey::ArrowRight
+                    | NamedKey::Home
+                    | NamedKey::End
+                    | NamedKey::PageUp
+                    | NamedKey::PageDown
+            ),
+        }
     }
 
     fn modifiers_match(&self, modifiers: Modifiers) -> bool {
@@ -485,15 +521,19 @@ impl Shortcut {
         {
             return false;
         }
-        match self.key {
-            ShortcutKey::Character(character)
-                if !character.is_ascii_alphabetic() && shifted_base(character).is_some() =>
-            {
-                // A shifted symbol may arrive with Shift even when the shortcut
-                // string named the character directly.
-                !self.shift || modifiers.shift
-            }
-            _ => self.shift == modifiers.shift,
+        // Letters and named keys keep an explicit Shift rule. Digits and
+        // symbols may need Shift on some layouts (German "/" = Shift+7,
+        // French digits), so a matching produced character does not depend on
+        // whether Shift was held, unless the shortcut itself names Shift.
+        let strict_shift = match self.key {
+            ShortcutKey::Named(_) => true,
+            ShortcutKey::Character(character) if character.is_ascii_alphabetic() => true,
+            ShortcutKey::Character(_) => false,
+        };
+        if strict_shift {
+            self.shift == modifiers.shift
+        } else {
+            !self.shift || modifiers.shift
         }
     }
 
@@ -504,7 +544,15 @@ impl Shortcut {
         if self.matches_actual(&key.key, key.modifiers) {
             return true;
         }
-        if !is_latin_logical_key(&key.key) {
+        if key.modifiers.alt
+            && key.key_without_modifiers != Key::Unidentified
+            && self.matches_actual(&key.key_without_modifiers, key.modifiers)
+        {
+            return true;
+        }
+        let without_is_latin = key.key_without_modifiers == Key::Unidentified
+            || is_latin_logical_key(&key.key_without_modifiers);
+        if !is_latin_logical_key(&key.key) || (key.modifiers.alt && !without_is_latin) {
             return self.matches_actual(&key.physical_key, key.modifiers);
         }
         false
@@ -535,12 +583,6 @@ impl Shortcut {
                     && let Some(base) = shifted_base(actual)
                 {
                     return base == expected;
-                }
-                if !self.shift
-                    && modifiers.shift
-                    && let Some(base) = shifted_base(expected)
-                {
-                    return base == actual;
                 }
                 false
             }
@@ -785,13 +827,11 @@ fn key_label(named: NamedKey, platform: TextPlatform) -> &'static str {
                 "Alt"
             }
         }
-        NamedKey::Meta => {
-            if mac {
-                "⌘"
-            } else {
-                "Cmd"
-            }
-        }
+        NamedKey::Meta => match platform {
+            TextPlatform::MacOs => "⌘",
+            TextPlatform::Windows => "Win",
+            TextPlatform::Linux => "Super",
+        },
         NamedKey::CapsLock => {
             if mac {
                 "⇪"
@@ -1683,24 +1723,40 @@ impl ShortcutHost {
     }
 }
 
+/// Returns whether Ctrl+Alt is AltGr text input on this platform.
+///
+/// macOS has no AltGr, and Ctrl+Option can deliver text or control characters
+/// there, so only Windows and Linux suppress Ctrl+Alt shortcuts when visible
+/// text was produced.
+pub(crate) fn altgr_text_input(
+    platform: TextPlatform,
+    modifiers: Modifiers,
+    text: Option<&str>,
+) -> bool {
+    if platform.is_mac() || !(modifiers.control && modifiers.alt) {
+        return false;
+    }
+    text.is_some_and(|text| text.chars().any(|character| !character.is_control()))
+}
+
 /// Dispatches an application-wide shortcut for a pressed key event.
 ///
 /// Returns `true` when a registration handled the event. Matching and handler
 /// invocation happen without holding the registry borrow, so handlers may
 /// register or remove shortcuts and remove their own component safely.
-pub(crate) fn handle_key_shortcut(tree: &mut UiTree, key: &KeyEvent, input: &InputEvent) -> bool {
+pub(crate) fn handle_key_shortcut(
+    tree: &mut UiTree,
+    key: &KeyEvent,
+    input: &InputEvent,
+    platform: TextPlatform,
+) -> bool {
     if key.state != KeyState::Pressed {
         return false;
     }
     if key.is_composing || tree.ime_composition.is_some() {
         return false;
     }
-    // AltGr (Ctrl+Alt on Windows/Linux layouts) produces text and must never
-    // fire a Ctrl+Alt shortcut.
-    if key.modifiers.control
-        && key.modifiers.alt
-        && key.text.as_deref().is_some_and(|text| !text.is_empty())
-    {
+    if altgr_text_input(platform, key.modifiers, key.text.as_deref()) {
         return false;
     }
     let focused = tree.focus.focused().filter(|id| tree.node(*id).is_some());
@@ -1717,7 +1773,7 @@ pub(crate) fn handle_key_shortcut(tree: &mut UiTree, key: &KeyEvent, input: &Inp
             .filter(|entry| entry.active.get())
             .filter(|entry| entry.shortcut.matches_key_event(key))
             .filter(|entry| !key.repeat || entry.repeats)
-            .filter(|entry| !(text_field && entry.shortcut.is_typing_text()))
+            .filter(|entry| !(text_field && entry.shortcut.belongs_to_text_field()))
             .filter(|entry| {
                 modal_index.is_none_or(|index| {
                     entry.allow_in_modal || registration_in_modal(tree, index, entry.overlay)
@@ -1826,6 +1882,88 @@ mod tests {
             let reparsed = Shortcut::parse_for(&canonical, platform).unwrap();
             assert_eq!(reparsed, shortcut, "{text:?} -> {canonical:?}");
         }
+    }
+
+    #[test]
+    fn altgr_text_rule_is_platform_specific() {
+        let modifiers = Modifiers::new(false, true, true, false);
+        assert!(!altgr_text_input(TextPlatform::MacOs, modifiers, Some("@")));
+        assert!(!altgr_text_input(
+            TextPlatform::MacOs,
+            modifiers,
+            Some("\u{1}")
+        ));
+        assert!(altgr_text_input(TextPlatform::Linux, modifiers, Some("@")));
+        assert!(altgr_text_input(
+            TextPlatform::Windows,
+            modifiers,
+            Some("@")
+        ));
+        assert!(!altgr_text_input(
+            TextPlatform::Linux,
+            modifiers,
+            Some("\u{1}")
+        ));
+        assert!(!altgr_text_input(
+            TextPlatform::Windows,
+            modifiers,
+            Some("\u{1}")
+        ));
+        assert!(!altgr_text_input(TextPlatform::Linux, modifiers, None));
+    }
+
+    #[test]
+    fn dispatch_applies_altgr_rule_per_platform() {
+        let shortcut = Shortcut::parse_for("Ctrl+Alt+K", TextPlatform::Linux).unwrap();
+        for (platform, expected) in [
+            (TextPlatform::MacOs, true),
+            (TextPlatform::Linux, false),
+            (TextPlatform::Windows, false),
+        ] {
+            let fired = crate::reactive::signal(false);
+            let flag = fired;
+            let mut tree = UiTree::new();
+            tree.mount_view(crate::view::component(
+                "AltGrPlatform",
+                crate::view::SourceLocation::new("shortcut.rs", 1, 1),
+                move || {
+                    use_shortcut(shortcut, move |_cx| {
+                        flag.set(true);
+                        true
+                    });
+                    crate::view::div()
+                },
+            ));
+            let mut key = KeyEvent::new(Key::Character(String::from("k")), KeyState::Pressed);
+            key.modifiers = Modifiers::new(false, true, true, false);
+            key.text = Some(String::from("@"));
+            let input = InputEvent::Key(key.clone());
+            let handled = handle_key_shortcut(&mut tree, &key, &input, platform);
+            assert_eq!(handled, expected, "{platform:?}");
+            assert_eq!(fired.get(), expected, "{platform:?}");
+        }
+    }
+
+    #[test]
+    fn option_uses_key_without_modifiers() {
+        let mut event = KeyEvent::new(Key::Character(String::from("@")), KeyState::Pressed)
+            .with_physical_key(Key::Character(String::from("l")))
+            .with_key_without_modifiers(Key::Character(String::from("l")));
+        event.modifiers = Modifiers::new(false, false, true, false);
+        event.text = Some(String::from("@"));
+        let shortcut = Shortcut::parse_for("Alt+L", TextPlatform::MacOs).unwrap();
+        assert!(shortcut.matches_key_event(&event));
+        let shortcut = Shortcut::parse_for("Alt+L", TextPlatform::Linux).unwrap();
+        assert!(shortcut.matches_key_event(&event));
+
+        // On a non-Latin layout the physical fallback still applies even when
+        // Option produced an ASCII symbol or the layout key is non-Latin.
+        let mut cyrillic = KeyEvent::new(Key::Character(String::from("@")), KeyState::Pressed)
+            .with_physical_key(Key::Character(String::from("k")))
+            .with_key_without_modifiers(Key::Character(String::from("л")));
+        cyrillic.modifiers = Modifiers::new(false, false, true, false);
+        let shortcut = Shortcut::parse_for("Alt+K", TextPlatform::MacOs).unwrap();
+        assert!(shortcut.matches_key_event(&cyrillic));
     }
 
     #[test]

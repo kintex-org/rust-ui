@@ -1611,10 +1611,14 @@ the parsed `muda::accelerator::Accelerator` with the direct menu string.
 
 Labels are platform-aware: `label()`/`label_for(platform)` produce Apple's
 modifier order with symbols on macOS (`⌃⌥⇧⌘K`, `↩`, `⎋`, `↑`) and `+`-joined
-names elsewhere (`Ctrl+Alt+Shift+K`, `Enter`, `Esc`, `↑`);
+names elsewhere (`Ctrl+Alt+Shift+K`, `Enter`, `Esc`, `↑`). Meta is `⌘`/
+`Command` on macOS, `Win`/`Windows` on Windows and `Super` on Linux;
 `parts()`/`parts_for(platform)` yield the individual keys for `KbdGroup`;
 `spoken_label()`/`spoken_label_for(platform)` yield accessibility text such
-as `Command K` or `Control K`. `Display` uses the target-platform label.
+as `Command K`, `Windows K` or `Super K`. `Display` uses the target-platform
+label. The parser accepts no main-keyboard `Plus` token because the native
+menu parser (`muda`) only names `NumpadPlus`/`NumpadAdd` for the numpad; minus
+is accepted as `-`/`Minus`, and `CmdOrCtrl+=` is the documented zoom-in form.
 
 `use_shortcut(shortcut, handler) -> ShortcutHandle` registers in the
 current reactive `Owner` while a view of a `UiTree` is mounted (the tree
@@ -1643,23 +1647,36 @@ target node.
 
 `UiTree::handle_key` order for a pressed key: focused `KeyDown` handlers run
 first and `prevent_default` suppresses shortcuts; Escape first calls
-`dismiss_top_overlay` (an open normal overlay, dismissable or not, owns Escape
-and blocks the shortcut); then `shortcut::handle_key_shortcut` runs, before
-link activation, static text selection, Tab focus, keyboard scrolling and
-text input. If a shortcut fires, it counts as handled and the remaining
-defaults do not run. Shortcut dispatch ignores active IME compositions
-(`KeyEvent::is_composing` or `tree.ime_composition`) and AltGr (`Ctrl+Alt`
-with non-empty produced text). Repeats are skipped unless the registration
-sets `repeat(true)`. A focused editable text field (`pipeline::is_text_field`)
-blocks shortcuts without Command/Control/Alt (`is_typing_text`), while
-Command/Control/Alt shortcuts still fire; text field editing keys are kept by
-their `KeyDown` `prevent_default`. Matching compares Control/Alt/Meta exactly
-and Shift explicitly, ignores Caps Lock, compares characters case-insensitively,
-maps shifted symbols (`CmdOrCtrl+Shift+/` arriving as `"?"`), and uses
-`physical_key` only when the logical key is not a single ASCII character or
-named key, so Latin layouts (Dvorak, QWERTZ) match the logical label while
-Cyrillic layouts match ASCII shortcuts through the physical key; Alt+T on
-macOS matches through the physical key even when Option produces `"†"` text.
+`dismiss_top_overlay`, and only a successful dismissal consumes Escape before
+shortcuts (a non-modal overlay with `dismiss_on_escape(false)` lets the
+app-wide Escape shortcut through, while a modal without Escape dismissal
+still blocks outside shortcuts through the modal rule); then
+`shortcut::handle_key_shortcut` runs, before link activation, static text
+selection, Tab focus, keyboard scrolling and text input. If a shortcut fires,
+it counts as handled and the remaining defaults do not run. Shortcut dispatch
+ignores active IME compositions (`KeyEvent::is_composing` or
+`tree.ime_composition`). AltGr suppression (Ctrl+Alt with non-control produced
+text) applies only to Windows and Linux; macOS has no AltGr, and control
+characters alone do not count as text. Repeats are skipped unless the
+registration sets `repeat(true)`. A focused editable text field
+(`pipeline::is_text_field`) blocks unmodified characters, Space, Enter, Tab,
+Backspace, Delete, arrows, Home/End and PageUp/PageDown; function keys,
+Escape and other named keys still fire, as do Command/Control/Alt shortcuts.
+Text field editing keys are also kept by their `KeyDown` `prevent_default`.
+
+Matching compares Control/Alt/Meta exactly and ignores Caps Lock. Letters and
+named keys keep an explicit Shift rule; digits and symbols match by produced
+character, so Shift needed by a layout (German `/` = Shift+7, `=` = Shift+0;
+French AZERTY digits) does not matter unless the shortcut names Shift. Case is
+case-insensitive, `CmdOrCtrl+Shift+/` also matches `"?"`, and letters keep
+strict Shift. `KeyEvent` carries `key_without_modifiers` (a public field filled
+from winit's `key_without_modifiers`; adding it is breaking for struct
+literals, `KeyEvent::new` leaves it `Unidentified`); when Alt/Option is held,
+matching also tries that key, so macOS Option results such as `@`, `[` or `|`
+and dead keys still match `Alt+L`, `Alt+5`, `Alt+7` or `Alt+N`, and QWERTZ
+`Alt+Z` matches the key labelled Z instead of physical Y. The physical fallback
+remains for non-Latin layouts (Cyrillic `CmdOrCtrl+K` through physical `k`).
+Text input continues to receive the original `key` and `text` unchanged.
 
 **Modal layers:** while `top_modal_index()` is open, dispatch skips
 registrations unless `allow_in_modal` is set or the registration is inside
@@ -1668,7 +1685,8 @@ id at registration time; it is inside when that id is the modal's own layer or
 its placeholder is logically within the modal content (`UiTree::is_within`).
 This reuses the tree's existing modal overlay entries and focus-trap stack
 (no second modal mechanism). Escape dismissal of overlays runs before
-shortcuts, so an open overlay wins over app-wide Escape.
+shortcuts; only a dismissed overlay wins over app-wide Escape, while a modal
+that ignores Escape still blocks outside shortcuts through this rule.
 
 **Native menu interaction:** On macOS the operating system normally consumes
 a key event matching a menu accelerator before the window receives it (Windows

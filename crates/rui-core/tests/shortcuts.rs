@@ -54,6 +54,21 @@ fn key_event_full(
     InputEvent::Key(event)
 }
 
+fn key_event_without_modifiers(
+    key: Key,
+    key_without_modifiers: Key,
+    physical_key: Key,
+    modifiers: Modifiers,
+    text: Option<&str>,
+) -> InputEvent {
+    let mut event = KeyEvent::new(key, KeyState::Pressed)
+        .with_physical_key(physical_key)
+        .with_key_without_modifiers(key_without_modifiers);
+    event.modifiers = modifiers;
+    event.text = text.map(str::to_string);
+    InputEvent::Key(event)
+}
+
 fn flush(tree: &mut UiTree) {
     tree.handle_event(InputEvent::ModifiersChanged(Modifiers::NONE));
 }
@@ -130,6 +145,24 @@ fn parsing_resolves_platform_modifiers_and_errors_name_the_bad_part() {
         ShortcutError::UnknownKey {
             token: String::from("NotAKey")
         }
+    );
+    assert_eq!(
+        Shortcut::parse("CmdOrCtrl+Plus").unwrap_err(),
+        ShortcutError::UnknownKey {
+            token: String::from("Plus")
+        }
+    );
+    assert_eq!(
+        Shortcut::parse_for("CmdOrCtrl+Minus", TextPlatform::Linux)
+            .unwrap()
+            .menu_shortcut(),
+        "Ctrl+-"
+    );
+    assert_eq!(
+        Shortcut::parse_for("CmdOrCtrl+=", TextPlatform::Linux)
+            .unwrap()
+            .menu_shortcut(),
+        "Ctrl+="
     );
     assert_eq!(
         Shortcut::parse("Ctrl+Shift+C+A").unwrap_err(),
@@ -237,6 +270,14 @@ fn labels_parts_and_spoken_text_follow_platform_conventions() {
             .parts_for(TextPlatform::MacOs),
         vec!["⇧", "K"]
     );
+
+    let meta = Shortcut::parse_for("Meta+K", TextPlatform::Linux).unwrap();
+    assert_eq!(meta.parts_for(TextPlatform::Windows), vec!["Win", "K"]);
+    assert_eq!(meta.spoken_label_for(TextPlatform::Windows), "Windows K");
+    assert_eq!(meta.parts_for(TextPlatform::Linux), vec!["Super", "K"]);
+    assert_eq!(meta.spoken_label_for(TextPlatform::Linux), "Super K");
+    assert_eq!(meta.parts_for(TextPlatform::MacOs), vec!["⌘", "K"]);
+    assert_eq!(meta.spoken_label_for(TextPlatform::MacOs), "Command K");
 }
 
 #[test]
@@ -456,7 +497,7 @@ fn text_fields_keep_editing_keys_and_block_typing_shortcuts() {
 }
 
 #[test]
-fn altgr_with_text_and_ime_composition_never_fire_shortcuts() {
+fn altgr_and_ime_composition_rules_for_shortcuts() {
     let fired = Rc::new(Cell::new(0_u32));
     let flag = Rc::clone(&fired);
     let shortcut = Shortcut::parse_for("Ctrl+Alt+K", TextPlatform::Linux).unwrap();
@@ -473,7 +514,33 @@ fn altgr_with_text_and_ime_composition_never_fire_shortcuts() {
         false,
         false,
     ));
-    assert_eq!(fired.get(), 0, "Ctrl+Alt with produced text is AltGr");
+    let target = TextPlatform::default();
+    let mut expected = if target == TextPlatform::MacOs {
+        assert_eq!(
+            fired.get(),
+            1,
+            "macOS has no AltGr: Ctrl+Option+text still fires shortcuts"
+        );
+        1
+    } else {
+        assert_eq!(fired.get(), 0, "Ctrl+Alt with produced text is AltGr");
+        0
+    };
+    // Control characters do not count as AltGr text on any platform.
+    tree.handle_event(key_event_full(
+        Key::Character(String::from("k")),
+        Key::Character(String::from("k")),
+        altgr,
+        Some("\u{1}"),
+        false,
+        false,
+    ));
+    expected += 1;
+    assert_eq!(
+        fired.get(),
+        expected,
+        "control characters are not treated as AltGr text"
+    );
     tree.handle_event(key_event_full(
         Key::Character(String::from("k")),
         Key::Character(String::from("k")),
@@ -482,9 +549,10 @@ fn altgr_with_text_and_ime_composition_never_fire_shortcuts() {
         false,
         false,
     ));
+    expected += 1;
     assert_eq!(
         fired.get(),
-        1,
+        expected,
         "Ctrl+Alt without text can still be a shortcut"
     );
 
@@ -719,8 +787,41 @@ fn overlay_escape_wins_over_an_app_wide_escape_shortcut() {
         },
     ));
     assert!(tree.handle_event(key_event(Key::Named(NamedKey::Escape), Modifiers::NONE)));
+    assert!(!blocked.get(), "the overlay did not dismiss");
+    assert!(
+        fired.get(),
+        "a non-modal overlay without Escape dismissal lets the shortcut fire"
+    );
+
+    let blocked = Rc::new(Cell::new(false));
+    let blocked_flag = Rc::clone(&blocked);
+    let fired = Rc::new(Cell::new(false));
+    let fired_flag = Rc::clone(&fired);
+    let escape = Shortcut::parse("Escape").unwrap();
+    let mut tree = UiTree::new();
+    tree.mount_view(component(
+        "ModalWithoutEscapeDismissal",
+        SourceLocation::new("shortcuts.rs", 1, 1),
+        move || {
+            use_shortcut(escape, move |_cx| {
+                fired_flag.set(true);
+                true
+            });
+            div().child(
+                Portal::new()
+                    .modal(true)
+                    .dismiss_on_escape(false)
+                    .on_dismiss(move |_reason| blocked_flag.set(true))
+                    .child(div().attr("tabindex", "0")),
+            )
+        },
+    ));
+    tree.handle_event(key_event(Key::Named(NamedKey::Escape), Modifiers::NONE));
     assert!(!blocked.get());
-    assert!(!fired.get(), "an open overlay still owns Escape");
+    assert!(
+        !fired.get(),
+        "a modal dialog without Escape dismissal still blocks outside shortcuts"
+    );
 
     let fired = Rc::new(Cell::new(false));
     let fired_flag = Rc::clone(&fired);
@@ -1219,4 +1320,232 @@ fn shortcut_is_a_copy_value() {
     let shortcut = Shortcut::parse_for("Ctrl+K", TextPlatform::Linux).unwrap();
     let copy = shortcut;
     assert_eq!(copy, shortcut);
+}
+
+#[test]
+fn text_fields_allow_function_keys_and_escape() {
+    let log = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let entries: &[(&str, &'static str)] = &[
+        ("F5", "F5"),
+        ("Shift+F5", "Shift+F5"),
+        ("F1", "F1"),
+        ("Escape", "Escape"),
+        ("Space", "Space"),
+        ("Enter", "Enter"),
+        ("Tab", "Tab"),
+        ("Backspace", "Backspace"),
+        ("Delete", "Delete"),
+        ("ArrowLeft", "ArrowLeft"),
+        ("Home", "Home"),
+        ("PageUp", "PageUp"),
+        ("a", "a"),
+    ];
+    let field_ref = NodeRef::new();
+    let focus_ref = field_ref.clone();
+    let mut tree = UiTree::new();
+    let log_for_component = Rc::clone(&log);
+    tree.mount_view(component(
+        "TextFieldShortcutKeys",
+        SourceLocation::new("shortcuts.rs", 1, 1),
+        move || {
+            for (text, name) in entries {
+                let shortcut = Shortcut::parse_for(text, TextPlatform::Linux).unwrap();
+                let log = Rc::clone(&log_for_component);
+                let name = *name;
+                use_shortcut(shortcut, move |_cx| {
+                    log.borrow_mut().push(name);
+                    true
+                });
+            }
+            div()
+                .node_ref(field_ref.clone())
+                .role(AccessRole::TextInput)
+                .attr("tabindex", "0")
+        },
+    ));
+    let field = focus_ref.id().unwrap();
+    tree.focus_mut().focus(field, false);
+
+    let press = |tree: &mut UiTree, key: Key, mods: Modifiers| {
+        tree.handle_event(key_event(key, mods));
+    };
+    press(&mut tree, Key::Named(NamedKey::F5), Modifiers::NONE);
+    press(
+        &mut tree,
+        Key::Named(NamedKey::F5),
+        Modifiers::new(true, false, false, false),
+    );
+    press(&mut tree, Key::Named(NamedKey::F1), Modifiers::NONE);
+    press(&mut tree, Key::Named(NamedKey::Escape), Modifiers::NONE);
+    assert_eq!(*log.borrow(), vec!["F5", "Shift+F5", "F1", "Escape"]);
+
+    log.borrow_mut().clear();
+    for key in [
+        Key::Named(NamedKey::Space),
+        Key::Named(NamedKey::Enter),
+        Key::Named(NamedKey::Tab),
+        Key::Named(NamedKey::Backspace),
+        Key::Named(NamedKey::Delete),
+        Key::Named(NamedKey::ArrowLeft),
+        Key::Named(NamedKey::Home),
+        Key::Named(NamedKey::PageUp),
+        Key::Character(String::from("a")),
+    ] {
+        press(&mut tree, key, Modifiers::NONE);
+    }
+    assert!(
+        log.borrow().is_empty(),
+        "field typing and editing keys stay in the field: {:?}",
+        log.borrow()
+    );
+
+    // The same keys still fire outside a text field.
+    let root = tree.root().unwrap();
+    tree.focus_mut().focus(root, false);
+    press(
+        &mut tree,
+        Key::Character(String::from("a")),
+        Modifiers::NONE,
+    );
+    assert_eq!(*log.borrow(), vec!["a"]);
+}
+
+#[test]
+fn symbols_and_digits_match_layouts_that_need_shift() {
+    fn fires(
+        shortcut_text: &str,
+        platform: TextPlatform,
+        character: &str,
+        mods: Modifiers,
+    ) -> bool {
+        let fired = Rc::new(Cell::new(false));
+        let flag = Rc::clone(&fired);
+        let shortcut = Shortcut::parse_for(shortcut_text, platform).unwrap();
+        let mut tree = mount_shortcut(shortcut, move |_cx| {
+            flag.set(true);
+            true
+        });
+        tree.handle_event(key_event(Key::Character(String::from(character)), mods));
+        fired.get()
+    }
+
+    for platform in [TextPlatform::MacOs, TextPlatform::Linux] {
+        let command = modifiers(platform, false);
+        let shift_command = modifiers(platform, true);
+
+        assert!(
+            fires("CmdOrCtrl+/", platform, "/", shift_command),
+            "German Shift+7 is / on {platform:?}"
+        );
+        assert!(fires("CmdOrCtrl+/", platform, "/", command));
+        assert!(!fires("CmdOrCtrl+/", platform, "?", shift_command));
+        assert!(
+            fires("CmdOrCtrl+Shift+/", platform, "/", shift_command),
+            "explicit Shift matches /"
+        );
+        assert!(fires("CmdOrCtrl+Shift+/", platform, "?", shift_command));
+        assert!(!fires("CmdOrCtrl+Shift+/", platform, "/", command));
+        assert!(
+            fires("CmdOrCtrl+=", platform, "=", shift_command),
+            "German Shift+0 is ="
+        );
+        assert!(fires("CmdOrCtrl+;", platform, ";", shift_command));
+        assert!(
+            fires("CmdOrCtrl+1", platform, "1", shift_command),
+            "AZERTY Shift+1 is 1"
+        );
+        assert!(fires("CmdOrCtrl+?", platform, "?", shift_command));
+        assert!(
+            !fires("CmdOrCtrl+?", platform, "/", shift_command),
+            "Ctrl+? does not match the base slash character"
+        );
+        assert!(
+            !fires("CmdOrCtrl+K", platform, "K", shift_command),
+            "letters keep the strict Shift rule"
+        );
+        assert!(fires("CmdOrCtrl+Shift+K", platform, "K", shift_command));
+    }
+}
+
+#[test]
+fn option_uses_key_without_modifiers_on_mac() {
+    let log = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let entries: &[(&str, &'static str)] = &[
+        ("Alt+L", "L"),
+        ("Alt+5", "5"),
+        ("Alt+7", "7"),
+        ("Alt+N", "N"),
+        ("Alt+Z", "Z"),
+    ];
+    let log_for_component = Rc::clone(&log);
+    let mut tree = UiTree::new();
+    tree.mount_view(component(
+        "MacOptionShortcuts",
+        SourceLocation::new("shortcuts.rs", 1, 1),
+        move || {
+            for (text, name) in entries {
+                let shortcut = Shortcut::parse_for(text, TextPlatform::MacOs).unwrap();
+                let log = Rc::clone(&log_for_component);
+                let name = *name;
+                use_shortcut(shortcut, move |_cx| {
+                    log.borrow_mut().push(name);
+                    true
+                });
+            }
+            div()
+        },
+    ));
+    let option = modifiers_with(false, true, false, false);
+    tree.handle_event(key_event_without_modifiers(
+        Key::Character(String::from("@")),
+        Key::Character(String::from("l")),
+        Key::Character(String::from("l")),
+        option,
+        Some("@"),
+    ));
+    assert_eq!(*log.borrow(), vec!["L"], "German Mac Option+L is @");
+    log.borrow_mut().clear();
+
+    tree.handle_event(key_event_without_modifiers(
+        Key::Character(String::from("[")),
+        Key::Character(String::from("5")),
+        Key::Character(String::from("5")),
+        option,
+        Some("["),
+    ));
+    assert_eq!(*log.borrow(), vec!["5"]);
+    log.borrow_mut().clear();
+
+    tree.handle_event(key_event_without_modifiers(
+        Key::Character(String::from("|")),
+        Key::Character(String::from("7")),
+        Key::Character(String::from("7")),
+        option,
+        Some("|"),
+    ));
+    assert_eq!(*log.borrow(), vec!["7"]);
+    log.borrow_mut().clear();
+
+    tree.handle_event(key_event_without_modifiers(
+        Key::Unidentified,
+        Key::Character(String::from("n")),
+        Key::Character(String::from("n")),
+        option,
+        None,
+    ));
+    assert_eq!(*log.borrow(), vec!["N"], "dead key Option+N matches N");
+    log.borrow_mut().clear();
+
+    tree.handle_event(key_event_without_modifiers(
+        Key::Character(String::from("Ω")),
+        Key::Character(String::from("z")),
+        Key::Character(String::from("y")),
+        option,
+        None,
+    ));
+    assert_eq!(
+        *log.borrow(),
+        vec!["Z"],
+        "QWERTZ Option+Z matches without modifiers, not physical Y"
+    );
 }

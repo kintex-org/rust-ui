@@ -4886,16 +4886,19 @@ impl UiTree {
                 if !default_prevented
                     && !key.is_composing
                     && matches!(key.key, Key::Named(NamedKey::Escape))
+                    && self.dismiss_top_overlay(DismissReason::Escape)
                 {
-                    let had_overlay = self.top_dismissable_index().is_some();
-                    if self.dismiss_top_overlay(DismissReason::Escape) || had_overlay {
-                        handled = true;
-                        default_prevented = true;
-                    }
+                    handled = true;
+                    default_prevented = true;
                 }
                 if !default_prevented
                     && !key.is_composing
-                    && crate::shortcut::handle_key_shortcut(self, key, input)
+                    && crate::shortcut::handle_key_shortcut(
+                        self,
+                        key,
+                        input,
+                        crate::shortcut::TextPlatform::default(),
+                    )
                 {
                     handled = true;
                     default_prevented = true;
@@ -7573,6 +7576,7 @@ impl UiTree {
                     let input = InputEvent::Key(KeyEvent {
                         key: Key::Named(named),
                         physical_key: Key::Unidentified,
+                        key_without_modifiers: Key::Unidentified,
                         state: KeyState::Pressed,
                         modifiers: Modifiers::NONE,
                         text: None,

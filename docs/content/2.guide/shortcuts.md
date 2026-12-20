@@ -154,10 +154,39 @@ assert!(matches!(entry, rui::MenuEntry::Item { .. }));
 
 On macOS the label uses Apple's modifier order (control, option, shift,
 command) and symbols such as `⌃⌥⇧⌘K`; elsewhere modifiers are joined with
-`+`, as in `Ctrl+Alt+Shift+K`. Enter, Escape, arrows and function keys have
+`+`, as in `Ctrl+Alt+Shift+K`. Meta is labelled `Win`/`Windows` on Windows and
+`Super` on Linux. Enter, Escape, arrows and function keys have
 platform-appropriate names (`↩`, `⎋`, `↑` on macOS; `Enter`, `Esc`, `↑`
 elsewhere). The spoken text uses full modifier names (`Command K`,
 `Control K`, `Option T`).
+
+## Layouts, symbols and Option
+
+Matching uses the logical key and its produced character, with these layout
+rules:
+
+- Letters and named keys keep an explicit Shift rule: `Shift+K` arrives as
+  `"K"`, and `K` does not match a shifted key.
+- Digits and symbols follow the produced character, so the Shift that a
+  layout needs to produce it does not matter unless the shortcut names Shift:
+  on a German keyboard `CmdOrCtrl+/` matches `/` (Shift+7), `CmdOrCtrl+=`
+  matches `=` (Shift+0), and on French AZERTY `CmdOrCtrl+1` matches a shifted
+  `1`. `CmdOrCtrl+Shift+/` also matches both `/` and `?`. Letters stay strict.
+- Option/Alt on macOS changes the logical key (`Option+L` is `@`, `Option+5`
+  is `[`, `Option+7` is `|`, `Option+N` is a dead key). Matching uses the
+  layout key without modifiers (`KeyEvent::key_without_modifiers`, carried
+  from winit) while Alt is held, so `Alt+L`, `Alt+5`, `Alt+7` and `Alt+N`
+  match without depending on the produced text. On German QWERTZ `Alt+Z`
+  matches the key labelled Z rather than physical Y. The physical fallback is
+  kept for non-Latin layouts such as Cyrillic, where `CmdOrCtrl+K` still works
+  through the physical key position.
+- The menu parser (`muda`) has no accelerator name for the main-keyboard plus
+  key; it only knows `NumpadPlus`/`NumpadAdd` for the numeric keypad. Write
+  zoom in as `CmdOrCtrl+=`, not `CmdOrCtrl+Plus` or `CmdOrCtrl++` (both are
+  parse errors). On a US layout press the `=`/`+` key without Shift, or use
+  `CmdOrCtrl+Shift+=` for the shifted plus symbol. On a German layout `=` is
+  Shift+0, so `CmdOrCtrl+=` matches the `=` key; the separate unshifted `+`
+  key produces `+` and does not match `CmdOrCtrl+=`.
 
 ## When a shortcut fires
 
@@ -165,8 +194,11 @@ For a pressed key, `UiTree` resolves shortcuts in this order:
 
 1. The focused element's `KeyDown` handlers run first. If one calls
    `prevent_default`, no shortcut fires.
-2. Escape first goes to the topmost open overlay. An open overlay wins over an
-   app-wide Escape shortcut, even when the overlay has `dismiss_on_escape(false)`.
+2. Escape first goes to the topmost open overlay. If the overlay dismisses,
+   it wins over an app-wide Escape shortcut. A non-modal overlay with
+   `dismiss_on_escape(false)` does not dismiss and lets the app-wide Escape
+   shortcut through; a modal dialog with `dismiss_on_escape(false)` still
+   blocks outside shortcuts through the modal rule.
 3. Registered shortcuts are checked from newest to oldest. The first enabled
    handler that returns `true` handles the event, so neither scrolling, text
    input, Tab focus, link activation nor other defaults run afterwards.
@@ -175,14 +207,19 @@ For a pressed key, `UiTree` resolves shortcuts in this order:
 
 Text fields keep their editing keys: their `KeyDown` handler prevents default
 for Command/Ctrl+A, C, X, V, Z and the arrow keys before shortcuts are
-considered. A shortcut that would type text (no Command, Control or Alt, for
-example `/` or Shift+`/`, which produces `?`) never fires while an editable
-text field is focused. Shortcuts with Command/Control/Alt still fire in fields.
+considered. Without Command, Control or Alt, a focused editable text field
+owns characters, Space, Enter, Tab, Backspace, Delete, the arrow keys and
+Home/End/PageUp/PageDown; those shortcuts do not fire there. Function keys
+(`F1`, `F5`, `Shift+F5`, ...), Escape and other named keys still fire in a
+field, as do shortcuts with Command/Control/Alt (for example `CmdOrCtrl+/`).
 
 Two input cases never trigger a shortcut: an active IME composition
-(`KeyEvent::is_composing` or a preedit on the focused editor) and AltGr,
-recognized as Ctrl+Alt together with produced text. Alt+T on macOS is not
-AltGr: Option+T produces a character as text, and the shortcut still fires.
+(`KeyEvent::is_composing` or a preedit on the focused editor), and AltGr on
+Windows and Linux, recognized as Ctrl+Alt together with non-control produced
+text. Control characters alone do not count as AltGr text. macOS has no
+AltGr, so Ctrl+Option shortcuts can still fire when the combination delivers
+text (for example `Ctrl+Alt+K`). Alt+T on macOS is not suppressed either:
+Option+T produces a character as text, and the shortcut still fires.
 
 Matching is case-insensitive and ignores Caps Lock. Shift is significant and
 handled explicitly: `Shift+K` arrives as logical `"K"`, and
@@ -211,7 +248,9 @@ shortcuts fire by default. A registration made in the main tree or in a
 non-modal overlay outside it is skipped. A registration made inside the modal
 content (via the overlay's `OverlayContext`) still fires, and an outside
 registration can opt in with `.allow_in_modal(true)` — useful for a global
-Escape or a command palette toggle while a dialog is open.
+Escape or a command palette toggle while a dialog is open. This modal rule is
+what blocks an outside Escape shortcut when a modal has
+`dismiss_on_escape(false)`.
 
 ## Native menus
 

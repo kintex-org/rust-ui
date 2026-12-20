@@ -673,6 +673,8 @@ mod tests {
             "Escape",
             "CmdOrCtrl+Shift+K",
             "Ctrl+Shift+/",
+            "CmdOrCtrl+=",
+            "CmdOrCtrl+Minus",
         ] {
             let shortcut = Shortcut::parse(text).unwrap();
             let via_shortcut = plan_menu(&spec(vec![item(
@@ -735,12 +737,29 @@ mod tests {
 
     #[test]
     fn plan_accepts_common_shortcuts() {
-        for shortcut in ["CmdOrCtrl+Q", "Shift+Alt+KeyX", "F12", "CmdOrCtrl+Shift+P"] {
+        for shortcut in [
+            "CmdOrCtrl+Q",
+            "Shift+Alt+KeyX",
+            "F12",
+            "CmdOrCtrl+Shift+P",
+            "CmdOrCtrl+=",
+            "CmdOrCtrl+Minus",
+            "NumpadPlus",
+        ] {
             let menu = spec(vec![item("quit", "Quit", false, Some(shortcut))]);
             assert!(
                 plan_menu(&menu).is_ok(),
                 "shortcut {shortcut:?} rejected: {:?}",
                 plan_menu(&menu).unwrap_err()
+            );
+        }
+        // The menu parser has no name for the main-keyboard plus key; only
+        // the numeric keypad plus is named (NumpadPlus/NumpadAdd).
+        for shortcut in ["CmdOrCtrl+Plus", "Ctrl++", "CmdOrCtrl+-Plus"] {
+            let menu = spec(vec![item("quit", "Quit", false, Some(shortcut))]);
+            assert!(
+                plan_menu(&menu).is_err(),
+                "shortcut {shortcut:?} unexpectedly accepted"
             );
         }
     }

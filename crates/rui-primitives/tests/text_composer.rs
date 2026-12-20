@@ -62,6 +62,7 @@ fn press(key: NamedKey, is_composing: bool, repeat: bool) -> InputEvent {
     InputEvent::Key(KeyEvent {
         key: Key::Named(key),
         physical_key: Key::Named(key),
+        key_without_modifiers: Key::Unidentified,
         state: KeyState::Pressed,
         modifiers: Modifiers::NONE,
         text: None,

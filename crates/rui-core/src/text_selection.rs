@@ -1811,6 +1811,7 @@ mod tests {
         tree.handle_event(InputEvent::Key(KeyEvent {
             key: key.clone(),
             physical_key: key,
+            key_without_modifiers: Key::Unidentified,
             state: KeyState::Pressed,
             modifiers,
             text: None,
