@@ -189,25 +189,36 @@ against it and produces a hostable registry directory with inline contents.
     truncating span, and icons carry `size-4 shrink-0` themselves. `outline`
     uses `ring-1 ring-sidebar-border` with `hover:ring-sidebar-accent` instead
     of the `var(...)` shadow ring, and `tabular-nums` is omitted. Icon mode
-    uses `hidden` for labels, badges, sub menus, group labels, and actions
-    instead of `-mt-8 opacity-0` or group selectors, so they leave the
-    accessibility tree too; `SidebarMenuButton` keeps its accessible name from
-    `label` or its tooltip while collapsed, and its tooltip is gated to the
-    collapsed state through context. `SidebarTrigger` is a pressable with the
-    ghost icon-button classes and an accessible label instead of a `sr-only`
-    span. `SidebarContent` uses `min-h-full` instead of `min-h-svh`, the frame
-    is positioned inside its root (not fixed to the viewport) so previews and
+    uses `hidden` for labels, badges, sub menus, group labels, actions, and the
+    skeleton text instead of `-mt-8 opacity-0` or group selectors, so they leave
+    the accessibility tree too; the skeleton icon keeps `shrink-0` at 16 px.
+    The menu button text is only visually hidden (1 px absolute clip at opacity
+    0), so the children text still names the button in icon mode when no
+    `label` or `tooltip` is given; `label` wins, then the tooltip while
+    collapsed, and the tooltip is gated to the collapsed state through context.
+    `SidebarMenuAction` with `show_on_hover` reveals on `group-hover:`,
+    `focus-visible:`, and `data-[state=open]:`, because `group-focus-within`
+    does not exist. `SidebarTrigger` is a pressable with the ghost icon-button
+    classes and an accessible label instead of a `sr-only` span.
+    `SidebarContent` uses `min-h-full` instead of `min-h-svh`, the frame is
+    positioned inside its root (not fixed to the viewport) so previews and
     embedded layouts clip it, and the right side mirrors with `order-last` and
     a right container. Offcanvas content is `display: none` when collapsed, so
     it takes no focus and is not exposed to accessibility. Nested groups
-    compose the Collapsible item; with `resizable` on the sidebar, the rail is
-    a focusable `separator` named "Resize sidebar" with its pixel width value,
-    pointer capture, arrow keys, and Home/End, and a plain click does not
-    toggle in that mode so it can be focused without collapsing. Dragging never
-    toggles. Cookie persistence and the app-wide Cmd/Ctrl+B shortcut are not
-    part of the item; `use_sidebar().toggle()` can be called from such a
-    handler. `SidebarMenuSkeleton` takes a deterministic `width` percentage
-    (default 70) instead of a random width.
+    compose the Collapsible item; with `resizable` on the sidebar, the frame
+    draws the clamped width between `min_width` and `max_width`, and the rail
+    is a focusable `separator` named "Resize sidebar" with its pixel width
+    value, pointer capture, arrow keys, and Home/End. A plain click does not
+    toggle in that mode so it can be focused without collapsing, and a drag
+    never toggles. While an icon sidebar is collapsed the rail is a
+    non-focusable toggle button instead of an adjustable separator. A drag ends
+    on a mouse move without the primary button pressed; pointer cancel sends a
+    Release to the captured target, while window focus loss sends neither a
+    Release nor a Cancel, so the rail relies on the next move's button state.
+    Cookie persistence and the app-wide Cmd/Ctrl+B shortcut are not part of the
+    item; `use_sidebar().toggle()` can be called from such a handler.
+    `SidebarMenuSkeleton` takes a deterministic `width` percentage (default 70)
+    instead of a random width.
   - Sheet uses `bg-overlay` instead of `bg-black/50`, adds `max-h-full`,
     `overflow-hidden` and `text-foreground` to the panel (scrolling body and no
     document text color), adds `border-border` on side borders, and adds
@@ -242,7 +253,9 @@ against it and produces a hostable registry directory with inline contents.
   `CardDescription`, `CardContent`, `CardFooter` and explicit
   `border-border`), Label (with reactive `disabled`), Separator (`horizontal`
   and `vertical`), Input (TextInput with placeholder, bound value, `disabled`,
-  `invalid` and accessible label), Textarea (multi-line input field),
+  `invalid` and accessible label; `overflow-hidden` clips long text and
+  placeholders to the field like a native input while the focus ring stays
+  outside the clip), Textarea (multi-line input field),
   Checkbox (tri-state with check/minus SVG), RadioGroup (exclusive options
   with dot indicator), Switch (`data-[state=…]:` incl. dark-mode thumb and
   `motion-reduce:`), Slider (single value and two-thumb range), Tabs (compact

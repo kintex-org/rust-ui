@@ -24,25 +24,33 @@
 //   truncating span.
 // - `outline` uses `ring-1 ring-sidebar-border` and `hover:ring-sidebar-accent`
 //   in place of the `shadow-[0_0_0_1px_var(--sidebar-border)]` ring.
-// - Group labels and hidden icon-mode parts use `hidden` instead of
-//   `-mt-8 opacity-0` or group selectors, so they leave the accessibility
-//   tree too. `SidebarContent` uses `min-h-full` instead of `min-h-svh`.
+// - Group labels, badges, sub menus, actions, and the menu skeleton text use
+//   `hidden` instead of `-mt-8 opacity-0` or group selectors, so they leave
+//   the accessibility tree too. The menu button text is visually hidden instead
+//   (1 px absolute clip at opacity 0), so the children text still names the
+//   button in icon mode when no `label` or `tooltip` is given.
+//   `SidebarContent` uses `min-h-full` instead of `min-h-svh`.
 // - `SidebarTrigger` renders a pressable with the ghost icon button classes
 //   and an explicit accessible label instead of a `sr-only` span.
 // - The sidebar frame is positioned inside its root (not `fixed` to the
 //   viewport), so it works in previews and embedded layouts; the root reserves
 //   the gap and mirrors to the right side with `order-last`.
-// - `SidebarMenuButton` keeps its accessible name through `label` or, while
-//   collapsed, its tooltip; the tooltip is gated to collapsed state through
-//   the context (the tooltip item has no `hidden` prop). An optional `icon`
-//   prop takes a `rui::icons` constant because icons cannot be styled through
-//   child selectors. `aria-disabled:` becomes `disabled:`, and `tabular-nums`
-//   is omitted.
+// - `SidebarMenuButton` takes its accessible name from `label`, then the
+//   tooltip while collapsed, then its children text; the tooltip is gated to
+//   collapsed state through the context (the tooltip item has no `hidden`
+//   prop). An optional `icon` prop takes a `rui::icons` constant because icons
+//   cannot be styled through child selectors. `aria-disabled:` becomes
+//   `disabled:`, and `tabular-nums` is omitted. `SidebarMenuAction` with
+//   `show_on_hover` reveals on `focus-visible:`; `group-focus-within` does not
+//   exist, so the rest of the item does not reveal it.
 // - Resizable mode is an optional `Sidebar` setting with pixel bounds in the
-//   provider context. The rail becomes a focusable `separator` with its width
-//   value, pointer capture, arrow keys, and Home/End; a plain click on it does
-//   not toggle in that mode, so it can be focused without collapsing. Dragging
-//   never toggles. `SidebarState` replaces the React hook `useSidebar`.
+//   provider context; the frame draws the clamped width. The rail becomes a
+//   focusable `separator` with its width value, pointer capture, arrow keys, and
+//   Home/End; a plain click on it does not toggle in that mode, so it can be
+//   focused without collapsing. When the sidebar is collapsed to icons, the
+//   rail is a non-focusable toggle button instead of an adjustable separator.
+//   Dragging ends when a move arrives without the primary button pressed.
+//   `SidebarState` replaces the React hook `useSidebar`.
 // - The mobile sheet, cookie persistence, and the app-wide Cmd/Ctrl+B
 //   shortcut are not part of this item; `use_sidebar().toggle()` can be called
 //   from an application shortcut handler.
@@ -51,11 +59,12 @@
 
 use std::rc::Rc;
 
-use rui::events::{InputEvent, Key, KeyState, MouseButton, NamedKey};
+use rui::events::{InputEvent, Key, KeyState, MouseButton, NamedKey, PointerKind};
 use rui::prelude::*;
 use rui::primitives::pressable::{Pressable, PressableProps};
 use rui::primitives::tooltip as tooltip_primitive;
 use rui::reactive::{effect, on_cleanup};
+use rui::view::Show;
 use rui::{Length, StyleDecl, StyleProp};
 
 use super::collapsible;
@@ -117,10 +126,11 @@ const MENU_BUTTON_OUTLINE: Class = tw!("bg-background ring-1 ring-sidebar-border
 const MENU_BUTTON_ACTION_SPACE: Class = tw!("pr-8");
 const MENU_BUTTON_ICON_SIZE: Class = tw!("size-8");
 const MENU_BUTTON_TEXT: Class = tw!("truncate");
+const VISUALLY_HIDDEN_CLASS: Class = tw!("pointer-events-none absolute h-px w-px overflow-hidden opacity-0");
 const MENU_ACTION_CLASS: Class = tw!(
     "absolute right-1 flex aspect-square w-5 items-center justify-center rounded-md p-0 text-sidebar-foreground ring-sidebar-ring outline-hidden transition-transform hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 group-hover:text-sidebar-accent-foreground"
 );
-const MENU_ACTION_HOVER_CLASS: Class = tw!("opacity-0 group-hover:opacity-100 data-[state=open]:opacity-100");
+const MENU_ACTION_HOVER_CLASS: Class = tw!("opacity-0 group-hover:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100");
 const MENU_BADGE_CLASS: Class = tw!(
     "pointer-events-none absolute right-1 flex h-5 min-w-5 items-center justify-center rounded-md px-1 text-xs font-medium text-sidebar-foreground select-none group-hover:text-sidebar-accent-foreground"
 );
@@ -249,7 +259,6 @@ pub struct SidebarContext {
     write_open: Rc<dyn Fn(bool)>,
     write_width: Rc<dyn Fn(f64)>,
     inset_count: Signal<usize>,
-    frame_variant: Signal<Variant>,
 }
 
 impl SidebarContext {
@@ -406,6 +415,14 @@ fn format_width(value: f64) -> String {
     }
 }
 
+fn display_width(context: &SidebarContext, layout: &SidebarLayout) -> f64 {
+    if layout.resizable {
+        clamp_width(layout, context.width())
+    } else {
+        sanitize_width(context.width())
+    }
+}
+
 fn gap_width(context: &SidebarContext, layout: &SidebarLayout) -> f32 {
     if layout.collapsible == Collapsible::Offcanvas && context.collapsed() {
         return 0.0;
@@ -416,7 +433,7 @@ fn gap_width(context: &SidebarContext, layout: &SidebarLayout) -> f32 {
             Variant::Sidebar => ICON_WIDTH,
         };
     }
-    sanitize_width(context.width()) as f32
+    display_width(context, layout) as f32
 }
 
 fn container_width(context: &SidebarContext, layout: &SidebarLayout) -> f32 {
@@ -428,7 +445,7 @@ fn container_width(context: &SidebarContext, layout: &SidebarLayout) -> f32 {
             Variant::Sidebar => ICON_WIDTH,
         };
     }
-    sanitize_width(context.width()) as f32
+    display_width(context, layout) as f32
 }
 
 fn menu_button_class(
@@ -442,7 +459,7 @@ fn menu_button_class(
         class = class.merge(MENU_BUTTON_ACTION_SPACE);
     }
     if icon_collapsed {
-        class = class.merge(MENU_BUTTON_ICON_SIZE);
+        class = class.merge(MENU_BUTTON_ICON_SIZE).merge(tw!("justify-center"));
         if size == MenuSize::Lg {
             class = class.merge(tw!("p-0"));
         } else {
@@ -547,7 +564,6 @@ pub fn SidebarProvider(
         write_open,
         write_width,
         inset_count: signal(0),
-        frame_variant: signal(Variant::Sidebar),
     };
     provide_context(context.clone());
     let merged = {
@@ -589,7 +605,6 @@ pub fn Sidebar(
     children: rui::Children,
 ) -> impl View {
     let context = sidebar_context();
-    context.frame_variant.set(variant);
     let icon_collapsed = {
         let context = context.clone();
         Prop::closure(move || collapsible == Collapsible::Icon && context.collapsed())
@@ -774,11 +789,13 @@ pub fn SidebarTrigger(
 
 /// The edge strip of the sidebar.
 ///
-/// It toggles the sidebar on click. With the sidebar's `resizable` mode it is
-/// a focusable `separator` named "Resize sidebar" that publishes the current
-/// width in pixels, drags the edge with pointer capture, and resizes with
-/// Left/Right, Home, and End; a plain click does not toggle it and a drag never
-/// toggles it. `class` is reactive.
+/// It toggles the sidebar on click. With the sidebar's `resizable` mode and an
+/// expanded sidebar, it is a focusable `separator` named "Resize sidebar" that
+/// publishes the current width in pixels, drags the edge with pointer capture,
+/// and resizes with Left/Right, Home, and End; a plain click does not toggle it
+/// and a drag never toggles it. While an icon sidebar is collapsed, the rail is
+/// a non-focusable toggle button instead and does not resize. `class` is
+/// reactive.
 #[component]
 pub fn SidebarRail(class: Prop<Class>) -> impl View {
     let context = sidebar_context();
@@ -787,96 +804,107 @@ pub fn SidebarRail(class: Prop<Class>) -> impl View {
         Side::Left => RAIL_LEFT_CLASS,
         Side::Right => RAIL_RIGHT_CLASS,
     };
-    let drag_start = signal(None::<(f64, f64)>);
-    let moved = signal(false);
-    let merged = {
-        let user = class;
+    let can_resize = {
         let layout = layout.clone();
-        let context = context.clone();
-        move || {
-            let mut class = RAIL_CLASS.merge(&side_class).merge(RAIL_CURSOR_CLASS);
-            if layout.collapsible == Collapsible::Offcanvas && context.collapsed() {
-                class = class.merge(HIDDEN_CLASS);
-            }
-            class.merge(user.get())
-        }
+        Prop::closure(move || layout.resizable && !layout.is_icon_collapsed())
     };
-    let value = {
+    let resize_branch = {
         let context = context.clone();
         let layout = layout.clone();
+        let side_class = side_class.clone();
+        let class = class.clone();
         move || {
-            let (low, high) = layout.bounds();
-            format_width(clamp_width(&layout, context.width()).min(high).max(low))
-        }
-    };
-    let min = {
-        let layout = layout.clone();
-        move || format_width(layout.bounds().0)
-    };
-    let max = {
-        let layout = layout.clone();
-        move || format_width(layout.bounds().1)
-    };
-    let mut rail = div().class(merged).attr("data-slot", "sidebar-rail").attr("data-sidebar", "rail");
-    rail = rail.child(view! { <div class={RAIL_LINE_CLASS} /> });
-    if layout.resizable {
-        let aria_value = value;
-        let aria_min = min;
-        let aria_max = max;
-        rail = rail
-            .role(AccessRole::Separator)
-            .attr("aria-label", "Resize sidebar")
-            .attr("title", "Resize sidebar")
-            .attr("tabindex", "0")
-            .attr("aria-orientation", "vertical")
-            .attr("aria-valuenow", aria_value)
-            .attr("aria-valuemin", aria_min)
-            .attr("aria-valuemax", aria_max)
-            .on(Event::Press, {
+            let drag_start = signal(None::<(f64, f64)>);
+            let moved = signal(false);
+            let merged = rail_merged(context.clone(), layout.clone(), side_class.clone(), class.clone());
+            let value = {
                 let context = context.clone();
                 let layout = layout.clone();
-                move |cx: &mut EventCtx<'_>| {
-                    if !is_primary_pointer(cx) {
-                        return;
-                    }
-                    let Some(position) = cx.pointer_position() else {
-                        return;
-                    };
-                    let width = clamp_width(&layout, context.width());
-                    drag_start.set(Some((f64::from(position.x), width)));
-                    moved.set(false);
-                    cx.capture_pointer();
-                    cx.stop_propagation();
+                move || {
+                    let (low, high) = layout.bounds();
+                    format_width(clamp_width(&layout, context.width()).min(high).max(low))
                 }
-            })
-            .on(Event::Move, {
-                let context = context.clone();
+            };
+            let min = {
                 let layout = layout.clone();
-                move |cx: &mut EventCtx<'_>| {
-                    let Some((start_x, start_width)) = drag_start.get() else {
-                        return;
-                    };
-                    let Some(position) = cx.pointer_position() else {
-                        return;
-                    };
-                    let x = f64::from(position.x);
-                    let delta = match layout.side {
-                        Side::Left => x - start_x,
-                        Side::Right => start_x - x,
-                    };
-                    if delta != 0.0 {
-                        moved.set(true);
+                move || format_width(layout.bounds().0)
+            };
+            let max = {
+                let layout = layout.clone();
+                move || format_width(layout.bounds().1)
+            };
+            let mut rail = div()
+                .class(merged)
+                .attr("data-slot", "sidebar-rail")
+                .attr("data-sidebar", "rail")
+                .role(AccessRole::Separator)
+                .attr("aria-label", "Resize sidebar")
+                .attr("title", "Resize sidebar")
+                .attr("tabindex", "0")
+                .attr("aria-orientation", "vertical")
+                .attr("aria-valuenow", value)
+                .attr("aria-valuemin", min)
+                .attr("aria-valuemax", max)
+                .on(Event::Press, {
+                    let context = context.clone();
+                    let layout = layout.clone();
+                    move |cx: &mut EventCtx<'_>| {
+                        if !is_primary_pointer(cx) {
+                            return;
+                        }
+                        let Some(position) = cx.pointer_position() else {
+                            return;
+                        };
+                        let width = clamp_width(&layout, context.width());
+                        drag_start.set(Some((f64::from(position.x), width)));
+                        moved.set(false);
+                        cx.capture_pointer();
+                        cx.stop_propagation();
                     }
-                    let next = clamp_width(&layout, start_width + delta);
-                    let current = sanitize_width(context.width());
-                    if (next - current).abs() > 1e-6 {
-                        context.set_width(next);
+                })
+                .on(Event::Move, {
+                    let context = context.clone();
+                    let layout = layout.clone();
+                    move |cx: &mut EventCtx<'_>| {
+                        if drag_start.get().is_none() {
+                            return;
+                        }
+                        let pressed = match cx.input() {
+                            InputEvent::Pointer(pointer)
+                                if pointer.kind == PointerKind::Mouse =>
+                            {
+                                pointer.buttons.left
+                            }
+                            _ => true,
+                        };
+                        if !pressed {
+                            drag_start.set(None);
+                            cx.release_pointer();
+                            return;
+                        }
+                        let Some((start_x, start_width)) = drag_start.get() else {
+                            return;
+                        };
+                        let Some(position) = cx.pointer_position() else {
+                            return;
+                        };
+                        let x = f64::from(position.x);
+                        let delta = match layout.side {
+                            Side::Left => x - start_x,
+                            Side::Right => start_x - x,
+                        };
+                        if delta != 0.0 {
+                            moved.set(true);
+                        }
+                        let next = clamp_width(&layout, start_width + delta);
+                        let current = sanitize_width(context.width());
+                        if (next - current).abs() > 1e-6 {
+                            context.set_width(next);
+                        }
+                        cx.stop_propagation();
                     }
-                    cx.stop_propagation();
-                }
-            })
-            .on(Event::Release, {
-                move |cx: &mut EventCtx<'_>| {
+                })
+                .on(Event::Release, move |cx: &mut EventCtx<'_>| {
                     if drag_start.get().is_some() {
                         drag_start.set(None);
                         cx.release_pointer();
@@ -885,75 +913,104 @@ pub fn SidebarRail(class: Prop<Class>) -> impl View {
                             cx.prevent_default();
                         }
                     }
-                }
-            })
-            .on(Event::KeyDown, {
-                let context = context.clone();
-                let layout = layout.clone();
-                move |cx: &mut EventCtx<'_>| {
-                    let InputEvent::Key(key) = cx.input() else {
-                        return;
-                    };
-                    if key.state != KeyState::Pressed || cx.target() != cx.current_target() {
-                        return;
+                })
+                .on(Event::KeyDown, {
+                    let context = context.clone();
+                    let layout = layout.clone();
+                    move |cx: &mut EventCtx<'_>| {
+                        let InputEvent::Key(key) = cx.input() else {
+                            return;
+                        };
+                        if key.state != KeyState::Pressed || cx.target() != cx.current_target() {
+                            return;
+                        }
+                        let (low, high) = layout.bounds();
+                        let current = clamp_width(&layout, context.width());
+                        let next = match &key.key {
+                            Key::Named(NamedKey::ArrowLeft) => match layout.side {
+                                Side::Left => Some(current - RESIZE_STEP),
+                                Side::Right => Some(current + RESIZE_STEP),
+                            },
+                            Key::Named(NamedKey::ArrowRight) => match layout.side {
+                                Side::Left => Some(current + RESIZE_STEP),
+                                Side::Right => Some(current - RESIZE_STEP),
+                            },
+                            Key::Named(NamedKey::Home) => Some(low),
+                            Key::Named(NamedKey::End) => Some(high),
+                            _ => None,
+                        };
+                        if let Some(target) = next {
+                            cx.prevent_default();
+                            let next = target.clamp(low, high);
+                            if (next - sanitize_width(context.width())).abs() > 1e-6 {
+                                context.set_width(next);
+                            }
+                            cx.stop_propagation();
+                        }
                     }
-                    let (low, high) = layout.bounds();
-                    let current = clamp_width(&layout, context.width());
-                    let next = match &key.key {
-                        Key::Named(NamedKey::ArrowLeft) => match layout.side {
-                            Side::Left => Some(current - RESIZE_STEP),
-                            Side::Right => Some(current + RESIZE_STEP),
-                        },
-                        Key::Named(NamedKey::ArrowRight) => match layout.side {
-                            Side::Left => Some(current + RESIZE_STEP),
-                            Side::Right => Some(current - RESIZE_STEP),
-                        },
-                        Key::Named(NamedKey::Home) => Some(low),
-                        Key::Named(NamedKey::End) => Some(high),
-                        _ => None,
-                    };
-                    if let Some(target) = next {
-                        cx.prevent_default();
-                        let next = target.clamp(low, high);
+                })
+                .on(Event::Change, {
+                    let context = context.clone();
+                    let layout = layout.clone();
+                    move |cx: &mut EventCtx<'_>| {
+                        let InputEvent::Access(access) = cx.input() else {
+                            return;
+                        };
+                        let rui::AccessAction::SetNumericValue(target) = &access.action else {
+                            return;
+                        };
+                        if cx.target() != cx.current_target() {
+                            return;
+                        }
+                        let next = clamp_width(&layout, *target);
                         if (next - sanitize_width(context.width())).abs() > 1e-6 {
                             context.set_width(next);
                         }
-                        cx.stop_propagation();
                     }
-                }
-            })
-            .on(Event::Change, {
-                let context = context.clone();
-                let layout = layout.clone();
-                move |cx: &mut EventCtx<'_>| {
-                    let InputEvent::Access(access) = cx.input() else {
-                        return;
-                    };
-                    let rui::AccessAction::SetNumericValue(target) = &access.action else {
-                        return;
-                    };
-                    if cx.target() != cx.current_target() {
-                        return;
-                    }
-                    let next = clamp_width(&layout, *target);
-                    if (next - sanitize_width(context.width())).abs() > 1e-6 {
-                        context.set_width(next);
-                    }
-                }
-            });
-    } else {
-        let context_for_click = context.clone();
-        rail = rail
-            .role(AccessRole::Button)
-            .attr("aria-label", "Toggle sidebar")
-            .attr("title", "Toggle sidebar")
-            .attr("tabindex", "-1")
-            .on(Event::Click, move |cx: &mut EventCtx<'_>| {
-                cx.stop_propagation();
-                context_for_click.toggle();
-            });
+                });
+            rail = rail.child(view! { <div class={RAIL_LINE_CLASS} /> });
+            rail
+        }
+    };
+    let toggle_branch = {
+        let context = context.clone();
+        let layout = layout.clone();
+        let side_class = side_class.clone();
+        let class = class.clone();
+        move || {
+            let merged = rail_merged(context.clone(), layout.clone(), side_class.clone(), class.clone());
+            let context_for_click = context.clone();
+            div()
+                .class(merged)
+                .attr("data-slot", "sidebar-rail")
+                .attr("data-sidebar", "rail")
+                .role(AccessRole::Button)
+                .attr("aria-label", "Toggle sidebar")
+                .attr("title", "Toggle sidebar")
+                .attr("tabindex", "-1")
+                .child(view! { <div class={RAIL_LINE_CLASS} /> })
+                .on(Event::Click, move |cx: &mut EventCtx<'_>| {
+                    cx.stop_propagation();
+                    context_for_click.toggle();
+                })
+        }
+    };
+    Show::new(can_resize, resize_branch, toggle_branch)
+}
+
+fn rail_merged(
+    context: SidebarContext,
+    layout: SidebarLayout,
+    side_class: Class,
+    user: Prop<Class>,
+) -> impl Fn() -> Class + 'static {
+    move || {
+        let mut class = RAIL_CLASS.merge(&side_class).merge(RAIL_CURSOR_CLASS);
+        if layout.collapsible == Collapsible::Offcanvas && context.collapsed() {
+            class = class.merge(HIDDEN_CLASS);
+        }
+        class.merge(user.get())
     }
-    rail
 }
 
 /// The main content area beside the sidebar.
@@ -966,7 +1023,7 @@ pub fn SidebarInset(class: Prop<Class>, children: rui::Children) -> impl View {
     let merged = {
         let user = class;
         move || {
-            let class = if context.frame_variant.get() == Variant::Inset {
+            let class = if context.inset_count.get() > 0 {
                 if context.collapsed() {
                     INSET_CLASS.merge(INSET_COLLAPSED_CLASS)
                 } else {
@@ -1200,11 +1257,12 @@ pub fn SidebarMenuItem(class: Prop<Class>, children: rui::Children) -> impl View
 ///
 /// `active` selects the active highlight, `variant` and `size` style the row,
 /// `disabled` blocks activation, and `icon` shows a Lucide icon before the
-/// children. `tooltip` is shown only while the sidebar is collapsed and also
-/// names the button when its text is hidden in icon mode; `label` names the
-/// button in any state. In icon mode the children text is hidden and the row
-/// becomes a 32 px square. `on_press` handles activation and `class` is
-/// reactive.
+/// children. `label` names the button in any state; without it, the tooltip
+/// names the button while the sidebar is collapsed, and otherwise the children
+/// text names it in both expanded and icon mode (where the text is only
+/// visually hidden). The tooltip is shown only while collapsed. In icon mode
+/// the row becomes a 32 px square. `on_press` handles activation and `class`
+/// is reactive.
 #[component]
 pub fn SidebarMenuButton(
     #[prop(default)] active: Prop<bool>,
@@ -1267,7 +1325,7 @@ pub fn SidebarMenuButton(
         let layout = layout.clone();
         move || {
             if layout.is_icon_collapsed() {
-                MENU_BUTTON_TEXT.merge(HIDDEN_CLASS)
+                MENU_BUTTON_TEXT.merge(VISUALLY_HIDDEN_CLASS)
             } else {
                 MENU_BUTTON_TEXT
             }
@@ -1349,9 +1407,11 @@ pub fn SidebarMenuButton(
 
 /// A small action button at the trailing edge of a menu row, hidden in icon
 /// mode. With `show_on_hover` it stays invisible until the menu item is
-/// hovered or its trigger is open. `label` names it for assistive technology,
-/// `disabled` blocks activation, `on_press` handles activation, and `class` is
-/// reactive.
+/// hovered, the action receives keyboard focus (`focus-visible:`), or its
+/// trigger is open; `group-focus-within` does not exist, so focusing another
+/// child of the item does not reveal it. `label` names it for assistive
+/// technology, `disabled` blocks activation, `on_press` handles activation,
+/// and `class` is reactive.
 #[component]
 pub fn SidebarMenuAction(
     #[prop(default)] show_on_hover: bool,
@@ -1446,7 +1506,8 @@ pub fn SidebarMenuBadge(class: Prop<Class>, children: rui::Children) -> impl Vie
 ///
 /// `show_icon` adds the 16 px icon block and `width` limits the text block to
 /// a percentage of the row (default 70), replacing the random width of
-/// shadcn/ui. `class` is reactive.
+/// shadcn/ui. In icon mode the text block is hidden and the icon keeps its
+/// 16 px size. `class` is reactive.
 #[component]
 pub fn SidebarMenuSkeleton(
     #[prop(default)] show_icon: bool,
@@ -1457,10 +1518,21 @@ pub fn SidebarMenuSkeleton(
         let user = class;
         move || MENU_SKELETON_CLASS.merge(user.get())
     };
-    let text_class = max_width_class(width).merge(tw!("h-4 flex-1"));
+    let layout = layout_context();
+    let text_class = {
+        let layout = layout.clone();
+        let base = max_width_class(width).merge(tw!("h-4 flex-1"));
+        move || {
+            if layout.is_icon_collapsed() {
+                base.clone().merge(HIDDEN_CLASS)
+            } else {
+                base.clone()
+            }
+        }
+    };
     let mut body = rui::Children::new();
     if show_icon {
-        body = body.child(view! { <skeleton::Skeleton class="size-4 rounded-md" /> });
+        body = body.child(view! { <skeleton::Skeleton class="size-4 shrink-0 rounded-md" /> });
     }
     body = body.child(view! { <skeleton::Skeleton class={text_class} /> });
     view! {
@@ -1623,8 +1695,13 @@ fn demo_sidebar(
                 <SidebarHeader>
                     <SidebarMenu>
                         <SidebarMenuItem>
-                            <SidebarMenuButton icon={rui::icons::LAYERS} tooltip="Acme Inc" label="Acme Inc">
-                                <span class="flex flex-col gap-0.5 text-left">
+                            <SidebarMenuButton
+                                icon={rui::icons::LAYERS}
+                                tooltip="Acme Inc"
+                                label="Acme Inc"
+                                size={MenuSize::Lg}
+                            >
+                                <span class="flex flex-col gap-0.5 text-left leading-tight">
                                     <span class="truncate text-sm font-semibold">"Acme Inc"</span>
                                     <span class="truncate text-xs text-sidebar-foreground/70">"Enterprise"</span>
                                 </span>
@@ -1769,10 +1846,10 @@ fn demo_sidebar(
                         {move || format!("Selected: {}", active.get())}
                     </span>
                     <div class="flex flex-wrap gap-2">
-                        <button class="h-8 rounded-md bg-primary px-3 text-sm font-medium text-primary-foreground">
+                        <button class="inline-flex h-8 items-center justify-center rounded-md bg-primary px-3 text-sm font-medium text-primary-foreground">
                             "New project"
                         </button>
-                        <button class="h-8 rounded-md border border-border bg-background px-3 text-sm font-medium text-foreground">
+                        <button class="inline-flex h-8 items-center justify-center rounded-md border border-border bg-background px-3 text-sm font-medium text-foreground">
                             "Share"
                         </button>
                     </div>

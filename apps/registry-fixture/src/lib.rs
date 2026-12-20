@@ -71,7 +71,9 @@ mod tests {
     use std::rc::Rc;
     use std::time::Duration;
 
-    use rui::core::events::{PointerKind, PointerPhase};
+    use rui::core::events::{
+        InputEvent, MouseButton, MouseButtons, PointerEvent, PointerKind, PointerPhase,
+    };
     use rui::core::geom::{Point, Rect};
     use rui::prelude::*;
     use rui::style::Rgba;
@@ -537,6 +539,32 @@ mod tests {
         let short = app.query_one(&area("Short")).expect("area");
         assert_eq!(short.value.as_deref(), Some("a\nb"));
         assert_eq!(sent.get(), 1);
+    }
+
+    fn pointer_with_button(phase: PointerPhase, point: Point, left: bool) -> InputEvent {
+        let mut event = PointerEvent::new(phase, point);
+        event.button = match phase {
+            PointerPhase::Down | PointerPhase::Up => Some(MouseButton::Left),
+            _ => None,
+        };
+        event.buttons = MouseButtons {
+            left,
+            ..MouseButtons::default()
+        };
+        InputEvent::Pointer(event)
+    }
+
+    fn drag_primary(app: &mut HeadlessApp, from: Point, to: Point) {
+        app.input(pointer_with_button(PointerPhase::Down, from, true))
+            .expect("press");
+        for step in 1..=4 {
+            let t = step as f32 / 4.0;
+            let point = Point::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+            app.input(pointer_with_button(PointerPhase::Move, point, true))
+                .expect("move");
+        }
+        app.input(pointer_with_button(PointerPhase::Up, to, false))
+            .expect("release");
     }
 
     /// Runs the frames a window would draw for pending requests.
@@ -4945,6 +4973,7 @@ mod tests {
             }
         }
     }
+
     #[component]
     fn SidebarShortcutProbe() -> impl View {
         let sidebar = sidebar::use_sidebar();
@@ -5263,8 +5292,10 @@ mod tests {
             attr(&app, tooltip.node_id(), "data-state").as_deref(),
             Some("open")
         );
-        app.query_one(&Query::by_text("Home"))
-            .expect("tooltip text");
+        assert!(
+            app.query(&Query::by_text("Home")).expect("query").len() >= 2,
+            "tooltip text"
+        );
 
         open.set(true);
         settle(&mut app);
@@ -5332,8 +5363,7 @@ mod tests {
 
         // Drag right past max clamps at 320 and reports the width.
         let center = app.tree().node(rail_id).expect("rail").bounds().center();
-        app.drag(center, Point::new(center.x + 300.0, center.y))
-            .expect("drag right");
+        drag_primary(&mut app, center, Point::new(center.x + 300.0, center.y));
         settle(&mut app);
         assert_eq!(reported.get(), 320.0);
         assert!(open.get(), "drag must not toggle");
@@ -5343,8 +5373,7 @@ mod tests {
 
         // Drag left past min clamps at 200.
         let center = app.tree().node(rail_id).expect("rail").bounds().center();
-        app.drag(center, Point::new(center.x - 400.0, center.y))
-            .expect("drag left");
+        drag_primary(&mut app, center, Point::new(center.x - 400.0, center.y));
         settle(&mut app);
         assert_eq!(reported.get(), 200.0);
         assert!(open.get(), "drag release must not toggle");
@@ -5406,8 +5435,7 @@ mod tests {
         let rail = Query::by_role(AccessRole::Separator).name("Resize sidebar");
         let rail_id = app.query_one(&rail).expect("rail").node_id();
         let center = app.tree().node(rail_id).expect("rail").bounds().center();
-        app.drag(center, Point::new(center.x - 40.0, center.y))
-            .expect("drag left");
+        drag_primary(&mut app, center, Point::new(center.x - 40.0, center.y));
         settle(&mut app);
         assert_eq!(reported.get(), 296.0);
         let sidebar_root = app
@@ -5430,8 +5458,7 @@ mod tests {
         );
         let rail_id = app.query_one(&rail).expect("rail").node_id();
         let center = app.tree().node(rail_id).expect("rail").bounds().center();
-        app.drag(center, Point::new(center.x + 400.0, center.y))
-            .expect("drag right");
+        drag_primary(&mut app, center, Point::new(center.x + 400.0, center.y));
         settle(&mut app);
         assert_eq!(reported.get(), 200.0);
         let main = app
@@ -5810,5 +5837,499 @@ mod tests {
             "contrast below 4.5:1:\n{}",
             failures.join("\n")
         );
+    }
+    #[test]
+    fn registry_input_clips_text_to_narrow_bounds() {
+        let Some(mut app) = headless_app(view! {
+            <div class="flex flex-col gap-4 bg-background p-4 text-foreground">
+                <input::Input
+                    label="Placeholder"
+                    placeholder="A very long placeholder that overflows"
+                    class="w-8"
+                />
+                <input::Input
+                    label="Value"
+                    value="A very long value that overflows"
+                    class="w-8"
+                />
+            </div>
+        }) else {
+            return;
+        };
+        let placeholder = app
+            .query_one(&Query::by_role(AccessRole::TextInput).name("Placeholder"))
+            .expect("placeholder input");
+        let value = app
+            .query_one(&Query::by_role(AccessRole::TextInput).name("Value"))
+            .expect("value input");
+        assert_eq!(placeholder.bounds.size.width, 32.0);
+        assert_eq!(value.bounds.size.width, 32.0);
+        let image = app.screenshot().expect("screenshot");
+        let background = token_rgba("background", false);
+        let ink_right_of = |bounds: Rect| -> bool {
+            let start_x = (bounds.right() + 5.0).ceil() as u32;
+            let end_x = image.width.min(bounds.right() as u32 + 160);
+            let top = bounds.top().max(0.0) as u32;
+            let bottom = bounds.bottom().min(image.height as f32) as u32;
+            let mut found = false;
+            for y in top..bottom {
+                for x in start_x..end_x {
+                    let at = ((y * image.width + x) * 4) as usize;
+                    if image.data[at..at + 4] != background {
+                        found = true;
+                    }
+                }
+            }
+            found
+        };
+        assert!(
+            !ink_right_of(placeholder.bounds),
+            "long placeholder must not paint outside the 32 px field"
+        );
+        assert!(
+            !ink_right_of(value.bounds),
+            "long value must not paint outside the 32 px field"
+        );
+
+        // Focusing keeps the focus ring outside the clipped content and the
+        // caret inside the field.
+        app.click(Query::by_role(AccessRole::TextInput).name("Placeholder"))
+            .expect("focus placeholder input");
+        app.click(Query::by_role(AccessRole::TextInput).name("Value"))
+            .expect("focus value input");
+        app.key("End").expect("caret at end");
+        settle(&mut app);
+        let field = app
+            .query_one(&Query::by_role(AccessRole::TextInput).name("Value"))
+            .expect("value input")
+            .bounds;
+        let image = app.screenshot().expect("focused screenshot");
+        let left = field.left().max(0.0) as u32;
+        let top = field.top().max(0.0) as u32;
+        let bottom = field.bottom().min(image.height as f32) as u32;
+        let mut ring = false;
+        let foreground = token_rgba("foreground", false);
+        for y in top..bottom {
+            for x in 0..left {
+                if x + 4 < left {
+                    continue;
+                }
+                let at = ((y * image.width + x) * 4) as usize;
+                if image.data[at..at + 4] != background {
+                    ring = true;
+                }
+            }
+        }
+        fn has_caret(items: &[rui::scene::SceneItem], field: Rect, foreground: [u8; 4]) -> bool {
+            use rui::scene::{Brush, SceneItem};
+            items.iter().any(|item| match item {
+                SceneItem::Quad(quad) => {
+                    let solid = matches!(
+                        &quad.fill,
+                        Brush::Solid(color) if color.to_u8() == foreground
+                    );
+                    solid
+                        && quad.rect.size.width <= 2.0
+                        && quad.rect.size.height >= 8.0
+                        && quad.rect.left() >= field.left()
+                        && quad.rect.right() <= field.right()
+                        && quad.rect.top() >= field.top()
+                        && quad.rect.bottom() <= field.bottom()
+                }
+                SceneItem::Layer(layer) => has_caret(&layer.items, field, foreground),
+                _ => false,
+            })
+        }
+        let local = Rect::new(0.0, 0.0, field.size.width, field.size.height);
+        let caret = app
+            .scene()
+            .layers()
+            .iter()
+            .any(|layer| has_caret(&layer.items, local, foreground));
+        assert!(ring, "focus ring stays visible outside the clipped field");
+        assert!(caret, "caret stays inside the clipped field");
+        assert!(
+            !ink_right_of(field),
+            "focused long value must not paint outside the field"
+        );
+    }
+
+    #[test]
+    fn registry_sidebar_icon_skeleton_keeps_icon_and_hides_text() {
+        let open = signal(false);
+        let Some(app) = headless_app(view! {
+            <div class="flex h-full w-full bg-background text-foreground">
+                <sidebar::SidebarProvider
+                    open={open}
+                    on_open_change={move |next: bool| open.set(next)}
+                    class="h-full"
+                >
+                    <sidebar::Sidebar collapsible={sidebar::Collapsible::Icon}>
+                        <sidebar::SidebarContent>
+                            <sidebar::SidebarGroup>
+                                <sidebar::SidebarGroupContent>
+                                    <sidebar::SidebarMenuSkeleton show_icon=true />
+                                </sidebar::SidebarGroupContent>
+                            </sidebar::SidebarGroup>
+                        </sidebar::SidebarContent>
+                    </sidebar::Sidebar>
+                    <sidebar::SidebarInset><span>"Main"</span></sidebar::SidebarInset>
+                </sidebar::SidebarProvider>
+            </div>
+        }) else {
+            return;
+        };
+        let skeletons: Vec<NodeId> = app
+            .tree()
+            .nodes()
+            .filter(|node| {
+                node.computed_style().display != rui::Display::None
+                    && node
+                        .classes()
+                        .iter()
+                        .any(|class| class.source().contains("animate-pulse"))
+            })
+            .map(|node| node.id())
+            .collect();
+        assert_eq!(skeletons.len(), 1, "text skeleton hidden in icon mode");
+        let bounds = app.tree().node(skeletons[0]).expect("skeleton").bounds();
+        assert!((bounds.size.width - 16.0).abs() < 0.5, "{bounds:?}");
+        assert!((bounds.size.height - 16.0).abs() < 0.5, "{bounds:?}");
+    }
+
+    #[test]
+    fn registry_sidebar_menu_action_shows_on_keyboard_focus() {
+        let Some(mut app) = headless_app(view! {
+            <div class="flex h-full w-full bg-background text-foreground">
+                <sidebar::SidebarProvider class="h-full">
+                    <sidebar::Sidebar>
+                        <sidebar::SidebarContent>
+                            <sidebar::SidebarMenu>
+                                <sidebar::SidebarMenuItem>
+                                    <sidebar::SidebarMenuButton label="Settings">
+                                        "Settings"
+                                    </sidebar::SidebarMenuButton>
+                                    <sidebar::SidebarMenuAction
+                                        show_on_hover=true
+                                        label="More settings"
+                                    >
+                                        <svg src={rui::icons::MORE_HORIZONTAL.svg()} class="size-4 shrink-0" />
+                                    </sidebar::SidebarMenuAction>
+                                </sidebar::SidebarMenuItem>
+                            </sidebar::SidebarMenu>
+                        </sidebar::SidebarContent>
+                    </sidebar::Sidebar>
+                    <sidebar::SidebarInset><span>"Main"</span></sidebar::SidebarInset>
+                </sidebar::SidebarProvider>
+            </div>
+        }) else {
+            return;
+        };
+        let action = Query::by_role(AccessRole::Button).name("More settings");
+        let action_id = app.query_one(&action).expect("action").node_id();
+        assert_eq!(
+            app.tree()
+                .node(action_id)
+                .expect("action")
+                .computed_style()
+                .opacity,
+            0.0,
+            "action starts hidden"
+        );
+        app.key("Tab").expect("focus menu button");
+        app.key("Tab").expect("focus action");
+        settle(&mut app);
+        assert_eq!(
+            focused(&mut app).and_then(|element| element.name),
+            Some(String::from("More settings"))
+        );
+        let opacity = app
+            .tree()
+            .node(action_id)
+            .expect("action")
+            .computed_style()
+            .opacity;
+        assert_eq!(opacity, 1.0, "keyboard focus reveals the action");
+    }
+
+    #[test]
+    fn registry_sidebar_resizable_draws_clamped_width() {
+        let width = signal(100.0_f64);
+        let reported = Rc::new(Cell::new(0.0_f64));
+        let sink = reported.clone();
+        let Some(mut app) = headless_app(view! {
+            <div class="flex h-full w-full bg-background text-foreground">
+                <sidebar::SidebarProvider
+                    width={width}
+                    on_width_change={move |next: f64| {
+                        sink.set(next);
+                        width.set(next);
+                    }}
+                    class="h-full"
+                >
+                    <sidebar::Sidebar resizable=true min_width=200.0 max_width=320.0>
+                        <sidebar::SidebarContent><span>"Clamped"</span></sidebar::SidebarContent>
+                        <sidebar::SidebarRail />
+                    </sidebar::Sidebar>
+                    <sidebar::SidebarInset><span>"Main"</span></sidebar::SidebarInset>
+                </sidebar::SidebarProvider>
+            </div>
+        }) else {
+            return;
+        };
+        let widths = |app: &HeadlessApp| {
+            let root = app
+                .tree()
+                .nodes()
+                .find(|node| attr(app, node.id(), "data-slot").as_deref() == Some("sidebar"))
+                .expect("root")
+                .bounds()
+                .size
+                .width;
+            let container = app
+                .tree()
+                .nodes()
+                .find(|node| {
+                    attr(app, node.id(), "data-slot").as_deref() == Some("sidebar-container")
+                })
+                .expect("container")
+                .bounds()
+                .size
+                .width;
+            (root, container)
+        };
+        let rail = Query::by_role(AccessRole::Separator).name("Resize sidebar");
+        assert_eq!(widths(&app), (200.0, 200.0));
+        let rail_id = app.query_one(&rail).expect("rail").node_id();
+        assert_eq!(app.access_map()[&rail_id].numeric_value, Some(200.0));
+        width.set(1000.0);
+        settle(&mut app);
+        assert_eq!(widths(&app), (320.0, 320.0));
+        let rail_id = app.query_one(&rail).expect("rail").node_id();
+        assert_eq!(app.access_map()[&rail_id].numeric_value, Some(320.0));
+        width.set(100.0);
+        settle(&mut app);
+        assert_eq!(widths(&app), (200.0, 200.0));
+        let rail_id = app.query_one(&rail).expect("rail").node_id();
+        let center = app.tree().node(rail_id).expect("rail").bounds().center();
+        drag_primary(&mut app, center, Point::new(center.x + 40.0, center.y));
+        settle(&mut app);
+        assert_eq!(reported.get(), 240.0);
+        assert_eq!(widths(&app), (240.0, 240.0));
+    }
+
+    #[test]
+    fn registry_sidebar_resizable_rail_toggles_in_icon_mode() {
+        let open = signal(true);
+        let width = signal(256.0_f64);
+        let changes = Rc::new(Cell::new(0_u32));
+        let count = changes.clone();
+        let Some(mut app) = headless_app(view! {
+            <div class="flex h-full w-full bg-background text-foreground">
+                <sidebar::SidebarProvider
+                    open={open}
+                    width={width}
+                    on_open_change={move |next: bool| open.set(next)}
+                    on_width_change={move |next: f64| {
+                        count.set(count.get() + 1);
+                        width.set(next);
+                    }}
+                    class="h-full"
+                >
+                    <sidebar::Sidebar collapsible={sidebar::Collapsible::Icon} resizable=true min_width=200.0 max_width=320.0>
+                        <sidebar::SidebarContent><span>"Icons"</span></sidebar::SidebarContent>
+                        <sidebar::SidebarRail />
+                    </sidebar::Sidebar>
+                    <sidebar::SidebarInset><span>"Main"</span></sidebar::SidebarInset>
+                </sidebar::SidebarProvider>
+            </div>
+        }) else {
+            return;
+        };
+        let separator = Query::by_role(AccessRole::Separator).name("Resize sidebar");
+        app.query_one(&separator)
+            .expect("expanded rail is separator");
+        open.set(false);
+        settle(&mut app);
+        assert!(
+            app.query(&separator).expect("query").is_empty(),
+            "icon-collapsed rail is not an adjustable separator"
+        );
+        let toggle = Query::by_role(AccessRole::Button).name("Toggle sidebar");
+        app.click(toggle).expect("collapsed rail toggles");
+        settle(&mut app);
+        assert!(open.get());
+        assert_eq!(changes.get(), 0, "toggle does not resize");
+        assert_eq!(width.get(), 256.0);
+        app.query_one(&separator).expect("separator returns");
+    }
+
+    #[test]
+    fn registry_sidebar_drag_ends_when_primary_button_is_up() {
+        let reported = Rc::new(Cell::new(0.0_f64));
+        let sink = reported.clone();
+        let Some(mut app) = headless_app(view! {
+            <div class="flex h-full w-full bg-background text-foreground">
+                <sidebar::SidebarProvider
+                    width={256.0}
+                    on_width_change={move |next: f64| sink.set(next)}
+                    class="h-full"
+                >
+                    <sidebar::Sidebar resizable=true min_width=200.0 max_width=320.0>
+                        <sidebar::SidebarContent><span>"Resizable"</span></sidebar::SidebarContent>
+                        <sidebar::SidebarRail />
+                    </sidebar::Sidebar>
+                    <sidebar::SidebarInset><span>"Main"</span></sidebar::SidebarInset>
+                </sidebar::SidebarProvider>
+            </div>
+        }) else {
+            return;
+        };
+        let rail = Query::by_role(AccessRole::Separator).name("Resize sidebar");
+        let rail_id = app.query_one(&rail).expect("rail").node_id();
+        let start = app.tree().node(rail_id).expect("rail").bounds().center();
+        app.input(pointer_with_button(PointerPhase::Down, start, true))
+            .expect("press");
+        assert_eq!(app.tree().pointer_capture(), Some(rail_id));
+        let moved = Point::new(start.x + 32.0, start.y);
+        app.input(pointer_with_button(PointerPhase::Move, moved, true))
+            .expect("move with button");
+        settle(&mut app);
+        assert_eq!(reported.get(), 288.0);
+        // Releasing never arrived; a hover move without the primary button
+        // must end the drag instead of resizing further.
+        let hover = Point::new(start.x + 120.0, start.y);
+        app.input(pointer_with_button(PointerPhase::Move, hover, false))
+            .expect("move without button");
+        settle(&mut app);
+        assert_eq!(reported.get(), 288.0, "hover must not resize");
+        assert_eq!(app.tree().pointer_capture(), None, "drag capture ended");
+        let farther = Point::new(start.x + 200.0, start.y);
+        app.input(pointer_with_button(PointerPhase::Move, farther, false))
+            .expect("later hover");
+        settle(&mut app);
+        assert_eq!(reported.get(), 288.0, "later hover must not resize");
+
+        // Pointer cancel sends a Release to the captured target and also ends
+        // the drag.
+        let start = app.tree().node(rail_id).expect("rail").bounds().center();
+        app.input(pointer_with_button(PointerPhase::Down, start, true))
+            .expect("press again");
+        app.input(pointer_with_button(
+            PointerPhase::Move,
+            Point::new(start.x + 16.0, start.y),
+            true,
+        ))
+        .expect("move again");
+        settle(&mut app);
+        assert_eq!(reported.get(), 304.0);
+        app.input(InputEvent::Pointer(PointerEvent::new(
+            PointerPhase::Cancel,
+            Point::new(start.x + 16.0, start.y),
+        )))
+        .expect("cancel");
+        settle(&mut app);
+        assert_eq!(app.tree().pointer_capture(), None);
+        app.input(pointer_with_button(
+            PointerPhase::Move,
+            Point::new(start.x + 100.0, start.y),
+            false,
+        ))
+        .expect("hover after cancel");
+        settle(&mut app);
+        assert_eq!(reported.get(), 304.0);
+    }
+
+    #[test]
+    fn registry_sidebar_inset_follows_mounted_inset_sidebar() {
+        let show_inset = signal(true);
+        let show_normal = signal(false);
+        let Some(mut app) = headless_app(view! {
+            <div class="flex h-full w-full bg-background text-foreground">
+                <sidebar::SidebarProvider class="h-full">
+                    <Show when={show_inset}>
+                        <sidebar::Sidebar variant={sidebar::Variant::Inset}>
+                            <sidebar::SidebarContent><span>"Inset"</span></sidebar::SidebarContent>
+                        </sidebar::Sidebar>
+                    </Show>
+                    <Show when={show_normal}>
+                        <sidebar::Sidebar side={sidebar::Side::Right}>
+                            <sidebar::SidebarContent><span>"Normal"</span></sidebar::SidebarContent>
+                        </sidebar::Sidebar>
+                    </Show>
+                    <sidebar::SidebarInset><span>"Main"</span></sidebar::SidebarInset>
+                </sidebar::SidebarProvider>
+            </div>
+        }) else {
+            return;
+        };
+        let margin = |app: &HeadlessApp| {
+            let id = app
+                .tree()
+                .nodes()
+                .find(|node| attr(app, node.id(), "data-slot").as_deref() == Some("sidebar-inset"))
+                .expect("inset")
+                .id();
+            let style = app.tree().node(id).expect("inset").computed_style();
+            (style.margin_top, style.margin_left)
+        };
+        assert_eq!(margin(&app), (rui::Length::Px(8.0), rui::Length::Px(0.0)));
+        show_inset.set(false);
+        settle(&mut app);
+        assert_eq!(
+            margin(&app),
+            (rui::Length::Px(0.0), rui::Length::Px(0.0)),
+            "removing the inset sidebar clears the inset margins"
+        );
+        show_inset.set(true);
+        show_normal.set(true);
+        settle(&mut app);
+        assert_eq!(
+            margin(&app),
+            (rui::Length::Px(8.0), rui::Length::Px(0.0)),
+            "another normal sidebar does not clear the inset variant"
+        );
+        show_inset.set(false);
+        settle(&mut app);
+        assert_eq!(margin(&app), (rui::Length::Px(0.0), rui::Length::Px(0.0)));
+    }
+
+    #[test]
+    fn registry_sidebar_menu_button_without_label_uses_text() {
+        let open = signal(true);
+        let Some(mut app) = headless_app(view! {
+            <div class="flex h-full w-full bg-background text-foreground">
+                <sidebar::SidebarProvider
+                    open={open}
+                    on_open_change={move |next: bool| open.set(next)}
+                    class="h-full"
+                >
+                    <sidebar::Sidebar collapsible={sidebar::Collapsible::Icon}>
+                        <sidebar::SidebarContent>
+                            <sidebar::SidebarMenu>
+                                <sidebar::SidebarMenuItem>
+                                    <sidebar::SidebarMenuButton icon={rui::icons::HOUSE}>
+                                        "Documents"
+                                    </sidebar::SidebarMenuButton>
+                                </sidebar::SidebarMenuItem>
+                            </sidebar::SidebarMenu>
+                        </sidebar::SidebarContent>
+                        <sidebar::SidebarRail />
+                    </sidebar::Sidebar>
+                    <sidebar::SidebarInset><span>"Main"</span></sidebar::SidebarInset>
+                </sidebar::SidebarProvider>
+            </div>
+        }) else {
+            return;
+        };
+        let documents = Query::by_role(AccessRole::Button).name("Documents");
+        app.query_one(&documents)
+            .expect("named by its text while expanded");
+        open.set(false);
+        settle(&mut app);
+        let named = app
+            .query_one(&documents)
+            .expect("named by its hidden text in icon mode");
+        assert!((named.bounds.size.width - 32.0).abs() < 0.5);
     }
 }
