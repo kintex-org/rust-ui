@@ -284,6 +284,32 @@ Growing a row keeps the key map and the height index. What still grows with
 the number of rows is cloning the item list and comparing its keys, so keep
 items cheap to clone in very long chats, for example with `Rc<str>`.
 
+### Selecting text across rows
+
+With `select-text` on the list, users can select and copy text across rows, also
+while dragging scrolls the list. Rows that are not mounted have no text, so
+supply it with `copy_text`; without it they are missing from the copied text:
+
+```rust
+use rui::prelude::*;
+use rui::primitives::virtual_list::VirtualList;
+
+fn main() {
+    let lines: Vec<String> = (0..1000).map(|line| format!("Line {line}")).collect();
+    let list = VirtualList::new(
+        lines,
+        |line: &String| line.clone(),
+        |line: &String, _index| rui::text(line.clone()),
+    )
+    .copy_text(|line: &String| line.clone())
+    .class(tw!("h-64 select-text"));
+
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(list);
+    assert!(tree.node(root).is_some());
+}
+```
+
 ## Which variant when?
 
 - **Short or medium contents** (all children remain mounted): normal

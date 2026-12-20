@@ -284,6 +284,12 @@ transition fields are not inherited.
   `cell` or `zoom-in` are missing.
 - `select-*` and `pointer-events-*` cover the `UserSelect` and
   `PointerEvents` variants respectively.
+- Static text is not selectable by default: `select-auto` behaves like
+  `select-none` except that a press on it clears a selection. `select-text`
+  opts a subtree in, and its topmost element bounds the selection, while a
+  browser selects across the whole page. Buttons, menus and other controls
+  inside are only selectable with their own `select-text`. `select-all`
+  selects the whole element on click.
 - `overscroll-auto`, `overscroll-contain`, `overscroll-none`, and the
   axis-specific `overscroll-x-*`/`overscroll-y-*` control scroll chaining
   (mouse wheel, trackpad, and keyboard) to nested scroll containers. Later
