@@ -809,7 +809,7 @@ impl AppHandler for AppRunner {
         if let Some(deadline) = output.next_wakeup {
             platform.schedule_wakeup(deadline);
         }
-        let render = match &mut self.renderer {
+        let (render, image_layout_changes) = match &mut self.renderer {
             Some(renderer) => {
                 let result = renderer.render(&output.scene, target, &mut self.text);
                 if let Some(deadline) = renderer.next_image_wakeup() {
@@ -818,10 +818,15 @@ impl AppHandler for AppRunner {
                 if renderer.take_image_wakeup() {
                     self.tree.handle().request_frame();
                 }
-                result
+                let changes = renderer.take_image_layout_changes();
+                (result, changes)
             }
             None => return,
         };
+        if !image_layout_changes.is_empty() {
+            self.tree.invalidate_images(&image_layout_changes);
+            self.tree.handle().request_frame();
+        }
         if let Err(error) = render {
             eprintln!("rust-ui: render failed: {error}");
         }

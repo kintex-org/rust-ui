@@ -2621,6 +2621,49 @@ impl UiTree {
         self.image_sizer = Some(sizer);
     }
 
+    /// Marks image nodes using any of `sources` dirty for layout and paint.
+    ///
+    /// Called when a late file load or retry changes the intrinsic size of a
+    /// source, so an image without explicit dimensions is measured again.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use std::sync::Arc;
+    /// use rui_core::scene::ImageSource;
+    /// use rui_core::tree::UiTree;
+    ///
+    /// let mut tree = UiTree::new();
+    /// tree.invalidate_images(&[ImageSource::File(Arc::from("photo.png"))]);
+    /// ```
+    pub fn invalidate_images(&mut self, sources: &[ImageSource]) {
+        if sources.is_empty() {
+            return;
+        }
+        let matched: Vec<NodeId> = self
+            .nodes
+            .iter()
+            .flatten()
+            .filter_map(|node| match &node.kind {
+                NodeKind::Image { src, .. } => {
+                    let src = untrack(|| src.get());
+                    let source = ImageSource::from(src);
+                    sources
+                        .iter()
+                        .any(|changed| changed == &source)
+                        .then_some(node.id)
+                }
+                _ => None,
+            })
+            .collect();
+        for id in matched {
+            self.mark_node_dirty(
+                id,
+                DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::ACCESS,
+            );
+        }
+    }
+
     /// Returns the editor factory, if one was installed.
     ///
     /// Primitives create their [`TextEditor`](crate::traits::TextEditor)

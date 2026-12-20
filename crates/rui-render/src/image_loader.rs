@@ -10,24 +10,29 @@
 //! total decoded cache (64 MiB), and the number of cached failures and pending
 //! jobs. Corrupt or truncated input returns a failure instead of panicking.
 //!
-//! JPEG orientation from EXIF is applied to the decoded pixels. Failed files
-//! are cached with a backoff and retried when the file metadata (size or
-//! modification time) changes or the backoff expires. In synchronous mode,
-//! used by the headless test harness for deterministic captures, decoding
+//! Only regular files are opened, and file reads are capped through
+//! `take(limit + 1)`. Failed files are cached with a backoff and retried when
+//! the file metadata (size or modification time) changes or the backoff
+//! expires, but only while they are drawn in the latest frame. Pending jobs are
+//! cancelled and skipped before decoding when their source is no longer drawn.
+//!
+//! JPEG orientation from EXIF is applied to the decoded pixels. In synchronous
+//! mode, used by the headless test harness for deterministic captures, decoding
 //! happens inline instead of on the worker pool.
 
-use std::collections::HashMap;
-use std::io::Cursor;
+use std::collections::{HashMap, VecDeque};
+use std::fs::File;
+use std::io::{Cursor, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::task::Waker;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use image::{ImageDecoder as _, ImageFormat, metadata::Orientation};
-use rui_core::scene::{EncodedImage, Image, ImageId};
+use rui_core::scene::{EncodedImage, Image, ImageId, ImageSource};
 
 /// Maximum encoded size accepted for file or in-memory image bytes (16 MiB).
 pub(crate) const MAX_ENCODED_BYTES: u64 = 16 << 20;
@@ -44,7 +49,7 @@ const MAX_CACHE_BYTES: usize = 64 << 20;
 /// Maximum number of cached load failures across files and encoded bytes.
 const MAX_CACHE_FAILURES: usize = 64;
 
-/// Maximum number of file or encoded loads waiting for a worker.
+/// Maximum number of submitted or queued decode jobs.
 const MAX_PENDING_JOBS: usize = 64;
 
 /// Maximum number of decode worker threads per renderer.
@@ -114,10 +119,27 @@ struct FileMeta {
 
 fn file_meta(path: &str) -> Option<FileMeta> {
     let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
     Some(FileMeta {
         len: metadata.len(),
         modified: metadata.modified().ok(),
     })
+}
+
+/// Reads at most `limit` bytes, stopping after `limit + 1` bytes to detect overflow.
+fn read_limited_from<R: Read>(mut reader: R, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
+    let mut data = Vec::new();
+    reader
+        .by_ref()
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut data)?;
+    if data.len() as u64 > limit {
+        Ok(None)
+    } else {
+        Ok(Some(data))
+    }
 }
 
 /// Returns whether dimensions fit the limits checked before allocation.
@@ -296,21 +318,27 @@ fn decode_with_image(data: &[u8], format: ImageFormat) -> ImageLoadResult {
     }
 }
 
-/// Reads and decodes one image file, returning metadata for retry checks.
+/// Reads and decodes one regular image file, returning metadata for retry checks.
 fn decode_file(path: &str) -> (ImageLoadResult, Option<FileMeta>) {
     if path.contains("://") || path.is_empty() {
         return (ImageLoadResult::Failed, None);
     }
-    let meta = file_meta(path);
-    let Some(meta) = meta else {
+    let Some(meta) = file_meta(path) else {
         return (ImageLoadResult::Failed, None);
     };
     if meta.len > MAX_ENCODED_BYTES {
         return (ImageLoadResult::Failed, Some(meta));
     }
-    let data = match std::fs::read(path) {
-        Ok(data) => data,
+    let file = match File::open(Path::new(path)) {
+        Ok(file) => file,
         Err(_) => return (ImageLoadResult::Failed, Some(meta)),
+    };
+    if !file.metadata().is_ok_and(|opened| opened.is_file()) {
+        return (ImageLoadResult::Failed, Some(meta));
+    }
+    let data = match read_limited_from(file, MAX_ENCODED_BYTES) {
+        Ok(Some(data)) => data,
+        Ok(None) | Err(_) => return (ImageLoadResult::Failed, Some(meta)),
     };
     (decode_bytes(&data), Some(meta))
 }
@@ -321,8 +349,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-#[derive(Clone)]
-enum CompletionKey {
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) enum CompletionKey {
     File(String),
     Encoded(ImageId),
 }
@@ -330,7 +358,9 @@ enum CompletionKey {
 struct DecodeJob {
     job_id: u64,
     key: CompletionKey,
+    source: ImageSource,
     payload: JobPayload,
+    canceled: Arc<AtomicBool>,
 }
 
 enum JobPayload {
@@ -341,7 +371,8 @@ enum JobPayload {
 struct DecodeCompletion {
     job_id: u64,
     key: CompletionKey,
-    result: ImageLoadResult,
+    source: ImageSource,
+    result: Option<ImageLoadResult>,
     meta: Option<FileMeta>,
     #[cfg(test)]
     worker_thread: thread::ThreadId,
@@ -349,6 +380,7 @@ struct DecodeCompletion {
 
 impl DecodeJob {
     fn run(self) -> DecodeCompletion {
+        let source = self.source;
         let (result, meta) = match self.payload {
             JobPayload::File(path) => decode_file(&path),
             JobPayload::Encoded(image) => (decode_bytes(image.bytes()), None),
@@ -356,68 +388,152 @@ impl DecodeJob {
         DecodeCompletion {
             job_id: self.job_id,
             key: self.key,
-            result,
+            source,
+            result: Some(result),
             meta,
+            #[cfg(test)]
+            worker_thread: thread::current().id(),
+        }
+    }
+
+    #[cfg(test)]
+    fn hook_completion(self, result: ImageLoadResult) -> DecodeCompletion {
+        DecodeCompletion {
+            job_id: self.job_id,
+            key: self.key,
+            source: self.source,
+            result: Some(result),
+            meta: None,
+            worker_thread: thread::current().id(),
+        }
+    }
+
+    fn canceled_completion(self) -> DecodeCompletion {
+        DecodeCompletion {
+            job_id: self.job_id,
+            key: self.key,
+            source: self.source,
+            result: None,
+            meta: None,
             #[cfg(test)]
             worker_thread: thread::current().id(),
         }
     }
 }
 
+#[cfg(test)]
+pub(crate) type TestDecodeHook = dyn Fn(&CompletionKey) -> Option<ImageLoadResult> + Send + Sync;
+
+struct PoolState {
+    queue: VecDeque<DecodeJob>,
+    results: VecDeque<DecodeCompletion>,
+    submitted: usize,
+    shutdown: bool,
+}
+
 /// Bounded worker pool for image decoding.
 struct DecodePool {
-    jobs: Option<Sender<DecodeJob>>,
-    results: Receiver<DecodeCompletion>,
-    result_tx: Sender<DecodeCompletion>,
+    shared: Arc<(Mutex<PoolState>, Condvar)>,
     workers: Vec<JoinHandle<()>>,
     wake: Arc<Mutex<Option<Waker>>>,
     wake_flag: Arc<AtomicBool>,
-    in_flight: usize,
+    #[cfg(test)]
+    hook: Option<Arc<TestDecodeHook>>,
+    #[cfg(test)]
+    worker_count: Option<usize>,
+    #[cfg(test)]
+    drop_started: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl DecodePool {
     fn new() -> Self {
-        let (result_tx, results) = mpsc::channel();
         Self {
-            jobs: None,
-            results,
-            result_tx,
+            shared: Arc::new((
+                Mutex::new(PoolState {
+                    queue: VecDeque::new(),
+                    results: VecDeque::new(),
+                    submitted: 0,
+                    shutdown: false,
+                }),
+                Condvar::new(),
+            )),
             workers: Vec::new(),
             wake: Arc::new(Mutex::new(None)),
             wake_flag: Arc::new(AtomicBool::new(false)),
-            in_flight: 0,
+            #[cfg(test)]
+            hook: None,
+            #[cfg(test)]
+            worker_count: None,
+            #[cfg(test)]
+            drop_started: Arc::new((Mutex::new(false), Condvar::new())),
         }
     }
 
     fn ensure_workers(&mut self) {
-        if self.jobs.is_some() {
+        if !self.workers.is_empty() {
             return;
         }
-        let (job_tx, job_rx) = mpsc::channel::<DecodeJob>();
-        let job_rx = Arc::new(Mutex::new(job_rx));
-        let count = thread::available_parallelism()
-            .map(|parallelism| parallelism.get())
-            .unwrap_or(1)
-            .clamp(1, MAX_WORKERS);
+        let count = {
+            #[cfg(test)]
+            {
+                self.worker_count.unwrap_or_else(|| {
+                    thread::available_parallelism()
+                        .map(|parallelism| parallelism.get())
+                        .unwrap_or(1)
+                        .clamp(1, MAX_WORKERS)
+                })
+            }
+            #[cfg(not(test))]
+            {
+                thread::available_parallelism()
+                    .map(|parallelism| parallelism.get())
+                    .unwrap_or(1)
+                    .clamp(1, MAX_WORKERS)
+            }
+        };
         for index in 0..count {
-            let receiver = Arc::clone(&job_rx);
-            let results = self.result_tx.clone();
+            let shared = Arc::clone(&self.shared);
             let wake = Arc::clone(&self.wake);
             let wake_flag = Arc::clone(&self.wake_flag);
+            #[cfg(test)]
+            let hook = self.hook.clone();
             let handle = thread::Builder::new()
                 .name(format!("rui-image-decode-{index}"))
                 .spawn(move || {
+                    let (state_lock, state_cv) = &*shared;
                     loop {
                         let job = {
-                            let guard = lock(&receiver);
-                            guard.recv()
+                            let mut state = lock(state_lock);
+                            loop {
+                                if state.shutdown {
+                                    return;
+                                }
+                                if let Some(job) = state.queue.pop_front() {
+                                    break job;
+                                }
+                                state = state_cv
+                                    .wait(state)
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            }
                         };
-                        let Ok(job) = job else {
-                            break;
+                        let completion = if job.canceled.load(Ordering::Acquire) {
+                            job.canceled_completion()
+                        } else {
+                            #[cfg(test)]
+                            let hooked = hook.as_ref().and_then(|hook| hook(&job.key));
+                            #[cfg(test)]
+                            if let Some(result) = hooked {
+                                job.hook_completion(result)
+                            } else {
+                                job.run()
+                            }
+                            #[cfg(not(test))]
+                            job.run()
                         };
-                        let completion = job.run();
-                        if results.send(completion).is_err() {
-                            break;
+                        {
+                            let mut state = lock(state_lock);
+                            state.results.push_back(completion);
+                            state_cv.notify_all();
                         }
                         wake_flag.store(true, Ordering::Release);
                         let waker = lock(&wake).clone();
@@ -431,30 +547,50 @@ impl DecodePool {
                 Err(_) => break,
             }
         }
-        if !self.workers.is_empty() {
-            self.jobs = Some(job_tx);
-        }
+    }
+
+    fn can_submit(&self) -> bool {
+        let (state_lock, _) = &*self.shared;
+        let state = lock(state_lock);
+        !state.shutdown && state.submitted < MAX_PENDING_JOBS
     }
 
     fn submit(&mut self, job: DecodeJob) -> bool {
         self.ensure_workers();
-        let Some(sender) = &self.jobs else {
-            return false;
-        };
-        if sender.send(job).is_err() {
+        if self.workers.is_empty() {
             return false;
         }
-        self.in_flight += 1;
+        let (state_lock, state_cv) = &*self.shared;
+        let mut state = lock(state_lock);
+        if state.shutdown || state.submitted >= MAX_PENDING_JOBS {
+            return false;
+        }
+        state.queue.push_back(job);
+        state.submitted += 1;
+        state_cv.notify_one();
         true
     }
 
     fn drain_results(&mut self) -> Vec<DecodeCompletion> {
-        let mut completions = Vec::new();
-        while let Ok(completion) = self.results.try_recv() {
-            self.in_flight = self.in_flight.saturating_sub(1);
-            completions.push(completion);
+        let (state_lock, state_cv) = &*self.shared;
+        let mut state = lock(state_lock);
+        let completions: Vec<DecodeCompletion> = state.results.drain(..).collect();
+        state.submitted = state.submitted.saturating_sub(completions.len());
+        if !completions.is_empty() {
+            state_cv.notify_all();
         }
         completions
+    }
+
+    #[cfg(test)]
+    fn wait_for_all_results(&self) {
+        let (state_lock, state_cv) = &*self.shared;
+        let mut state = lock(state_lock);
+        while state.results.len() < state.submitted {
+            state = state_cv
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
     }
 
     fn set_waker(&self, waker: Waker) {
@@ -464,11 +600,28 @@ impl DecodePool {
     fn take_wakeup(&self) -> bool {
         self.wake_flag.swap(false, Ordering::AcqRel)
     }
+
+    #[cfg(test)]
+    fn drop_started_signal(&self) -> Arc<(Mutex<bool>, Condvar)> {
+        Arc::clone(&self.drop_started)
+    }
 }
 
 impl Drop for DecodePool {
     fn drop(&mut self) {
-        self.jobs.take();
+        {
+            let (state_lock, state_cv) = &*self.shared;
+            let mut state = lock(state_lock);
+            state.shutdown = true;
+            state.queue.clear();
+            state_cv.notify_all();
+        }
+        #[cfg(test)]
+        {
+            let (started, started_cv) = &*self.drop_started;
+            *lock(started) = true;
+            started_cv.notify_all();
+        }
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
@@ -479,6 +632,7 @@ enum FileEntryState {
     Loaded(ImageLoadResult),
     Pending {
         job_id: u64,
+        cancel: Option<Arc<AtomicBool>>,
         next_backoff: Duration,
     },
     Failed {
@@ -495,7 +649,10 @@ struct FileEntry {
 
 enum EncodedEntryState {
     Loaded(ImageLoadResult),
-    Pending { job_id: u64 },
+    Pending {
+        job_id: u64,
+        cancel: Option<Arc<AtomicBool>>,
+    },
     Failed,
 }
 
@@ -511,9 +668,10 @@ pub(crate) struct ImageLoader {
     encoded: HashMap<ImageId, EncodedEntry>,
     total_bytes: usize,
     max_bytes: usize,
-    pending_count: usize,
     next_job_id: u64,
     pool: DecodePool,
+    current_frame: u64,
+    pending_changes: Vec<ImageSource>,
     #[cfg(test)]
     last_decode_thread: Option<thread::ThreadId>,
 }
@@ -536,9 +694,10 @@ impl ImageLoader {
             encoded: HashMap::new(),
             total_bytes: 0,
             max_bytes,
-            pending_count: 0,
             next_job_id: 1,
             pool: DecodePool::new(),
+            current_frame: 0,
+            pending_changes: Vec::new(),
             #[cfg(test)]
             last_decode_thread: None,
         }
@@ -560,10 +719,24 @@ impl ImageLoader {
         self.files
             .values()
             .filter_map(|entry| match &entry.state {
-                FileEntryState::Failed { retry_at, .. } => Some(*retry_at),
+                FileEntryState::Failed { retry_at, .. }
+                    if entry.last_used == self.current_frame =>
+                {
+                    Some(*retry_at)
+                }
                 _ => None,
             })
             .min()
+    }
+
+    pub(crate) fn take_layout_changes(&mut self) -> Vec<ImageSource> {
+        std::mem::take(&mut self.pending_changes)
+    }
+
+    fn record_change(&mut self, source: ImageSource) {
+        if !self.pending_changes.contains(&source) {
+            self.pending_changes.push(source);
+        }
     }
 
     #[cfg(test)]
@@ -581,46 +754,78 @@ impl ImageLoader {
         self.last_decode_thread
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_test_hook(&mut self, hook: Arc<TestDecodeHook>) {
+        self.pool.hook = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_workers(&mut self, workers: usize) {
+        self.pool.worker_count = Some(workers);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_all_results(&self) {
+        self.pool.wait_for_all_results();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drop_started_signal(&self) -> Arc<(Mutex<bool>, Condvar)> {
+        self.pool.drop_started_signal()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn can_submit_job(&self) -> bool {
+        self.pool.can_submit()
+    }
+
     fn next_job(&mut self) -> u64 {
         let job_id = self.next_job_id;
         self.next_job_id = self.next_job_id.wrapping_add(1);
         job_id
     }
 
-    fn make_room_for_job(&mut self) {
-        while self.pending_count >= MAX_PENDING_JOBS {
-            let oldest_file = self
-                .files
-                .iter()
-                .filter(|(_, entry)| matches!(entry.state, FileEntryState::Pending { .. }))
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(path, _)| path.clone());
-            let oldest_encoded = self
-                .encoded
-                .iter()
-                .filter(|(_, entry)| matches!(entry.state, EncodedEntryState::Pending { .. }))
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(id, _)| *id);
-            match (oldest_file, oldest_encoded) {
-                (Some(path), Some(id)) => {
-                    let file_used = self.files.get(&path).map_or(u64::MAX, |e| e.last_used);
-                    let encoded_used = self.encoded.get(&id).map_or(u64::MAX, |e| e.last_used);
-                    if file_used <= encoded_used {
-                        self.files.remove(&path);
-                    } else {
-                        self.encoded.remove(&id);
-                    }
-                }
-                (Some(path), None) => {
-                    self.files.remove(&path);
-                }
-                (None, Some(id)) => {
-                    self.encoded.remove(&id);
-                }
-                (None, None) => break,
-            }
-            self.pending_count = self.pending_count.saturating_sub(1);
+    fn start_file_job(
+        &mut self,
+        path: &str,
+        next_backoff: Duration,
+    ) -> Option<(u64, Arc<AtomicBool>)> {
+        if !self.pool.can_submit() {
+            return None;
         }
+        let job_id = self.next_job();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job = DecodeJob {
+            job_id,
+            key: CompletionKey::File(path.to_string()),
+            source: ImageSource::File(Arc::from(path)),
+            payload: JobPayload::File(path.to_string()),
+            canceled: Arc::clone(&cancel),
+        };
+        let _ = next_backoff;
+        if !self.pool.submit(job) {
+            return None;
+        }
+        Some((job_id, cancel))
+    }
+
+    fn start_encoded_job(&mut self, image: &EncodedImage) -> Option<(u64, Arc<AtomicBool>)> {
+        if !self.pool.can_submit() {
+            return None;
+        }
+        let job_id = self.next_job();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job = DecodeJob {
+            job_id,
+            key: CompletionKey::Encoded(image.id()),
+            source: ImageSource::Encoded(image.clone()),
+            payload: JobPayload::Encoded(image.clone()),
+            canceled: Arc::clone(&cancel),
+        };
+        if !self.pool.submit(job) {
+            return None;
+        }
+        Some((job_id, cancel))
     }
 
     fn failure_count(&self) -> usize {
@@ -675,90 +880,84 @@ impl ImageLoader {
         }
     }
 
-    /// Applies completed background decodes and releases expired pending entries.
+    /// Applies completed background decodes and records layout-invalidating changes.
     pub(crate) fn process_completions(&mut self, frame: u64, now: Instant) {
+        self.current_frame = self.current_frame.max(frame);
         let completions = self.pool.drain_results();
         for completion in completions {
+            let Some(result) = completion.result else {
+                continue;
+            };
             #[cfg(test)]
             {
                 self.last_decode_thread = Some(completion.worker_thread);
             }
             match completion.key {
                 CompletionKey::File(path) => {
-                    let next_backoff = self.files.get(&path).and_then(|entry| match entry.state {
+                    let pending = self.files.get(&path).and_then(|entry| match entry.state {
                         FileEntryState::Pending {
                             job_id,
                             next_backoff,
-                        } if job_id == completion.job_id => Some(next_backoff),
+                            ..
+                        } if job_id == completion.job_id => Some((entry.last_used, next_backoff)),
                         _ => None,
                     });
-                    let Some(next_backoff) = next_backoff else {
+                    let Some((last_used, next_backoff)) = pending else {
                         continue;
                     };
-                    self.finish_pending_file(&path);
-                    match completion.result {
+                    match result {
                         ImageLoadResult::Failed => {
-                            self.set_file_failed(&path, completion.meta, now, next_backoff, frame);
+                            self.set_file_failed(
+                                &path,
+                                completion.meta,
+                                now,
+                                next_backoff,
+                                last_used,
+                            );
                         }
                         result => {
-                            self.set_file_loaded(&path, result, frame);
+                            self.set_file_loaded(&path, result, last_used);
                         }
                     }
+                    self.record_change(completion.source);
                 }
                 CompletionKey::Encoded(id) => {
-                    let valid = self.encoded.get(&id).is_some_and(|entry| {
-                        matches!(
-                            entry.state,
-                            EncodedEntryState::Pending { job_id } if job_id == completion.job_id
-                        )
+                    let pending = self.encoded.get(&id).and_then(|entry| match entry.state {
+                        EncodedEntryState::Pending { job_id, .. }
+                            if job_id == completion.job_id =>
+                        {
+                            Some(entry.last_used)
+                        }
+                        _ => None,
                     });
-                    if !valid {
+                    let Some(last_used) = pending else {
                         continue;
-                    }
-                    self.finish_pending_encoded(id);
-                    if matches!(completion.result, ImageLoadResult::Failed) {
-                        self.set_encoded_failed(id, frame);
+                    };
+                    if matches!(result, ImageLoadResult::Failed) {
+                        self.set_encoded_failed(id, last_used);
                     } else {
-                        self.set_encoded_loaded(id, completion.result, frame);
+                        self.set_encoded_loaded(id, result, last_used);
                     }
+                    self.record_change(completion.source);
                 }
             }
         }
     }
 
-    fn finish_pending_file(&mut self, path: &str) {
+    fn set_file_loaded(&mut self, path: &str, result: ImageLoadResult, last_used: u64) {
         if let Some(entry) = self.files.get(path)
-            && matches!(entry.state, FileEntryState::Pending { .. })
-        {
-            self.pending_count = self.pending_count.saturating_sub(1);
-        }
-    }
-
-    fn finish_pending_encoded(&mut self, id: ImageId) {
-        if let Some(entry) = self.encoded.get(&id)
-            && matches!(entry.state, EncodedEntryState::Pending { .. })
-        {
-            self.pending_count = self.pending_count.saturating_sub(1);
-        }
-    }
-
-    fn set_file_loaded(&mut self, path: &str, result: ImageLoadResult, frame: u64) {
-        let bytes = result.byte_size();
-        if let Some(entry) = self.files.get_mut(path)
-            && let FileEntryState::Loaded(old) =
-                std::mem::replace(&mut entry.state, FileEntryState::Loaded(result.clone()))
+            && let FileEntryState::Loaded(old) = &entry.state
         {
             self.total_bytes = self.total_bytes.saturating_sub(old.byte_size());
         }
-        self.total_bytes += bytes;
+        self.total_bytes += result.byte_size();
         self.files.insert(
             path.to_string(),
             FileEntry {
                 state: FileEntryState::Loaded(result),
-                last_used: frame,
+                last_used,
             },
         );
-        self.evict_to_limit(frame);
     }
 
     fn set_file_failed(
@@ -767,8 +966,13 @@ impl ImageLoader {
         meta: Option<FileMeta>,
         now: Instant,
         backoff: Duration,
-        frame: u64,
+        last_used: u64,
     ) {
+        if let Some(entry) = self.files.get(path)
+            && let FileEntryState::Loaded(old) = &entry.state
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(old.byte_size());
+        }
         self.evict_failed_if_needed(Some(path), None);
         self.files.insert(
             path.to_string(),
@@ -778,37 +982,39 @@ impl ImageLoader {
                     retry_at: now + backoff,
                     backoff,
                 },
-                last_used: frame,
+                last_used,
             },
         );
     }
 
-    fn set_encoded_loaded(&mut self, id: ImageId, result: ImageLoadResult, frame: u64) {
-        let bytes = result.byte_size();
-        if let Some(entry) = self.encoded.get_mut(&id)
-            && let EncodedEntryState::Loaded(old) =
-                std::mem::replace(&mut entry.state, EncodedEntryState::Loaded(result.clone()))
+    fn set_encoded_loaded(&mut self, id: ImageId, result: ImageLoadResult, last_used: u64) {
+        if let Some(entry) = self.encoded.get(&id)
+            && let EncodedEntryState::Loaded(old) = &entry.state
         {
             self.total_bytes = self.total_bytes.saturating_sub(old.byte_size());
         }
-        self.total_bytes += bytes;
+        self.total_bytes += result.byte_size();
         self.encoded.insert(
             id,
             EncodedEntry {
                 state: EncodedEntryState::Loaded(result),
-                last_used: frame,
+                last_used,
             },
         );
-        self.evict_to_limit(frame);
     }
 
-    fn set_encoded_failed(&mut self, id: ImageId, frame: u64) {
+    fn set_encoded_failed(&mut self, id: ImageId, last_used: u64) {
+        if let Some(entry) = self.encoded.get(&id)
+            && let EncodedEntryState::Loaded(old) = &entry.state
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(old.byte_size());
+        }
         self.evict_failed_if_needed(None, Some(id));
         self.encoded.insert(
             id,
             EncodedEntry {
                 state: EncodedEntryState::Failed,
-                last_used: frame,
+                last_used,
             },
         );
     }
@@ -852,50 +1058,132 @@ impl ImageLoader {
     }
 
     fn remove_file(&mut self, path: &str) {
-        if let Some(removed) = self.files.remove(path) {
-            match removed.state {
-                FileEntryState::Loaded(result) => {
-                    self.total_bytes = self.total_bytes.saturating_sub(result.byte_size());
-                }
-                FileEntryState::Pending { .. } => {
-                    self.pending_count = self.pending_count.saturating_sub(1);
-                }
-                FileEntryState::Failed { .. } => {}
-            }
+        if let Some(removed) = self.files.remove(path)
+            && let FileEntryState::Loaded(result) = removed.state
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(result.byte_size());
         }
     }
 
     fn remove_encoded(&mut self, id: ImageId) {
-        if let Some(removed) = self.encoded.remove(&id) {
-            match removed.state {
-                EncodedEntryState::Loaded(result) => {
-                    self.total_bytes = self.total_bytes.saturating_sub(result.byte_size());
-                }
-                EncodedEntryState::Pending { .. } => {
-                    self.pending_count = self.pending_count.saturating_sub(1);
-                }
-                EncodedEntryState::Failed => {}
+        if let Some(removed) = self.encoded.remove(&id)
+            && let EncodedEntryState::Loaded(result) = removed.state
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(result.byte_size());
+        }
+    }
+
+    /// Finishes a frame: cancels pending work not drawn in it and evicts stale cache entries.
+    pub(crate) fn finish_frame(&mut self, frame: u64) {
+        self.current_frame = self.current_frame.max(frame);
+        let stale_files: Vec<String> = self
+            .files
+            .iter()
+            .filter(|(_, entry)| {
+                matches!(entry.state, FileEntryState::Pending { .. }) && entry.last_used < frame
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in stale_files {
+            if let Some(entry) = self.files.remove(&path)
+                && let FileEntryState::Pending {
+                    cancel: Some(cancel),
+                    ..
+                } = entry.state
+            {
+                cancel.store(true, Ordering::Release);
             }
         }
+        let stale_encoded: Vec<ImageId> = self
+            .encoded
+            .iter()
+            .filter(|(_, entry)| {
+                matches!(entry.state, EncodedEntryState::Pending { .. }) && entry.last_used < frame
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in stale_encoded {
+            if let Some(entry) = self.encoded.remove(&id)
+                && let EncodedEntryState::Pending {
+                    cancel: Some(cancel),
+                    ..
+                } = entry.state
+            {
+                cancel.store(true, Ordering::Release);
+            }
+        }
+        self.evict_to_limit(frame);
     }
 
     /// Loads a file source, submitting a background job when needed.
     pub(crate) fn load_file(&mut self, path: &str, frame: u64, now: Instant) -> ImageLoadOutcome {
-        if let Some(entry) = self.files.get_mut(path) {
+        self.current_frame = self.current_frame.max(frame);
+        enum Existing {
+            Loaded(ImageLoadResult),
+            Pending {
+                job_id: u64,
+                cancel: Option<Arc<AtomicBool>>,
+                next_backoff: Duration,
+            },
+            Failed {
+                meta: Option<FileMeta>,
+                retry_at: Instant,
+                backoff: Duration,
+            },
+        }
+        let existing = self.files.get_mut(path).map(|entry| {
             entry.last_used = frame;
             match &entry.state {
-                FileEntryState::Loaded(result) => {
-                    return ImageLoadOutcome::Loaded(result.clone());
-                }
-                FileEntryState::Pending { .. } => return ImageLoadOutcome::Pending,
+                FileEntryState::Loaded(result) => Existing::Loaded(result.clone()),
+                FileEntryState::Pending {
+                    job_id,
+                    cancel,
+                    next_backoff,
+                } => Existing::Pending {
+                    job_id: *job_id,
+                    cancel: cancel.clone(),
+                    next_backoff: *next_backoff,
+                },
                 FileEntryState::Failed {
                     meta,
                     retry_at,
                     backoff,
+                } => Existing::Failed {
+                    meta: *meta,
+                    retry_at: *retry_at,
+                    backoff: *backoff,
+                },
+            }
+        });
+        if let Some(existing) = existing {
+            match existing {
+                Existing::Loaded(result) => return ImageLoadOutcome::Loaded(result),
+                Existing::Pending {
+                    job_id,
+                    cancel,
+                    next_backoff,
                 } => {
-                    let meta = *meta;
-                    let retry_at = *retry_at;
-                    let backoff = *backoff;
+                    if cancel.is_some() {
+                        return ImageLoadOutcome::Pending;
+                    }
+                    if let Some((job_id, cancel)) = self.start_file_job(path, next_backoff) {
+                        if let Some(entry) = self.files.get_mut(path) {
+                            entry.state = FileEntryState::Pending {
+                                job_id,
+                                cancel: Some(cancel),
+                                next_backoff,
+                            };
+                        }
+                    } else {
+                        let _ = job_id;
+                    }
+                    return ImageLoadOutcome::Pending;
+                }
+                Existing::Failed {
+                    meta,
+                    retry_at,
+                    backoff,
+                } => {
                     let current = file_meta(path);
                     let changed = current != meta;
                     if !changed && now < retry_at {
@@ -908,39 +1196,45 @@ impl ImageLoader {
                     };
                     if self.mode == ImageLoadingMode::Sync {
                         let (result, new_meta) = decode_file(path);
-                        match &result {
+                        let outcome = match &result {
                             ImageLoadResult::Failed => {
                                 self.set_file_failed(path, new_meta, now, next_backoff, frame);
-                                return ImageLoadOutcome::Failed;
+                                ImageLoadOutcome::Failed
                             }
                             _ => {
                                 let result = result.clone();
                                 self.set_file_loaded(path, result.clone(), frame);
-                                return ImageLoadOutcome::Loaded(result);
+                                ImageLoadOutcome::Loaded(result)
                             }
-                        }
+                        };
+                        self.record_change(ImageSource::File(Arc::from(path)));
+                        return outcome;
                     }
-                    let job_id = self.next_job();
-                    self.make_room_for_job();
-                    let job = DecodeJob {
-                        job_id,
-                        key: CompletionKey::File(path.to_string()),
-                        payload: JobPayload::File(path.to_string()),
-                    };
-                    if !self.pool.submit(job) {
-                        return ImageLoadOutcome::Failed;
-                    }
-                    self.pending_count += 1;
-                    self.files.insert(
-                        path.to_string(),
-                        FileEntry {
-                            state: FileEntryState::Pending {
-                                job_id,
-                                next_backoff,
+                    if let Some((job_id, cancel)) = self.start_file_job(path, next_backoff) {
+                        self.files.insert(
+                            path.to_string(),
+                            FileEntry {
+                                state: FileEntryState::Pending {
+                                    job_id,
+                                    cancel: Some(cancel),
+                                    next_backoff,
+                                },
+                                last_used: frame,
                             },
-                            last_used: frame,
-                        },
-                    );
+                        );
+                    } else {
+                        self.files.insert(
+                            path.to_string(),
+                            FileEntry {
+                                state: FileEntryState::Pending {
+                                    job_id: 0,
+                                    cancel: None,
+                                    next_backoff,
+                                },
+                                last_used: frame,
+                            },
+                        );
+                    }
                     return ImageLoadOutcome::Pending;
                 }
             }
@@ -958,23 +1252,26 @@ impl ImageLoader {
                     ImageLoadOutcome::Loaded(result)
                 }
             }
-        } else {
-            self.make_room_for_job();
-            let job_id = self.next_job();
-            let job = DecodeJob {
-                job_id,
-                key: CompletionKey::File(path.to_string()),
-                payload: JobPayload::File(path.to_string()),
-            };
-            if !self.pool.submit(job) {
-                return ImageLoadOutcome::Failed;
-            }
-            self.pending_count += 1;
+        } else if let Some((job_id, cancel)) = self.start_file_job(path, RETRY_BASE) {
             self.files.insert(
                 path.to_string(),
                 FileEntry {
                     state: FileEntryState::Pending {
                         job_id,
+                        cancel: Some(cancel),
+                        next_backoff: RETRY_BASE,
+                    },
+                    last_used: frame,
+                },
+            );
+            ImageLoadOutcome::Pending
+        } else {
+            self.files.insert(
+                path.to_string(),
+                FileEntry {
+                    state: FileEntryState::Pending {
+                        job_id: 0,
+                        cancel: None,
                         next_backoff: RETRY_BASE,
                     },
                     last_used: frame,
@@ -991,13 +1288,46 @@ impl ImageLoader {
         frame: u64,
         now: Instant,
     ) -> ImageLoadOutcome {
+        self.current_frame = self.current_frame.max(frame);
         let id = image.id();
-        if let Some(entry) = self.encoded.get_mut(&id) {
+        enum Existing {
+            Loaded(ImageLoadResult),
+            Pending {
+                job_id: u64,
+                cancel: Option<Arc<AtomicBool>>,
+            },
+            Failed,
+        }
+        let existing = self.encoded.get_mut(&id).map(|entry| {
             entry.last_used = frame;
-            return match &entry.state {
-                EncodedEntryState::Loaded(result) => ImageLoadOutcome::Loaded(result.clone()),
-                EncodedEntryState::Pending { .. } => ImageLoadOutcome::Pending,
-                EncodedEntryState::Failed => ImageLoadOutcome::Failed,
+            match &entry.state {
+                EncodedEntryState::Loaded(result) => Existing::Loaded(result.clone()),
+                EncodedEntryState::Pending { job_id, cancel } => Existing::Pending {
+                    job_id: *job_id,
+                    cancel: cancel.clone(),
+                },
+                EncodedEntryState::Failed => Existing::Failed,
+            }
+        });
+        if let Some(existing) = existing {
+            return match existing {
+                Existing::Loaded(result) => ImageLoadOutcome::Loaded(result),
+                Existing::Pending { job_id, cancel } => {
+                    if cancel.is_none()
+                        && let Some((new_job, new_cancel)) = self.start_encoded_job(image)
+                    {
+                        if let Some(entry) = self.encoded.get_mut(&id) {
+                            entry.state = EncodedEntryState::Pending {
+                                job_id: new_job,
+                                cancel: Some(new_cancel),
+                            };
+                        }
+                    } else {
+                        let _ = job_id;
+                    }
+                    ImageLoadOutcome::Pending
+                }
+                Existing::Failed => ImageLoadOutcome::Failed,
             };
         }
         if image.is_empty() || image.len() as u64 > MAX_ENCODED_BYTES {
@@ -1017,22 +1347,27 @@ impl ImageLoader {
                     ImageLoadOutcome::Loaded(result)
                 }
             }
-        } else {
-            self.make_room_for_job();
-            let job_id = self.next_job();
-            let job = DecodeJob {
-                job_id,
-                key: CompletionKey::Encoded(id),
-                payload: JobPayload::Encoded(image.clone()),
-            };
-            if !self.pool.submit(job) {
-                return ImageLoadOutcome::Failed;
-            }
-            self.pending_count += 1;
+        } else if let Some((job_id, cancel)) = self.start_encoded_job(image) {
             self.encoded.insert(
                 id,
                 EncodedEntry {
-                    state: EncodedEntryState::Pending { job_id },
+                    state: EncodedEntryState::Pending {
+                        job_id,
+                        cancel: Some(cancel),
+                    },
+                    last_used: frame,
+                },
+            );
+            let _ = now;
+            ImageLoadOutcome::Pending
+        } else {
+            self.encoded.insert(
+                id,
+                EncodedEntry {
+                    state: EncodedEntryState::Pending {
+                        job_id: 0,
+                        cancel: None,
+                    },
                     last_used: frame,
                 },
             );
@@ -1449,6 +1784,7 @@ mod tests {
             loader.load_file(&c, 3, now),
             ImageLoadOutcome::Loaded(_)
         ));
+        loader.finish_frame(3);
         assert!(!loader.files.contains_key(&a));
         assert!(loader.files.contains_key(&b));
         assert!(loader.files.contains_key(&c));
@@ -1575,6 +1911,7 @@ mod tests {
             loader.load_file(&other_str, 2, now),
             ImageLoadOutcome::Loaded(_)
         ));
+        loader.finish_frame(2);
         assert!(
             !loader.files.contains_key(&path_str),
             "oldest unused evicted"
@@ -1711,5 +2048,359 @@ mod tests {
             loader.load_file(&path_str, 4, now + Duration::from_secs(1)),
             ImageLoadOutcome::Pending
         ));
+    }
+    #[test]
+    fn retry_deadline_only_schedules_files_drawn_in_latest_frame() {
+        let mut loader = sync_loader();
+        let now = Instant::now();
+        let missing = "/nonexistent/retry-deadline-only-drawn.png";
+        assert!(matches!(
+            loader.load_file(missing, 1, now),
+            ImageLoadOutcome::Failed
+        ));
+        assert_eq!(loader.next_retry_at(), Some(now + RETRY_BASE));
+        // Frame 2 does not draw the missing file, so it must not schedule
+        // another retry wakeup.
+        loader.process_completions(2, now);
+        assert_eq!(loader.next_retry_at(), None);
+        // Drawing it again in frame 3 re-schedules the retry deadline.
+        assert!(matches!(
+            loader.load_file(missing, 3, now + Duration::from_millis(10)),
+            ImageLoadOutcome::Failed
+        ));
+        assert_eq!(loader.next_retry_at(), Some(now + RETRY_BASE));
+    }
+
+    #[test]
+    fn completion_does_not_evict_image_drawn_in_previous_frame() {
+        let image = Arc::new(Image::new(16, 16, vec![0; 16 * 16 * 4]));
+        let image_len = image.data.len();
+        let mut loader =
+            ImageLoader::with_mode_and_limit(ImageLoadingMode::Sync, image_len + image_len / 2);
+        let path = write_png("evict_previous_frame", 16, 16, [255, 0, 0, 255]);
+        let path_str = path.to_str().unwrap().to_string();
+        let now = Instant::now();
+        assert!(matches!(
+            loader.load_file(&path_str, 1, now),
+            ImageLoadOutcome::Loaded(_)
+        ));
+        loader.set_mode(ImageLoadingMode::Async);
+        let id = EncodedImage::new(vec![1_u8]).id();
+        loader.set_encoded_loaded(
+            id,
+            ImageLoadResult::Loaded(Arc::new(Image::new(16, 16, vec![0; 16 * 16 * 4]))),
+            2,
+        );
+        assert!(
+            loader.files.contains_key(&path_str),
+            "an image drawn in the previous frame must not be evicted by a completion"
+        );
+        assert!(loader.encoded.contains_key(&id));
+        assert!(matches!(
+            loader.load_file(&path_str, 2, now),
+            ImageLoadOutcome::Loaded(_)
+        ));
+        loader.finish_frame(2);
+        assert!(loader.files.contains_key(&path_str));
+        assert!(loader.encoded.contains_key(&id));
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn pending_entries_are_not_dropped_when_queue_is_full() {
+        let mut loader = ImageLoader::default();
+        let images: Vec<EncodedImage> = (0..80u32)
+            .map(|i| EncodedImage::new(i.to_le_bytes().to_vec()))
+            .collect();
+        let now = Instant::now();
+        for image in &images {
+            assert!(matches!(
+                loader.load_encoded(image, 1, now),
+                ImageLoadOutcome::Pending
+            ));
+        }
+        assert_eq!(loader.encoded.len(), 80, "all pending sources stay tracked");
+        assert!(!loader.can_submit_job(), "queue cap stops submissions");
+    }
+
+    #[test]
+    fn more_than_64_pending_images_decode_once_and_finish() {
+        let mut loader = ImageLoader::default();
+        loader.set_test_workers(1);
+        let calls: Arc<Mutex<HashMap<ImageId, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+        let hook_calls = Arc::clone(&calls);
+        loader.set_test_hook(Arc::new(move |key| {
+            if let CompletionKey::Encoded(id) = key {
+                *lock(&hook_calls).entry(*id).or_default() += 1;
+            }
+            Some(ImageLoadResult::Loaded(Arc::new(Image::new(
+                1,
+                1,
+                vec![0, 0, 0, 255],
+            ))))
+        }));
+        let images: Vec<EncodedImage> = (0..200u32)
+            .map(|i| EncodedImage::new(i.to_le_bytes().to_vec()))
+            .collect();
+        let now = Instant::now();
+        let mut frame = 1;
+        loop {
+            let mut all_loaded = true;
+            for image in &images {
+                if !matches!(
+                    loader.load_encoded(image, frame, now),
+                    ImageLoadOutcome::Loaded(_)
+                ) {
+                    all_loaded = false;
+                }
+            }
+            if all_loaded {
+                break;
+            }
+            loader.wait_for_all_results();
+            loader.process_completions(frame, now);
+            frame += 1;
+            assert!(frame < 20, "all images should finish");
+        }
+        let calls = lock(&calls);
+        assert_eq!(calls.len(), 200, "every image decoded");
+        assert!(
+            calls.values().all(|count| *count == 1),
+            "every image decoded exactly once"
+        );
+    }
+
+    #[test]
+    fn drop_stops_after_current_job_without_draining_queue() {
+        struct Gate {
+            entered: bool,
+            released: bool,
+            calls: usize,
+        }
+        let gate = Arc::new((
+            Mutex::new(Gate {
+                entered: false,
+                released: false,
+                calls: 0,
+            }),
+            Condvar::new(),
+        ));
+        let mut loader = ImageLoader::default();
+        loader.set_test_workers(1);
+        let gate_hook = Arc::clone(&gate);
+        loader.set_test_hook(Arc::new(move |_| {
+            let (gate_lock, cv) = &*gate_hook;
+            let mut state = lock(gate_lock);
+            state.calls += 1;
+            if !state.entered {
+                state.entered = true;
+                cv.notify_all();
+                while !state.released {
+                    state = cv
+                        .wait(state)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+            }
+            Some(ImageLoadResult::Loaded(Arc::new(Image::new(
+                1,
+                1,
+                vec![0, 0, 0, 255],
+            ))))
+        }));
+        let images: Vec<EncodedImage> = (0..10u32)
+            .map(|i| EncodedImage::new(i.to_le_bytes().to_vec()))
+            .collect();
+        let now = Instant::now();
+        for image in &images {
+            assert!(matches!(
+                loader.load_encoded(image, 1, now),
+                ImageLoadOutcome::Pending
+            ));
+        }
+        {
+            let (gate_lock, cv) = &*gate;
+            let mut state = lock(gate_lock);
+            while !state.entered {
+                state = cv
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+        let drop_started = loader.drop_started_signal();
+        let handle = thread::spawn(move || drop(loader));
+        {
+            let (started_lock, cv) = &*drop_started;
+            let mut started = lock(started_lock);
+            while !*started {
+                started = cv
+                    .wait(started)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+        {
+            let (gate_lock, cv) = &*gate;
+            lock(gate_lock).released = true;
+            cv.notify_all();
+        }
+        handle.join().expect("drop thread");
+        let (gate_lock, _) = &*gate;
+        assert_eq!(lock(gate_lock).calls, 1, "queued jobs are skipped on drop");
+    }
+
+    #[test]
+    fn read_limited_from_stops_after_limit_plus_one() {
+        struct CountingReader {
+            inner: Cursor<Vec<u8>>,
+            read: usize,
+        }
+        impl Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                self.read += n;
+                Ok(n)
+            }
+        }
+        let mut reader = CountingReader {
+            inner: Cursor::new(vec![0_u8; 100]),
+            read: 0,
+        };
+        let result = read_limited_from(&mut reader, 16).expect("read");
+        assert!(result.is_none(), "over-limit data is rejected");
+        assert_eq!(reader.read, 17, "reads at most limit + 1 bytes");
+    }
+
+    #[test]
+    fn file_size_and_decode_reject_fifo_without_blocking() {
+        #[cfg(unix)]
+        {
+            let fifo = temp_path("fifo_image");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("run mkfifo");
+            assert!(status.success());
+            let path = fifo.to_str().unwrap();
+            assert_eq!(super::super::image_size::file_size_for_test(path), None);
+            assert!(matches!(decode_file(path), (ImageLoadResult::Failed, None)));
+            std::fs::remove_file(&fifo).ok();
+        }
+    }
+
+    #[test]
+    fn pending_job_for_unused_source_is_canceled_before_decode() {
+        struct Gate {
+            entered: bool,
+            released: bool,
+            calls: HashMap<CompletionKey, usize>,
+        }
+        let gate = Arc::new((
+            Mutex::new(Gate {
+                entered: false,
+                released: false,
+                calls: HashMap::new(),
+            }),
+            Condvar::new(),
+        ));
+        let mut loader = ImageLoader::default();
+        loader.set_test_workers(1);
+        let gate_hook = Arc::clone(&gate);
+        loader.set_test_hook(Arc::new(move |key| {
+            let (gate_lock, cv) = &*gate_hook;
+            let mut state = lock(gate_lock);
+            *state.calls.entry(key.clone()).or_default() += 1;
+            if !state.entered {
+                state.entered = true;
+                cv.notify_all();
+                while !state.released {
+                    state = cv
+                        .wait(state)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+            }
+            Some(ImageLoadResult::Loaded(Arc::new(Image::new(
+                1,
+                1,
+                vec![0, 0, 0, 255],
+            ))))
+        }));
+        let first = EncodedImage::new(vec![1_u8]);
+        let second = EncodedImage::new(vec![2_u8]);
+        let now = Instant::now();
+        assert!(matches!(
+            loader.load_encoded(&first, 1, now),
+            ImageLoadOutcome::Pending
+        ));
+        assert!(matches!(
+            loader.load_encoded(&second, 1, now),
+            ImageLoadOutcome::Pending
+        ));
+        {
+            let (gate_lock, cv) = &*gate;
+            let mut state = lock(gate_lock);
+            while !state.entered {
+                state = cv
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+        // Frame 2 draws only the first image; the second queued job is canceled.
+        assert!(matches!(
+            loader.load_encoded(&first, 2, now),
+            ImageLoadOutcome::Pending
+        ));
+        loader.finish_frame(2);
+        {
+            let (gate_lock, cv) = &*gate;
+            lock(gate_lock).released = true;
+            cv.notify_all();
+        }
+        loader.wait_for_all_results();
+        loader.process_completions(2, now);
+        {
+            let (gate_lock, _) = &*gate;
+            let state = lock(gate_lock);
+            assert_eq!(
+                state.calls.get(&CompletionKey::Encoded(first.id())),
+                Some(&1)
+            );
+            assert!(
+                !state
+                    .calls
+                    .contains_key(&CompletionKey::Encoded(second.id()))
+            );
+        }
+        assert!(matches!(
+            loader.load_encoded(&first, 3, now),
+            ImageLoadOutcome::Loaded(_)
+        ));
+        assert!(matches!(
+            loader.load_encoded(&second, 3, now),
+            ImageLoadOutcome::Pending
+        ));
+    }
+
+    #[test]
+    fn file_meta_rejects_non_regular_paths() {
+        let dir = temp_path("not_regular_dir");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        assert!(
+            file_meta(dir.to_str().unwrap()).is_none(),
+            "directories are not regular files"
+        );
+        #[cfg(unix)]
+        {
+            let fifo = temp_path("not_regular_fifo");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("run mkfifo");
+            assert!(status.success());
+            assert!(
+                file_meta(fifo.to_str().unwrap()).is_none(),
+                "FIFOs are not regular files"
+            );
+            std::fs::remove_file(&fifo).ok();
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

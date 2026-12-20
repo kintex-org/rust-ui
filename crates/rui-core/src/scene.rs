@@ -94,6 +94,8 @@ pub struct EncodedImage {
 impl EncodedImage {
     /// Creates encoded image bytes and hashes them once for identity.
     ///
+    /// # Example
+    ///
     /// ```rust
     /// use rui_core::scene::EncodedImage;
     ///
@@ -108,6 +110,8 @@ impl EncodedImage {
 
     /// Returns the encoded bytes.
     ///
+    /// # Example
+    ///
     /// ```rust
     /// use rui_core::scene::EncodedImage;
     ///
@@ -118,20 +122,23 @@ impl EncodedImage {
         &self.data
     }
 
-    /// Returns the content hash computed at construction.
+    /// Returns the encoded byte length.
+    ///
+    /// # Example
     ///
     /// ```rust
     /// use rui_core::scene::EncodedImage;
     ///
-    /// let empty = EncodedImage::new(Vec::<u8>::new());
-    /// assert_eq!(empty.bytes().len(), 0);
-    /// let _ = empty.len();
+    /// let image = EncodedImage::new(vec![1_u8, 2, 3]);
+    /// assert_eq!(image.len(), 3);
     /// ```
     pub fn len(&self) -> usize {
         self.data.len()
     }
 
     /// Returns whether the encoded data is empty.
+    ///
+    /// # Example
     ///
     /// ```rust
     /// use rui_core::scene::EncodedImage;
@@ -143,6 +150,8 @@ impl EncodedImage {
     }
 
     /// Returns the cache identity computed from the content hash and length.
+    ///
+    /// # Example
     ///
     /// ```rust
     /// use rui_core::scene::EncodedImage;
@@ -165,7 +174,10 @@ impl EncodedImage {
 
 impl PartialEq for EncodedImage {
     fn eq(&self, other: &Self) -> bool {
-        self.identity() == other.identity()
+        Arc::ptr_eq(&self.data, &other.data)
+            || (self.hash == other.hash
+                && self.data.len() == other.data.len()
+                && self.data == other.data)
     }
 }
 
@@ -212,6 +224,8 @@ enum ImageSrcKind {
 
 impl ImageSrc {
     /// Returns whether the source is empty text or empty bytes.
+    ///
+    /// # Example
     ///
     /// ```rust
     /// use rui_core::scene::ImageSrc;
@@ -351,19 +365,13 @@ thread_local! {
     > = RefCell::new(HashMap::new());
 }
 
-fn image_state_signal(
-    id: ImageId,
-    initial: ImageLoadState,
-) -> crate::reactive::Signal<ImageLoadState> {
+fn prune_image_states(keep: ImageId) {
     IMAGE_STATES.with(|states| {
-        if let Some((_, signal)) = states.borrow().get(&id) {
-            return *signal;
-        }
-        let owner = crate::reactive::Owner::new();
-        let signal = owner.with(|| crate::reactive::signal(initial));
-        states.borrow_mut().insert(id, (owner, signal));
-        signal
-    })
+        let mut states = states.borrow_mut();
+        states.retain(|id, (_, signal)| {
+            *id == keep || crate::reactive::signal_subscriber_count(signal.id) > 0
+        });
+    });
 }
 
 /// Returns the reactive load state signal for an image source.
@@ -383,11 +391,22 @@ fn image_state_signal(
 /// ```
 pub fn image_load_state(source: &ImageSource) -> crate::reactive::Signal<ImageLoadState> {
     let id = source.id();
+    let existing = IMAGE_STATES.with(|states| states.borrow().get(&id).map(|(_, signal)| *signal));
+    if let Some(signal) = existing {
+        prune_image_states(id);
+        return signal;
+    }
     let initial = match source {
         ImageSource::Rgba(_) | ImageSource::Svg(_) => ImageLoadState::Loaded,
         ImageSource::File(_) | ImageSource::Encoded(_) => ImageLoadState::Loading,
     };
-    image_state_signal(id, initial)
+    let owner = crate::reactive::Owner::new();
+    let signal = owner.with(|| crate::reactive::signal(initial));
+    IMAGE_STATES.with(|states| {
+        states.borrow_mut().insert(id, (owner, signal));
+    });
+    prune_image_states(id);
+    signal
 }
 
 /// Updates the load state signal for an image source.
@@ -406,11 +425,17 @@ pub fn image_load_state(source: &ImageSource) -> crate::reactive::Signal<ImageLo
 /// assert_eq!(state.get_untracked(), ImageLoadState::Loaded);
 /// ```
 pub fn set_image_load_state(source: &ImageSource, state: ImageLoadState) -> bool {
-    let signal = image_state_signal(source.id(), state);
+    let id = source.id();
+    let signal = IMAGE_STATES.with(|states| states.borrow().get(&id).map(|(_, signal)| *signal));
+    let Some(signal) = signal else {
+        return false;
+    };
     if signal.get_untracked() == state {
+        prune_image_states(id);
         return false;
     }
     signal.set(state);
+    prune_image_states(id);
     true
 }
 
@@ -466,12 +491,12 @@ impl ImageSource {
             Self::Encoded(image) => image.identity(),
             Self::Svg(text) => ImageId {
                 kind: 2,
-                hash: hash_bytes(text.as_bytes()),
+                hash: text.as_ptr() as usize as u64,
                 len: text.len() as u64,
             },
             Self::File(path) => ImageId {
                 kind: 3,
-                hash: hash_bytes(path.as_bytes()),
+                hash: path.as_ptr() as usize as u64,
                 len: path.len() as u64,
             },
         }
@@ -1144,6 +1169,68 @@ mod tests {
         assert!(!set_image_load_state(&source, ImageLoadState::Loaded));
         assert!(set_image_load_state(&source, ImageLoadState::Failed));
         assert_eq!(state.get_untracked(), ImageLoadState::Failed);
+    }
+
+    fn image_state_count() -> usize {
+        IMAGE_STATES.with(|states| states.borrow().len())
+    }
+
+    #[test]
+    fn load_state_registry_only_creates_on_demand() {
+        let unseen = ImageSource::File(Arc::from("state-unseen.png"));
+        assert!(!set_image_load_state(&unseen, ImageLoadState::Loaded));
+        assert_eq!(image_state_count(), 0, "setting state does not allocate");
+        let asked = ImageSource::File(Arc::from("state-asked.png"));
+        let _state = image_load_state(&asked);
+        assert_eq!(image_state_count(), 1);
+    }
+
+    #[test]
+    fn load_state_registry_prunes_unused_entries() {
+        use crate::reactive::{effect, signal};
+
+        let index = signal(0_u32);
+        let handle = effect(move || {
+            let value = index.get();
+            let source = ImageSource::Encoded(EncodedImage::new(value.to_le_bytes().to_vec()));
+            let _ = image_load_state(&source).get();
+        });
+        for value in 1..50 {
+            index.set(value);
+        }
+        let count = image_state_count();
+        assert!(count <= 4, "unused entries are released, got {count}");
+        handle.dispose();
+    }
+
+    #[test]
+    fn text_source_ids_follow_allocation_not_content() {
+        let a: Arc<str> = Arc::from("same long path or svg text");
+        let b: Arc<str> = Arc::from(String::from(&*a));
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert_ne!(
+            ImageSource::File(Arc::clone(&a)).id(),
+            ImageSource::File(b.clone()).id()
+        );
+        assert_ne!(ImageSource::Svg(a).id(), ImageSource::Svg(b).id());
+    }
+
+    #[test]
+    fn encoded_image_equality_checks_bytes_on_hash_match() {
+        let a = EncodedImage {
+            data: Arc::from(&[1_u8, 2, 3][..]),
+            hash: 7,
+        };
+        let b = EncodedImage {
+            data: Arc::from(&[1_u8, 2, 4][..]),
+            hash: 7,
+        };
+        assert_ne!(a, b, "hash and length match but bytes differ");
+        let same_bytes = EncodedImage {
+            data: Arc::from(&[1_u8, 2, 3][..]),
+            hash: 7,
+        };
+        assert_eq!(a, same_bytes);
     }
 
     #[test]

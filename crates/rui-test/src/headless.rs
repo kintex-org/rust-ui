@@ -1216,13 +1216,24 @@ impl HeadlessApp {
                 self.access.remove(id);
             }
             self.scene = output.scene;
-            self.next_wakeup = output.next_wakeup;
+            self.next_wakeup = match (output.next_wakeup, self.renderer.next_image_wakeup()) {
+                (Some(left), Some(right)) => Some(left.min(right)),
+                (left, right) => left.or(right),
+            };
             self.ime_area = output.ime_area;
             self.frames += 1;
             self.initialized = true;
             attempts += 1;
             let changed = self.renderer.preload_scene_images(&self.scene, self.now());
-            if !changed {
+            let layout_changes = self.renderer.take_image_layout_changes();
+            if !layout_changes.is_empty() {
+                self.tree.invalidate_images(&layout_changes);
+            }
+            self.next_wakeup = match (self.next_wakeup, self.renderer.next_image_wakeup()) {
+                (Some(left), Some(right)) => Some(left.min(right)),
+                (left, right) => left.or(right),
+            };
+            if !changed && layout_changes.is_empty() {
                 break;
             }
         }

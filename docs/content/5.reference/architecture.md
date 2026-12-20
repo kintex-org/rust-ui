@@ -790,25 +790,40 @@ SVG, canvas and glyphs use the same stage, and a running scaling animation
 within a stage rasterizes nothing anew.
 Paths are rasterized by tiny-skia, SVG by resvg (with
 `currentColor` tint from `ImagePrimitive::tint`, hardened against external references,
-depth limits and size limits), both in bounded caches. `ImageSource::File` and
-`ImageSource::Encoded` detect the format by content (PNG via tiny-skia, JPEG and
-WebP via the `image` crate with default features off and only `jpeg`/`webp`
-enabled, SVG as text) and decode on a bounded worker pool (at most four worker
-threads, at most 64 pending jobs); pre-decoded RGBA uploads directly. Limits are
-checked before allocation: 16 MiB encoded bytes, 16,384 pixels per side, 64 MiB
-decoded per image, 64 MiB total decoded cache, and 64 cached failures. Corrupt or
-truncated files return failures and never panic. JPEG EXIF orientation is applied
-to decoded pixels and swaps the intrinsic width/height. While a decode is pending
-nothing is painted and layout uses the header size when known; completion wakes
-the renderer's installed waker (`WgpuRenderer::set_image_waker`) to request a
-redraw. `HeadlessApp` selects synchronous decoding (`ImageLoadingMode::Sync`) and
-preloads scene images for deterministic screenshots. Failed files are retried
-after a 500 ms backoff doubling up to 30 s, or immediately when the file's size
-or modification time changes, instead of decoding every frame. `ImageLoadState`
-signals (`image_load_state`/`set_image_load_state`) expose Loading, Loaded, and
-Failed to views, so components such as Avatar can show or hide fallbacks.
-Evicted cache entries drop their decoded pixels within the existing byte-bounded
-cache rules. `Surface` items draw their texture from the
+blocked image href resolvers, depth limits and size limits capped to the image
+limits), both in bounded caches; inline SVG validation reuses the SVG cache.
+`ImageSource::File` and `ImageSource::Encoded` detect the format by content (PNG
+via tiny-skia, JPEG and WebP via the `image` crate with default features off and
+only `jpeg`/`webp` enabled, SVG as text) and decode on a bounded worker pool
+(at most four worker threads, at most 64 submitted jobs); pre-decoded RGBA
+uploads directly. Pending entries beyond the submitted cap wait without dropping
+their jobs, are submitted on later frames when slots free, and jobs whose
+sources are no longer drawn are cancelled before decoding. Dropping the pool
+stops workers after the current job and discards queued work. Files are opened
+only when they are regular files, file reads are capped with `take(limit + 1)`,
+and the intrinsic size probe walks JPEG segments and WebP chunks by seeking
+(reading only the start of dimension chunks and bounded EXIF metadata) with a
+segment limit. Limits are checked before allocation: 16 MiB encoded bytes, 16,384
+pixels per side, 64 MiB decoded per image, 64 MiB total decoded cache, and 64
+cached failures. Corrupt or truncated files return failures and never panic.
+JPEG/WebP EXIF orientation is applied to decoded pixels and swaps the intrinsic
+width/height. While a decode is pending nothing is painted and layout uses the
+header size when known; completion wakes the renderer's installed waker
+(`WgpuRenderer::set_image_waker`) to request a redraw, and changed sources are
+reported through `take_image_layout_changes` so the application invalidates
+matching image nodes for layout and late files measure again. `HeadlessApp`
+selects synchronous decoding (`ImageLoadingMode::Sync`) and preloads scene images
+for deterministic screenshots. Failed files are retried after a 500 ms backoff
+doubling up to 30 s, or immediately when the file's size or modification time
+changes, instead of decoding every frame; only failed files drawn in the latest
+frame schedule a retry wakeup. `ImageLoadState` signals
+(`image_load_state`/`set_image_load_state`) expose Loading, Loaded, and Failed to
+views, so components such as Avatar can show or hide fallbacks; registry entries
+are allocated only when asked through `image_load_state` and unused entries are
+released. File and SVG text source ids use allocation identity instead of hashing
+contents per frame. Cache eviction runs after the current frame's sources are
+known, never evicts entries drawn in the latest frame, and drops their decoded
+pixels within the existing byte-bounded cache rules. `Surface` items draw their texture from the
 `SurfaceRegistry`; a thread-local paint registration in `rui-render` lets the
 renderer paint into its own texture in physical element size before the UI pass (device,
 queue, encoder including target, format and size), again only on new size, changed
@@ -1164,8 +1179,10 @@ other modules use safe wrappers.
      bounds for hit testing. Images without size specifications measure their intrinsic size via the
      image sizer set on the `UiTree` (`set_image_sizer`) (PNG IHDR, JPEG SOF with
      EXIF orientation, WebP VP8/VP8L/VP8X with EXIF orientation, SVG
-     width/height/viewBox, encoded bytes, and RGBA); file sizes are keyed by
-     metadata and encoded sizes by content id, so changed files re-measure; if one side is specified, the
+     width/height/viewBox, encoded bytes, and RGBA). File probing accepts only
+     regular files, seeks through JPEG segments and WebP chunks with a segment
+     limit, and keys file sizes by metadata while encoded sizes key on content
+     id, so changed files re-measure; if one side is specified, the
      other follows the aspect ratio, and a change of `src` triggers layout. After
      `compute`, for text nodes whose width, text or style has changed, the
      text layout is requested anew with the final content width (rect minus padding/border from

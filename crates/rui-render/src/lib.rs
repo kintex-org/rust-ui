@@ -589,6 +589,24 @@ impl WgpuRenderer {
         self.image_loader.next_retry_at()
     }
 
+    /// Returns image sources whose load state changed and may need re-measuring.
+    ///
+    /// The application invalidates matching image nodes for layout when a
+    /// missing file appears or a failed load changes, so intrinsic sizes are
+    /// measured again.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui_render::WgpuRenderer;
+    ///
+    /// let mut renderer = WgpuRenderer::new();
+    /// assert!(renderer.take_image_layout_changes().is_empty());
+    /// ```
+    pub fn take_image_layout_changes(&mut self) -> Vec<ImageSource> {
+        self.image_loader.take_layout_changes()
+    }
+
     /// Starts or decodes the image sources of a scene without rendering it.
     ///
     /// Returns whether any image load state changed. The headless harness calls
@@ -613,19 +631,14 @@ impl WgpuRenderer {
         collect_scene_image_sources(scene, &mut sources);
         let mut changed = false;
         for source in sources {
-            let svg_state = |text: &str| {
-                if rasterize_svg(text, 1, 1, None).is_some() {
-                    ImageLoadState::Loaded
-                } else {
-                    ImageLoadState::Failed
-                }
-            };
             let state = match source {
                 ImageSource::Rgba(_) => ImageLoadState::Loaded,
-                ImageSource::Svg(markup) => svg_state(markup),
+                ImageSource::Svg(markup) => self.preload_svg_state(source, markup, frame),
                 ImageSource::File(path) => match self.image_loader.load_file(path, frame, now) {
                     ImageLoadOutcome::Loaded(ImageLoadResult::Loaded(_)) => ImageLoadState::Loaded,
-                    ImageLoadOutcome::Loaded(ImageLoadResult::Svg(text)) => svg_state(&text),
+                    ImageLoadOutcome::Loaded(ImageLoadResult::Svg(text)) => {
+                        self.preload_svg_state(source, &text, frame)
+                    }
                     ImageLoadOutcome::Pending => ImageLoadState::Loading,
                     ImageLoadOutcome::Loaded(ImageLoadResult::Failed)
                     | ImageLoadOutcome::Failed => ImageLoadState::Failed,
@@ -635,7 +648,9 @@ impl WgpuRenderer {
                         ImageLoadOutcome::Loaded(ImageLoadResult::Loaded(_)) => {
                             ImageLoadState::Loaded
                         }
-                        ImageLoadOutcome::Loaded(ImageLoadResult::Svg(text)) => svg_state(&text),
+                        ImageLoadOutcome::Loaded(ImageLoadResult::Svg(text)) => {
+                            self.preload_svg_state(source, &text, frame)
+                        }
                         ImageLoadOutcome::Pending => ImageLoadState::Loading,
                         ImageLoadOutcome::Loaded(ImageLoadResult::Failed)
                         | ImageLoadOutcome::Failed => ImageLoadState::Failed,
@@ -644,7 +659,59 @@ impl WgpuRenderer {
             };
             changed |= set_image_load_state(source, state);
         }
+        self.image_loader.finish_frame(frame);
         changed
+    }
+
+    fn preload_svg_state(
+        &mut self,
+        _source: &ImageSource,
+        markup: &str,
+        frame: u64,
+    ) -> ImageLoadState {
+        let key = svg_cache_key(markup, 1, 1, None);
+        if self.svg_cache.is_failed(key) {
+            return ImageLoadState::Failed;
+        }
+        if self.svg_cache.get(key, frame).is_some() {
+            return ImageLoadState::Loaded;
+        }
+        let Some(entry) = rasterize_svg(markup, 1, 1, None) else {
+            self.svg_cache.record_failure(key);
+            return ImageLoadState::Failed;
+        };
+        self.svg_cache.insert(key, entry, frame);
+        ImageLoadState::Loaded
+    }
+
+    fn rasterize_svg_for_scene(
+        &mut self,
+        source: &ImageSource,
+        svg_source: &str,
+        image: &ImagePrimitive,
+        scale: f32,
+        frame: u64,
+    ) -> Option<Arc<Image>> {
+        let width_px = (image.rect.size.width * scale).round().max(1.0) as u32;
+        let height_px = (image.rect.size.height * scale).round().max(1.0) as u32;
+        let key = svg_cache_key(svg_source, width_px, height_px, image.tint);
+        if self.svg_cache.is_failed(key) {
+            set_image_load_state(source, ImageLoadState::Failed);
+            return None;
+        }
+        if let Some(entry) = self.svg_cache.get(key, frame) {
+            set_image_load_state(source, ImageLoadState::Loaded);
+            return Some(Arc::clone(&entry.image));
+        }
+        let Some(entry) = rasterize_svg(svg_source, width_px, height_px, image.tint) else {
+            self.svg_cache.record_failure(key);
+            set_image_load_state(source, ImageLoadState::Failed);
+            return None;
+        };
+        let decoded = Arc::clone(&entry.image);
+        self.svg_cache.insert(key, entry, frame);
+        set_image_load_state(source, ImageLoadState::Loaded);
+        Some(decoded)
     }
 
     /// Renders a scene headlessly and encodes the result as PNG.
@@ -1070,6 +1137,7 @@ impl WgpuRenderer {
             height_px,
         };
         let plan = self.plan_scene(scene, pass, scale, frame)?;
+        self.image_loader.finish_frame(frame);
         let device = self.context.device().clone();
         let queue = self.context.queue().clone();
         self.atlas.upload(&device, &queue);
@@ -1839,33 +1907,16 @@ impl WgpuRenderer {
                             Arc::clone(source)
                         }
                         ImageSource::Svg(svg_source) => {
-                            let width_px = (image.rect.size.width * scale).round().max(1.0) as u32;
-                            let height_px =
-                                (image.rect.size.height * scale).round().max(1.0) as u32;
-                            let key = svg_cache_key(svg_source, width_px, height_px, image.tint);
-                            if self.svg_cache.is_failed(key) {
-                                set_image_load_state(&image.source, ImageLoadState::Failed);
+                            let Some(img) = self.rasterize_svg_for_scene(
+                                &image.source,
+                                svg_source,
+                                image,
+                                scale,
+                                frame,
+                            ) else {
                                 continue;
-                            }
-                            match self.svg_cache.get(key, frame) {
-                                Some(entry) => {
-                                    set_image_load_state(&image.source, ImageLoadState::Loaded);
-                                    Arc::clone(&entry.image)
-                                }
-                                None => {
-                                    let Some(entry) =
-                                        rasterize_svg(svg_source, width_px, height_px, image.tint)
-                                    else {
-                                        self.svg_cache.record_failure(key);
-                                        set_image_load_state(&image.source, ImageLoadState::Failed);
-                                        continue;
-                                    };
-                                    let decoded = Arc::clone(&entry.image);
-                                    self.svg_cache.insert(key, entry, frame);
-                                    set_image_load_state(&image.source, ImageLoadState::Loaded);
-                                    decoded
-                                }
-                            }
+                            };
+                            img
                         }
                         ImageSource::File(path) => {
                             let outcome = self.image_loader.load_file(path, frame, now);
@@ -1875,43 +1926,15 @@ impl WgpuRenderer {
                                     img
                                 }
                                 ImageLoadOutcome::Loaded(ImageLoadResult::Svg(svg_text)) => {
-                                    let width_px =
-                                        (image.rect.size.width * scale).round().max(1.0) as u32;
-                                    let height_px =
-                                        (image.rect.size.height * scale).round().max(1.0) as u32;
-                                    let key =
-                                        svg_cache_key(&svg_text, width_px, height_px, image.tint);
-                                    if self.svg_cache.is_failed(key) {
-                                        set_image_load_state(&image.source, ImageLoadState::Failed);
-                                        continue;
-                                    }
-                                    match self.svg_cache.get(key, frame) {
-                                        Some(entry) => {
-                                            set_image_load_state(
-                                                &image.source,
-                                                ImageLoadState::Loaded,
-                                            );
-                                            Arc::clone(&entry.image)
-                                        }
-                                        None => {
-                                            let Some(entry) = rasterize_svg(
-                                                &svg_text, width_px, height_px, image.tint,
-                                            ) else {
-                                                self.svg_cache.record_failure(key);
-                                                set_image_load_state(
-                                                    &image.source,
-                                                    ImageLoadState::Failed,
-                                                );
-                                                continue;
-                                            };
-                                            let img = Arc::clone(&entry.image);
-                                            self.svg_cache.insert(key, entry, frame);
-                                            set_image_load_state(
-                                                &image.source,
-                                                ImageLoadState::Loaded,
-                                            );
-                                            img
-                                        }
+                                    match self.rasterize_svg_for_scene(
+                                        &image.source,
+                                        &svg_text,
+                                        image,
+                                        scale,
+                                        frame,
+                                    ) {
+                                        Some(img) => img,
+                                        None => continue,
                                     }
                                 }
                                 ImageLoadOutcome::Loaded(ImageLoadResult::Failed)
@@ -1933,43 +1956,15 @@ impl WgpuRenderer {
                                     img
                                 }
                                 ImageLoadOutcome::Loaded(ImageLoadResult::Svg(svg_text)) => {
-                                    let width_px =
-                                        (image.rect.size.width * scale).round().max(1.0) as u32;
-                                    let height_px =
-                                        (image.rect.size.height * scale).round().max(1.0) as u32;
-                                    let key =
-                                        svg_cache_key(&svg_text, width_px, height_px, image.tint);
-                                    if self.svg_cache.is_failed(key) {
-                                        set_image_load_state(&image.source, ImageLoadState::Failed);
-                                        continue;
-                                    }
-                                    match self.svg_cache.get(key, frame) {
-                                        Some(entry) => {
-                                            set_image_load_state(
-                                                &image.source,
-                                                ImageLoadState::Loaded,
-                                            );
-                                            Arc::clone(&entry.image)
-                                        }
-                                        None => {
-                                            let Some(entry) = rasterize_svg(
-                                                &svg_text, width_px, height_px, image.tint,
-                                            ) else {
-                                                self.svg_cache.record_failure(key);
-                                                set_image_load_state(
-                                                    &image.source,
-                                                    ImageLoadState::Failed,
-                                                );
-                                                continue;
-                                            };
-                                            let img = Arc::clone(&entry.image);
-                                            self.svg_cache.insert(key, entry, frame);
-                                            set_image_load_state(
-                                                &image.source,
-                                                ImageLoadState::Loaded,
-                                            );
-                                            img
-                                        }
+                                    match self.rasterize_svg_for_scene(
+                                        &image.source,
+                                        &svg_text,
+                                        image,
+                                        scale,
+                                        frame,
+                                    ) {
+                                        Some(img) => img,
+                                        None => continue,
                                     }
                                 }
                                 ImageLoadOutcome::Loaded(ImageLoadResult::Failed)
@@ -3830,5 +3825,39 @@ fn surface_instance(
         image_size: [tex_width as f32, tex_height as f32, 0.0, 0.0],
         fit_code: 0.0,
         clip_index,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rui_core::scene::LayerId;
+    use std::sync::Arc;
+
+    #[test]
+    fn preload_scene_images_caches_inline_svg_rasterization() {
+        let Ok(mut renderer) = WgpuRenderer::try_new() else {
+            return;
+        };
+        let mut layer = Layer::new(LayerId::ROOT);
+        layer.items.push(SceneItem::Image(ImagePrimitive {
+            rect: Rect::new(0.0, 0.0, 8.0, 8.0),
+            radii: rui_core::geom::Corners::ZERO,
+            source: ImageSource::Svg(Arc::from(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'><rect width='8' height='8' fill='red'/></svg>",
+            )),
+            fit: rui_style::ObjectFit::Fill,
+            tint: None,
+        }));
+        let mut scene = Scene::new();
+        scene.push_layer(layer);
+        crate::svg::reset_rasterize_calls();
+        let now = Instant::now();
+        let _ = renderer.preload_scene_images(&scene, now);
+        let _ = renderer.preload_scene_images(&scene, now);
+        assert!(
+            crate::svg::rasterize_calls() <= 1,
+            "inline SVG validation should be cached across frames"
+        );
     }
 }

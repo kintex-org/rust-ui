@@ -1600,3 +1600,21 @@ fn async_file_image_is_pending_first_then_draws_on_worker_completion() {
     assert_pixel(pixel(&result, 2, 2), OPAQUE_BLUE, 10, "async WebP draws");
     std::fs::remove_file(&path).ok();
 }
+
+#[test]
+fn encoded_svg_uses_the_shared_svg_path_and_tint() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let mut text = DummyText::new();
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 8'><rect width='8' height='8' fill='currentColor'/></svg>";
+    let scene = scene(vec![SceneItem::Image(ImagePrimitive {
+        rect: Rect::new(0.0, 0.0, 8.0, 8.0),
+        radii: Corners::ZERO,
+        source: ImageSource::Encoded(EncodedImage::new(svg.as_bytes().to_vec())),
+        fit: ObjectFit::Fill,
+        tint: Some(rui_style::Rgba::new(0.0, 0.0, 1.0, 1.0)),
+    })]);
+    let image = capture(&mut renderer, &mut text, &scene, 8.0, 8.0);
+    assert_pixel(pixel(&image, 4, 4), OPAQUE_BLUE, 10, "encoded SVG tint");
+}

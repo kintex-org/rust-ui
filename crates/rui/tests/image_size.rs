@@ -289,3 +289,37 @@ fn image_accepts_in_memory_rgba_and_encoded_bytes() {
     assert_eq!(pixel(&image, 3, 1), [255, 255, 0, 255], "Image value draws");
     assert_eq!(pixel(&image, 5, 1), [0, 0, 255, 255], "encoded bytes draw");
 }
+
+#[test]
+fn late_file_load_marks_image_layout_dirty() {
+    let path = std::env::temp_dir().join(format!(
+        "rui_test_late_layout_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let src = path.to_string_lossy().into_owned();
+    let Some(mut app) = app_with(view! {
+        <div>
+            <img src={src} alt="late" test_id="img" />
+        </div>
+    }) else {
+        std::fs::remove_file(&path).ok();
+        return;
+    };
+    assert_eq!(bounds(&mut app, "img").size, Size::ZERO);
+    let png = rui::render::image_to_png(&Image::new(4, 4, [255, 0, 0, 255].repeat(16)))
+        .expect("encode PNG");
+    std::fs::write(&path, png).expect("write late file");
+    app.tree_mut().handle().request_frame();
+    app.advance_time(std::time::Duration::ZERO)
+        .expect("pump frame");
+    assert_eq!(
+        bounds(&mut app, "img").size,
+        Size::new(4.0, 4.0),
+        "late file appears and layout re-measures"
+    );
+    std::fs::remove_file(&path).ok();
+}

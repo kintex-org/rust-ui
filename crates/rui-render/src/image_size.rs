@@ -12,8 +12,9 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::fs::File;
 use std::hash::Hash;
-use std::io::Read;
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::rc::Rc;
 use std::time::SystemTime;
 
@@ -22,13 +23,19 @@ use rui_core::geom::Size;
 use rui_core::scene::{EncodedImage, ImageId, ImageSource};
 use rui_core::tree::ImageSizer;
 
-use crate::image_loader::{png_dimensions, skip_prolog, valid_dimensions};
+use crate::image_loader::{MAX_ENCODED_BYTES, png_dimensions, skip_prolog, valid_dimensions};
 
 /// Maximum number of cached size lookups, counting failures too.
 const CACHE_LIMIT: usize = 256;
 
-/// Maximum number of bytes read from an image file to find its size.
+/// Maximum number of bytes read from an SVG file to find its size.
 const HEAD_BYTES: u64 = 128 * 1024;
+
+/// Maximum number of header segments walked in a JPEG or WebP container.
+const MAX_HEADER_SEGMENTS: usize = 256;
+
+/// Maximum EXIF metadata bytes read per segment to find orientation.
+const MAX_EXIF_BYTES: u64 = 64 * 1024;
 
 /// Returns the image sizer service for `UiTree::set_image_sizer`.
 ///
@@ -155,18 +162,51 @@ fn cached_file(
     size
 }
 
-/// Reads the intrinsic size of an image file from its head bytes.
+/// Reads the intrinsic size of a regular image file by seeking headers.
 ///
 /// PNG, JPEG, WebP, and SVG headers are detected by content. Missing,
-/// unreadable, oversized, and unrecognized files return `None`.
+/// non-regular, oversized, unreadable, and unrecognized files return `None`.
+#[cfg(test)]
+pub(crate) fn file_size_for_test(path: &str) -> Option<Size> {
+    file_size(path)
+}
+
 fn file_size(path: &str) -> Option<Size> {
-    if path.contains("://") {
+    if path.contains("://") || path.is_empty() {
         return None;
     }
-    let file = std::fs::File::open(path).ok()?;
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_ENCODED_BYTES {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() || opened.len() > MAX_ENCODED_BYTES {
+        return None;
+    }
+    let len = opened.len();
+    let mut prefix = [0u8; 16];
+    let read = file.read(&mut prefix).ok()?;
+    let prefix = &prefix[..read];
+    if prefix.starts_with(b"\x89PNG\r\n\x1a\n") {
+        file.seek(SeekFrom::Start(0)).ok()?;
+        let mut header = [0u8; 24];
+        file.read_exact(&mut header).ok()?;
+        let (width, height) = png_dimensions(&header)?;
+        return normalized_size(width, height, None);
+    }
+    if prefix.starts_with(&[0xFF, 0xD8]) {
+        let (width, height, orientation) = jpeg_header_reader(&mut file, len)?;
+        return normalized_size(width, height, Some(orientation));
+    }
+    if prefix.len() >= 12 && &prefix[..4] == b"RIFF" && &prefix[8..12] == b"WEBP" {
+        let (width, height, orientation) = webp_header_reader(&mut file, len)?;
+        return normalized_size(width, height, Some(orientation));
+    }
+    file.seek(SeekFrom::Start(0)).ok()?;
     let mut head = Vec::new();
     file.take(HEAD_BYTES).read_to_end(&mut head).ok()?;
-    bytes_size(&head)
+    svg_size(&head)
 }
 
 /// Answers the intrinsic size from encoded bytes (in-memory or a file head).
@@ -176,11 +216,13 @@ fn bytes_size(data: &[u8]) -> Option<Size> {
         return normalized_size(width, height, None);
     }
     if data.starts_with(&[0xFF, 0xD8]) {
-        let (width, height, orientation) = jpeg_header(data)?;
+        let mut cursor = Cursor::new(data);
+        let (width, height, orientation) = jpeg_header_reader(&mut cursor, data.len() as u64)?;
         return normalized_size(width, height, Some(orientation));
     }
     if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
-        let (width, height, orientation) = webp_header(data)?;
+        let mut cursor = Cursor::new(data);
+        let (width, height, orientation) = webp_header_reader(&mut cursor, data.len() as u64)?;
         return normalized_size(width, height, Some(orientation));
     }
     svg_size(data)
@@ -207,113 +249,175 @@ fn normalized_size(width: u32, height: u32, orientation: Option<Orientation>) ->
     Some(Size::new(width as f32, height as f32))
 }
 
-/// Parses dimensions and EXIF orientation from a JPEG header.
-fn jpeg_header(data: &[u8]) -> Option<(u32, u32, Orientation)> {
-    if !data.starts_with(&[0xFF, 0xD8]) {
+/// Parses dimensions and EXIF orientation from a JPEG stream by seeking segments.
+fn jpeg_header_reader<R: Read + Seek>(reader: &mut R, len: u64) -> Option<(u32, u32, Orientation)> {
+    reader.seek(SeekFrom::Start(0)).ok()?;
+    let mut soi = [0u8; 2];
+    reader.read_exact(&mut soi).ok()?;
+    if soi != [0xFF, 0xD8] {
         return None;
     }
-    let mut offset = 2;
+    let mut position = 2u64;
     let mut dimensions = None;
     let mut orientation = Orientation::NoTransforms;
-    while offset + 1 < data.len() {
-        if data[offset] != 0xFF {
-            offset += 1;
-            continue;
-        }
-        while offset < data.len() && data[offset] == 0xFF {
-            offset += 1;
-        }
-        if offset >= data.len() {
+    let mut segments = 0usize;
+    while position + 1 < len && segments < MAX_HEADER_SEGMENTS {
+        reader.seek(SeekFrom::Start(position)).ok()?;
+        let mut first = [0u8; 1];
+        if reader.read_exact(&mut first).is_err() {
             break;
         }
-        let marker = data[offset];
-        offset += 1;
+        if first[0] != 0xFF {
+            position += 1;
+            continue;
+        }
+        let mut cursor = position + 1;
+        let marker = loop {
+            if cursor >= len {
+                return None;
+            }
+            reader.seek(SeekFrom::Start(cursor)).ok()?;
+            let mut byte = [0u8; 1];
+            reader.read_exact(&mut byte).ok()?;
+            cursor += 1;
+            if byte[0] != 0xFF {
+                break byte[0];
+            }
+        };
+        segments += 1;
         if marker == 0xD9 || marker == 0xDA {
             break;
         }
         if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            position = cursor;
             continue;
         }
-        if offset + 2 > data.len() {
+        if cursor + 2 > len {
             break;
         }
-        let length = usize::from(u16::from_be_bytes([data[offset], data[offset + 1]]));
-        if length < 2 || offset + length > data.len() {
+        reader.seek(SeekFrom::Start(cursor)).ok()?;
+        let mut length_bytes = [0u8; 2];
+        reader.read_exact(&mut length_bytes).ok()?;
+        let segment_len = usize::from(u16::from_be_bytes(length_bytes));
+        if segment_len < 2 {
             break;
         }
-        let segment = &data[offset + 2..offset + length];
-        if marker == 0xE1 && segment.len() >= 6 && &segment[..6] == b"Exif\0\0" {
-            if let Some(parsed) = Orientation::from_exif_chunk(&segment[6..]) {
+        let segment_end = cursor.checked_add(segment_len as u64)?;
+        if segment_end > len {
+            break;
+        }
+        let payload_start = cursor + 2;
+        let payload_len = (segment_len - 2) as u64;
+        if marker == 0xE1 && payload_len >= 6 {
+            let read_len = payload_len.min(MAX_EXIF_BYTES) as usize;
+            reader.seek(SeekFrom::Start(payload_start)).ok()?;
+            let mut payload = vec![0u8; read_len];
+            if reader.read_exact(&mut payload).is_ok()
+                && payload.len() >= 6
+                && &payload[..6] == b"Exif\0\0"
+                && let Some(parsed) = Orientation::from_exif_chunk(&payload[6..])
+            {
                 orientation = parsed;
             }
         } else if (0xC0..=0xCF).contains(&marker)
             && !matches!(marker, 0xC4 | 0xC8 | 0xCC)
-            && segment.len() >= 5
+            && payload_len >= 5
         {
-            let height = u32::from(u16::from_be_bytes([segment[1], segment[2]]));
-            let width = u32::from(u16::from_be_bytes([segment[3], segment[4]]));
-            dimensions = Some((width, height));
+            reader.seek(SeekFrom::Start(payload_start)).ok()?;
+            let mut sof = [0u8; 5];
+            if reader.read_exact(&mut sof).is_ok() {
+                let height = u32::from(u16::from_be_bytes([sof[1], sof[2]]));
+                let width = u32::from(u16::from_be_bytes([sof[3], sof[4]]));
+                dimensions = Some((width, height));
+            }
         }
-        offset += length;
+        position = segment_end;
     }
     let (width, height) = dimensions?;
     Some((width, height, orientation))
 }
 
-/// Parses dimensions and EXIF orientation from a WebP header.
-fn webp_header(data: &[u8]) -> Option<(u32, u32, Orientation)> {
-    if data.len() < 12 || &data[..4] != b"RIFF" || &data[8..12] != b"WEBP" {
+/// Parses dimensions and EXIF orientation from a WebP stream by seeking chunks.
+fn webp_header_reader<R: Read + Seek>(reader: &mut R, len: u64) -> Option<(u32, u32, Orientation)> {
+    reader.seek(SeekFrom::Start(0)).ok()?;
+    let mut header = [0u8; 12];
+    reader.read_exact(&mut header).ok()?;
+    if &header[..4] != b"RIFF" || &header[8..12] != b"WEBP" {
         return None;
     }
-    let mut offset = 12;
+    let mut position = 12u64;
     let mut dimensions = None;
     let mut orientation = Orientation::NoTransforms;
-    while offset + 8 <= data.len() {
-        let chunk = &data[offset..offset + 4];
-        let size = u32::from_le_bytes([
-            data[offset + 4],
-            data[offset + 5],
-            data[offset + 6],
-            data[offset + 7],
-        ]) as usize;
-        let start = offset + 8;
-        let Some(end) = start.checked_add(size) else {
-            break;
-        };
-        if end > data.len() {
+    let mut segments = 0usize;
+    while position + 8 <= len && segments < MAX_HEADER_SEGMENTS {
+        reader.seek(SeekFrom::Start(position)).ok()?;
+        let mut chunk_header = [0u8; 8];
+        if reader.read_exact(&mut chunk_header).is_err() {
             break;
         }
-        let payload = &data[start..end];
-        match chunk {
-            b"VP8 " if payload.len() >= 10 && payload[3..6] == [0x9D, 0x01, 0x2A] => {
-                let width = u32::from(u16::from_le_bytes([payload[6], payload[7]]) & 0x3FFF);
-                let height = u32::from(u16::from_le_bytes([payload[8], payload[9]]) & 0x3FFF);
-                dimensions = Some((width, height));
+        let size = u64::from(u32::from_le_bytes([
+            chunk_header[4],
+            chunk_header[5],
+            chunk_header[6],
+            chunk_header[7],
+        ]));
+        let data_start = position + 8;
+        let data_end = data_start.checked_add(size)?;
+        match &chunk_header[..4] {
+            b"VP8 " if size >= 10 && data_start + 10 <= len => {
+                reader.seek(SeekFrom::Start(data_start)).ok()?;
+                let mut payload = [0u8; 10];
+                reader.read_exact(&mut payload).ok()?;
+                if payload[3..6] == [0x9D, 0x01, 0x2A] {
+                    let width = u32::from(u16::from_le_bytes([payload[6], payload[7]]) & 0x3FFF);
+                    let height = u32::from(u16::from_le_bytes([payload[8], payload[9]]) & 0x3FFF);
+                    dimensions = Some((width, height));
+                }
             }
-            b"VP8L" if payload.len() >= 5 && payload[0] == 0x2F => {
-                let bits = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
-                let width = (bits & 0x3FFF) + 1;
-                let height = ((bits >> 14) & 0x3FFF) + 1;
-                dimensions = Some((width, height));
+            b"VP8L" if size >= 5 && data_start + 5 <= len => {
+                reader.seek(SeekFrom::Start(data_start)).ok()?;
+                let mut payload = [0u8; 5];
+                reader.read_exact(&mut payload).ok()?;
+                if payload[0] == 0x2F {
+                    let bits = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
+                    let width = (bits & 0x3FFF) + 1;
+                    let height = ((bits >> 14) & 0x3FFF) + 1;
+                    dimensions = Some((width, height));
+                }
             }
-            b"VP8X" if payload.len() >= 10 => {
+            b"VP8X" if size >= 10 && data_start + 10 <= len => {
+                reader.seek(SeekFrom::Start(data_start)).ok()?;
+                let mut payload = [0u8; 10];
+                reader.read_exact(&mut payload).ok()?;
                 let width = 1 + u32::from_le_bytes([payload[4], payload[5], payload[6], 0]);
                 let height = 1 + u32::from_le_bytes([payload[7], payload[8], payload[9], 0]);
                 dimensions = Some((width, height));
             }
-            b"EXIF" => {
-                let exif = if payload.starts_with(b"Exif\0\0") {
-                    &payload[6..]
-                } else {
-                    payload
-                };
-                if let Some(parsed) = Orientation::from_exif_chunk(exif) {
-                    orientation = parsed;
+            b"EXIF" if size > 0 => {
+                let read_len =
+                    size.min(MAX_EXIF_BYTES).min(len.saturating_sub(data_start)) as usize;
+                if read_len > 0 {
+                    reader.seek(SeekFrom::Start(data_start)).ok()?;
+                    let mut payload = vec![0u8; read_len];
+                    if reader.read_exact(&mut payload).is_ok() {
+                        let exif = if payload.starts_with(b"Exif\0\0") {
+                            &payload[6..]
+                        } else {
+                            &payload[..]
+                        };
+                        if let Some(parsed) = Orientation::from_exif_chunk(exif) {
+                            orientation = parsed;
+                        }
+                    }
                 }
             }
             _ => {}
         }
-        offset = end + (size & 1);
+        if data_end > len {
+            break;
+        }
+        position = data_end + (size & 1);
+        segments += 1;
     }
     let (width, height) = dimensions?;
     Some((width, height, orientation))
@@ -566,6 +670,135 @@ mod tests {
         png.extend_from_slice(&[8, 6, 0, 0, 0]);
         let source = ImageSource::Encoded(EncodedImage::new(png));
         assert_eq!(image_sizer()(&source), None);
+    }
+
+    #[test]
+    fn file_size_reads_large_webp_headers_seeked() {
+        for (name, header) in [
+            ("lossy", {
+                let mut chunk = vec![0u8, 0, 0, 0x9D, 0x01, 0x2A];
+                chunk.extend_from_slice(&320_u16.to_le_bytes());
+                chunk.extend_from_slice(&200_u16.to_le_bytes());
+                chunk.resize(200_000, 0);
+                (b"VP8 ", chunk)
+            }),
+            ("lossless", {
+                let bits: u32 = (320 - 1) | ((200 - 1) << 14);
+                let mut chunk = vec![0x2F];
+                chunk.extend_from_slice(&bits.to_le_bytes());
+                chunk.resize(200_000, 0);
+                (b"VP8L", chunk)
+            }),
+        ] {
+            let path = temp_path(&format!("large_webp_{name}"));
+            let (fourcc, chunk) = header;
+            let mut bytes = b"RIFF".to_vec();
+            let riff_size = 4 + 8 + chunk.len();
+            bytes.extend_from_slice(&(riff_size as u32).to_le_bytes());
+            bytes.extend_from_slice(b"WEBP");
+            bytes.extend_from_slice(fourcc);
+            bytes.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&chunk);
+            std::fs::write(&path, &bytes).expect("write WebP");
+            let source = ImageSource::File(Arc::from(path.to_string_lossy().as_ref()));
+            assert_eq!(
+                image_sizer()(&source),
+                Some(Size::new(320.0, 200.0)),
+                "{name}"
+            );
+            std::fs::remove_file(&path).ok();
+        }
+    }
+
+    #[test]
+    fn file_size_reads_jpeg_metadata_larger_than_head_limit() {
+        let path = temp_path("large_metadata_jpeg");
+        let mut bytes = vec![0xFF, 0xD8];
+        for _ in 0..4 {
+            bytes.extend_from_slice(&[0xFF, 0xE2, 0xFF, 0xFF]);
+            bytes.extend_from_slice(&vec![0u8; 65_533]);
+        }
+        bytes.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08]);
+        bytes.extend_from_slice(&20_u16.to_be_bytes());
+        bytes.extend_from_slice(&40_u16.to_be_bytes());
+        bytes.extend_from_slice(&[3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 0xFF, 0xD9]);
+        assert!(bytes.len() > 128 * 1024);
+        std::fs::write(&path, &bytes).expect("write JPEG");
+        let source = ImageSource::File(Arc::from(path.to_string_lossy().as_ref()));
+        assert_eq!(image_sizer()(&source), Some(Size::new(40.0, 20.0)));
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn file_size_reads_real_encoded_jpeg_and_webp_files() {
+        let rgba = image::RgbaImage::from_pixel(12, 7, image::Rgba([10, 20, 30, 255]));
+        let rgb = image::RgbImage::from_pixel(12, 7, image::Rgb([10, 20, 30]));
+        for (name, format, encoded) in [
+            (
+                "jpg",
+                image::ImageFormat::Jpeg,
+                image::DynamicImage::ImageRgb8(rgb),
+            ),
+            (
+                "webp",
+                image::ImageFormat::WebP,
+                image::DynamicImage::ImageRgba8(rgba),
+            ),
+        ] {
+            let path = temp_path(&format!("real_format_{name}"));
+            let mut bytes = Vec::new();
+            encoded
+                .write_to(&mut Cursor::new(&mut bytes), format)
+                .expect("encode image");
+            std::fs::write(&path, bytes).expect("write image");
+            let source = ImageSource::File(Arc::from(path.to_string_lossy().as_ref()));
+            assert_eq!(image_sizer()(&source), Some(Size::new(12.0, 7.0)), "{name}");
+            std::fs::remove_file(&path).ok();
+        }
+    }
+
+    #[test]
+    fn file_size_reads_webp_exif_after_pixel_data() {
+        let path = temp_path("late_exif_webp");
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42_u16.to_le_bytes());
+        tiff.extend_from_slice(&8_u32.to_le_bytes());
+        tiff.extend_from_slice(&1_u16.to_le_bytes());
+        tiff.extend_from_slice(&0x0112_u16.to_le_bytes());
+        tiff.extend_from_slice(&3_u16.to_le_bytes());
+        tiff.extend_from_slice(&1_u32.to_le_bytes());
+        tiff.extend_from_slice(&6_u16.to_le_bytes());
+        tiff.extend_from_slice(&[0, 0]);
+        tiff.extend_from_slice(&0_u32.to_le_bytes());
+        let mut exif = b"Exif\0\0".to_vec();
+        exif.extend_from_slice(&tiff);
+
+        let mut pixel_chunk = vec![0u8, 0, 0, 0x9D, 0x01, 0x2A];
+        pixel_chunk.extend_from_slice(&2_u16.to_le_bytes());
+        pixel_chunk.extend_from_slice(&1_u16.to_le_bytes());
+        pixel_chunk.resize(200_000, 0);
+        let mut bytes = b"RIFF".to_vec();
+        let riff_size = 4 + 8 + pixel_chunk.len() + 8 + exif.len() + (exif.len() & 1);
+        bytes.extend_from_slice(&(riff_size as u32).to_le_bytes());
+        bytes.extend_from_slice(b"WEBP");
+        bytes.extend_from_slice(b"VP8 ");
+        bytes.extend_from_slice(&(pixel_chunk.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&pixel_chunk);
+        bytes.extend_from_slice(b"EXIF");
+        bytes.extend_from_slice(&(exif.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&exif);
+        if exif.len() & 1 == 1 {
+            bytes.push(0);
+        }
+        std::fs::write(&path, &bytes).expect("write WebP");
+        let source = ImageSource::File(Arc::from(path.to_string_lossy().as_ref()));
+        assert_eq!(
+            image_sizer()(&source),
+            Some(Size::new(1.0, 2.0)),
+            "EXIF rotation swaps intrinsic dimensions"
+        );
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]
