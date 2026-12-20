@@ -256,6 +256,14 @@
       "version": "0.1.0",
       "categories": ["display"],
       "item": "items/icon.json"
+    },
+    {
+      "name": "collapsible",
+      "type": "component",
+      "description": "Section that a trigger shows and hides, with its expanded state for assistive technology",
+      "version": "0.1.0",
+      "categories": ["layout"],
+      "item": "items/collapsible.json"
     }
   ]
 }

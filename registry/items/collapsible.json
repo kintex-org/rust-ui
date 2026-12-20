@@ -1,0 +1,11 @@
+{
+  "name": "collapsible",
+  "type": "component",
+  "description": "Section that a trigger shows and hides, with its expanded state for assistive technology",
+  "version": "0.1.0",
+  "crates": [],
+  "features": ["icons"],
+  "registry_dependencies": [],
+  "files": [{ "path": "collapsible.rs", "target": "src/ui/collapsible.rs" }],
+  "categories": ["layout"]
+}

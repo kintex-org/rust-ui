@@ -63,6 +63,7 @@ catalog! {
         "avatar", "Avatar", "User picture with fallback, sizes, status badge, and group.", true, false, items::avatar::default;
         "empty", "Empty", "Placeholder for a view without content, with actions.", true, false, items::empty_demo;
         "icon", "Icon", "Lucide icon in the current text color with size, stroke width, and label.", true, false, items::icon::default;
+        "collapsible", "Collapsible", "Section that a trigger shows and hides.", true, false, items::collapsible::default;
     ]
     "Form Controls" => [
         "input", "Input", "Single-line text field with placeholder, validation error, and disabled states.", true, false, items::inputs;

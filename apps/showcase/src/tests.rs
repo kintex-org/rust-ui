@@ -333,6 +333,12 @@ fn display_and_feedback_snapshots() {
         ("icon", Size::new(360., 240.), || {
             AnyView::new(items::icon::default())
         }),
+        ("collapsible", Size::new(400., 240.), || {
+            AnyView::new(items::collapsible::default())
+        }),
+        ("collapsible-open", Size::new(400., 240.), || {
+            AnyView::new(items::collapsible::open())
+        }),
     ];
     for (name, size, build) in stories {
         let Some(mut app) = app(

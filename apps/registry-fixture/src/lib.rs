@@ -55,6 +55,7 @@ registry_item!(alert, "alert.rs");
 registry_item!(avatar, "avatar.rs");
 registry_item!(empty, "empty.rs");
 registry_item!(icon, "icon.rs");
+registry_item!(collapsible, "collapsible.rs");
 
 #[cfg(test)]
 mod tests {
@@ -72,10 +73,10 @@ mod tests {
     use rui::{AccessRole, Callback};
 
     use super::{
-        alert, alert_dialog, app_shell, avatar, badge, button, card, checkbox, combobox,
-        context_menu, dialog, dropdown_menu, empty, icon, input, kbd, label, popover, progress,
-        radio_group, scroll_area, select, separator, settings_page, skeleton, slider, spinner,
-        switch, tabs, textarea, toast, tooltip,
+        alert, alert_dialog, app_shell, avatar, badge, button, card, checkbox, collapsible,
+        combobox, context_menu, dialog, dropdown_menu, empty, icon, input, kbd, label, popover,
+        progress, radio_group, scroll_area, select, separator, settings_page, skeleton, slider,
+        spinner, switch, tabs, textarea, toast, tooltip,
     };
 
     fn headless_app(root: impl View) -> Option<HeadlessApp> {
@@ -3422,5 +3423,71 @@ mod tests {
         current.set(PLUS);
         app.advance_time(Duration::ZERO).expect("other icon");
         assert!(count(&mut app).0 > thick);
+    }
+
+    #[test]
+    fn registry_collapsible_shows_hidden_content_from_every_trigger() {
+        for as_child in [false, true] {
+            let Some(mut app) = headless_app(view! {
+                <collapsible::Collapsible class="flex flex-col gap-2">
+                    <Show when={as_child}>
+                        <collapsible::CollapsibleTrigger as_child=true>
+                            <button::Button variant={button::Variant::Ghost}>"Details"</button::Button>
+                        </collapsible::CollapsibleTrigger>
+                    </Show>
+                    <Show when={!as_child}>
+                        <collapsible::CollapsibleTrigger label="Details">"+"</collapsible::CollapsibleTrigger>
+                    </Show>
+                    <collapsible::CollapsibleContent class="flex">
+                        <button::Button>"Inside"</button::Button>
+                    </collapsible::CollapsibleContent>
+                </collapsible::Collapsible>
+            }) else {
+                return;
+            };
+            let trigger = Query::by_role(AccessRole::Button).name("Details");
+            let inside = Query::by_role(AccessRole::Button).name("Inside");
+            for open in [false, true, false] {
+                let node = app.query_one(&trigger).expect("trigger").node_id();
+                assert_eq!(app.access_map()[&node].expanded, Some(open));
+                assert_eq!(app.query(&inside).expect("query").len(), usize::from(open));
+                app.click(trigger.clone()).expect("toggle");
+                settle(&mut app);
+            }
+            // One focus stop for the trigger, then the content.
+            for name in ["Inside", "Details", "Inside"] {
+                app.key("Tab").expect("tab");
+                let name = Some(String::from(name));
+                assert_eq!(focused(&mut app).expect("focus").name, name);
+            }
+        }
+    }
+
+    #[test]
+    fn registry_collapsible_follows_its_owner_and_disabled() {
+        let open = signal(false);
+        let disabled = signal(false);
+        let Some(mut app) = headless_app(view! {
+            <collapsible::Collapsible
+                open={open}
+                disabled={disabled}
+                on_open_change={move |next: bool| open.set(next)}
+            >
+                <collapsible::CollapsibleTrigger>"More"</collapsible::CollapsibleTrigger>
+                <collapsible::CollapsibleContent>"Hidden text"</collapsible::CollapsibleContent>
+            </collapsible::Collapsible>
+        }) else {
+            return;
+        };
+        let trigger = Query::by_role(AccessRole::Button).name("More");
+        app.click(trigger.clone()).expect("open");
+        assert!(open.get());
+        settle(&mut app);
+        app.query_one(&Query::by_text("Hidden text")).expect("open");
+        disabled.set(true);
+        settle(&mut app);
+        assert!(app.query_one(&trigger).expect("trigger").disabled);
+        app.click(trigger).expect("click");
+        assert!(open.get());
     }
 }

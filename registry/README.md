@@ -132,6 +132,9 @@ against it and produces a hostable registry directory with inline contents.
     `AvatarGroupCount` has its own `size`.
   - Empty draws a solid line for `class="border"` instead of a dashed one and
     has no `text-balance`.
+  - Collapsible opens and closes without a height animation, because the
+    engine cannot animate the height, and its trigger has the focus ring of
+    the other components.
   - AlertDialog lacks the small size and the media area, Tabs the line
     variant and the vertical orientation, Combobox chips, groups and the
     remove button.
@@ -177,6 +180,9 @@ against it and produces a hostable registry directory with inline contents.
   - Icon (a constant of `rui::icons` with reactive `size`, `stroke_width` and
     `label`). It needs the facade feature `icons`. Without a label it is
     hidden from accessibility, with one it has the role `image`.
+  - Collapsible (`CollapsibleTrigger`, `CollapsibleContent`; `open`,
+    `on_open_change` and `disabled`). Closed content stays mounted but takes no
+    focus.
 - Overlay components: Dialog (Root, Trigger, Overlay, Content, Header, Title,
   Description, Body, Footer, Close; Body scrolls between a fixed header and
   footer; close cross in the corner, can be disabled via

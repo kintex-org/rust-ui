@@ -7,7 +7,8 @@ order: 3
 
 This document defines the pattern that all headless primitives in
 `rui-primitives` follow. It describes the M3 primitives `pressable`,
-`checkbox`, `switch`, `radio_group`, `slider`, `tabs` as well as the shared
+`checkbox`, `switch`, `radio_group`, `slider`, `tabs`, the later `collapsible`
+as well as the shared
 navigation in `roving`. Radix UI and Base UI are the role models: primitives
 provide behavior, state, and accessibility, but no pixel styling. The copied
 components in the project (registry) depend on this crate and bring the
@@ -97,6 +98,7 @@ components can style without knowing the primitives:
 | `data-state` | `checked` / `unchecked` / `indeterminate` | Checkbox, Switch |
 | `data-state` | `checked` / `unchecked` | Radio item |
 | `data-state` | `active` / `inactive` | Tab, Panel |
+| `data-state` | `open` / `closed` | Collapsible |
 | `data-pressed` | present while pressed | Pressable |
 | `data-disabled` | present when disabled | all interactive parts |
 | `data-orientation` | `horizontal` / `vertical` | RadioGroup, Slider, Tabs |
@@ -148,6 +150,7 @@ Roles and keyboard models follow the WAI-ARIA Authoring Practices (APG):
 | RadioGroup | `radiogroup`, `radio` | all four arrow keys move focus and selection, Home/End jump to the first/last element, space selects |
 | Slider | `slider` (per thumb) | arrows by `step`, PageUp/PageDown by `big_step`, Home/End to `min`/reached maximum; left/right swap in RTL |
 | Tabs | `tablist`, `tab`, `tabpanel` | arrows per orientation, Home/End; automatic or manual (Enter/space) |
+| Collapsible | `button` (trigger, with `aria-expanded`) | Enter and space open and close |
 
 Pressable activates exactly once per press: Enter on key-down, space on
 key-up. Auto-repeat is ignored; if the element loses focus between down
@@ -195,6 +198,19 @@ only if the key-down happened on the same element. The shared helper
 `shared::SpacePress` arms on down (repeat excluded), disarms on blur, and
 activates only on an armed up; if focus moves on between down and up,
 nothing toggles.
+
+## Collapsible
+
+`collapsible::Root` holds the open state, `Trigger` switches it, and `Content`
+shows or hides the section. The trigger refers to the content through
+`aria-controls`. Content takes its body in one of two ways:
+
+- `children` mounts the body once. Closed content is hidden, takes no focus, and
+  keeps its state, for example the text of an input.
+- `content` takes a factory. The body exists only while the section is open,
+  unless `force_mount(true)` keeps it mounted.
+
+The height changes at once, because the engine cannot animate it.
 
 ## Slider geometry
 
