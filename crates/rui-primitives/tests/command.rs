@@ -10,7 +10,7 @@ use rui_core::access::{AccessLive, AccessRole};
 use rui_core::events::{ImeEvent, InputEvent, Key, KeyEvent, KeyState, NamedKey};
 use rui_core::reactive::{Signal, signal};
 use rui_core::tree::BuildCx;
-use rui_core::view::{Children, For, View, text};
+use rui_core::view::{Children, For, NodeRef, View, div, text};
 use rui_primitives::command;
 use rui_primitives::command::default_filter;
 use rui_primitives::dialog;
@@ -401,7 +401,7 @@ fn looping_wraps_around_visible_items() {
 }
 
 #[test]
-fn search_change_highlights_first_ranked_match() {
+fn search_change_highlights_best_match_then_navigation_follows_document_order() {
     let log = Rc::new(RefCell::new(Vec::new()));
     let view = command::Root(
         command::RootProps::builder()
@@ -425,23 +425,234 @@ fn search_change_highlights_first_ranked_match() {
         return;
     };
     focus_input(&mut app);
-    app.key("ArrowDown").expect("move highlight");
-    assert_eq!(highlighted(&mut app).as_deref(), Some("red apple"));
+    assert_eq!(highlighted(&mut app).as_deref(), Some("pineapple"));
 
     app.type_text("apple").expect("type");
     assert_eq!(
         highlighted(&mut app).as_deref(),
         Some("apple"),
-        "a new search moves the highlight to the best match"
+        "a new search highlights the best ranked match"
     );
-    app.key("ArrowDown").expect("move to next match");
+    app.key("ArrowUp").expect("up to the next row above");
     assert_eq!(highlighted(&mut app).as_deref(), Some("red apple"));
+    app.key("ArrowUp").expect("up to the first row");
+    assert_eq!(highlighted(&mut app).as_deref(), Some("pineapple"));
+    app.key("ArrowDown").expect("down to the middle row");
+    assert_eq!(highlighted(&mut app).as_deref(), Some("red apple"));
+    app.key("ArrowDown").expect("down to the last row");
+    assert_eq!(highlighted(&mut app).as_deref(), Some("apple"));
+    app.key("ArrowDown").expect("down at the edge");
+    assert_eq!(
+        highlighted(&mut app).as_deref(),
+        Some("apple"),
+        "navigation stops at the last document row without looping"
+    );
+    app.key("ArrowUp").expect("move back up");
     app.type_text(" ").expect("change search again");
     assert_eq!(
         highlighted(&mut app).as_deref(),
         Some("apple"),
-        "the search changed even though the matches still include the old value"
+        "a changed search highlights the best match again"
     );
+}
+
+#[test]
+fn search_ties_highlight_the_first_match_in_document_order() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let view = command::Root(
+        command::RootProps::builder()
+            .filter(|_value: &str, _search: &str, _keywords: &[String]| 1.0)
+            .class(class("flex flex-col w-[360px]"))
+            .children(
+                Children::new().child(input()).child(command::List(
+                    command::ListProps::builder()
+                        .class(class("flex flex-col w-[320px]"))
+                        .children(
+                            Children::new()
+                                .child(item(&log, "one", "one", false))
+                                .child(item(&log, "two", "two", false))
+                                .child(item(&log, "three", "three", false)),
+                        )
+                        .build(),
+                )),
+            )
+            .build(),
+    );
+    let Some(mut app) = app_with(view) else {
+        return;
+    };
+    focus_input(&mut app);
+    app.key("ArrowDown").expect("move to two");
+    app.type_text("x").expect("type");
+    assert_eq!(
+        highlighted(&mut app).as_deref(),
+        Some("one"),
+        "equal scores highlight the first matching item in document order"
+    );
+}
+
+#[test]
+fn search_highlights_best_match_and_scrolls_it_into_view() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let view = command::Root(
+        command::RootProps::builder()
+            .filter(|value: &str, search: &str, _keywords: &[String]| {
+                if search.is_empty() {
+                    1.0
+                } else if value == "three" {
+                    2.0
+                } else {
+                    1.0
+                }
+            })
+            .class(class("flex flex-col w-[360px]"))
+            .children(
+                Children::new().child(input()).child(command::List(
+                    command::ListProps::builder()
+                        .test_id("list")
+                        .class(class("flex flex-col w-[320px] h-[60px] overflow-y-auto"))
+                        .children(
+                            Children::new()
+                                .child(item(&log, "one", "one", false))
+                                .child(item(&log, "two", "two", false))
+                                .child(item(&log, "three", "three", false)),
+                        )
+                        .build(),
+                )),
+            )
+            .build(),
+    );
+    let Some(mut app) = app_with(view) else {
+        return;
+    };
+    focus_input(&mut app);
+    assert_eq!(highlighted(&mut app).as_deref(), Some("one"));
+    let list_id = app
+        .query_one(&Query::by_test_id("list"))
+        .expect("list")
+        .node_id();
+    let before = app.tree().node(list_id).expect("list node").scroll_offset();
+    app.type_text("x").expect("type");
+    assert_eq!(highlighted(&mut app).as_deref(), Some("three"));
+    app.advance_time(Duration::from_millis(16)).expect("frame");
+    let after = app.tree().node(list_id).expect("list node").scroll_offset();
+    assert!(
+        after.y > before.y,
+        "the highlighted item scrolls into view ({before:?} -> {after:?})"
+    );
+}
+
+#[test]
+fn on_select_focus_change_is_not_stolen_by_click() {
+    let other = NodeRef::new();
+    let focus_other = other.clone();
+    let view = command::Root(
+        command::RootProps::builder()
+            .class(class("flex flex-col w-[360px]"))
+            .children(
+                Children::new()
+                    .child(input())
+                    .child(command::List(
+                        command::ListProps::builder()
+                            .class(class("flex flex-col w-[320px]"))
+                            .children(
+                                Children::new().child(command::Item(
+                                    command::ItemProps::builder()
+                                        .value("apple")
+                                        .test_id("apple")
+                                        .class(class("w-[320px] h-[28px]"))
+                                        .on_select(move |_value: String| focus_other.focus())
+                                        .build(),
+                                )),
+                            )
+                            .build(),
+                    ))
+                    .child(
+                        div()
+                            .test_id("other")
+                            .attr("tabindex", "0")
+                            .class(class("w-[100px] h-[28px]"))
+                            .node_ref(other),
+                    ),
+            )
+            .build(),
+    );
+    let Some(mut app) = app_with(view) else {
+        return;
+    };
+    focus_input(&mut app);
+    app.click(Query::by_test_id("apple")).expect("click item");
+    assert!(
+        app.query_one(&Query::by_test_id("other"))
+            .expect("other field")
+            .focused,
+        "clicking an item does not steal the focus set by on_select"
+    );
+
+    focus_input(&mut app);
+    app.key("Enter").expect("select by keyboard");
+    assert!(
+        app.query_one(&Query::by_test_id("other"))
+            .expect("other field")
+            .focused,
+        "Enter does not steal the focus set by on_select"
+    );
+}
+
+#[test]
+fn input_reports_expanded_state() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let Some(mut app) = app_with(sample_command(&log)) else {
+        return;
+    };
+    focus_input(&mut app);
+    let combo = app
+        .query_one(&Query::by_role(AccessRole::ComboBox))
+        .expect("combobox");
+    assert_eq!(
+        attr(&app, combo.node_id(), "aria-expanded").as_deref(),
+        Some("true")
+    );
+}
+
+#[test]
+fn empty_search_shows_all_items_without_calling_the_filter() {
+    let calls = Rc::new(Cell::new(0));
+    let filter_calls = Rc::clone(&calls);
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let view = command::Root(
+        command::RootProps::builder()
+            .filter(move |_value: &str, _search: &str, _keywords: &[String]| {
+                filter_calls.set(filter_calls.get() + 1);
+                0.0
+            })
+            .class(class("flex flex-col w-[360px]"))
+            .children(
+                Children::new().child(input()).child(command::List(
+                    command::ListProps::builder()
+                        .class(class("flex flex-col w-[320px]"))
+                        .children(
+                            Children::new()
+                                .child(item(&log, "apple", "apple", false))
+                                .child(item(&log, "tea", "tea", false)),
+                        )
+                        .build(),
+                )),
+            )
+            .build(),
+    );
+    let Some(mut app) = app_with(view) else {
+        return;
+    };
+    focus_input(&mut app);
+    assert_eq!(calls.get(), 0, "an empty search never calls the filter");
+    assert_eq!(options(&mut app), ["apple", "tea"]);
+    app.type_text(" ").expect("whitespace only");
+    assert_eq!(calls.get(), 0, "a whitespace search never calls the filter");
+    assert_eq!(options(&mut app), ["apple", "tea"]);
+    app.type_text("x").expect("real search");
+    assert!(calls.get() > 0, "a non-empty search calls the filter");
+    assert!(options(&mut app).is_empty());
 }
 
 #[test]
@@ -569,6 +780,91 @@ fn dynamic_command(items: Signal<Vec<String>>, log: &Rc<RefCell<Vec<String>>>) -
 }
 
 #[test]
+fn document_order_follows_an_insertion_at_the_front() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let items = signal(vec![String::from("apple"), String::from("banana")]);
+    let Some(mut app) = app_with(dynamic_command(items, &log)) else {
+        return;
+    };
+    focus_input(&mut app);
+    assert_eq!(options(&mut app), ["apple", "banana"]);
+    app.key("ArrowDown").expect("move to banana");
+    assert_eq!(highlighted(&mut app).as_deref(), Some("banana"));
+
+    items.set(vec![String::from("cherry"), String::from("banana")]);
+    app.advance_time(Duration::from_millis(32)).expect("frames");
+    assert_eq!(
+        options(&mut app),
+        ["cherry", "banana"],
+        "new item appears at the front"
+    );
+    assert_eq!(highlighted(&mut app).as_deref(), Some("banana"));
+    app.key("Home").expect("home");
+    assert_eq!(
+        highlighted(&mut app).as_deref(),
+        Some("cherry"),
+        "Home picks the first item on screen after an insertion at the front"
+    );
+    app.key("ArrowDown").expect("down");
+    assert_eq!(highlighted(&mut app).as_deref(), Some("banana"));
+}
+
+#[test]
+fn document_order_follows_a_pure_reorder() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let items = signal(vec![
+        String::from("apple"),
+        String::from("banana"),
+        String::from("cherry"),
+    ]);
+    let Some(mut app) = app_with(dynamic_command(items, &log)) else {
+        return;
+    };
+    focus_input(&mut app);
+    app.key("ArrowDown").expect("move to banana");
+    assert_eq!(highlighted(&mut app).as_deref(), Some("banana"));
+
+    items.set(vec![
+        String::from("cherry"),
+        String::from("apple"),
+        String::from("banana"),
+    ]);
+    app.advance_time(Duration::from_millis(32)).expect("frames");
+    assert_eq!(options(&mut app), ["cherry", "apple", "banana"]);
+    assert_eq!(highlighted(&mut app).as_deref(), Some("banana"));
+    app.key("Home").expect("home");
+    assert_eq!(highlighted(&mut app).as_deref(), Some("cherry"));
+    app.key("End").expect("end");
+    assert_eq!(highlighted(&mut app).as_deref(), Some("banana"));
+    app.key("ArrowUp").expect("up");
+    assert_eq!(
+        highlighted(&mut app).as_deref(),
+        Some("apple"),
+        "ArrowUp follows the reordered document rows"
+    );
+}
+
+#[test]
+fn removed_highlight_falls_back_to_first_document_item_after_front_insertion() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let items = signal(vec![String::from("apple"), String::from("banana")]);
+    let Some(mut app) = app_with(dynamic_command(items, &log)) else {
+        return;
+    };
+    focus_input(&mut app);
+    assert_eq!(highlighted(&mut app).as_deref(), Some("apple"));
+
+    items.set(vec![String::from("cherry"), String::from("banana")]);
+    app.advance_time(Duration::from_millis(32)).expect("frames");
+    assert_eq!(options(&mut app), ["cherry", "banana"]);
+    assert_eq!(
+        highlighted(&mut app).as_deref(),
+        Some("cherry"),
+        "the fallback is the first visible row, not the first registered one"
+    );
+}
+
+#[test]
 fn asynchronous_items_keep_an_existing_highlight_or_fall_back() {
     let log = Rc::new(RefCell::new(Vec::new()));
     let items = signal(vec![String::from("apple"), String::from("banana")]);
@@ -666,6 +962,78 @@ impl View for Counted {
         self.0.set(self.0.get() + 1);
         text("row").mount(cx)
     }
+}
+
+#[test]
+fn command_filtering_cost_stays_linear() {
+    const ITEMS: usize = 1000;
+    const GROUPS: usize = 20;
+    let calls = Rc::new(Cell::new(0));
+    let filter_calls = Rc::clone(&calls);
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut groups = Children::new();
+    for group in 0..GROUPS {
+        let mut rows = Children::new();
+        for row in 0..(ITEMS / GROUPS) {
+            let index = group * (ITEMS / GROUPS) + row;
+            let item_log = Rc::clone(&log);
+            rows.push(command::Item(
+                command::ItemProps::builder()
+                    .value(format!("item-{index:04}"))
+                    .test_id(format!("item-{index:04}"))
+                    .class(class("w-[300px] h-[12px]"))
+                    .on_select(move |value: String| item_log.borrow_mut().push(value))
+                    .build(),
+            ));
+        }
+        groups.push(command::Group(
+            command::GroupProps::builder()
+                .heading(format!("Group {group}"))
+                .class(class("flex flex-col w-[320px]"))
+                .children(rows)
+                .build(),
+        ));
+    }
+    let view = command::Root(
+        command::RootProps::builder()
+            .filter(move |value: &str, search: &str, _keywords: &[String]| {
+                filter_calls.set(filter_calls.get() + 1);
+                if value.contains(search) { 1.0 } else { 0.0 }
+            })
+            .class(class("flex flex-col w-[360px]"))
+            .children(
+                Children::new().child(input()).child(command::List(
+                    command::ListProps::builder()
+                        .class(class("flex flex-col w-[320px]"))
+                        .children(groups)
+                        .build(),
+                )),
+            )
+            .build(),
+    );
+    let Some(mut app) = app_with(view) else {
+        return;
+    };
+    focus_input(&mut app);
+    let mount_calls = calls.get();
+    let before_search = calls.get();
+    app.type_text("i").expect("type a search");
+    let search_calls = calls.get() - before_search;
+    let before_arrow = calls.get();
+    app.key("ArrowDown").expect("move the highlight");
+    let arrow_calls = calls.get() - before_arrow;
+    assert!(
+        mount_calls <= 2 * ITEMS,
+        "mounting calls the filter at most linearly: {mount_calls}"
+    );
+    assert!(
+        search_calls <= 2 * ITEMS,
+        "a changed search calls the filter at most linearly: {search_calls}"
+    );
+    assert!(
+        arrow_calls <= ITEMS,
+        "an arrow key scores all items at most once: {arrow_calls}"
+    );
 }
 
 #[test]

@@ -21,13 +21,19 @@
 //!   `aria-activedescendant`, the highlighted item is `aria-selected`, and
 //!   empty and loading messages are polite live regions
 //!
-//! Visible items and groups are ranked by score for navigation and for the
-//! default highlight: items by score within a group, groups by their best
-//! item. Their DOM order remains the document order of the composed children,
-//! because the parts mount as statically composed children; changing the DOM
-//! order in this engine requires a keyed reactive list around the item views.
-//! Filtering only updates reactive visibility on the mounted items, so item
-//! views are never rebuilt.
+//! The DOM order stays the document order of the composed children, because
+//! the parts mount as statically composed children; changing the DOM order in
+//! this engine requires a keyed reactive list around the item views. A changed
+//! search highlights the best ranked match (ties: first in document order) and
+//! scrolls it into view; navigation walks the visible, enabled items in
+//! document order. Filtering updates reactive visibility on the mounted items
+//! without rebuilding item views, and scores are computed once per search.
+//!
+//! Navigation order uses each item's `NodeRef::document_order`, published by
+//! the last frame, so `For` insertions and reorders do not require remounting.
+//! Until all items have a published position, registration order decides; when
+//! new nodes appear next to positioned ones, the highlight fallback waits for
+//! the next frame's positions.
 //!
 //! # Example
 //!
@@ -62,7 +68,7 @@
 //! assert!(tree.node(root).is_some());
 //! ```
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -73,7 +79,7 @@ use rui_core::reactive::{
     Callback, IntoCallback, IntoProp, Prop, Signal, effect, on_cleanup, provide_context, signal,
     untrack, use_context,
 };
-use rui_core::tree::BuildCx;
+use rui_core::tree::{BuildCx, TreeHandle};
 use rui_core::view::{AnyView, Children, NodeRef, SourceLocation, View, component, div, text};
 use rui_style::Class;
 
@@ -85,7 +91,9 @@ use crate::text_field::{FieldKind, FieldMount, TextField};
 /// The first argument is the item value, the second is the current search
 /// text, and the third holds the item's keywords. Return a positive finite
 /// score for a match (larger scores rank higher) and `0.0` or a non-positive
-/// value for no match. [`default_filter`] implements this contract.
+/// value for no match. The filter is never called for an empty or
+/// whitespace-only search, or while filtering is disabled; every item is
+/// visible then. [`default_filter`] implements this contract.
 ///
 /// # Example
 ///
@@ -138,6 +146,10 @@ pub fn default_filter(value: &str, search: &str, keywords: &[String]) -> f64 {
         best = best.max(score_candidate(keyword, &query));
     }
     best
+}
+
+fn search_active(query: &str) -> bool {
+    !query.trim().is_empty()
 }
 
 fn score_candidate(candidate: &str, query: &[char]) -> f64 {
@@ -231,6 +243,30 @@ struct ItemEntry {
     node: NodeRef,
 }
 
+/// Registered items in registration order and a revision that changes on every
+/// registration or removal.
+#[derive(Clone, Default)]
+struct ItemsState {
+    entries: Vec<ItemEntry>,
+    revision: u64,
+}
+
+/// Cached filter scores for one search and item revision.
+#[derive(Clone, Default)]
+struct ScoreState {
+    /// Whether a real search is active; when false every item is visible.
+    scoring: bool,
+    scores: HashMap<String, f64>,
+}
+
+/// Inputs that determine the cached scores.
+#[derive(Clone, PartialEq, Eq)]
+struct ScoreKey {
+    query: String,
+    filtering: bool,
+    revision: u64,
+}
+
 /// Context that [`Root`] provides to its parts.
 #[derive(Clone)]
 struct CommandContext {
@@ -243,86 +279,134 @@ struct CommandContext {
     loops: bool,
     input: NodeRef,
     list_id: String,
-    items: Signal<Vec<ItemEntry>>,
+    items: Signal<ItemsState>,
+    scores: Signal<ScoreState>,
+    score_key: Rc<RefCell<Option<ScoreKey>>>,
+    tree: Rc<RefCell<Option<TreeHandle>>>,
 }
 
 impl CommandContext {
-    /// Scores an item under the current search and filter mode.
-    fn item_score(&self, item: &ItemEntry) -> f64 {
-        if !self.filtering.get() {
-            return 1.0;
-        }
-        let query = self.value.get();
-        let score = (self.filter)(&item.value, &query, &item.keywords);
-        if score.is_finite() && score > 0.0 {
-            score
+    /// Registers an item and invalidates the cached scores.
+    fn register_item(&self, entry: ItemEntry) {
+        self.items.update(|state| {
+            state.entries.push(entry);
+            state.revision = state.revision.wrapping_add(1);
+        });
+    }
+
+    /// Removes an item by DOM id and invalidates the cached scores.
+    fn unregister_item(&self, id: &str) {
+        self.items.update(|state| {
+            state.entries.retain(|item| item.id != id);
+            state.revision = state.revision.wrapping_add(1);
+        });
+    }
+
+    /// Returns the cached score of an item.
+    fn score(state: &ScoreState, item: &ItemEntry) -> f64 {
+        if state.scoring {
+            state.scores.get(&item.id).copied().unwrap_or(0.0)
         } else {
             0.0
         }
     }
 
+    /// Returns whether an item is visible under the cached scores.
+    fn visible_in(state: &ScoreState, item: &ItemEntry) -> bool {
+        item.force_mount.get() || !state.scoring || Self::score(state, item) > 0.0
+    }
+
     /// Returns whether the item matches or is kept mounted by `force_mount`.
     fn item_visible(&self, item: &ItemEntry) -> bool {
-        item.force_mount.get() || self.item_score(item) > 0.0
+        if item.force_mount.get() {
+            return true;
+        }
+        let state = self.scores.get();
+        !state.scoring || Self::score(&state, item) > 0.0
     }
 
     /// Returns whether at least one item is currently visible.
     fn has_visible_item(&self) -> bool {
-        self.items.get().iter().any(|item| self.item_visible(item))
+        let state = self.scores.get();
+        self.items
+            .get()
+            .entries
+            .iter()
+            .any(|item| Self::visible_in(&state, item))
     }
 
-    /// Returns the visible items in ranked navigation order.
-    fn ordered_visible(&self) -> Vec<ItemEntry> {
-        struct Bucket {
-            best: f64,
-            first: usize,
-            items: Vec<(f64, usize, ItemEntry)>,
+    /// Sorts items into document order once every item has a published
+    /// position; before the first frame the registration order decides.
+    fn sorted_entries(entries: &[ItemEntry]) -> (Vec<ItemEntry>, bool) {
+        let mut items = entries.to_vec();
+        let all_positioned = items
+            .iter()
+            .all(|item| item.node.document_order(&item.node).is_some());
+        if all_positioned {
+            items.sort_by(|a, b| {
+                a.node
+                    .document_order(&b.node)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
         }
-        let mut buckets: Vec<Bucket> = Vec::new();
-        let mut bucket_of: HashMap<Option<String>, usize> = HashMap::new();
-        for (index, item) in self.items.get().into_iter().enumerate() {
-            let score = self.item_score(&item);
-            if !item.force_mount.get() && score <= 0.0 {
-                continue;
-            }
-            let key = item.group.clone();
-            let bucket_index = match bucket_of.get(&key) {
-                Some(&bucket_index) => bucket_index,
-                None => {
-                    let bucket_index = buckets.len();
-                    bucket_of.insert(key, bucket_index);
-                    buckets.push(Bucket {
-                        best: score,
-                        first: index,
-                        items: Vec::new(),
-                    });
-                    bucket_index
-                }
-            };
-            let bucket = &mut buckets[bucket_index];
-            if score > bucket.best {
-                bucket.best = score;
-            }
-            bucket.items.push((score, index, item));
-        }
-        buckets.sort_by(|a, b| b.best.total_cmp(&a.best).then(a.first.cmp(&b.first)));
-        let mut ordered = Vec::new();
-        for mut bucket in buckets {
-            bucket
-                .items
-                .sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-            ordered.extend(bucket.items.into_iter().map(|(_, _, item)| item));
-        }
-        ordered
+        (items, all_positioned)
     }
 
-    /// Returns the values of visible, enabled items in ranked order.
-    fn ordered_enabled_values(&self) -> Vec<String> {
-        self.ordered_visible()
+    /// Returns items in document order and whether all positions are known.
+    fn document_entries(&self) -> (Vec<ItemEntry>, bool) {
+        let state = self.items.get();
+        Self::sorted_entries(&state.entries)
+    }
+
+    /// Returns the values of visible, enabled items in document order.
+    fn visible_enabled_values(&self) -> Vec<String> {
+        let (entries, _) = self.document_entries();
+        let state = self.scores.get();
+        entries
             .into_iter()
-            .filter(|item| !item.disabled.get())
+            .filter(|item| !item.disabled.get() && Self::visible_in(&state, item))
             .map(|item| item.value)
             .collect()
+    }
+
+    /// Recomputes the shared score cache when the search, filtering mode, or
+    /// item revision changed.
+    fn ensure_scores(
+        &self,
+        query: &str,
+        filtering: bool,
+        revision: u64,
+        entries: &[ItemEntry],
+    ) -> ScoreState {
+        let key = ScoreKey {
+            query: query.to_string(),
+            filtering,
+            revision,
+        };
+        if self.score_key.borrow().as_ref() == Some(&key) {
+            return untrack(|| self.scores.get());
+        }
+        let state = if !filtering || !search_active(query) {
+            ScoreState::default()
+        } else {
+            let mut scores = HashMap::with_capacity(entries.len());
+            for item in entries {
+                let score = (self.filter)(&item.value, query, &item.keywords);
+                let score = if score.is_finite() && score > 0.0 {
+                    score
+                } else {
+                    0.0
+                };
+                scores.insert(item.id.clone(), score);
+            }
+            ScoreState {
+                scoring: true,
+                scores,
+            }
+        };
+        self.scores.set(state.clone());
+        *self.score_key.borrow_mut() = Some(key);
+        state
     }
 
     /// Sets the highlighted value when it differs from the current one.
@@ -333,9 +417,9 @@ impl CommandContext {
         (self.set_highlight_control)(value);
     }
 
-    /// Moves the highlight by `delta` enabled items in ranked order.
+    /// Moves the highlight by `delta` enabled items in document order.
     fn step(&self, delta: isize, current: Option<&str>) -> Option<String> {
-        let enabled = self.ordered_enabled_values();
+        let enabled = self.visible_enabled_values();
         if enabled.is_empty() {
             return None;
         }
@@ -354,9 +438,9 @@ impl CommandContext {
         Some(enabled[next].clone())
     }
 
-    /// Returns the first or last enabled item in ranked order.
+    /// Returns the first or last enabled item in document order.
     fn edge(&self, end: bool) -> Option<String> {
-        let enabled = self.ordered_enabled_values();
+        let enabled = self.visible_enabled_values();
         if end {
             enabled.last().cloned()
         } else {
@@ -366,11 +450,11 @@ impl CommandContext {
 
     /// Selects a visible, enabled item by value.
     fn select(&self, value: &str) -> bool {
-        let Some(item) =
-            self.items.get().into_iter().find(|item| {
-                item.value == value && !item.disabled.get() && self.item_visible(item)
-            })
-        else {
+        let (entries, _) = self.document_entries();
+        let state = self.scores.get();
+        let Some(item) = entries.into_iter().find(|item| {
+            item.value == value && !item.disabled.get() && Self::visible_in(&state, item)
+        }) else {
             return false;
         };
         item.on_select.call(item.value);
@@ -392,10 +476,13 @@ impl CommandContext {
     /// Returns the DOM id of the highlighted option, when it is actionable.
     fn highlighted_item_id(&self) -> Option<String> {
         let value = self.highlight.get()?;
-        self.items
-            .get()
+        let (entries, _) = self.document_entries();
+        let state = self.scores.get();
+        entries
             .into_iter()
-            .find(|item| item.value == value && !item.disabled.get() && self.item_visible(item))
+            .find(|item| {
+                item.value == value && !item.disabled.get() && Self::visible_in(&state, item)
+            })
             .map(|item| item.id)
     }
 }
@@ -570,6 +657,9 @@ impl RootPropsBuilder {
 
     /// Sets a custom filter function replacing [`default_filter`].
     ///
+    /// The filter is not called for an empty or whitespace-only search or
+    /// while filtering is disabled; every item is visible then.
+    ///
     /// # Example
     ///
     /// ```rust
@@ -725,9 +815,12 @@ impl RootPropsBuilder {
 
 /// Renders the command root, provides its context, and filters the items.
 ///
-/// Visible items and groups are ranked by score for navigation and for the
-/// default highlight; their DOM order stays the document order of the composed
-/// children.
+/// The DOM order stays the document order of the composed children. A changed
+/// search highlights the best ranked match (ties: first in document order) and
+/// scrolls it into view; navigation walks the visible, enabled items in
+/// document order. Ordering reads the positions published by the last frame,
+/// as `RovingGroup` does; new nodes wait for the next frame before they
+/// affect a highlight fallback.
 ///
 /// # Example
 ///
@@ -777,45 +870,102 @@ pub fn Root(props: RootProps) -> impl View {
                 loops,
                 input: NodeRef::new(),
                 list_id: format!("{id_prefix}-list"),
-                items: signal(Vec::new()),
+                items: signal(ItemsState::default()),
+                scores: signal(ScoreState::default()),
+                score_key: Rc::new(RefCell::new(None)),
+                tree: Rc::new(RefCell::new(None)),
             };
             provide_context(context.clone());
             // Static children mount after the root body; waiting for the
             // mounted marker keeps the initial highlight from being cleared
             // before the first items register.
             let ready = signal(false);
+            let tick = signal(0_u64);
 
             // Reconcile the highlight after search or item changes: a new
-            // search starts at the first match; asynchronous items keep a
-            // highlight that still exists and fall back to the first item.
+            // search highlights the best ranked match; asynchronous items keep
+            // a highlight that still exists and fall back to the first visible
+            // item in document order.
             let last_query = Rc::new(RefCell::new(context.value.get()));
+            let pending_search = Rc::new(Cell::new(false));
+            let deferring = Rc::new(Cell::new(false));
+            let tree_handle = Rc::clone(&context.tree);
             let reconcile = context.clone();
             effect(move || {
                 if !ready.get() {
                     return;
                 }
+                let _ = tick.get();
                 let query = reconcile.value.get();
-                let _ = reconcile.filtering.get();
-                let items = reconcile.items.get();
-                for item in &items {
+                let filtering = reconcile.filtering.get();
+                let items_state = reconcile.items.get();
+                for item in &items_state.entries {
                     let _ = item.disabled.get();
                     let _ = item.force_mount.get();
                 }
                 let search_changed = {
                     let mut last = last_query.borrow_mut();
                     let changed = *last != query;
-                    *last = query;
+                    *last = query.clone();
                     changed
                 };
-                let enabled = reconcile.ordered_enabled_values();
+                if search_changed {
+                    pending_search.set(true);
+                }
+                let any_positioned = items_state
+                    .entries
+                    .iter()
+                    .any(|item| item.node.document_order(&item.node).is_some());
+                let (ordered, all_positioned) =
+                    CommandContext::sorted_entries(&items_state.entries);
+                if !all_positioned && any_positioned {
+                    // New nodes get a published position in the next frame;
+                    // waiting keeps the fallback on the first visible row.
+                    if !deferring.replace(true) {
+                        if let Some(handle) = tree_handle.borrow().clone() {
+                            let deferring = Rc::clone(&deferring);
+                            handle.schedule_at(handle.now(), move || {
+                                deferring.set(false);
+                                tick.update(|value| *value = value.wrapping_add(1));
+                            });
+                            handle.request_frame();
+                        } else {
+                            deferring.set(false);
+                        }
+                    }
+                    return;
+                }
+                let state = reconcile.ensure_scores(
+                    &query,
+                    filtering,
+                    items_state.revision,
+                    &items_state.entries,
+                );
+                let enabled: Vec<&ItemEntry> = ordered
+                    .iter()
+                    .filter(|item| !item.disabled.get() && CommandContext::visible_in(&state, item))
+                    .collect();
                 let current = untrack(|| reconcile.highlight.get());
-                let kept = current
+                let ranked_search = pending_search.replace(false);
+                let next = if ranked_search {
+                    let mut best: Option<(f64, String)> = None;
+                    for item in &enabled {
+                        let score = CommandContext::score(&state, item);
+                        if best
+                            .as_ref()
+                            .is_none_or(|(best_score, _)| score > *best_score)
+                        {
+                            best = Some((score, item.value.clone()));
+                        }
+                    }
+                    best.map(|(_, value)| value)
+                } else if current
                     .as_deref()
-                    .is_some_and(|value| enabled.iter().any(|item| item == value));
-                let next = if search_changed || !kept {
-                    enabled.first().cloned()
-                } else {
+                    .is_some_and(|value| enabled.iter().any(|item| item.value == value))
+                {
                     current
+                } else {
+                    enabled.first().map(|item| item.value.clone())
                 };
                 reconcile.set_highlight(next);
             });
@@ -830,7 +980,7 @@ pub fn Root(props: RootProps) -> impl View {
                 let Some(value) = highlight else {
                     return;
                 };
-                if let Some(item) = items.into_iter().find(|item| item.value == value)
+                if let Some(item) = items.entries.into_iter().find(|item| item.value == value)
                     && scroll.item_visible(&item)
                 {
                     item.node.scroll_into_view();
@@ -844,6 +994,7 @@ pub fn Root(props: RootProps) -> impl View {
                     .test_id(test_id)
                     .finish(children),
                 after: Rc::new(move || mounted.set(true)),
+                tree: Rc::clone(&context.tree),
             })
         },
     )
@@ -854,11 +1005,13 @@ pub fn Root(props: RootProps) -> impl View {
 struct AfterMount {
     child: AnyView,
     after: Rc<dyn Fn()>,
+    tree: Rc<RefCell<Option<TreeHandle>>>,
 }
 
 impl View for AfterMount {
     fn mount(self, cx: &mut BuildCx<'_>) -> NodeId {
         let id = self.child.mount(cx);
+        *self.tree.borrow_mut() = Some(cx.handle());
         (self.after)();
         id
     }
@@ -1067,6 +1220,7 @@ pub fn Input(props: InputProps) -> impl View {
                 .role(Some(AccessRole::ComboBox))
                 .attr("tabindex", "0")
                 .attr("aria-haspopup", "listbox")
+                .attr("aria-expanded", "true")
                 .attr("aria-autocomplete", "list")
                 .attr("aria-controls", context.list_id.clone())
                 .attr("aria-activedescendant", move || input.highlighted_item_id())
@@ -1554,7 +1708,7 @@ pub fn Group(props: GroupProps) -> impl View {
                     if force_mount.get() {
                         return true;
                     }
-                    context.items.get().iter().any(|item| {
+                    context.items.get().entries.iter().any(|item| {
                         item.group.as_deref() == Some(token.as_str()) && context.item_visible(item)
                     })
                 })
@@ -1674,6 +1828,10 @@ impl ItemProps {
 
 impl ItemPropsBuilder {
     /// Sets the value that identifies the item and is filtered by default.
+    ///
+    /// The value must be unique within one [`Root`]; duplicate values
+    /// highlight together and only the first one in document order can be
+    /// selected by Enter.
     ///
     /// # Example
     ///
@@ -1925,14 +2083,12 @@ pub fn Item(props: ItemProps) -> impl View {
                 group,
                 node: node.clone(),
             };
-            context.items.update(|items| items.push(entry.clone()));
+            context.register_item(entry.clone());
             on_cleanup({
                 let context = context.clone();
                 let id = id.clone();
                 move || {
-                    context
-                        .items
-                        .update(|items| items.retain(|item| item.id != id));
+                    context.unregister_item(&id);
                 }
             });
             let content = if children.is_empty() {
@@ -2018,7 +2174,6 @@ pub fn Item(props: ItemProps) -> impl View {
                         }
                         context.set_highlight(Some(entry.value.clone()));
                         entry.on_select.call(entry.value.clone());
-                        context.focus_input();
                     }
                 })
                 .finish(content)
