@@ -254,9 +254,7 @@ pub fn TableHead(class: Prop<Class>, children: rui::Children) -> impl View {
     }
 }
 
-/// A body cell. The column can also use `role="rowheader"` through the
-/// primitive's role attribute when the first cell names its row; this helper
-/// renders the regular `cell` role.
+/// A body cell.
 ///
 /// `class` is reactive and merges over the cell style; long text truncates
 /// unless the class opts out.
