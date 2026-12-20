@@ -4471,6 +4471,69 @@ mod tests {
     }
 
     #[test]
+    fn registry_resizable_separator_formats_values_with_two_decimals() {
+        let sizes = signal(vec![1.0, 2.0]);
+        let Some(mut app) = headless_app(view! {
+            <div class="h-40 w-[640px] bg-background text-foreground">
+                <resizable::ResizablePanelGroup
+                    label="Fractional"
+                    sizes={sizes}
+                    on_sizes_change={move |next: Vec<f64>| sizes.set(next)}
+                >
+                    <resizable::ResizablePanel min_size=0.0>
+                        <div class="h-full">"Left"</div>
+                    </resizable::ResizablePanel>
+                    <resizable::ResizableHandle label="Resize fractional" />
+                    <resizable::ResizablePanel min_size=0.0>
+                        <div class="h-full">"Right"</div>
+                    </resizable::ResizablePanel>
+                </resizable::ResizablePanelGroup>
+            </div>
+        }) else {
+            return;
+        };
+        let handle = app
+            .query_one(&Query::by_role(AccessRole::Separator).name("Resize fractional"))
+            .expect("separator")
+            .node_id();
+        assert_eq!(
+            attr(&app, handle, "aria-valuenow").as_deref(),
+            Some("33.33")
+        );
+        assert_eq!(attr(&app, handle, "aria-valuemin").as_deref(), Some("0"));
+        assert_eq!(attr(&app, handle, "aria-valuemax").as_deref(), Some("100"));
+
+        let Some(mut app) = headless_app(view! {
+            <div class="h-40 w-[640px] bg-background text-foreground">
+                <resizable::ResizablePanelGroup label="Decimal bounds">
+                    <resizable::ResizablePanel default_size=50.0 min_size=33.333333 max_size=66.666666>
+                        <div class="h-full">"Left"</div>
+                    </resizable::ResizablePanel>
+                    <resizable::ResizableHandle label="Resize decimal bounds" />
+                    <resizable::ResizablePanel default_size=50.0 min_size=33.333333 max_size=66.666666>
+                        <div class="h-full">"Right"</div>
+                    </resizable::ResizablePanel>
+                </resizable::ResizablePanelGroup>
+            </div>
+        }) else {
+            return;
+        };
+        let handle = app
+            .query_one(&Query::by_role(AccessRole::Separator).name("Resize decimal bounds"))
+            .expect("separator")
+            .node_id();
+        assert_eq!(attr(&app, handle, "aria-valuenow").as_deref(), Some("50"));
+        assert_eq!(
+            attr(&app, handle, "aria-valuemin").as_deref(),
+            Some("33.33")
+        );
+        assert_eq!(
+            attr(&app, handle, "aria-valuemax").as_deref(),
+            Some("66.67")
+        );
+    }
+
+    #[test]
     fn registry_resizable_limits_and_separator_accessibility() {
         let sizes = signal(vec![50.0, 50.0]);
         let Some(mut app) = headless_app(view! {

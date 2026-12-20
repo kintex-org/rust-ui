@@ -267,6 +267,19 @@ fn sync_defaults(context: &GroupContext) {
     }
 }
 
+/// Formats a percentage with at most two decimals.
+fn format_value(value: f64) -> String {
+    let rounded = (sanitize(value) * 100.0).round() / 100.0;
+    let rounded = if rounded == 0.0 { 0.0 } else { rounded };
+    let text = format!("{rounded:.2}");
+    let trimmed = text.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-0" {
+        String::from("0")
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn same_sizes(left: &[f64], right: &[f64]) -> bool {
     left.len() == right.len()
         && left
@@ -611,9 +624,10 @@ pub fn ResizablePanel(
 /// The draggable separator between two [`ResizablePanel`]s.
 ///
 /// It has role `separator` and publishes the size of the panel before it as its
-/// value, minimum, and maximum. Dragging captures the pointer and updates both adjacent panels;
-/// arrow keys move the handle by 1% (Left/Right on horizontal groups, Up/Down
-/// on vertical groups, plus the orthogonal pair for assistive technology),
+/// value, minimum, and maximum, rounded to at most two decimals. Dragging
+/// captures the pointer and updates both adjacent panels; arrow keys move the
+/// handle by 1% (Left/Right on horizontal groups, Up/Down on vertical groups,
+/// plus the orthogonal pair for assistive technology),
 /// Home/End reach the feasible ends, and Enter collapses or expands an
 /// adjacent collapsible panel. `with_handle` shows the grip. `label` names the
 /// splitter when it is not empty, and `class` is reactive.
@@ -649,15 +663,15 @@ pub fn ResizableHandle(
 
     let aria_value = {
         let context = context.clone();
-        move || handle_value(&context, slot).map(|(value, _, _)| format!("{value}"))
+        move || handle_value(&context, slot).map(|(value, _, _)| format_value(value))
     };
     let aria_min = {
         let context = context.clone();
-        move || handle_value(&context, slot).map(|(_, min, _)| format!("{min}"))
+        move || handle_value(&context, slot).map(|(_, min, _)| format_value(min))
     };
     let aria_max = {
         let context = context.clone();
-        move || handle_value(&context, slot).map(|(_, _, max)| format!("{max}"))
+        move || handle_value(&context, slot).map(|(_, _, max)| format_value(max))
     };
 
     let mut handle = div()
