@@ -122,7 +122,10 @@ UI elements issue window commands through `EventCtx::window_command`:
 - `WindowCommand::Minimize`,
 - `WindowCommand::ToggleMaximize` to maximize or restore,
 - `WindowCommand::Close` to request closing through the normal close handler,
-- `WindowCommand::SetTitle(String)`.
+- `WindowCommand::SetTitle(String)`,
+- `WindowCommand::SetColorScheme(Option<ColorScheme>)` to draw the native frame
+  light or dark. `UiTree::set_color_scheme` and `TreeHandle::set_color_scheme`
+  issue it, so the title bar matches the content; `None` follows the system.
 
 While a window is open, the app runner mirrors the platform's maximized state
 into `UiTree::window_maximized()` / `TreeHandle::window_maximized()`, a reactive

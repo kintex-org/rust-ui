@@ -2680,6 +2680,8 @@ impl UiTree {
             return;
         }
         self.color_scheme_override = scheme;
+        self.window_commands
+            .push(WindowCommand::SetColorScheme(scheme));
         self.apply_color_scheme();
     }
 

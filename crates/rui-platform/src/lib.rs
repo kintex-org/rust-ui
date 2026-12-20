@@ -45,11 +45,12 @@ use rui_core::traits::{
     SaveDialogCallback, SaveDialogOptions, SystemSettings, TraySpec, WindowCommand, WindowHandle,
     WindowId, WindowOptions, WindowTarget,
 };
+use rui_core::tree::ColorScheme;
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent as WinitWindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
-use winit::window::WindowId as WinitWindowId;
+use winit::window::{Theme, WindowId as WinitWindowId};
 
 use crate::access::{AccessState, action_target};
 #[cfg(target_os = "linux")]
@@ -746,6 +747,20 @@ impl Platform for PlatformState {
                 entry.window.set_maximized(!entry.window.is_maximized());
             }
             WindowCommand::SetTitle(title) => entry.window.set_title(&title),
+            WindowCommand::SetColorScheme(scheme) => {
+                entry.window.set_theme(scheme.map(|scheme| match scheme {
+                    ColorScheme::Light => Theme::Light,
+                    ColorScheme::Dark => Theme::Dark,
+                }));
+                entry.apply_titlebar();
+                // The window reports no system theme while it has its own, so
+                // a change in the meantime is picked up when it follows again.
+                let system = entry.window.theme().filter(|_| scheme.is_none());
+                if let Some(theme) = system {
+                    let event = self.theme_changed(id, theme_is_dark(theme));
+                    self.queued_events.push((id, event));
+                }
+            }
             WindowCommand::TitleBarDoubleClick => {
                 #[cfg(target_os = "macos")]
                 let setting = crate::native::title_bar_double_click_setting();

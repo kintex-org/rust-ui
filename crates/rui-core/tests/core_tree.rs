@@ -5842,3 +5842,18 @@ fn capture_handlers_add_no_tab_stop() {
     )));
     assert_eq!(tree.focus().focused(), Some(child));
 }
+
+#[test]
+fn color_scheme_override_reaches_the_window_frame() {
+    let mut tree = UiTree::new();
+    tree.set_color_scheme(Some(ColorScheme::Light));
+    tree.set_color_scheme(Some(ColorScheme::Light));
+    tree.set_color_scheme(None);
+    assert_eq!(
+        tree.take_window_commands(),
+        [
+            WindowCommand::SetColorScheme(Some(ColorScheme::Light)),
+            WindowCommand::SetColorScheme(None),
+        ]
+    );
+}

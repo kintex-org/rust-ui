@@ -874,7 +874,9 @@ Platform-neutral input types:
 - `WindowCommand`: `StartDrag`, `Resize(ResizeEdge)` with the eight directions
   `Top`, `TopRight`, `Right`, `BottomRight`, `Bottom`, `BottomLeft`, `Left`,
   `TopLeft`, `Minimize`, `ToggleMaximize`, `Close`, `SetTitle(String)`,
-  `OpenUrl(String)`, `TitleBarDoubleClick`.
+  `SetColorScheme(Option<ColorScheme>)`, `OpenUrl(String)`, `TitleBarDoubleClick`.
+  `UiTree::set_color_scheme` queues `SetColorScheme`, so the native frame matches
+  the content; `None` follows the system again.
   `Close` takes the same path as the native close button: the platform backend
   reports `WindowEvent::CloseRequested` to `AppHandler::event`, and only
   `Platform::close_window` destroys the window. The app can therefore prevent or defer closing.

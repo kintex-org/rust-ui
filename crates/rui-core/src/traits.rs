@@ -22,7 +22,7 @@ use crate::events::InputEvent;
 use crate::geom::{Insets, Point, Rect, Size};
 use crate::hash::FastMap;
 use crate::scene::{GlyphRun, Image, Scene};
-use crate::tree::NodeId;
+use crate::tree::{ColorScheme, NodeId};
 
 /// Opaque node identifier owned by a [`LayoutEngine`].
 ///
@@ -2940,6 +2940,12 @@ pub enum WindowCommand {
     Close,
     /// Replaces the window title.
     SetTitle(String),
+    /// Draws the native window frame in the given color scheme, or in the
+    /// scheme of the system for `None`.
+    ///
+    /// [`UiTree::set_color_scheme`](crate::tree::UiTree::set_color_scheme)
+    /// queues it, so the title bar matches the content.
+    SetColorScheme(Option<ColorScheme>),
     /// Opens a validated `http` or `https` URL in the default browser.
     ///
     /// Prefer [`EventCtx::open_url`](crate::events::EventCtx::open_url) or
