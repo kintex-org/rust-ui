@@ -2271,13 +2271,167 @@ impl Default for SystemSettings {
     }
 }
 
+/// Failure while validating or opening an external URL.
+///
+/// Only `http` and `https` URLs are accepted. Validation rejects leading
+/// whitespace, control characters, embedded whitespace, malformed schemes, and
+/// missing hosts before any platform launcher runs.
+///
+/// # Example
+///
+/// ```rust
+/// use rui_core::traits::UrlError;
+///
+/// assert_eq!(UrlError::LeadingWhitespace.to_string(), "URL must not start with whitespace");
+/// assert_eq!(UrlError::UnsupportedScheme(String::from("file")).to_string(), "unsupported URL scheme `file`: only http and https are allowed");
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UrlError {
+    /// The URL begins with whitespace.
+    LeadingWhitespace,
+    /// The URL contains an ASCII or Unicode control character.
+    ControlCharacter,
+    /// The URL contains whitespace after the first character.
+    Whitespace,
+    /// The URL has no valid scheme, authority, or host.
+    InvalidUrl(String),
+    /// The scheme is valid but not `http` or `https`.
+    UnsupportedScheme(String),
+    /// The platform launcher failed to start or refused the URL.
+    Launch(String),
+}
+
+impl fmt::Display for UrlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LeadingWhitespace => f.write_str("URL must not start with whitespace"),
+            Self::ControlCharacter => f.write_str("URL must not contain control characters"),
+            Self::Whitespace => f.write_str("URL must not contain whitespace"),
+            Self::InvalidUrl(message) => write!(f, "invalid URL: {message}"),
+            Self::UnsupportedScheme(scheme) => write!(
+                f,
+                "unsupported URL scheme `{scheme}`: only http and https are allowed"
+            ),
+            Self::Launch(message) => write!(f, "could not open URL: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for UrlError {}
+
+/// Validates a URL before handing it to the system browser.
+///
+/// Only absolute `http://` and `https://` URLs with a non-empty host are
+/// accepted. Validation runs before any process or shell call and rejects
+/// leading or embedded whitespace, control characters, backslashes, option-like
+/// leading `-`, and every scheme other than `http` and `https`.
+///
+/// # Example
+///
+/// ```rust
+/// use rui_core::traits::{UrlError, validate_open_url};
+///
+/// assert!(validate_open_url("https://example.com/docs?q=1").is_ok());
+/// assert_eq!(validate_open_url(" https://example.com"), Err(UrlError::LeadingWhitespace));
+/// assert_eq!(validate_open_url("file:///etc/passwd"), Err(UrlError::UnsupportedScheme(String::from("file"))));
+/// assert!(matches!(validate_open_url("javascript:alert(1)"), Err(UrlError::UnsupportedScheme(_))));
+/// ```
+pub fn validate_open_url(url: &str) -> Result<(), UrlError> {
+    if url.is_empty() {
+        return Err(UrlError::InvalidUrl(String::from("URL is empty")));
+    }
+    if url.chars().next().is_some_and(char::is_whitespace) {
+        return Err(UrlError::LeadingWhitespace);
+    }
+    if url.chars().any(char::is_control) {
+        return Err(UrlError::ControlCharacter);
+    }
+    if url.chars().any(char::is_whitespace) {
+        return Err(UrlError::Whitespace);
+    }
+    if url.starts_with('-') {
+        return Err(UrlError::InvalidUrl(String::from(
+            "URL must not start with '-'",
+        )));
+    }
+    if url.contains('\\') {
+        return Err(UrlError::InvalidUrl(String::from(
+            "URL must not contain a backslash",
+        )));
+    }
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return Err(UrlError::InvalidUrl(String::from("missing scheme")));
+    };
+    let mut bytes = scheme.bytes();
+    let valid_scheme = bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'));
+    if !valid_scheme {
+        return Err(UrlError::InvalidUrl(String::from(
+            "scheme must start with a letter and contain only letters, digits, '+', '-', or '.'",
+        )));
+    }
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(UrlError::UnsupportedScheme(scheme.to_ascii_lowercase()));
+    }
+    let Some(authority_and_path) = rest.strip_prefix("//") else {
+        return Err(UrlError::InvalidUrl(String::from(
+            "expected // after the scheme",
+        )));
+    };
+    let authority_end = authority_and_path
+        .find(['/', '?', '#'])
+        .unwrap_or(authority_and_path.len());
+    let authority = &authority_and_path[..authority_end];
+    if authority.is_empty() {
+        return Err(UrlError::InvalidUrl(String::from("missing host")));
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = if let Some(bracket) = host_port.strip_prefix('[') {
+        let Some(end) = bracket.find(']') else {
+            return Err(UrlError::InvalidUrl(String::from("unclosed IPv6 host")));
+        };
+        let after = &bracket[end + 1..];
+        if !after.is_empty() && !after.starts_with(':') {
+            return Err(UrlError::InvalidUrl(String::from(
+                "unexpected characters after IPv6 host",
+            )));
+        }
+        if after.starts_with(':') && !valid_port(&after[1..]) {
+            return Err(UrlError::InvalidUrl(String::from("invalid port")));
+        }
+        &bracket[..end]
+    } else {
+        let (host, port) = host_port
+            .split_once(':')
+            .map_or((host_port, None), |(host, port)| (host, Some(port)));
+        if let Some(port) = port
+            && !valid_port(port)
+        {
+            return Err(UrlError::InvalidUrl(String::from("invalid port")));
+        }
+        host
+    };
+    if host.is_empty() {
+        return Err(UrlError::InvalidUrl(String::from("missing host")));
+    }
+    Ok(())
+}
+
+fn valid_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 /// Platform backend failure.
 ///
 /// ```rust
-/// use rui_core::traits::PlatformError;
+/// use rui_core::traits::{PlatformError, UrlError};
 ///
 /// let error = PlatformError::Unsupported(String::from("tray"));
 /// assert!(error.to_string().contains("tray"));
+/// let url_error = PlatformError::Url(UrlError::LeadingWhitespace);
+/// assert!(url_error.to_string().contains("whitespace"));
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlatformError {
@@ -2291,6 +2445,8 @@ pub enum PlatformError {
     Menu(String),
     /// The platform does not support the operation.
     Unsupported(String),
+    /// A URL was rejected or could not be opened.
+    Url(UrlError),
     /// Other platform error message.
     Other(String),
 }
@@ -2303,6 +2459,7 @@ impl fmt::Display for PlatformError {
             Self::Window(message) => write!(f, "window error: {message}"),
             Self::Menu(message) => write!(f, "menu error: {message}"),
             Self::Unsupported(message) => write!(f, "unsupported platform operation: {message}"),
+            Self::Url(error) => write!(f, "URL error: {error}"),
             Self::Other(message) => write!(f, "platform error: {message}"),
         }
     }
@@ -2629,6 +2786,31 @@ pub trait Platform {
     /// }
     /// ```
     fn waker(&self) -> Waker;
+
+    /// Opens an `http` or `https` URL in the platform's default browser.
+    ///
+    /// The URL is validated first (see [`validate_open_url`]); every other
+    /// scheme, leading whitespace, control characters, and malformed URLs are
+    /// rejected with [`PlatformError::Url`]. The backend starts the system
+    /// mechanism with the URL as a single argument and never passes it through
+    /// a shell. The default implementation validates the URL and returns
+    /// [`PlatformError::Unsupported`].
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::traits::Platform;
+    ///
+    /// fn open(platform: &mut dyn Platform) {
+    ///     let _ = platform.open_url("https://example.com");
+    /// }
+    /// ```
+    fn open_url(&mut self, url: &str) -> Result<(), PlatformError> {
+        validate_open_url(url).map_err(PlatformError::Url)?;
+        Err(PlatformError::Unsupported(String::from(
+            "opening URLs in a browser",
+        )))
+    }
 
     /// Returns whether the window is currently maximized.
     ///

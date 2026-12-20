@@ -90,8 +90,8 @@ pub use traits::{
     MenuSpec, NodeLayout, OpenDialogCallback, OpenDialogOptions, ParagraphStyle, Platform,
     PlatformError, Preedit, RenderError, Renderer, ResizeEdge, SaveDialogCallback,
     SaveDialogOptions, SelectionMode, TextEditor, TextError, TextHit, TextLayout, TextSelection,
-    TextSpan, TextStyle, TextSystem, TitleBarOptions, TraySpec, WindowCommand, WindowHandle,
-    WindowId, WindowOptions, WindowTarget,
+    TextSpan, TextStyle, TextSystem, TitleBarOptions, TraySpec, UrlError, WindowCommand,
+    WindowHandle, WindowId, WindowOptions, WindowTarget, validate_open_url,
 };
 pub use tree::{
     AttributeBinding, BuildCx, ClassBinding, ColorScheme, DirtyFlags, Node, NodeId, NodeKind,

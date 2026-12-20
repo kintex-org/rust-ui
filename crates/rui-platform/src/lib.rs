@@ -22,6 +22,7 @@ pub mod window;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 mod clipboard_formats;
 mod native;
+mod open_url;
 mod settings;
 #[cfg(target_os = "linux")]
 mod wayland_clipboard;
@@ -750,6 +751,10 @@ impl Platform for PlatformState {
             .get(&id)
             .is_some_and(|entry| entry.window.is_maximized())
     }
+
+    fn open_url(&mut self, url: &str) -> Result<(), PlatformError> {
+        open_url::open(url)
+    }
 }
 
 /// Event-loop driver that owns the app handler and forwards callbacks.
@@ -1237,6 +1242,10 @@ impl Platform for WinitPlatform {
         Platform::window_maximized(&self.inner, id)
     }
 
+    fn open_url(&mut self, url: &str) -> Result<(), PlatformError> {
+        Platform::open_url(&mut self.inner, url)
+    }
+
     fn window_command(&mut self, id: WindowId, command: WindowCommand) {
         Platform::window_command(&mut self.inner, id, command);
     }
@@ -1459,6 +1468,23 @@ mod tests {
         let mut state = PlatformState::new();
         let window = Platform::create_window(&mut state, WindowOptions::default()).unwrap();
         assert!(!Platform::window_maximized(&state, window));
+    }
+
+    #[test]
+    fn open_url_rejects_disallowed_schemes_before_launching() {
+        let mut state = PlatformState::new();
+        assert_eq!(
+            Platform::open_url(&mut state, "file:///etc/passwd"),
+            Err(PlatformError::Url(
+                rui_core::traits::UrlError::UnsupportedScheme(String::from("file"))
+            ))
+        );
+        assert_eq!(
+            Platform::open_url(&mut state, " https://example.com"),
+            Err(PlatformError::Url(
+                rui_core::traits::UrlError::LeadingWhitespace
+            ))
+        );
     }
 
     #[test]

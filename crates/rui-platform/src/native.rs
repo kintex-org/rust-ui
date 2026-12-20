@@ -112,6 +112,47 @@ pub(crate) fn wayland_connection(
     Some(Connection::from_backend(backend))
 }
 
+/// Opens a validated URL with the Windows shell.
+#[cfg(target_os = "windows")]
+pub(crate) fn shell_open_url(url: &str) -> Result<(), rui_core::traits::PlatformError> {
+    use rui_core::traits::{PlatformError, UrlError};
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::PCWSTR;
+
+    let operation = wide("open");
+    let target = wide(url);
+    // SAFETY: both wide buffers are null-terminated and stay alive for the
+    // call. ShellExecuteW does not start a shell; the URL is passed as the
+    // single lpFile argument.
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(operation.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as isize <= 32 {
+        return Err(PlatformError::Url(UrlError::Launch(format!(
+            "ShellExecuteW failed with code {}",
+            result.0 as isize
+        ))));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn wide(value: &str) -> Vec<u16> {
+    value
+        .encode_utf16()
+        .filter(|unit| *unit != 0)
+        .chain(std::iter::once(0))
+        .collect()
+}
+
 /// Translates one winit message against the current application menu.
 #[cfg(target_os = "windows")]
 pub(crate) fn translate_accelerator(message: *const core::ffi::c_void, accelerator: isize) -> bool {
