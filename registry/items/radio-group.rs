@@ -122,25 +122,37 @@ pub fn RadioGroupItem(
 /// A radio group story with three density options.
 #[story]
 pub fn default() -> impl View {
+    use rui::primitives::field;
+
     let density = signal(String::from("comfortable"));
+    // The field links the text with its radio button, so the text is part of
+    // the click area.
+    let option = |value: &'static str, label: &'static str| {
+        field::Root(
+            field::RootProps::builder()
+                .class(tw!("flex items-center gap-3"))
+                .children(
+                    rui::Children::new()
+                        .child(view! { <RadioGroupItem value={value} label={label} /> })
+                        .child(field::Label(
+                            field::PartProps::builder()
+                                .class(tw!("select-none text-sm font-medium"))
+                                .children(rui::Children::new().child(text(label)))
+                                .build(),
+                        )),
+                )
+                .build(),
+        )
+    };
     view! {
         <RadioGroup
             label="Layout density"
             value={density}
             on:change={move |next: String| density.set(next)}
         >
-            <div class="flex items-center gap-3">
-                <RadioGroupItem value="default" label="Default" />
-                <span class="text-sm font-medium">"Default"</span>
-            </div>
-            <div class="flex items-center gap-3">
-                <RadioGroupItem value="comfortable" label="Comfortable" />
-                <span class="text-sm font-medium">"Comfortable"</span>
-            </div>
-            <div class="flex items-center gap-3">
-                <RadioGroupItem value="compact" label="Compact" />
-                <span class="text-sm font-medium">"Compact"</span>
-            </div>
+            {option("default", "Default")}
+            {option("comfortable", "Comfortable")}
+            {option("compact", "Compact")}
         </RadioGroup>
     }
 }

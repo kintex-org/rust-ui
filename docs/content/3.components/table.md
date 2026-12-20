@@ -341,8 +341,8 @@ pub fn default() -> impl View {
                 </TableFooter>
             </Table>
             <div class="flex gap-2">
-                <button class="rounded-md border border-border px-3 py-1 text-sm" on:click={move |_cx: &mut EventCtx<'_>| { first.set(true); second.set(false); third.set(false); }}>"Select first"</button>
-                <button class="rounded-md border border-border px-3 py-1 text-sm" on:click={move |_cx: &mut EventCtx<'_>| { first.set(false); second.set(true); third.set(false); }}>"Select second"</button>
+                <button class="rounded-md border border-border px-3 py-1 text-sm transition-colors hover:bg-accent hover:text-accent-foreground outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 motion-reduce:transition-none" on:click={move |_cx: &mut EventCtx<'_>| { first.set(true); second.set(false); third.set(false); }}>"Select first"</button>
+                <button class="rounded-md border border-border px-3 py-1 text-sm transition-colors hover:bg-accent hover:text-accent-foreground outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 motion-reduce:transition-none" on:click={move |_cx: &mut EventCtx<'_>| { first.set(false); second.set(true); third.set(false); }}>"Select second"</button>
             </div>
         </div>
     }

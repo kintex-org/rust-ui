@@ -286,7 +286,7 @@ pub fn WindowControls(
 #[story]
 pub fn default() -> impl View {
     view! {
-        <div class="flex h-10 items-center justify-between rounded-md border border-border bg-background px-3 text-sm text-foreground">
+        <div class="flex h-10 w-80 items-center justify-between rounded-md border border-border bg-background pl-3 pr-1 text-sm text-foreground">
             <span class="select-none">"Window title"</span>
             <WindowControls />
         </div>

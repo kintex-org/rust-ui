@@ -685,7 +685,7 @@ pub fn default() -> impl View {
     let copy = Shortcut::parse("CmdOrCtrl+C").expect("valid shortcut");
     let settings = Shortcut::parse("CmdOrCtrl+,").expect("valid shortcut");
     view! {
-        <div class="h-[340px] w-[440px] rounded-md border border-border shadow-md">
+        <div class="w-[440px] rounded-md border border-border shadow-md">
             <Command>
                 <CommandInput label="Search commands" placeholder="Type a command or search..." />
                 <CommandList label="Commands">
