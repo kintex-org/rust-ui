@@ -7,9 +7,9 @@ order: 3
 
 This document defines the pattern that all headless primitives in
 `rui-primitives` follow. It describes the M3 primitives `pressable`,
-`checkbox`, `switch`, `radio_group`, `slider`, `tabs`, the later `collapsible`
-as well as the shared
-navigation in `roving`. Radix UI and Base UI are the role models: primitives
+`checkbox`, `switch`, `radio_group`, `slider`, `tabs`, the later
+`collapsible` and `toggle`, and the shared navigation in `roving`. Radix UI
+and Base UI are the role models: primitives
 provide behavior, state, and accessibility, but no pixel styling. The copied
 components in the project (registry) depend on this crate and bring the
 styling with them.
@@ -99,6 +99,7 @@ components can style without knowing the primitives:
 | `data-state` | `checked` / `unchecked` | Radio item |
 | `data-state` | `active` / `inactive` | Tab, Panel |
 | `data-state` | `open` / `closed` | Collapsible |
+| `data-state` | `on` / `off` | Toggle |
 | `data-pressed` | present while pressed | Pressable |
 | `data-disabled` | present when disabled | all interactive parts |
 | `data-orientation` | `horizontal` / `vertical` | RadioGroup, Slider, Tabs |
@@ -151,6 +152,7 @@ Roles and keyboard models follow the WAI-ARIA Authoring Practices (APG):
 | Slider | `slider` (per thumb) | arrows by `step`, PageUp/PageDown by `big_step`, Home/End to `min`/reached maximum; left/right swap in RTL |
 | Tabs | `tablist`, `tab`, `tabpanel` | arrows per orientation, Home/End; automatic or manual (Enter/space) |
 | Collapsible | `button` (trigger, with `aria-expanded`) | Enter and space open and close |
+| Toggle | `button` with `aria-pressed` | Enter and space toggle |
 
 Pressable activates exactly once per press: Enter on key-down, space on
 key-up. Auto-repeat is ignored; if the element loses focus between down

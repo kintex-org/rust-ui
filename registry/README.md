@@ -135,6 +135,7 @@ against it and produces a hostable registry directory with inline contents.
   - Collapsible opens and closes without a height animation, because the
     engine cannot animate the height, and its trigger has the focus ring of
     the other components.
+  - Toggle has no invalid state.
   - AlertDialog lacks the small size and the media area, Tabs the line
     variant and the vertical orientation, Combobox chips, groups and the
     remove button.
@@ -183,6 +184,8 @@ against it and produces a hostable registry directory with inline contents.
   - Collapsible (`CollapsibleTrigger`, `CollapsibleContent`; `open`,
     `on_open_change` and `disabled`). Closed content stays mounted but takes no
     focus.
+  - Toggle (variants `default` and `outline`, sizes `md` as default, `sm` and
+    `lg`, reactive `pressed` and `disabled`).
 - Overlay components: Dialog (Root, Trigger, Overlay, Content, Header, Title,
   Description, Body, Footer, Close; Body scrolls between a fixed header and
   footer; close cross in the corner, can be disabled via

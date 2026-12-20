@@ -74,6 +74,7 @@ catalog! {
         "slider", "Slider", "Select a single value or range by dragging or pressing arrow keys.", true, false, items::sliders;
         "select", "Select", "Anchored listbox picker with keyboard type-ahead and selection checkmark.", true, false, items::selects;
         "combobox", "Combobox", "Searchable autocomplete input filtering a floating option list.", true, false, items::combobox::default;
+        "toggle", "Toggle", "Button that stays pressed, in two variants and three sizes.", true, false, items::toggle::variants;
     ]
     "Overlays" => [
         "dialog", "Dialog", "Modal window with focus trap, backdrop, Escape dismissal, and a scrolling body.", true, false, items::dialogs;

@@ -264,6 +264,14 @@
       "version": "0.1.0",
       "categories": ["layout"],
       "item": "items/collapsible.json"
+    },
+    {
+      "name": "toggle",
+      "type": "component",
+      "description": "Button with a pressed state in two variants and three sizes",
+      "version": "0.1.0",
+      "categories": ["form", "action"],
+      "item": "items/toggle.json"
     }
   ]
 }

@@ -339,6 +339,9 @@ fn display_and_feedback_snapshots() {
         ("collapsible-open", Size::new(400., 240.), || {
             AnyView::new(items::collapsible::open())
         }),
+        ("toggle", Size::new(400., 180.), || {
+            AnyView::new(items::toggle::variants())
+        }),
     ];
     for (name, size, build) in stories {
         let Some(mut app) = app(

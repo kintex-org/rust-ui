@@ -56,6 +56,7 @@ registry_item!(avatar, "avatar.rs");
 registry_item!(empty, "empty.rs");
 registry_item!(icon, "icon.rs");
 registry_item!(collapsible, "collapsible.rs");
+registry_item!(toggle, "toggle.rs");
 
 #[cfg(test)]
 mod tests {
@@ -76,7 +77,7 @@ mod tests {
         alert, alert_dialog, app_shell, avatar, badge, button, card, checkbox, collapsible,
         combobox, context_menu, dialog, dropdown_menu, empty, icon, input, kbd, label, popover,
         progress, radio_group, scroll_area, select, separator, settings_page, skeleton, slider,
-        spinner, switch, tabs, textarea, toast, tooltip,
+        spinner, switch, tabs, textarea, toast, toggle, tooltip,
     };
 
     fn headless_app(root: impl View) -> Option<HeadlessApp> {
@@ -3489,5 +3490,65 @@ mod tests {
         assert!(app.query_one(&trigger).expect("trigger").disabled);
         app.click(trigger).expect("click");
         assert!(open.get());
+    }
+
+    #[test]
+    fn registry_toggle_reports_its_pressed_state_in_every_size() {
+        for (size, height) in [
+            (toggle::Size::Md, 36.0),
+            (toggle::Size::Sm, 32.0),
+            (toggle::Size::Lg, 40.0),
+        ] {
+            let pressed = signal(false);
+            let Some(mut app) = headless_app(view! {
+                <div class="flex">
+                    <toggle::Toggle
+                        label="Bold"
+                        variant={toggle::Variant::Outline}
+                        size={size}
+                        pressed={pressed}
+                        on:change={move |next: bool| pressed.set(next)}
+                    >
+                        "B"
+                    </toggle::Toggle>
+                </div>
+            }) else {
+                return;
+            };
+            let bold = Query::by_role(AccessRole::Button).name("Bold");
+            let node = app.query_one(&bold).expect("toggle").node_id();
+            let bounds = app.tree().node(node).expect("node").bounds();
+            assert_eq!((bounds.size.width, bounds.size.height), (height, height));
+            for (action, on, token) in [("click", true, "accent"), ("Space", false, "")] {
+                match action {
+                    "click" => app.click(bold.clone()).expect("click"),
+                    key => app.key(key).expect("key"),
+                }
+                move_to(&mut app, Point::new(600.0, 400.0));
+                settle(&mut app);
+                assert_eq!(pressed.get(), on);
+                let checked = app.access_map()[&node].checked;
+                assert_eq!(checked == Some(rui::core::access::AccessChecked::True), on);
+                if on {
+                    assert_eq!(background(&app, node).to_u8(), token_rgba(token, false));
+                } else {
+                    assert_eq!(background(&app, node).a, 0.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn registry_toggle_starts_pressed_and_stays_while_disabled() {
+        let Some(mut app) = headless_app(view! {
+            <toggle::Toggle pressed=true disabled=true>"Bold"</toggle::Toggle>
+        }) else {
+            return;
+        };
+        let bold = Query::by_role(AccessRole::Button).name("Bold");
+        assert!(app.query_one(&bold).expect("toggle").disabled);
+        app.click(bold.clone()).expect("click");
+        let node = app.query_one(&bold).expect("toggle").node_id();
+        assert_eq!(attr(&app, node, "data-state").as_deref(), Some("on"));
     }
 }

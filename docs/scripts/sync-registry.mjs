@@ -39,6 +39,7 @@ const GROUP_MAP = {
   slider: ['Form Controls', 6],
   select: ['Form Controls', 7],
   combobox: ['Form Controls', 8],
+  toggle: ['Form Controls', 9],
   dialog: ['Overlays', 1],
   'alert-dialog': ['Overlays', 2],
   popover: ['Overlays', 3],

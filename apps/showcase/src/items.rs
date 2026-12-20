@@ -44,6 +44,7 @@ registry_item!(avatar, "avatar.rs");
 registry_item!(empty, "empty.rs");
 registry_item!(icon, "icon.rs");
 registry_item!(collapsible, "collapsible.rs");
+registry_item!(toggle, "toggle.rs");
 
 use rui::prelude::*;
 
