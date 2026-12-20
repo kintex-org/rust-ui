@@ -320,6 +320,14 @@
       "version": "0.1.0",
       "categories": ["overlay"],
       "item": "items/sheet.json"
+    },
+    {
+      "name": "window-controls",
+      "type": "component",
+      "description": "Minimize, maximize or restore, and close buttons for frameless windows",
+      "version": "0.1.0",
+      "categories": ["action"],
+      "item": "items/window-controls.json"
     }
   ]
 }

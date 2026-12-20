@@ -63,6 +63,7 @@ registry_item!(input_group, "input-group.rs");
 registry_item!(table, "table.rs");
 registry_item!(resizable, "resizable.rs");
 registry_item!(sheet, "sheet.rs");
+registry_item!(window_controls, "window-controls.rs");
 
 #[cfg(test)]
 mod tests {
@@ -70,7 +71,7 @@ mod tests {
     use std::rc::Rc;
     use std::time::Duration;
 
-    use rui::core::events::{PointerKind, PointerPhase};
+    use rui::core::events::{MouseButton, PointerKind, PointerPhase};
     use rui::core::geom::{Point, Rect};
     use rui::prelude::*;
     use rui::style::Rgba;
@@ -84,7 +85,7 @@ mod tests {
         combobox, context_menu, dialog, dropdown_menu, empty, field, icon, input, input_group, kbd,
         label, popover, progress, radio_group, resizable, scroll_area, select, separator,
         settings_page, sheet, skeleton, slider, spinner, switch, table, tabs, textarea, toast,
-        toggle, toggle_group, tooltip,
+        toggle, toggle_group, tooltip, window_controls,
     };
 
     fn headless_app(root: impl View) -> Option<HeadlessApp> {
@@ -4943,5 +4944,108 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn registry_window_controls_emit_commands_and_do_not_drag_in_a_region() {
+        let Some(mut app) = headless_app(view! {
+            <div class="flex h-full w-full flex-col bg-background">
+                <div class="flex h-10 items-center" data-rui-drag-region>
+                    <window_controls::WindowControls />
+                </div>
+            </div>
+        }) else {
+            return;
+        };
+        let minimize = app
+            .query_one(&Query::by_name("Minimize"))
+            .expect("minimize");
+        let point = minimize.bounds.center();
+        app.pointer_event(
+            PointerPhase::Down,
+            point,
+            Some(MouseButton::Left),
+            PointerKind::Mouse,
+        )
+        .unwrap();
+        assert!(
+            app.tree_mut().take_window_commands().is_empty(),
+            "a press on a control inside a drag region must not start a window drag"
+        );
+        app.pointer_event(
+            PointerPhase::Up,
+            point,
+            Some(MouseButton::Left),
+            PointerKind::Mouse,
+        )
+        .unwrap();
+        assert_eq!(
+            app.tree_mut().take_window_commands(),
+            vec![rui::WindowCommand::Minimize]
+        );
+
+        app.click(Query::by_name("Maximize")).unwrap();
+        assert_eq!(
+            app.tree_mut().take_window_commands(),
+            vec![rui::WindowCommand::ToggleMaximize]
+        );
+        app.tree_mut().set_window_maximized(true);
+        app.advance_time(Duration::ZERO).unwrap();
+        assert!(
+            app.query(&Query::by_name("Maximize")).unwrap().is_empty(),
+            "the maximized button is labelled Restore"
+        );
+        app.query_one(&Query::by_name("Restore")).unwrap();
+        app.click(Query::by_name("Restore")).unwrap();
+        assert_eq!(
+            app.tree_mut().take_window_commands(),
+            vec![rui::WindowCommand::ToggleMaximize]
+        );
+
+        app.click(Query::by_name("Close")).unwrap();
+        assert_eq!(
+            app.tree_mut().take_window_commands(),
+            vec![rui::WindowCommand::Close]
+        );
+        let close_id = app
+            .query_one(&Query::by_name("Close"))
+            .expect("close")
+            .node_id();
+        assert!(
+            app.tree()
+                .node(close_id)
+                .expect("close node")
+                .classes()
+                .iter()
+                .any(|class| class.source().contains("hover:bg-destructive")),
+            "close uses the destructive token on hover"
+        );
+    }
+
+    #[test]
+    fn registry_window_controls_accept_a_subset_and_custom_order() {
+        let Some(mut app) = headless_app(view! {
+            <div class="h-full w-full bg-background">
+                <window_controls::WindowControls order={vec![
+                    window_controls::WindowControl::Close,
+                    window_controls::WindowControl::Minimize,
+                ]} />
+            </div>
+        }) else {
+            return;
+        };
+        assert!(app.query(&Query::by_name("Maximize")).unwrap().is_empty());
+        assert!(app.query(&Query::by_name("Restore")).unwrap().is_empty());
+        let close = app.query_one(&Query::by_name("Close")).unwrap();
+        let minimize = app.query_one(&Query::by_name("Minimize")).unwrap();
+        assert!(
+            close.bounds.origin.x < minimize.bounds.origin.x,
+            "custom order puts close before minimize"
+        );
+        app.click(Query::by_name("Close")).unwrap();
+        assert_eq!(
+            app.tree_mut().take_window_commands(),
+            vec![rui::WindowCommand::Close]
+        );
     }
 }
