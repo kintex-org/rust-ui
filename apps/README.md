@@ -135,6 +135,23 @@ Window smoke: `RUI_SMOKE_FRAMES=5 cargo run -p editor-shell`
 The scene logic (`src/scene.rs`) is separate from the UI and unit-tested; the
 app depends only on the facade `rui`.
 
+### window-story
+
+`cargo run -p window-story` opens the window foundations story: a custom title
+bar that is a drag region with a title and one normal button, text in the
+bundled JetBrains Mono font (`Story Mono`, license in
+`crates/rui-text/assets/JetBrainsMono-OFL.txt`) next to the default font, a
+link-like button that opens `https://example.com`, and a scroll area with a
+`sticky top-0` header. On macOS the window hides the title and positions the
+native traffic lights, keeping the title bar content clear of them; Linux and
+Windows disable decorations and render the registry `window-controls` item
+plus resize edges that issue `WindowCommand::Resize`. The optional
+`--traffic-light-y <px>` argument sets the macOS traffic light offset for
+manual checks (default 10). Tests under `apps/window-story/tests/` render the
+view headless and check the custom font, drag region, window commands, link,
+sticky header, and frameless resize edges; regenerate docs with `cargo test -p
+window-story`.
+
 ## Status
 
 Available are `showcase` as component catalog, `hello` and `cube` as gate

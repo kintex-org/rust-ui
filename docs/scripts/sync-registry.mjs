@@ -32,6 +32,7 @@ const GROUP_MAP = {
   icon: ['Components', 14],
   collapsible: ['Components', 15],
   table: ['Components', 16],
+  'window-controls': ['Components', 17],
   input: ['Form Controls', 1],
   textarea: ['Form Controls', 2],
   checkbox: ['Form Controls', 3],

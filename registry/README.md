@@ -235,6 +235,12 @@ against it and produces a hostable registry directory with inline contents.
   - AlertDialog lacks the small size and the media area, Tabs the line
     variant and the vertical orientation, Combobox chips, groups and the
     remove button.
+  - Window Controls has no shadcn/ui counterpart. It takes the base classes
+    and `size-9` of the shadcn ghost icon button, adds explicit `active:`
+    states and turns the close button destructive on hover, and follows
+    `window_maximized()` for the maximize/restore icon and accessible label.
+    It targets frameless Linux and Windows windows; on macOS the native
+    traffic lights exist instead, and the item does not hide itself there.
   - The app shell's sidebar collapses without animation because the engine
     knows no width transitions; the keyboard shortcut works as long as focus
     is in the app shell.
@@ -288,7 +294,10 @@ against it and produces a hostable registry directory with inline contents.
   menu with buttons/actions/badges/skeletons and sub menus, active and
   disabled items, nested collapsible groups, icon-only mode with collapsed
   tooltips, and an optional pixel-resizable rail with keyboard support and the
-  `separator` role).
+  `separator` role) and Window Controls (minimize, maximize/restore and close
+  for frameless windows, with a customizable button subset and order,
+  accessible names, a reactive maximize/restore label and destructive close
+  hover).
 - Display and feedback components:
   - Kbd (`Kbd` for one key, `KbdGroup` for a combination). It only shows its
     children and registers no shortcut.

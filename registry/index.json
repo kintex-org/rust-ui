@@ -336,6 +336,14 @@
       "version": "0.1.0",
       "categories": ["navigation", "overlay"],
       "item": "items/command.json"
+    },
+    {
+      "name": "window-controls",
+      "type": "component",
+      "description": "Minimize, maximize or restore, and close buttons for frameless windows",
+      "version": "0.1.0",
+      "categories": ["action"],
+      "item": "items/window-controls.json"
     }
   ]
 }
