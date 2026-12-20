@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 # Upper bound for all external packages in the workspace's transitive hull,
-# including multiple versions. As of December 2026: 423 packages.
+# including multiple versions. As of December 2026: 425 packages.
 MAX_TRANSITIVE_DEPENDENCIES = 460
 
 FORBIDDEN_CRATES = {"rfd"}

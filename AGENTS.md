@@ -85,6 +85,7 @@ rui-primitives   -> rui-core, rui-style
 rui-inspect      -> rui-core (+ serde, serde_json, getrandom)
 rui-test         -> rui-core, rui-layout, rui-text, rui-render (+ serde)
 rui-icons        no other rui crate (generated Lucide constants)
+rui-code         no other rui crate (syntax highlighter)
 rui-markdown     no other rui crate (+ pulldown-cmark)
 cargo-rui        -> rui-style (+ serde, toml, getrandom)
 rui              facade; wires all implementations (+ rui-template optional with feature hot-reload, rui-icons optional with feature icons)

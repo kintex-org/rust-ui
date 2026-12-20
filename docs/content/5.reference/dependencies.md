@@ -36,7 +36,7 @@ that large projects build on. Small one-person crates are replaced by in-house c
   re-evaluated in the quarterly check.
 - **Budget and assignment:** `python3 scripts/check-dependencies.py` reads
   `cargo metadata --locked` and checks:
-  - at most **460** external transitive packages (as of December 2026: **423**,
+  - at most **460** external transitive packages (as of December 2026: **425**,
     including multiple versions; the `image` crate was already in the graph via
     `arboard` and `resvg`, so enabling its JPEG/WebP decoders adds no packages),
   - every externally and directly used crate is assigned to exactly the allowed rui crates
