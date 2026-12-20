@@ -587,9 +587,11 @@ pub fn highlight(source: &str, language: Option<Language>) -> Vec<Token> {
 /// Nesting is capped at 256 levels. For JavaScript and TypeScript this bounds
 /// template, template-expression, JSX element, JSX tag, and JSX attribute
 /// string frames; openers beyond the cap are lexed in the current context
-/// without adding state. For Bash it bounds the queue of pending heredoc
-/// delimiters; extra heredoc operators and delimiters are still tokenized, but
-/// their bodies are not tracked as heredocs.
+/// without adding state. For CSS it bounds the stack of open `{` blocks; blocks
+/// beyond the cap are still paired with closing braces through an overflow
+/// counter without adding stack entries. For Bash it bounds the queue of
+/// pending heredoc delimiters; extra heredoc operators and delimiters are still
+/// tokenized, but their bodies are not tracked as heredocs.
 ///
 /// # Example
 ///
@@ -799,6 +801,7 @@ fn lexer_for(language: Option<Language>) -> Box<dyn lex::LineLexer> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(dead_code)]
     use super::*;
 
     #[test]
@@ -862,6 +865,276 @@ mod tests {
             end = token.range.end;
         }
         assert_eq!(end, source.len());
+    }
+
+    fn collect_highlighter_tokens(highlighter: &Highlighter) -> Vec<Token> {
+        let mut tokens = Vec::new();
+        for line in 0..highlighter.line_count() {
+            tokens.extend_from_slice(highlighter.tokens_of_line(line));
+        }
+        tokens
+    }
+
+    fn highlight_bounded(source: &str, language: Language, limit: u64) -> Vec<Token> {
+        lex::reset_work();
+        lex::set_work_limit(limit);
+        let tokens = highlight(source, Some(language));
+        let work = lex::work_done();
+        lex::clear_work_limit();
+        assert_invariants_internal(source, &tokens);
+        assert!(work <= limit, "{language:?} used {work} steps");
+        tokens
+    }
+
+    #[cfg(feature = "html")]
+    #[test]
+    fn html_multiple_raw_elements_one_line() {
+        let inputs = [
+            "<script>a</script><script>b</script>",
+            "<script>a</script><style>.x{}</style><script>b</script>",
+        ];
+        for source in inputs {
+            let tokens = highlight_bounded(source, Language::Html, 200_000);
+            assert!(tokens.iter().any(|token| {
+                token.kind == TokenKind::Tag && &source[token.range.clone()] == "script"
+            }));
+        }
+    }
+
+    #[cfg(feature = "html")]
+    #[test]
+    fn html_raw_close_belongs_to_earlier_line() {
+        let source = "<script>\nfoo\n</script><script>bar</script>";
+        let tokens = highlight_bounded(source, Language::Html, 200_000);
+        let mut script_tags = 0;
+        for token in &tokens {
+            if token.kind == TokenKind::Tag && &source[token.range.clone()] == "script" {
+                script_tags += 1;
+            }
+        }
+        assert_eq!(script_tags, 4, "two opens and two closes");
+    }
+
+    #[cfg(feature = "html")]
+    #[test]
+    fn html_raw_split_at_every_char_boundary() {
+        let inputs = [
+            "<script>a</script><script>b</script>",
+            "<script>a</script><style>.x{}</style><script>b</script>",
+            "<script>\nfoo\n</script><script>bar</script>",
+        ];
+        for source in inputs {
+            let expected = highlight_bounded(source, Language::Html, 200_000);
+            let mut boundaries: Vec<usize> = source.char_indices().map(|(i, _)| i).collect();
+            boundaries.push(source.len());
+            for split in boundaries {
+                let mut highlighter = Highlighter::new(Some(Language::Html));
+                lex::reset_work();
+                lex::set_work_limit(200_000);
+                highlighter.append(&source[..split]);
+                highlighter.append(&source[split..]);
+                let actual = collect_highlighter_tokens(&highlighter);
+                lex::clear_work_limit();
+                assert_invariants_internal(source, &actual);
+                assert_eq!(actual, expected, "split at {split} in {source:?}");
+            }
+            let mut highlighter = Highlighter::new(Some(Language::Html));
+            lex::reset_work();
+            lex::set_work_limit(200_000);
+            for ch in source.chars() {
+                highlighter.append(&ch.to_string());
+            }
+            let actual = collect_highlighter_tokens(&highlighter);
+            lex::clear_work_limit();
+            assert_invariants_internal(source, &actual);
+            assert_eq!(actual, expected, "one-character appends for {source:?}");
+        }
+    }
+
+    #[cfg(feature = "css")]
+    #[test]
+    fn css_nesting_cap_is_bounded() {
+        let source = "{\n".repeat(10_000);
+        let limit = 4_000_000;
+        let tokens = highlight_bounded(&source, Language::Css, limit);
+        assert_invariants_internal(&source, &tokens);
+
+        let balanced = format!(
+            "{}{}{}",
+            "{\n".repeat(300),
+            "}\n".repeat(300),
+            ".sentinel {}\n"
+        );
+        let tokens = highlight_bounded(&balanced, Language::Css, 2_000_000);
+        let last_line_start = balanced.rfind(".sentinel").unwrap();
+        let sentinel: Vec<_> = tokens
+            .iter()
+            .filter(|token| token.range.start >= last_line_start)
+            .map(|token| (token.kind, &balanced[token.range.clone()]))
+            .collect();
+        assert_eq!(
+            sentinel,
+            vec![
+                (TokenKind::Punctuation, "."),
+                (TokenKind::Tag, "sentinel"),
+                (TokenKind::Plain, " "),
+                (TokenKind::Punctuation, "{}"),
+                (TokenKind::Plain, "\n"),
+            ]
+        );
+    }
+
+    fn delimiters(language: Language) -> &'static [&'static str] {
+        match language {
+            Language::Rust => &[
+                "/*", "*/", "//", "\"", "r#\"", "\"#", "'a", "'", "let ", "fn ", "union ", "{",
+                "}", "(", ")", ";", " ",
+            ],
+            Language::TypeScript | Language::JavaScript => &[
+                "<div>",
+                "</div>",
+                "<Foo>",
+                "</Foo>",
+                "`",
+                "${",
+                "}/",
+                "/[",
+                "/a/g",
+                "\"",
+                "'",
+                "//",
+                "/*",
+                "*/",
+                "{",
+                "}",
+                "(",
+                ")",
+                "=>",
+                "async (",
+                "type ",
+                "interface ",
+                "from ",
+                "of ",
+                " ",
+                ";",
+            ],
+            Language::Python => &[
+                "\"\"\"", "'''", "\"", "'", "#", "def ", "class ", "match ", "case ", "type ", ":",
+                "\\", "(", ")", " ", "\n",
+            ],
+            Language::Json => &[
+                "\"", ":", "{", "}", "[", "]", ",", "true", "null", "\\", " ", "\n",
+            ],
+            Language::Toml => &[
+                "\"\"\"", "'''", "\"", "'", "#", "[", "]", "=", ".", " ", "\\", "\n",
+            ],
+            Language::Yaml => &[
+                ": ", "- ", "|", ">", "&a", "!t", "\"", "'", "{", "}", "[", "]", ",", " ", "#",
+                "\n",
+            ],
+            Language::Html => &[
+                "<script>",
+                "</script>",
+                "<style>",
+                "</style>",
+                "<!--",
+                "-->",
+                "<div>",
+                "</div>",
+                "\"",
+                "'",
+                ">",
+                "&amp;",
+                " ",
+                "\n",
+            ],
+            Language::Css => &[
+                "{", "}", ";", ":", "/*", "*/", "\"", "'", "@media ", ".a", "&:hover", "(", ")",
+                " ", "\n",
+            ],
+            Language::Bash => &[
+                "<<EOF", "<<-EOF", "<<<", "$((", "))", "((", "\"", "'", "$", "${", "}", "$(", "|",
+                "&&", ";", "#", " ", "EOF", "\n",
+            ],
+            Language::Sql => &[
+                "/*", "*/", "--", "'", "''", "\"", "`", "(", ")", ",", "SELECT ", " ", "\n",
+            ],
+            Language::Go => &[
+                "`", "\"", "'", "/*", "*/", "//", "func ", "type ", "{", "}", "(", ")", " ", "\n",
+            ],
+            Language::C | Language::Cpp => &[
+                "/*", "*/", "//", "\"", "'", "#include", "<", ">", "{", "}", "(", ")", "\\", " ",
+                "\n",
+            ],
+            Language::Markdown => &[
+                "```", "~~~", "`", "[", "](", ")", "*", "_", "__", "# ", ">", "- ", " ", "\n",
+            ],
+            Language::Diff => &["+", "-", "@@", "\\ ", "diff ", " ", "\n"],
+        }
+    }
+
+    #[test]
+    fn generated_inputs_always_progress() {
+        let languages = [
+            Language::Rust,
+            Language::TypeScript,
+            Language::JavaScript,
+            Language::Python,
+            Language::Json,
+            Language::Toml,
+            Language::Yaml,
+            Language::Html,
+            Language::Css,
+            Language::Bash,
+            Language::Sql,
+            Language::Go,
+            Language::C,
+            Language::Cpp,
+            Language::Markdown,
+            Language::Diff,
+        ];
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for language in languages {
+            if !language.is_enabled() {
+                continue;
+            }
+            let tokens = delimiters(language);
+            let mut inputs = vec![tokens.concat()];
+            if language == Language::Html {
+                inputs.push("<script>a</script><script>b</script>".to_string());
+                inputs.push("</script><script>".to_string());
+            }
+            for _ in 0..200 {
+                let count = (next() % 16 + 1) as usize;
+                let mut input = String::new();
+                for _ in 0..count {
+                    input.push_str(tokens[(next() as usize) % tokens.len()]);
+                }
+                inputs.push(input);
+            }
+            for input in inputs {
+                if input.is_empty() {
+                    continue;
+                }
+                let limit = 20_000 + input.len() as u64 * 1_000;
+                lex::reset_work();
+                lex::set_work_limit(limit);
+                let result = highlight(&input, Some(language));
+                let work = lex::work_done();
+                lex::clear_work_limit();
+                assert_invariants_internal(&input, &result);
+                assert!(
+                    work <= limit,
+                    "{language:?} used {work} steps for {input:?}"
+                );
+            }
+        }
     }
 
     #[test]

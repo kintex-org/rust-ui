@@ -1,6 +1,6 @@
 use crate::TokenKind;
 use crate::lex::{
-    Emitter, LineLexer, State, advance_char, boxed, byte_at, char_at, is_ident_start,
+    Emitter, LineLexer, State, advance_char, boxed, byte_at, char_at, count_work, is_ident_start,
     is_upper_snake, next_non_space, prev_non_space, scan_ident, scan_number, starts_uppercase,
 };
 
@@ -38,6 +38,7 @@ impl State for CState {
         let mut i = 0;
         let mut at_line_start = true;
         while i < len {
+            count_work(1);
             match self.mode {
                 Mode::BlockComment => {
                     let start = i;
@@ -73,6 +74,7 @@ impl State for CState {
             if ch.is_whitespace() {
                 let mut j = i;
                 while let Some(c) = char_at(content, j) {
+                    count_work(1);
                     if !c.is_whitespace() {
                         break;
                     }
@@ -88,6 +90,7 @@ impl State for CState {
                 let start = i;
                 let mut j = i + 1;
                 while let Some(c) = char_at(content, j) {
+                    count_work(1);
                     if c == ' ' || c == '\t' {
                         j += 1;
                     } else {
@@ -96,6 +99,7 @@ impl State for CState {
                 }
                 let name_start = j;
                 while let Some(c) = char_at(content, j) {
+                    count_work(1);
                     if c.is_alphanumeric() || c == '_' {
                         j += c.len_utf8();
                     } else {
@@ -113,6 +117,7 @@ impl State for CState {
                         out.push(j, header_pos, TokenKind::Plain);
                         let mut k = header_pos + 1;
                         while k < len {
+                            count_work(1);
                             if byte_at(content, k) == Some(b'>') {
                                 k += 1;
                                 break;
@@ -282,6 +287,7 @@ fn scan_c_quote(content: &str, start: usize, quote: char) -> (usize, bool, bool)
     let len = content.len();
     let mut i = start.min(len);
     while i < len {
+        count_work(1);
         let Some(ch) = char_at(content, i) else {
             break;
         };

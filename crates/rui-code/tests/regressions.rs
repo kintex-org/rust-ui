@@ -914,3 +914,248 @@ fn bash_heredoc_cap_is_bounded() {
         ]
     );
 }
+
+#[cfg(feature = "yaml")]
+#[test]
+fn yaml_anchor_and_tag_keep_value_start() {
+    let cases: &[(&str, &[(TokenKind, &str)])] = &[
+        (
+            "key: !!str |\n  body\nnext: value",
+            &[
+                (TokenKind::Property, "key"),
+                (TokenKind::Punctuation, ":"),
+                (TokenKind::Plain, " "),
+                (TokenKind::Attribute, "!!str"),
+                (TokenKind::Plain, " "),
+                (TokenKind::Operator, "|"),
+                (TokenKind::Plain, "\n"),
+            ],
+        ),
+        (
+            "key: &a |\n  body\nnext: value",
+            &[
+                (TokenKind::Property, "key"),
+                (TokenKind::Punctuation, ":"),
+                (TokenKind::Plain, " "),
+                (TokenKind::Attribute, "&a"),
+                (TokenKind::Plain, " "),
+                (TokenKind::Operator, "|"),
+                (TokenKind::Plain, "\n"),
+            ],
+        ),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(
+            line_pairs(source, Language::Yaml, 0),
+            *expected,
+            "{source:?}"
+        );
+        assert_eq!(
+            line_pairs(source, Language::Yaml, 1),
+            vec![(TokenKind::String, "  body"), (TokenKind::Plain, "\n")],
+            "{source:?}"
+        );
+        assert_eq!(
+            last_line_pairs(source, Language::Yaml),
+            vec![
+                (TokenKind::Property, "next"),
+                (TokenKind::Punctuation, ":"),
+                (TokenKind::Plain, " value"),
+            ],
+            "{source:?}"
+        );
+    }
+
+    let source = "key: !tag \"text\"\nnext: value";
+    assert_eq!(
+        line_pairs(source, Language::Yaml, 0),
+        vec![
+            (TokenKind::Property, "key"),
+            (TokenKind::Punctuation, ":"),
+            (TokenKind::Plain, " "),
+            (TokenKind::Attribute, "!tag"),
+            (TokenKind::Plain, " "),
+            (TokenKind::String, "\"text\""),
+            (TokenKind::Plain, "\n"),
+        ]
+    );
+    assert_eq!(
+        last_line_pairs(source, Language::Yaml),
+        vec![
+            (TokenKind::Property, "next"),
+            (TokenKind::Punctuation, ":"),
+            (TokenKind::Plain, " value"),
+        ]
+    );
+
+    let source = "key: &a \"multi\nline\"\nnext: value";
+    assert_eq!(
+        line_pairs(source, Language::Yaml, 0),
+        vec![
+            (TokenKind::Property, "key"),
+            (TokenKind::Punctuation, ":"),
+            (TokenKind::Plain, " "),
+            (TokenKind::Attribute, "&a"),
+            (TokenKind::Plain, " "),
+            (TokenKind::String, "\"multi"),
+            (TokenKind::Plain, "\n"),
+        ]
+    );
+    assert_eq!(
+        line_pairs(source, Language::Yaml, 1),
+        vec![(TokenKind::String, "line\""), (TokenKind::Plain, "\n")]
+    );
+    assert_eq!(
+        last_line_pairs(source, Language::Yaml),
+        vec![
+            (TokenKind::Property, "next"),
+            (TokenKind::Punctuation, ":"),
+            (TokenKind::Plain, " value"),
+        ]
+    );
+}
+
+#[cfg(feature = "yaml")]
+#[test]
+fn yaml_key_after_anchor_or_tag() {
+    let source = "- &a name: x\n  other: y\nnext: value";
+    assert_eq!(
+        line_pairs(source, Language::Yaml, 0),
+        vec![
+            (TokenKind::Punctuation, "-"),
+            (TokenKind::Plain, " "),
+            (TokenKind::Attribute, "&a"),
+            (TokenKind::Plain, " "),
+            (TokenKind::Property, "name"),
+            (TokenKind::Punctuation, ":"),
+            (TokenKind::Plain, " x\n"),
+        ]
+    );
+    assert_eq!(
+        line_pairs(source, Language::Yaml, 1),
+        vec![
+            (TokenKind::Plain, "  "),
+            (TokenKind::Property, "other"),
+            (TokenKind::Punctuation, ":"),
+            (TokenKind::Plain, " y\n"),
+        ]
+    );
+    assert_eq!(
+        last_line_pairs(source, Language::Yaml),
+        vec![
+            (TokenKind::Property, "next"),
+            (TokenKind::Punctuation, ":"),
+            (TokenKind::Plain, " value"),
+        ]
+    );
+
+    let source = "- !tag name: x\nnext: value";
+    assert_eq!(
+        line_pairs(source, Language::Yaml, 0),
+        vec![
+            (TokenKind::Punctuation, "-"),
+            (TokenKind::Plain, " "),
+            (TokenKind::Attribute, "!tag"),
+            (TokenKind::Plain, " "),
+            (TokenKind::Property, "name"),
+            (TokenKind::Punctuation, ":"),
+            (TokenKind::Plain, " x\n"),
+        ]
+    );
+    assert_eq!(
+        last_line_pairs(source, Language::Yaml),
+        vec![
+            (TokenKind::Property, "next"),
+            (TokenKind::Punctuation, ":"),
+            (TokenKind::Plain, " value"),
+        ]
+    );
+}
+
+#[cfg(feature = "typescript")]
+#[test]
+fn typescript_interface_extends() {
+    assert_eq!(
+        line_pairs("interface A extends B {\n", Language::TypeScript, 0),
+        vec![
+            (TokenKind::Keyword, "interface"),
+            (TokenKind::Plain, " "),
+            (TokenKind::Type, "A"),
+            (TokenKind::Plain, " "),
+            (TokenKind::Keyword, "extends"),
+            (TokenKind::Plain, " "),
+            (TokenKind::Type, "B"),
+            (TokenKind::Plain, " "),
+            (TokenKind::Punctuation, "{"),
+            (TokenKind::Plain, "\n"),
+        ]
+    );
+    assert_eq!(
+        line_pairs(
+            "export interface A extends B, C {\n",
+            Language::TypeScript,
+            0
+        ),
+        vec![
+            (TokenKind::Keyword, "export"),
+            (TokenKind::Plain, " "),
+            (TokenKind::Keyword, "interface"),
+            (TokenKind::Plain, " "),
+            (TokenKind::Type, "A"),
+            (TokenKind::Plain, " "),
+            (TokenKind::Keyword, "extends"),
+            (TokenKind::Plain, " "),
+            (TokenKind::Type, "B"),
+            (TokenKind::Punctuation, ","),
+            (TokenKind::Plain, " "),
+            (TokenKind::Type, "C"),
+            (TokenKind::Plain, " "),
+            (TokenKind::Punctuation, "{"),
+            (TokenKind::Plain, "\n"),
+        ]
+    );
+}
+
+#[cfg(feature = "typescript")]
+#[test]
+fn typescript_declarations_brace_on_next_line() {
+    let source = "interface A\n{\n  id: number;\n}\nenum Role\n{\n  Admin\n}\ntype Alias\n= string\nconst sentinel = 1;";
+    assert_eq!(
+        line_pairs(source, Language::TypeScript, 0),
+        vec![
+            (TokenKind::Keyword, "interface"),
+            (TokenKind::Plain, " "),
+            (TokenKind::Type, "A"),
+            (TokenKind::Plain, "\n"),
+        ]
+    );
+    assert_eq!(
+        line_pairs(source, Language::TypeScript, 4),
+        vec![
+            (TokenKind::Keyword, "enum"),
+            (TokenKind::Plain, " "),
+            (TokenKind::Type, "Role"),
+            (TokenKind::Plain, "\n"),
+        ]
+    );
+    assert_eq!(
+        line_pairs(source, Language::TypeScript, 8),
+        vec![
+            (TokenKind::Keyword, "type"),
+            (TokenKind::Plain, " "),
+            (TokenKind::Type, "Alias"),
+            (TokenKind::Plain, "\n"),
+        ]
+    );
+    assert_eq!(
+        last_line_pairs(source, Language::TypeScript),
+        vec![
+            (TokenKind::Keyword, "const"),
+            (TokenKind::Plain, " sentinel "),
+            (TokenKind::Operator, "="),
+            (TokenKind::Plain, " "),
+            (TokenKind::Number, "1"),
+            (TokenKind::Punctuation, ";"),
+        ]
+    );
+}

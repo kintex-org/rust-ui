@@ -1,6 +1,6 @@
 use crate::TokenKind;
 use crate::lex::{
-    Emitter, LineLexer, State, advance_char, boxed, byte_at, char_at, is_ident_start,
+    Emitter, LineLexer, State, advance_char, boxed, byte_at, char_at, count_work, is_ident_start,
     is_upper_snake, next_non_space, prev_non_space, scan_ident, scan_number, starts_uppercase,
 };
 
@@ -37,6 +37,7 @@ impl State for PythonState {
         let len = content.len();
         let mut i = 0;
         while i < len {
+            count_work(1);
             match self.mode {
                 Mode::Triple(quote) => {
                     let start = i;
@@ -59,6 +60,7 @@ impl State for PythonState {
                 let start = i;
                 let mut j = i;
                 while let Some(c) = char_at(content, j) {
+                    count_work(1);
                     if !c.is_whitespace() {
                         break;
                     }
@@ -209,6 +211,7 @@ fn string_start(content: &str, i: usize) -> Option<(usize, char, bool, bool)> {
     let mut count = 0;
     let mut raw = false;
     while p < len && count < 2 {
+        count_work(1);
         let b = bytes[p].to_ascii_lowercase();
         if matches!(b, b'r' | b'u' | b'b' | b'f') {
             if b == b'r' {
@@ -238,6 +241,7 @@ fn scan_triple(content: &str, start: usize, quote: char) -> (usize, bool) {
     let q = quote as u8;
     let mut i = start.min(len);
     while i < len {
+        count_work(1);
         let Some(ch) = char_at(content, i) else {
             break;
         };
@@ -260,6 +264,7 @@ fn scan_quoted(content: &str, start: usize, quote: char) -> (usize, bool) {
     let len = content.len();
     let mut i = start.min(len);
     while i < len {
+        count_work(1);
         let Some(ch) = char_at(content, i) else {
             break;
         };

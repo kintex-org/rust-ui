@@ -1,12 +1,15 @@
 use crate::TokenKind;
 use crate::lex::{
-    Emitter, LineLexer, State, advance_char, boxed, byte_at, char_at, is_ident_start,
+    Emitter, LineLexer, State, advance_char, boxed, byte_at, char_at, count_work, is_ident_start,
     next_non_space, prev_non_space, scan_number, starts_with,
 };
+
+const MAX_CSS_BLOCKS: usize = 256;
 
 pub(crate) fn lexer() -> Box<dyn LineLexer> {
     boxed(CssState {
         stack: Vec::new(),
+        overflow: 0,
         block_comment: false,
         at_stmt_start: false,
         selector_prelude: false,
@@ -30,6 +33,7 @@ enum AtRuleKind {
 #[derive(Clone)]
 struct CssState {
     stack: Vec<BlockKind>,
+    overflow: u32,
     block_comment: bool,
     at_stmt_start: bool,
     selector_prelude: bool,
@@ -42,14 +46,23 @@ impl CssState {
     }
 
     fn push_block(&mut self, kind: BlockKind) {
-        self.stack.push(kind);
-        self.at_stmt_start = matches!(kind, BlockKind::Declarations);
+        if self.stack.len() < MAX_CSS_BLOCKS {
+            self.stack.push(kind);
+            self.at_stmt_start = matches!(kind, BlockKind::Declarations);
+        } else {
+            self.overflow = self.overflow.saturating_add(1);
+            self.at_stmt_start = self.in_declarations();
+        }
         self.selector_prelude = false;
         self.at_rule = None;
     }
 
     fn pop_block(&mut self) {
-        self.stack.pop();
+        if self.overflow > 0 {
+            self.overflow -= 1;
+        } else {
+            self.stack.pop();
+        }
         self.at_stmt_start = self.in_declarations();
         self.selector_prelude = false;
         self.at_rule = None;
@@ -57,10 +70,15 @@ impl CssState {
 }
 
 impl State for CssState {
+    fn clone_cost(&self) -> u64 {
+        self.stack.len() as u64
+    }
+
     fn lex(&mut self, content: &str, out: &mut Emitter<'_>) {
         let len = content.len();
         let mut i = 0;
         while i < len {
+            count_work(1);
             if self.block_comment {
                 let start = i;
                 if let Some(pos) = content[i..].find("*/") {
@@ -80,6 +98,7 @@ impl State for CssState {
             if ch.is_whitespace() {
                 let mut j = i;
                 while let Some(c) = char_at(content, j) {
+                    count_work(1);
                     if !c.is_whitespace() {
                         break;
                     }
@@ -111,6 +130,7 @@ impl State for CssState {
             if ch == '@' {
                 let mut j = i + 1;
                 while let Some(c) = char_at(content, j) {
+                    count_work(1);
                     if c.is_alphanumeric() || matches!(c, '_' | '-') {
                         j += c.len_utf8();
                     } else {
@@ -160,6 +180,7 @@ impl State for CssState {
                 {
                     let mut j = i + 1;
                     while let Some(c) = char_at(content, j) {
+                        count_work(1);
                         if c.is_alphanumeric() || matches!(c, '_' | '-') {
                             j += c.len_utf8();
                         } else {
@@ -179,6 +200,7 @@ impl State for CssState {
             if ch == '!' {
                 let mut j = i + 1;
                 while let Some(c) = char_at(content, j) {
+                    count_work(1);
                     if c.is_alphabetic() {
                         j += c.len_utf8();
                     } else {
@@ -217,6 +239,7 @@ impl State for CssState {
                 let start = i;
                 let mut j = i;
                 while let Some(c) = char_at(content, j) {
+                    count_work(1);
                     if c.is_alphanumeric() || matches!(c, '_' | '-') {
                         j += c.len_utf8();
                     } else {
@@ -332,6 +355,7 @@ fn statement_has_brace_before_semicolon(content: &str, start: usize) -> bool {
     let len = content.len();
     let mut i = start;
     while i < len {
+        count_work(1);
         let Some(ch) = char_at(content, i) else {
             break;
         };
@@ -355,6 +379,7 @@ fn scan_css_string(content: &str, start: usize, quote: char) -> (usize, bool) {
     let len = content.len();
     let mut i = start + quote.len_utf8();
     while i < len {
+        count_work(1);
         let Some(ch) = char_at(content, i) else {
             break;
         };

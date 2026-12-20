@@ -1,7 +1,7 @@
 use crate::TokenKind;
 use crate::lex::{
-    Emitter, LineLexer, State, advance_char, boxed, byte_at, char_at, is_ident_continue,
-    is_ident_start,
+    Emitter, LineLexer, State, advance_char, boxed, byte_at, char_at, count_work,
+    is_ident_continue, is_ident_start,
 };
 
 pub(crate) fn lexer() -> Box<dyn LineLexer> {
@@ -103,6 +103,7 @@ impl State for HtmlState {
         let len = content.len();
         let mut i = 0;
         while i < len {
+            count_work(1);
             match &mut self.mode {
                 Mode::Comment => {
                     let start = i;
@@ -144,7 +145,7 @@ impl State for HtmlState {
                 }
                 Mode::Raw { kind, nested } => {
                     let kind = *kind;
-                    if let Some(pos) = find_raw_close(content, kind) {
+                    if let Some(pos) = find_raw_close(content, i, kind) {
                         if i < pos {
                             lex_nested(nested, content, i, pos, out);
                         }
@@ -179,6 +180,7 @@ impl State for HtmlState {
                     let start = i;
                     let mut j = i + 2;
                     while j < len {
+                        count_work(1);
                         if byte_at(content, j) == Some(b'>') {
                             j += 1;
                             break;
@@ -208,6 +210,7 @@ impl State for HtmlState {
                 let mut j = i + 1;
                 let mut found = false;
                 while j < len {
+                    count_work(1);
                     let Some(c) = char_at(content, j) else {
                         break;
                     };
@@ -234,6 +237,7 @@ impl State for HtmlState {
             let start = i;
             let mut j = i;
             while let Some(c) = char_at(content, j) {
+                count_work(1);
                 if c == '<' || c == '&' {
                     break;
                 }
@@ -257,6 +261,7 @@ impl HtmlState {
         if ch.is_whitespace() {
             let mut j = start;
             while let Some(c) = char_at(content, j) {
+                count_work(1);
                 if !c.is_whitespace() {
                     break;
                 }
@@ -312,6 +317,7 @@ impl HtmlState {
         if is_ident_start(ch) || ch == '-' || ch == ':' || ch == '@' {
             let mut j = start;
             while let Some(c) = char_at(content, j) {
+                count_work(1);
                 if is_ident_continue(c) || matches!(c, '-' | ':' | '.' | '@') {
                     j += c.len_utf8();
                 } else {
@@ -349,6 +355,7 @@ fn scan_tag_string(content: &str, start: usize, quote: char) -> (usize, bool) {
     let len = content.len();
     let mut i = start.min(len);
     while i < len {
+        count_work(1);
         let Some(ch) = char_at(content, i) else {
             break;
         };
@@ -375,15 +382,16 @@ fn lex_nested(
     out.extend_tokens(&tokens);
 }
 
-fn find_raw_close(content: &str, kind: RawKind) -> Option<usize> {
+fn find_raw_close(content: &str, start: usize, kind: RawKind) -> Option<usize> {
     let name: &[u8] = match kind {
         RawKind::Script => b"script",
         RawKind::Style => b"style",
     };
     let bytes = content.as_bytes();
     let len = bytes.len();
-    let mut i = 0;
+    let mut i = start;
     while i + 2 + name.len() <= len {
+        count_work(1);
         if bytes[i] == b'<' && bytes[i + 1] == b'/' {
             let candidate = &bytes[i + 2..i + 2 + name.len()];
             if candidate.eq_ignore_ascii_case(name) {

@@ -1,6 +1,6 @@
 use crate::TokenKind;
 use crate::lex::{
-    Emitter, LineLexer, State, advance_char, boxed, byte_at, char_at, is_ident_start,
+    Emitter, LineLexer, State, advance_char, boxed, byte_at, char_at, count_work, is_ident_start,
     next_non_space, scan_number,
 };
 
@@ -28,6 +28,7 @@ impl State for TomlState {
         let mut in_header = false;
         let mut leading = true;
         while i < len {
+            count_work(1);
             match self.mode {
                 Mode::TripleBasic => {
                     let (end, closed) = scan_triple(content, i, '"', true);
@@ -57,6 +58,7 @@ impl State for TomlState {
                 let start = i;
                 let mut j = i;
                 while let Some(c) = char_at(content, j) {
+                    count_work(1);
                     if !c.is_whitespace() {
                         break;
                     }
@@ -130,6 +132,7 @@ impl State for TomlState {
                 let start = i;
                 let mut j = i;
                 while let Some(c) = char_at(content, j) {
+                    count_work(1);
                     if c.is_alphanumeric() || c == '_' || c == '-' {
                         j += c.len_utf8();
                     } else {
@@ -173,6 +176,7 @@ fn scan_single(content: &str, start: usize, quote: char, basic: bool) -> usize {
     let len = content.len();
     let mut i = start.min(len);
     while i < len {
+        count_work(1);
         let Some(ch) = char_at(content, i) else {
             break;
         };
@@ -197,6 +201,7 @@ fn scan_triple(content: &str, start: usize, quote: char, basic: bool) -> (usize,
     let q = quote as u8;
     let mut i = start.min(len);
     while i < len {
+        count_work(1);
         let Some(ch) = char_at(content, i) else {
             break;
         };
@@ -220,6 +225,7 @@ fn scan_toml_date(content: &str, start: usize) -> Option<usize> {
     let len = bytes.len();
     let mut i = start;
     while i < len && bytes[i].is_ascii_digit() {
+        count_work(1);
         i += 1;
     }
     let digits = i - start;
@@ -231,6 +237,7 @@ fn scan_toml_date(content: &str, start: usize) -> Option<usize> {
     }
     let mut j = i;
     while j < len {
+        count_work(1);
         let b = bytes[j];
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b':' | b'.' | b'+') {
             j += 1;

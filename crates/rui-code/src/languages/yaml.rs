@@ -1,7 +1,7 @@
 use crate::TokenKind;
 use crate::lex::{
-    Emitter, LineLexer, State, advance_char, boxed, byte_at, char_at, is_ident_start, scan_ident,
-    scan_number,
+    Emitter, LineLexer, State, advance_char, boxed, byte_at, char_at, count_work, is_ident_start,
+    scan_ident, scan_number,
 };
 
 pub(crate) fn lexer() -> Box<dyn LineLexer> {
@@ -77,6 +77,7 @@ impl YamlState {
         let mut flow_depth: u32 = 0;
 
         while i < len {
+            count_work(1);
             let Some(ch) = char_at(content, i) else {
                 break;
             };
@@ -84,6 +85,7 @@ impl YamlState {
             if ch.is_whitespace() {
                 let mut j = i;
                 while let Some(c) = char_at(content, j) {
+                    count_work(1);
                     if !c.is_whitespace() {
                         break;
                     }
@@ -105,6 +107,7 @@ impl YamlState {
                 let start_plain = i;
                 let mut j = i;
                 while j < len {
+                    count_work(1);
                     let Some(c) = char_at(content, j) else {
                         break;
                     };
@@ -154,6 +157,27 @@ impl YamlState {
                 continue;
             }
 
+            if expect_key && leading && (ch == '&' || ch == '!') {
+                let end = if ch == '&' {
+                    scan_yaml_anchor(content, i)
+                } else {
+                    scan_yaml_tag(content, i)
+                };
+                let mut after = end;
+                while let Some(c) = char_at(content, after) {
+                    if c == ' ' || c == '\t' {
+                        after += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if find_key_colon(content, after).is_some() {
+                    out.push(i, end, TokenKind::Attribute);
+                    i = end;
+                    continue;
+                }
+            }
+
             if expect_key && leading {
                 if let Some(colon) = find_key_colon(content, i) {
                     key_column = Some(i);
@@ -196,6 +220,7 @@ impl YamlState {
                 if ch == '|' || ch == '>' {
                     let mut end = i;
                     while let Some(c) = char_at(content, end) {
+                        count_work(1);
                         if matches!(c, '|' | '>' | '+' | '-') || c.is_ascii_digit() {
                             end += c.len_utf8();
                         } else {
@@ -218,29 +243,19 @@ impl YamlState {
                     break;
                 }
                 if ch == '&' {
-                    let mut end = scan_ident(content, i + 1);
-                    if end == i + 1 {
-                        end = i + 1;
-                    }
+                    let end = scan_yaml_anchor(content, i);
                     out.push(i, end, TokenKind::Attribute);
                     i = end;
-                    at_value_start = false;
-                    in_plain = true;
+                    at_value_start = true;
+                    in_plain = false;
                     continue;
                 }
                 if ch == '!' {
-                    let mut end = i + 1;
-                    while let Some(c) = char_at(content, end) {
-                        if c.is_alphanumeric() || matches!(c, '!' | ':' | '.' | '-') {
-                            end += c.len_utf8();
-                        } else {
-                            break;
-                        }
-                    }
+                    let end = scan_yaml_tag(content, i);
                     out.push(i, end, TokenKind::Attribute);
                     i = end;
-                    at_value_start = false;
-                    in_plain = true;
+                    at_value_start = true;
+                    in_plain = false;
                     continue;
                 }
                 if ch == '*' {
@@ -332,6 +347,7 @@ impl YamlState {
             if ch == '!' {
                 let mut end = i + 1;
                 while let Some(c) = char_at(content, end) {
+                    count_work(1);
                     if c.is_alphanumeric() || matches!(c, '!' | ':' | '.' | '-') {
                         end += c.len_utf8();
                     } else {
@@ -372,6 +388,7 @@ impl YamlState {
             if is_ident_start(ch) {
                 let mut j = i;
                 while let Some(c) = char_at(content, j) {
+                    count_work(1);
                     if c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/') {
                         j += c.len_utf8();
                     } else {
@@ -416,6 +433,24 @@ impl YamlState {
     }
 }
 
+fn scan_yaml_anchor(content: &str, i: usize) -> usize {
+    let end = scan_ident(content, i + 1);
+    if end > i + 1 { end } else { i + 1 }
+}
+
+fn scan_yaml_tag(content: &str, i: usize) -> usize {
+    let mut end = i + 1;
+    while let Some(c) = char_at(content, end) {
+        count_work(1);
+        if c.is_alphanumeric() || matches!(c, '!' | ':' | '.' | '-') {
+            end += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    end
+}
+
 fn leading_spaces(content: &str) -> usize {
     content
         .bytes()
@@ -427,6 +462,7 @@ fn scan_yaml_quote_body(content: &str, start: usize, quote: char) -> (usize, boo
     let len = content.len();
     let mut i = start.min(len);
     while i < len {
+        count_work(1);
         let Some(ch) = char_at(content, i) else {
             break;
         };
@@ -457,6 +493,7 @@ fn find_key_colon(content: &str, start: usize) -> Option<usize> {
     let mut i = start;
     let mut quote: Option<char> = None;
     while i < len {
+        count_work(1);
         let ch = char_at(content, i)?;
         if let Some(q) = quote {
             if q == '"' && ch == '\\' {

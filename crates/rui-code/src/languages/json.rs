@@ -1,6 +1,6 @@
 use crate::TokenKind;
 use crate::lex::{
-    Emitter, LineLexer, State, advance_char, boxed, byte_at, char_at, is_ident_start,
+    Emitter, LineLexer, State, advance_char, boxed, byte_at, char_at, count_work, is_ident_start,
     next_non_space, scan_ident, scan_number,
 };
 
@@ -16,12 +16,14 @@ impl State for JsonState {
         let len = content.len();
         let mut i = 0;
         while i < len {
+            count_work(1);
             let Some(ch) = char_at(content, i) else {
                 break;
             };
             if ch.is_whitespace() {
                 let mut j = i;
                 while let Some(c) = char_at(content, j) {
+                    count_work(1);
                     if !c.is_whitespace() {
                         break;
                     }
@@ -89,6 +91,7 @@ fn scan_json_string(content: &str, start: usize) -> (usize, bool) {
     let len = content.len();
     let mut i = start + 1;
     while i < len {
+        count_work(1);
         let Some(ch) = char_at(content, i) else {
             break;
         };

@@ -1,8 +1,8 @@
 use crate::TokenKind;
 use crate::lex::{
-    Emitter, LineLexer, State, advance_char, boxed, byte_at, char_at, is_ident_continue,
-    is_ident_start, is_upper_snake, next_non_space, prev_non_space, scan_escaped_string,
-    scan_ident, scan_number, starts_uppercase,
+    Emitter, LineLexer, State, advance_char, boxed, byte_at, char_at, count_work,
+    is_ident_continue, is_ident_start, is_upper_snake, next_non_space, prev_non_space,
+    scan_escaped_string, scan_ident, scan_number, starts_uppercase,
 };
 
 pub(crate) const MAX_FRAMES: usize = 256;
@@ -59,6 +59,10 @@ impl JsState {
 }
 
 impl State for JsState {
+    fn clone_cost(&self) -> u64 {
+        self.frames.len() as u64
+    }
+
     fn lex(&mut self, content: &str, out: &mut Emitter<'_>) {
         let len = content.len();
         self.regex_failed = false;
@@ -66,6 +70,7 @@ impl State for JsState {
         self.paren_failed = false;
         let mut i = 0;
         while i < len {
+            count_work(1);
             if self.block_comment {
                 let start = i;
                 if let Some(pos) = find_block_comment_end(content, i) {
@@ -107,6 +112,7 @@ impl State for JsState {
                 let start = i;
                 let mut j = i;
                 while let Some(c) = char_at(content, j) {
+                    count_work(1);
                     if !c.is_whitespace() {
                         break;
                     }
@@ -309,7 +315,7 @@ impl State for JsState {
                 self.clear_expect();
                 let kind = if next == Some('(') {
                     TokenKind::Function
-                } else if is_upper_snake(word) {
+                } else if is_upper_snake(word) && word.len() > 1 {
                     TokenKind::Constant
                 } else if starts_uppercase(word) {
                     TokenKind::Type
@@ -393,6 +399,7 @@ impl JsState {
         let len = content.len();
         let mut j = start;
         while j < len {
+            count_work(1);
             let Some(ch) = char_at(content, j) else {
                 break;
             };
@@ -454,6 +461,7 @@ impl JsState {
                 }
                 let mut end = start + 1;
                 while let Some(c) = char_at(content, end) {
+                    count_work(1);
                     if c == '>' {
                         end += 1;
                         break;
@@ -474,6 +482,7 @@ impl JsState {
                 }
                 let mut end = start + 1;
                 while let Some(c) = char_at(content, end) {
+                    count_work(1);
                     if c == '>' {
                         end += 1;
                         break;
@@ -489,6 +498,7 @@ impl JsState {
         }
         let mut j = start;
         while j < len {
+            count_work(1);
             let Some(c) = char_at(content, j) else {
                 break;
             };
@@ -509,6 +519,7 @@ impl JsState {
         if ch.is_whitespace() {
             let mut j = start;
             while let Some(c) = char_at(content, j) {
+                count_work(1);
                 if !c.is_whitespace() {
                     break;
                 }
@@ -562,6 +573,7 @@ impl JsState {
         if is_ident_start(ch) || ch == '-' {
             let mut j = start;
             while let Some(c) = char_at(content, j) {
+                count_work(1);
                 if is_ident_continue(c) || matches!(c, '-' | ':' | '.') {
                     j += c.len_utf8();
                 } else {
@@ -617,6 +629,7 @@ fn scan_jsx_string_no_escape(content: &str, start: usize, quote: char) -> (usize
     let len = content.len();
     let mut i = start.min(len);
     while i < len {
+        count_work(1);
         let Some(ch) = char_at(content, i) else {
             break;
         };
@@ -648,6 +661,7 @@ fn find_block_comment_end(content: &str, start: usize) -> Option<usize> {
     let bytes = content.as_bytes();
     let mut i = start;
     while i < bytes.len() {
+        count_work(1);
         if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
             return Some(i + 2);
         }
@@ -661,6 +675,7 @@ fn scan_regex(content: &str, start: usize) -> (usize, bool) {
     let mut i = start + 1;
     let mut in_class = false;
     while i < len {
+        count_work(1);
         let Some(ch) = char_at(content, i) else {
             break;
         };
@@ -678,6 +693,7 @@ fn scan_regex(content: &str, start: usize) -> (usize, bool) {
         } else if ch == '/' && !in_class {
             i += 1;
             while i < len {
+                count_work(1);
                 let Some(flag) = char_at(content, i) else {
                     break;
                 };
@@ -706,6 +722,7 @@ fn probe_ts_generic(content: &str, start: usize) -> GenericProbe {
     let mut depth = 1u32;
     let mut close = None;
     while i < len {
+        count_work(1);
         let Some(ch) = char_at(content, i) else {
             break;
         };
@@ -751,6 +768,7 @@ fn matching_paren(content: &str, open: usize) -> Option<usize> {
     let mut i = open + 1;
     let mut depth = 1u32;
     while i < len {
+        count_work(1);
         let Some(ch) = char_at(content, i) else {
             break;
         };
@@ -774,6 +792,7 @@ fn prev_word(content: &str, start: usize) -> Option<&str> {
     }
     let mut word_start = index;
     while word_start > 0 {
+        count_work(1);
         let Some(prev) = char_at(content, word_start - 1) else {
             break;
         };
@@ -920,20 +939,20 @@ fn classify_js_keyword(
         "enum" | "interface" => {
             let next = next_index?;
             let name_end = next_ident_after(content, next)?;
+            let after_name = next_non_space(content, name_end);
             match word {
                 "enum" => {
-                    if matches!(
-                        next_non_space(content, name_end),
-                        Some((_, '{')) | Some((_, '<')) | Some((_, '='))
-                    ) {
+                    if after_name.is_none()
+                        || matches!(after_name, Some((_, '{')) | Some((_, '<')) | Some((_, '=')))
+                    {
                         return Some((TokenKind::Keyword, false, true));
                     }
                 }
                 _ => {
-                    if matches!(
-                        next_non_space(content, name_end),
-                        Some((_, '{')) | Some((_, '<'))
-                    ) || word_at(content, name_end) == Some("extends")
+                    if after_name.is_none()
+                        || matches!(after_name, Some((_, '{')) | Some((_, '<')))
+                        || after_name.and_then(|(index, _)| word_at(content, index))
+                            == Some("extends")
                     {
                         return Some((TokenKind::Keyword, false, true));
                     }
@@ -949,10 +968,8 @@ fn classify_js_keyword(
             }
             let next = next_index?;
             let name_end = next_ident_after(content, next)?;
-            if matches!(
-                next_non_space(content, name_end),
-                Some((_, '=')) | Some((_, '<'))
-            ) {
+            let after_name = next_non_space(content, name_end);
+            if after_name.is_none() || matches!(after_name, Some((_, '=')) | Some((_, '<'))) {
                 return Some((TokenKind::Keyword, false, true));
             }
             None

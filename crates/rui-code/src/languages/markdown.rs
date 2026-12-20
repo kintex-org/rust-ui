@@ -1,5 +1,5 @@
 use crate::TokenKind;
-use crate::lex::{Emitter, LineLexer, State, advance_char, boxed, byte_at, char_at};
+use crate::lex::{Emitter, LineLexer, State, advance_char, boxed, byte_at, char_at, count_work};
 
 pub(crate) fn lexer() -> Box<dyn LineLexer> {
     boxed(MarkdownState { fence: None })
@@ -30,6 +30,7 @@ impl State for MarkdownState {
                 out.push(ls, fence_end, TokenKind::Keyword);
                 let mut j = fence_end;
                 while j < len && matches!(byte_at(content, j), Some(b' ') | Some(b'\t')) {
+                    count_work(1);
                     j += 1;
                 }
                 out.push(fence_end, j, TokenKind::Plain);
@@ -55,12 +56,14 @@ impl State for MarkdownState {
         let mut code_failed = false;
         let mut links_failed = false;
         while i < len {
+            count_work(1);
             let Some(ch) = char_at(content, i) else {
                 break;
             };
             if ch.is_whitespace() {
                 let mut j = i;
                 while let Some(c) = char_at(content, j) {
+                    count_work(1);
                     if !c.is_whitespace() {
                         break;
                     }
@@ -88,6 +91,7 @@ impl State for MarkdownState {
                 if ch.is_ascii_digit() {
                     let mut j = i;
                     while let Some(c) = char_at(content, j) {
+                        count_work(1);
                         if c.is_ascii_digit() {
                             j += 1;
                         } else {
@@ -118,6 +122,7 @@ impl State for MarkdownState {
                 let run_start = i;
                 let mut run_end = i;
                 while byte_at(content, run_end) == Some(b'`') {
+                    count_work(1);
                     run_end += 1;
                 }
                 let run = run_end - run_start;
@@ -135,6 +140,7 @@ impl State for MarkdownState {
             if matches!(ch, '*' | '_') {
                 let mut run_end = i;
                 while char_at(content, run_end) == Some(ch) {
+                    count_work(1);
                     run_end += ch.len_utf8();
                 }
                 if ch == '_' && is_intraword_underscore(content, i, run_end) {
@@ -189,6 +195,7 @@ impl State for MarkdownState {
             let start = i;
             let mut j = i;
             while let Some(c) = char_at(content, j) {
+                count_work(1);
                 if c.is_whitespace() || matches!(c, '`' | '*' | '_' | '[' | '!' | '\\' | '<') {
                     break;
                 }
@@ -215,6 +222,7 @@ fn is_intraword_underscore(content: &str, start: usize, end: usize) -> bool {
 fn find_emphasis_close(content: &str, start: usize, ch: char, delimiter: &str) -> Option<usize> {
     let mut search_from = start;
     while let Some(rel) = content[search_from..].find(delimiter) {
+        count_work(1);
         let pos = search_from + rel;
         let after = pos + delimiter.len();
         if ch != '_'
@@ -242,6 +250,7 @@ fn opening_fence(content: &str, start: usize) -> Option<(char, usize, usize)> {
     }
     let mut end = start;
     while char_at(content, end) == Some(ch) {
+        count_work(1);
         end += 1;
     }
     let run = end - start;
@@ -261,6 +270,7 @@ fn is_fence_close(content: &str, fch: char, flen: usize) -> bool {
     }
     let mut i = ls;
     while char_at(content, i) == Some(fch) {
+        count_work(1);
         i += 1;
     }
     if i - ls < flen {
@@ -272,6 +282,7 @@ fn is_fence_close(content: &str, fch: char, flen: usize) -> bool {
 fn atx_heading(content: &str, start: usize) -> Option<usize> {
     let mut end = start;
     while byte_at(content, end) == Some(b'#') {
+        count_work(1);
         end += 1;
     }
     let count = end - start;
@@ -311,9 +322,11 @@ fn find_backtick_run(content: &str, start: usize, len: usize) -> Option<usize> {
     let bytes = content.as_bytes();
     let mut i = start;
     while i < bytes.len() {
+        count_work(1);
         if bytes[i] == b'`' {
             let run_start = i;
             while i < bytes.len() && bytes[i] == b'`' {
+                count_work(1);
                 i += 1;
             }
             if i - run_start == len {

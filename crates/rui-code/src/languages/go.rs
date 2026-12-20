@@ -1,6 +1,6 @@
 use crate::TokenKind;
 use crate::lex::{
-    Emitter, LineLexer, State, advance_char, boxed, byte_at, char_at, is_ident_start,
+    Emitter, LineLexer, State, advance_char, boxed, byte_at, char_at, count_work, is_ident_start,
     is_upper_snake, next_non_space, prev_non_space, scan_ident, scan_number, starts_uppercase,
 };
 
@@ -38,6 +38,7 @@ impl State for GoState {
         let len = content.len();
         let mut i = 0;
         while i < len {
+            count_work(1);
             match self.mode {
                 Mode::BlockComment => {
                     let start = i;
@@ -75,6 +76,7 @@ impl State for GoState {
             if ch.is_whitespace() {
                 let mut j = i;
                 while let Some(c) = char_at(content, j) {
+                    count_work(1);
                     if !c.is_whitespace() {
                         break;
                     }
@@ -212,6 +214,7 @@ fn scan_go_quote(content: &str, start: usize, quote: char) -> (usize, bool) {
     let len = content.len();
     let mut i = start + quote.len_utf8();
     while i < len {
+        count_work(1);
         let Some(ch) = char_at(content, i) else {
             break;
         };

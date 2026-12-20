@@ -4,6 +4,10 @@ use crate::{Token, TokenKind};
 
 pub(crate) trait State: Clone + Send + 'static {
     fn lex(&mut self, content: &str, out: &mut Emitter<'_>);
+
+    fn clone_cost(&self) -> u64 {
+        1
+    }
 }
 
 pub(crate) trait LineLexer: Send {
@@ -15,6 +19,7 @@ struct Wrapper<S: State>(S);
 
 impl<S: State> LineLexer for Wrapper<S> {
     fn box_clone(&self) -> Box<dyn LineLexer> {
+        count_work(self.0.clone_cost());
         Box::new(Wrapper(self.0.clone()))
     }
 
@@ -263,15 +268,34 @@ pub(crate) fn work_done() -> u64 {
 }
 
 #[cfg(test)]
+pub(crate) fn set_work_limit(limit: u64) {
+    work::set_limit(limit);
+}
+
+#[cfg(test)]
+pub(crate) fn clear_work_limit() {
+    work::clear_limit();
+}
+
+#[cfg(test)]
 mod work {
     use std::cell::Cell;
 
     thread_local! {
         static STEPS: Cell<u64> = const { Cell::new(0) };
+        static LIMIT: Cell<u64> = const { Cell::new(u64::MAX) };
     }
 
     pub(crate) fn add(n: u64) {
-        STEPS.with(|steps| steps.set(steps.get().saturating_add(n)));
+        STEPS.with(|steps| {
+            let next = steps.get().saturating_add(n);
+            LIMIT.with(|limit| {
+                if next > limit.get() {
+                    panic!("work limit exceeded: {next} steps");
+                }
+            });
+            steps.set(next);
+        });
     }
 
     pub(crate) fn reset() {
@@ -280,5 +304,13 @@ mod work {
 
     pub(crate) fn get() -> u64 {
         STEPS.with(|steps| steps.get())
+    }
+
+    pub(crate) fn set_limit(limit: u64) {
+        LIMIT.with(|cell| cell.set(limit));
+    }
+
+    pub(crate) fn clear_limit() {
+        LIMIT.with(|cell| cell.set(u64::MAX));
     }
 }

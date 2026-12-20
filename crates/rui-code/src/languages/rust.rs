@@ -1,6 +1,6 @@
 use crate::TokenKind;
 use crate::lex::{
-    Emitter, LineLexer, State, advance_char, boxed, byte_at, char_at, is_ident_start,
+    Emitter, LineLexer, State, advance_char, boxed, byte_at, char_at, count_work, is_ident_start,
     is_upper_snake, next_non_space, prev_non_space, scan_ident, scan_number, starts_uppercase,
     starts_with,
 };
@@ -42,6 +42,7 @@ impl State for RustState {
         let len = content.len();
         let mut i = 0;
         while i < len {
+            count_work(1);
             match self.mode {
                 Mode::BlockComment(mut depth) => {
                     let end = scan_block_comment(content, i, &mut depth);
@@ -84,6 +85,7 @@ impl State for RustState {
                 let start = i;
                 let mut j = i;
                 while let Some(c) = char_at(content, j) {
+                    count_work(1);
                     if !c.is_whitespace() {
                         break;
                     }
@@ -389,6 +391,7 @@ fn item_context(content: &str, start: usize) -> bool {
     if is_ident_start(ch) {
         let mut word_start = index;
         while word_start > 0 {
+            count_work(1);
             let Some(prev) = char_at(content, word_start - 1) else {
                 break;
             };
@@ -442,6 +445,7 @@ fn raw_string_start(content: &str, i: usize) -> Option<(usize, u32)> {
     p += 1;
     let mut hashes = 0u32;
     while p < len && bytes[p] == b'#' {
+        count_work(1);
         hashes = hashes.saturating_add(1);
         p += 1;
     }
@@ -457,10 +461,12 @@ fn scan_raw_body(content: &str, start: usize, hashes: u32) -> (usize, bool) {
     let len = bytes.len();
     let mut i = start;
     while i < len {
+        count_work(1);
         if bytes[i] == b'"' {
             let mut j = i + 1;
             let mut matched = 0u32;
             while matched < hashes && j < len && bytes[j] == b'#' {
+                count_work(1);
                 matched += 1;
                 j += 1;
             }
@@ -477,6 +483,7 @@ fn scan_block_comment(content: &str, mut i: usize, depth: &mut u32) -> usize {
     let bytes = content.as_bytes();
     let len = bytes.len();
     while i < len && *depth > 0 {
+        count_work(1);
         if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
             *depth = depth.saturating_add(1);
             i += 2;
@@ -494,6 +501,7 @@ fn scan_rust_string(content: &str, opening_after: usize) -> (usize, bool) {
     let len = content.len();
     let mut i = opening_after.min(len);
     while i < len {
+        count_work(1);
         let Some(ch) = char_at(content, i) else {
             break;
         };
@@ -527,6 +535,7 @@ fn scan_char_literal(content: &str, quote: usize) -> Option<usize> {
         let after = if esc == 'u' && byte_at(content, e + 1) == Some(b'{') {
             let mut j = e + 2;
             while j < len {
+                count_work(1);
                 if bytes[j] == b'}' {
                     j += 1;
                     break;
@@ -538,6 +547,7 @@ fn scan_char_literal(content: &str, quote: usize) -> Option<usize> {
             let mut j = e + 1;
             let mut count = 0;
             while j < len && count < 2 && bytes[j].is_ascii_hexdigit() {
+                count_work(1);
                 j += 1;
                 count += 1;
             }

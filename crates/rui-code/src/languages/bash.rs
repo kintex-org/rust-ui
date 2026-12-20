@@ -1,6 +1,6 @@
 use crate::TokenKind;
 use crate::lex::{
-    Emitter, LineLexer, State, advance_char, boxed, byte_at, char_at, is_ident_start,
+    Emitter, LineLexer, State, advance_char, boxed, byte_at, char_at, count_work, is_ident_start,
     is_upper_snake, scan_number,
 };
 
@@ -59,6 +59,10 @@ impl BashState {
 }
 
 impl State for BashState {
+    fn clone_cost(&self) -> u64 {
+        self.heredocs.len() as u64
+    }
+
     fn lex(&mut self, content: &str, out: &mut Emitter<'_>) {
         let len = content.len();
         if let Some(first) = self.heredocs.first() {
@@ -114,12 +118,14 @@ impl BashState {
         let len = content.len();
         let mut i = start;
         while i < len {
+            count_work(1);
             let Some(ch) = char_at(content, i) else {
                 break;
             };
             if ch.is_whitespace() {
                 let mut j = i;
                 while let Some(c) = char_at(content, j) {
+                    count_work(1);
                     if !c.is_whitespace() {
                         break;
                     }
@@ -175,6 +181,7 @@ impl BashState {
                 self.clear_expect();
                 let mut j = i + 1;
                 while j < len {
+                    count_work(1);
                     let Some(c) = char_at(content, j) else {
                         break;
                     };
@@ -218,6 +225,7 @@ impl BashState {
                 }
                 out.push(i, j, TokenKind::Operator);
                 while let Some(c) = char_at(content, j) {
+                    count_work(1);
                     if c == ' ' || c == '\t' {
                         out.push(j, j + 1, TokenKind::Plain);
                         j += 1;
@@ -241,6 +249,7 @@ impl BashState {
                     j = end;
                 } else {
                     while let Some(c) = char_at(content, j) {
+                        count_work(1);
                         if c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/') {
                             delimiter.push(c);
                             j += c.len_utf8();
@@ -288,6 +297,7 @@ impl BashState {
                 let start = i;
                 let mut j = i;
                 while let Some(c) = char_at(content, j) {
+                    count_work(1);
                     if c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/') {
                         j += c.len_utf8();
                     } else {
@@ -466,6 +476,7 @@ impl BashState {
         let mut i = start;
         let mut chunk = start;
         while i < len {
+            count_work(1);
             let Some(ch) = char_at(content, i) else {
                 break;
             };
@@ -513,6 +524,7 @@ fn scan_dollar_in_double(content: &str, start: usize) -> Option<usize> {
         let mut depth = 1u32;
         let mut j = i + 1;
         while j < len {
+            count_work(1);
             let Some(ch) = char_at(content, j) else {
                 break;
             };
@@ -538,6 +550,7 @@ fn scan_dollar_in_double(content: &str, start: usize) -> Option<usize> {
     if is_ident_start(char_at(content, i)?) {
         let mut j = i;
         while let Some(ch) = char_at(content, j) {
+            count_work(1);
             if ch.is_alphanumeric() || ch == '_' {
                 j += ch.len_utf8();
             } else {
@@ -561,6 +574,7 @@ fn scan_shell_quote_body(content: &str, start: usize, quote: char, escapes: bool
     let len = content.len();
     let mut i = start.min(len);
     while i < len {
+        count_work(1);
         let Some(ch) = char_at(content, i) else {
             break;
         };
@@ -590,6 +604,7 @@ fn scan_shell_variable(content: &str, start: usize) -> usize {
         let mut depth = 1u32;
         i += 1;
         while i < len {
+            count_work(1);
             let Some(ch) = char_at(content, i) else {
                 break;
             };
@@ -610,6 +625,7 @@ fn scan_shell_variable(content: &str, start: usize) -> usize {
     }
     if is_ident_start(char_at(content, i).unwrap_or('_')) {
         while let Some(ch) = char_at(content, i) {
+            count_work(1);
             if ch.is_alphanumeric() || ch == '_' {
                 i += ch.len_utf8();
             } else {

@@ -1,6 +1,6 @@
 use crate::TokenKind;
 use crate::lex::{
-    Emitter, LineLexer, State, advance_char, boxed, byte_at, char_at, is_ident_start,
+    Emitter, LineLexer, State, advance_char, boxed, byte_at, char_at, count_work, is_ident_start,
     next_non_space, prev_non_space, scan_ident, scan_number,
 };
 
@@ -26,6 +26,7 @@ impl State for SqlState {
         let len = content.len();
         let mut i = 0;
         while i < len {
+            count_work(1);
             match self.mode {
                 Mode::BlockComment(mut depth) => {
                     let start = i;
@@ -68,6 +69,7 @@ impl State for SqlState {
             if ch.is_whitespace() {
                 let mut j = i;
                 while let Some(c) = char_at(content, j) {
+                    count_work(1);
                     if !c.is_whitespace() {
                         break;
                     }
@@ -116,6 +118,7 @@ impl State for SqlState {
                 let start = i;
                 let mut j = i + 1;
                 while j < len {
+                    count_work(1);
                     let Some(c) = char_at(content, j) else {
                         break;
                     };
@@ -185,6 +188,7 @@ fn scan_sql_block(content: &str, mut i: usize, depth: &mut u32) -> usize {
     let bytes = content.as_bytes();
     let len = bytes.len();
     while i < len && *depth > 0 {
+        count_work(1);
         if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
             *depth = depth.saturating_add(1);
             i += 2;
@@ -203,6 +207,7 @@ fn scan_sql_quote(content: &str, start: usize, quote: char) -> (usize, bool) {
     let mut i = start.min(len);
     let q = quote as u8;
     while i < len {
+        count_work(1);
         let Some(ch) = char_at(content, i) else {
             break;
         };
