@@ -63,6 +63,7 @@ registry_item!(input_group, "input-group.rs");
 registry_item!(table, "table.rs");
 registry_item!(resizable, "resizable.rs");
 registry_item!(sheet, "sheet.rs");
+registry_item!(code_block, "code-block.rs");
 
 #[cfg(test)]
 mod tests {
@@ -80,11 +81,11 @@ mod tests {
     use rui::{AccessRole, Callback};
 
     use super::{
-        alert, alert_dialog, app_shell, avatar, badge, button, card, checkbox, collapsible,
-        combobox, context_menu, dialog, dropdown_menu, empty, field, icon, input, input_group, kbd,
-        label, popover, progress, radio_group, resizable, scroll_area, select, separator,
-        settings_page, sheet, skeleton, slider, spinner, switch, table, tabs, textarea, toast,
-        toggle, toggle_group, tooltip,
+        alert, alert_dialog, app_shell, avatar, badge, button, card, checkbox, code_block,
+        collapsible, combobox, context_menu, dialog, dropdown_menu, empty, field, icon, input,
+        input_group, kbd, label, popover, progress, radio_group, resizable, scroll_area, select,
+        separator, settings_page, sheet, skeleton, slider, spinner, switch, table, tabs, textarea,
+        toast, toggle, toggle_group, tooltip,
     };
 
     fn headless_app(root: impl View) -> Option<HeadlessApp> {
@@ -4943,5 +4944,449 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn has_class_source(app: &HeadlessApp, needle: &str) -> bool {
+        app.tree().nodes().any(|node| {
+            node.classes()
+                .iter()
+                .any(|class| class.source().contains(needle))
+        })
+    }
+
+    fn wait_for_code_class(app: &mut HeadlessApp, needle: &str, timeout: Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if has_class_source(app, needle) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for class containing {needle}"
+            );
+            app.advance_time(Duration::ZERO).expect("frame");
+            std::thread::yield_now();
+        }
+    }
+
+    fn text_contents(app: &HeadlessApp) -> Vec<String> {
+        app.tree()
+            .nodes()
+            .filter_map(|node| match node.kind() {
+                rui::tree::NodeKind::Text { content } => Some(content.get()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn svg_markups(app: &HeadlessApp) -> Vec<String> {
+        app.tree()
+            .nodes()
+            .filter_map(|node| match node.kind() {
+                rui::tree::NodeKind::Svg { markup } => Some(markup.get()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn registry_code_block_copy_copies_exact_source_and_switches_feedback() {
+        let text = "fn main() {\r\n\tlet s = \"😀\";  \r\n}\r\n";
+        let source = signal(String::from(text));
+        let Some(mut app) = headless_app(view! {
+            <div class="w-full bg-background p-4 text-foreground">
+                <code_block::CodeBlock
+                    source={source}
+                    language="rs"
+                    title="src/main.rs"
+                    line_numbers=true
+                />
+            </div>
+        }) else {
+            return;
+        };
+        app.query_one(&Query::by_text("Rust"))
+            .expect("language label");
+        app.query_one(&Query::by_text("src/main.rs"))
+            .expect("title");
+        let copy = Query::by_role(AccessRole::Button).name("Copy");
+        app.click(copy.clone()).expect("copy by pointer");
+        assert_eq!(app.tree().clipboard().read().as_deref(), Some(text));
+        app.query_one(&Query::by_role(AccessRole::Button).name("Copied"))
+            .expect("copied accessible name");
+        let check = String::from(rui::icons::CHECK.svg());
+        let copy_icon = String::from(rui::icons::COPY.svg());
+        let markups = svg_markups(&app);
+        assert!(markups.iter().any(|markup| markup.contains(&check)));
+        assert!(!markups.iter().any(|markup| markup.contains(&copy_icon)));
+        app.advance_time(Duration::from_millis(1000))
+            .expect("still copied");
+        app.query_one(&Query::by_role(AccessRole::Button).name("Copied"))
+            .expect("feedback lasts");
+        app.advance_time(Duration::from_millis(600))
+            .expect("feedback resets");
+        app.query_one(&Query::by_role(AccessRole::Button).name("Copy"))
+            .expect("copy label returns");
+        let markups = svg_markups(&app);
+        assert!(markups.iter().any(|markup| markup.contains(&copy_icon)));
+
+        // The copy button is focused after the click; Enter and Space copy
+        // the current source, including an update while the block is open.
+        source.set(String::from("let updated = 1;\r\n"));
+        app.advance_time(Duration::ZERO).expect("source update");
+        app.key("Enter").expect("copy with Enter");
+        assert_eq!(
+            app.tree().clipboard().read().as_deref(),
+            Some("let updated = 1;\r\n")
+        );
+        source.set(String::from("let second = 2;"));
+        app.advance_time(Duration::ZERO).expect("source update");
+        app.key("Space").expect("copy with Space");
+        assert_eq!(
+            app.tree().clipboard().read().as_deref(),
+            Some("let second = 2;")
+        );
+        app.query_one(&Query::by_role(AccessRole::Button).name("Copied"))
+            .expect("keyboard copy shows feedback");
+    }
+
+    #[test]
+    fn registry_code_block_copies_while_the_source_is_streaming() {
+        let source = signal(String::from("fn main() {\r\n"));
+        let Some(mut app) = headless_app(view! {
+            <div class="w-full bg-background p-4 text-foreground">
+                <code_block::CodeBlock source={source} language="rs" />
+            </div>
+        }) else {
+            return;
+        };
+        app.click(Query::by_test_id("code-block-copy"))
+            .expect("copy initial chunk");
+        assert_eq!(
+            app.tree().clipboard().read().as_deref(),
+            Some("fn main() {\r\n")
+        );
+        source.update(|text| text.push_str("\tlet x = 1;  \r\n"));
+        app.advance_time(Duration::ZERO).expect("streamed chunk");
+        app.click(Query::by_test_id("code-block-copy"))
+            .expect("copy while streaming");
+        assert_eq!(
+            app.tree().clipboard().read().as_deref(),
+            Some("fn main() {\r\n\tlet x = 1;  \r\n")
+        );
+    }
+
+    #[test]
+    fn registry_code_block_labels_known_and_unknown_languages() {
+        let Some(mut app) = headless_app(view! {
+            <div class="flex w-full flex-col gap-4 bg-background p-4 text-foreground">
+                <code_block::CodeBlock source="fn main() {}" language="rs" />
+                <code_block::CodeBlock source="graph TD\n A --> B" language="mermaid" />
+            </div>
+        }) else {
+            return;
+        };
+        app.query_one(&Query::by_text("Rust")).expect("known label");
+        app.query_one(&Query::by_text("mermaid"))
+            .expect("raw unknown label");
+        assert!(has_class_source(&app, "text-code-keyword"));
+        let plain_nodes = app
+            .tree()
+            .nodes()
+            .filter(|node| {
+                node.classes()
+                    .iter()
+                    .any(|class| class.source().contains("text-code-plain"))
+            })
+            .count();
+        assert!(plain_nodes > 0, "unknown language falls back to plain text");
+        let unknown_text = text_contents(&app);
+        assert!(unknown_text.iter().any(|text| text.contains("A --> B")));
+    }
+
+    #[test]
+    fn registry_code_block_selection_copies_without_line_numbers() {
+        let source = "fn main() {\n\tlet x = 1;  \n\n    let y = \"😀\";\n}";
+        let Some(mut app) = headless_app(view! {
+            <div class="w-full bg-background p-4 text-foreground">
+                <code_block::CodeBlock source={source} language="rs" line_numbers=true />
+            </div>
+        }) else {
+            return;
+        };
+        let rows: Vec<Rect> = app
+            .tree()
+            .nodes()
+            .filter(|node| matches!(node.kind(), rui::tree::NodeKind::RichText))
+            .map(|node| node.bounds())
+            .collect();
+        assert_eq!(rows.len(), 5, "five code lines");
+        let start = Point::new(rows[0].left() + 0.5, rows[0].center().y);
+        let end = Point::new(rows[4].right() + 20.0, rows[4].center().y);
+        app.drag(start, end).expect("drag over code");
+        app.advance_time(Duration::ZERO).expect("selection frame");
+        let selected = app.tree().selected_text().expect("selection text");
+        assert_eq!(selected, source);
+        assert!(!selected.contains('1') || source.contains('1'));
+        assert!(
+            !selected
+                .lines()
+                .any(|line| line.trim_start().starts_with("2\t")),
+            "line numbers must not be part of the selection: {selected:?}"
+        );
+        use rui::core::events::Modifiers;
+        let command = Modifiers {
+            meta: cfg!(target_os = "macos"),
+            control: !cfg!(target_os = "macos"),
+            ..Modifiers::NONE
+        };
+        app.key_with("c", command).expect("copy selection");
+        assert_eq!(app.tree().clipboard().read().as_deref(), Some(source));
+    }
+
+    #[test]
+    fn registry_code_block_append_rebuilds_only_changed_lines() {
+        let source = signal(String::from("let a = 1;\nlet b = 2;\n"));
+        let Some(mut app) = headless_app(view! {
+            <div class="w-full bg-background p-4 text-foreground">
+                <code_block::CodeBlock source={source} language="rs" />
+            </div>
+        }) else {
+            return;
+        };
+        let line_ids = |app: &HeadlessApp| -> Vec<NodeId> {
+            app.tree()
+                .nodes()
+                .filter(|node| matches!(node.kind(), rui::tree::NodeKind::RichText))
+                .map(|node| node.id())
+                .collect()
+        };
+        let before = line_ids(&app);
+        assert_eq!(before.len(), 2);
+        source.set(String::from("let a = 1;\nlet b = 2;\nlet c = 3;\n"));
+        app.advance_time(Duration::ZERO).expect("append line");
+        let after = line_ids(&app);
+        assert_eq!(after.len(), 3);
+        assert_eq!(after[..2], before[..]);
+        assert_ne!(after[2], before[1]);
+        source.set(String::from(
+            "let a = 1;\nlet b = 2;\nlet c = 3; let d = 4;\n",
+        ));
+        app.advance_time(Duration::ZERO)
+            .expect("append to last line");
+        let after = line_ids(&app);
+        assert_eq!(after.len(), 3);
+        assert_eq!(after[..2], before[..]);
+        assert_ne!(after[2], before[1]);
+    }
+
+    #[test]
+    fn registry_code_block_highlights_large_sources_off_thread_and_drops_stale_results() {
+        let first = format!("// {}\n", "comment ".repeat(100)).repeat(40);
+        let second = format!("let value = \"{}\";\n", "text ".repeat(180)).repeat(20);
+        assert!(first.len() > rui::code_view::LARGE_SOURCE_THRESHOLD);
+        assert!(second.len() > rui::code_view::LARGE_SOURCE_THRESHOLD);
+        let source = signal(first.clone());
+        let Some(mut app) = headless_app(view! {
+            <div class="w-full bg-background p-4 text-foreground">
+                <code_block::CodeBlock source={source} language="rs" />
+            </div>
+        }) else {
+            return;
+        };
+        // The first worker starts while mounting; replace the source before
+        // its queued result is applied.
+        source.set(second.clone());
+        app.advance_time(Duration::ZERO)
+            .expect("start second worker");
+        wait_for_code_class(&mut app, "text-code-keyword", Duration::from_secs(10));
+        // The stale first result (comments, no keywords) must not replace the
+        // fresh second result even when it finishes later.
+        for _ in 0..32 {
+            app.advance_time(Duration::ZERO).expect("pump stale result");
+            assert!(has_class_source(&app, "text-code-keyword"));
+            std::thread::yield_now();
+        }
+        assert!(!has_class_source(&app, "text-code-comment"));
+    }
+
+    #[test]
+    fn registry_code_block_unmounts_while_highlighting_large_source() {
+        let large = format!("let value = \"{}\";\n", "text ".repeat(180)).repeat(20);
+        let mounted = signal(true);
+        let source = signal(large);
+        let Some(mut app) = headless_app(view! {
+            <div class="w-full bg-background p-4 text-foreground">
+                <Show when={mounted}>
+                    <code_block::CodeBlock source={source} language="rs" />
+                </Show>
+            </div>
+        }) else {
+            return;
+        };
+        mounted.set(false);
+        app.advance_time(Duration::ZERO).expect("unmount frame");
+        assert!(
+            app.tree()
+                .nodes()
+                .all(|node| !matches!(node.kind(), rui::tree::NodeKind::RichText))
+        );
+        drop(app);
+        std::thread::yield_now();
+    }
+
+    #[test]
+    fn registry_code_block_tokens_meet_contrast_in_light_and_dark() {
+        let tokens = [
+            "code-plain",
+            "code-keyword",
+            "code-type",
+            "code-function",
+            "code-string",
+            "code-number",
+            "code-comment",
+            "code-operator",
+            "code-punctuation",
+            "code-property",
+            "code-attribute",
+            "code-constant",
+            "code-tag",
+            "code-regexp",
+            "code-heading",
+            "code-link",
+            "code-emphasis",
+            "code-lifetime",
+            "code-variable",
+            "code-inserted",
+            "code-deleted",
+            "code-meta",
+        ];
+        let mut failures = Vec::new();
+        for dark in [false, true] {
+            let mode = if dark { "dark" } else { "light" };
+            let background = token_color("muted", dark);
+            for token in tokens {
+                let foreground = token_color(token, dark);
+                let ratio = foreground.contrast_ratio(&background);
+                eprintln!("{mode} {token}: {ratio:.2}:1");
+                if ratio < 4.5 {
+                    failures.push(format!("{mode} {token}: {ratio:.2}:1"));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "code token contrast below 4.5:1 on muted:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    #[test]
+    fn registry_code_block_diff_marks_lines_with_signs_and_backgrounds() {
+        let patch = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n context\n-old line\n+new line";
+        let Some(app) = headless_app(view! {
+            <div class="w-full bg-background p-4 text-foreground">
+                <code_block::CodeBlock source={patch} language="diff" line_numbers=true />
+            </div>
+        }) else {
+            return;
+        };
+        let added = app
+            .tree()
+            .nodes()
+            .find(|node| attr(&app, node.id(), "data-diff").as_deref() == Some("added"))
+            .expect("added row");
+        let removed = app
+            .tree()
+            .nodes()
+            .find(|node| attr(&app, node.id(), "data-diff").as_deref() == Some("removed"))
+            .expect("removed row");
+        assert!(
+            added
+                .classes()
+                .iter()
+                .any(|class| class.source().contains("bg-foreground/5"))
+        );
+        assert!(
+            removed
+                .classes()
+                .iter()
+                .any(|class| class.source().contains("bg-code-deleted/10"))
+        );
+        let texts = text_contents(&app);
+        assert!(texts.iter().any(|text| text.contains("+new line")));
+        assert!(texts.iter().any(|text| text.contains("-old line")));
+        assert!(
+            !added
+                .classes()
+                .iter()
+                .any(|class| class.source().contains("text-code-inserted")),
+            "inserted token is on the text span, not the row"
+        );
+    }
+
+    #[test]
+    fn registry_code_block_scrolls_long_lines_inside_and_wraps_when_asked() {
+        let long = format!("const text = \"{}\";", "x".repeat(160));
+        let Some(app) = headless_app(view! {
+            <div class="w-64 bg-background p-4 text-foreground">
+                <code_block::CodeBlock source={long.clone()} language="ts" />
+            </div>
+        }) else {
+            return;
+        };
+        let content = app
+            .tree()
+            .nodes()
+            .find(|node| attr(&app, node.id(), "data-code-block-content").is_some())
+            .expect("content")
+            .bounds();
+        let row = app
+            .tree()
+            .nodes()
+            .find(|node| matches!(node.kind(), rui::tree::NodeKind::RichText))
+            .expect("line text")
+            .bounds();
+        let root = app
+            .tree()
+            .nodes()
+            .find(|node| {
+                node.classes()
+                    .iter()
+                    .any(|class| class.source().contains("rounded-lg"))
+            })
+            .expect("root")
+            .bounds();
+        assert!(
+            row.size.width > content.size.width,
+            "row {row:?} content {content:?}"
+        );
+        assert!(
+            root.size.width <= 256.0,
+            "page must not grow sideways: {root:?}"
+        );
+        assert!(content.origin.x + content.size.width <= 256.0);
+
+        let Some(wrapped) = headless_app(view! {
+            <div class="w-64 bg-background p-4 text-foreground">
+                <code_block::CodeBlock source={long} language="ts" wrap=true />
+            </div>
+        }) else {
+            return;
+        };
+        let wrapped_content = wrapped
+            .tree()
+            .nodes()
+            .find(|node| attr(&wrapped, node.id(), "data-code-block-content").is_some())
+            .expect("wrapped content")
+            .bounds();
+        let wrapped_row = wrapped
+            .tree()
+            .nodes()
+            .find(|node| matches!(node.kind(), rui::tree::NodeKind::RichText))
+            .expect("wrapped line")
+            .bounds();
+        assert!(wrapped_row.size.width <= wrapped_content.size.width);
+        assert!(wrapped_row.size.height > content.size.height - 1.0);
     }
 }

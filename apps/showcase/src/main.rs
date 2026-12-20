@@ -63,6 +63,7 @@ catalog! {
         "avatar", "Avatar", "User picture with fallback, sizes, status badge, and group.", true, false, items::avatar::default;
         "empty", "Empty", "Placeholder for a view without content, with actions.", true, false, items::empty_demo;
         "icon", "Icon", "Lucide icon in the current text color with size, stroke width, and label.", true, false, items::icon::default;
+        "code-block", "Code Block", "Syntax-highlighted code block with language label, copy button, line numbers, wrapping, and diff rows.", true, true, items::code_block::default;
         "collapsible", "Collapsible", "Section that a trigger shows and hides.", true, false, items::collapsible::default;
         "table", "Table", "Table with shared grid columns, selected rows, hover, horizontal scrolling, and truncation.", true, true, items::table::default;
     ]
