@@ -5480,6 +5480,10 @@ fn role_uses_contents(role: AccessRole) -> bool {
             | AccessRole::MenuItemRadio
             | AccessRole::Option
             | AccessRole::ListItem
+            | AccessRole::Cell
+            | AccessRole::ColumnHeader
+            | AccessRole::RowHeader
+            | AccessRole::TreeItem
             | AccessRole::StaticText
     )
 }

@@ -51,6 +51,20 @@ pub enum AccessRole {
     List,
     /// List item.
     ListItem,
+    /// Table grid.
+    Table,
+    /// Row inside a table, tree grid, or tree.
+    Row,
+    /// Cell inside a table row.
+    Cell,
+    /// Column header cell.
+    ColumnHeader,
+    /// Row header cell.
+    RowHeader,
+    /// Tree view.
+    Tree,
+    /// Item inside a tree view.
+    TreeItem,
     /// Menu container.
     Menu,
     /// Menu bar.
@@ -85,6 +99,8 @@ pub enum AccessRole {
     ScrollBar,
     /// Separator line.
     Separator,
+    /// Resizable splitter between two panes.
+    Splitter,
     /// Group of related controls.
     Group,
     /// Named landmark region.

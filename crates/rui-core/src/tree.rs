@@ -741,6 +741,8 @@ impl Node {
                 | AccessRole::Tab
                 | AccessRole::ComboBox
                 | AccessRole::Option
+                | AccessRole::Splitter
+                | AccessRole::TreeItem
         ) {
             return true;
         }
@@ -7544,6 +7546,13 @@ pub(crate) fn role_from_name(name: &str) -> Option<AccessRole> {
         "img" | "image" => AccessRole::Image,
         "list" => AccessRole::List,
         "listitem" => AccessRole::ListItem,
+        "table" => AccessRole::Table,
+        "row" => AccessRole::Row,
+        "cell" => AccessRole::Cell,
+        "columnheader" | "column-header" => AccessRole::ColumnHeader,
+        "rowheader" | "row-header" => AccessRole::RowHeader,
+        "tree" => AccessRole::Tree,
+        "treeitem" | "tree-item" => AccessRole::TreeItem,
         "menu" => AccessRole::Menu,
         "menubar" => AccessRole::MenuBar,
         "menuitem" => AccessRole::MenuItem,
@@ -7560,6 +7569,7 @@ pub(crate) fn role_from_name(name: &str) -> Option<AccessRole> {
         "option" => AccessRole::Option,
         "progressbar" => AccessRole::ProgressIndicator,
         "separator" => AccessRole::Separator,
+        "splitter" => AccessRole::Splitter,
         "group" => AccessRole::Group,
         "region" => AccessRole::Region,
         "status" => AccessRole::Status,

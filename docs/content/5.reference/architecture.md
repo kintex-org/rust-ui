@@ -1229,6 +1229,10 @@ other modules use safe wrappers.
   children, test_id, actions, text_selection, editor_selection, character_lengths, … }`
   and `AccessUpdate { nodes, removed, focus, focus_cleared }` are own,
   platform-neutral types; the platform adapter translates them into AccessKit.
+  The semantic roles include `Table`, `Row`, `Cell`, `ColumnHeader`, `RowHeader`,
+  `Tree`, `TreeItem`, `Separator` and `Splitter` (written in `view!` as
+  `role="table"`, `"row"`, `"cell"`, `"columnheader"`, `"rowheader"`, `"tree"`,
+  `"treeitem"`, `"separator"` and `"splitter"`).
   `focus: None` means unchanged with `focus_cleared == false` and
   cleared with `true`. AccessKit receives the newest focus on every update and the root
   when there is no focus. The cache rebuilds the complete
