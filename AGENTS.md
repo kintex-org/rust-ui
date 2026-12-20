@@ -86,6 +86,7 @@ rui-inspect      -> rui-core (+ serde, serde_json, getrandom)
 rui-test         -> rui-core, rui-layout, rui-text, rui-render (+ serde)
 rui-icons        no other rui crate (generated Lucide constants)
 rui-code         no other rui crate (syntax highlighter)
+rui-markdown     no other rui crate (+ pulldown-cmark)
 cargo-rui        -> rui-style (+ serde, toml, getrandom)
 rui              facade; wires all implementations (+ rui-template optional with feature hot-reload, rui-icons optional with feature icons)
 ```
@@ -124,7 +125,7 @@ rui              facade; wires all implementations (+ rui-template optional with
   `view`, `events`, `focus`, `pipeline`, `anim`, `scroll`, `list`, `overlay`,
   `access`, `scene`, `traits`, `hot_patch`, `hash`. `lib.rs` re-exports the core
   types and holds `__rt`.
-- `crates/rui-primitives/src/` has one file per primitive (29 files). New
+- `crates/rui-primitives/src/` has one file per primitive (30 files). New
   primitives need their own file and a `pub mod` line in `lib.rs`; do not split
   existing files.
 - `lib.rs` files and `mod` lines are kept complete so parallel tasks can work

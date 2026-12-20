@@ -36,7 +36,7 @@ that large projects build on. Small one-person crates are replaced by in-house c
   re-evaluated in the quarterly check.
 - **Budget and assignment:** `python3 scripts/check-dependencies.py` reads
   `cargo metadata --locked` and checks:
-  - at most **460** external transitive packages (as of December 2026: **423**,
+  - at most **460** external transitive packages (as of December 2026: **425**,
     including multiple versions; the `image` crate was already in the graph via
     `arboard` and `resvg`, so enabling its JPEG/WebP decoders adds no packages),
   - every externally and directly used crate is assigned to exactly the allowed rui crates
@@ -55,6 +55,7 @@ As of December 2026.
 | `wgpu` | `rui-render` | gfx-rs project; WebGPU in Firefox | Low | Not needed; emergency `cargo vendor` |
 | `winit` | `rui-platform` | rust-windowing, several maintainers | Low | In-house popups if necessary via Wayland backend with smithay-client-toolkit; `cargo vendor` |
 | `taffy` | `rui-layout` | DioxusLabs; Servo, Bevy, Zed/GPUI, Slint, Blitz | Low | Fork under our own organization; `cargo vendor` |
+| `pulldown-cmark` | `rui-markdown` | pulldown-cmark GitHub organization; used by rustdoc, mdBook, iced and Slint | Low | Fork; `cargo vendor` |
 | `parley` | `rui-text` | Linebender, funded among others by NLnet | Medium | Fork; monitor funding; `cargo vendor` |
 | `fontique` | `rui-text` | Linebender | Medium | Fork; `cargo vendor` |
 | `skrifa` | `rui-text` | Linebender | Medium | Fork; `cargo vendor` |

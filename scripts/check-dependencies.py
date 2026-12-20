@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 # Upper bound for all external packages in the workspace's transitive hull,
-# including multiple versions. As of December 2026: 423 packages.
+# including multiple versions. As of December 2026: 425 packages.
 MAX_TRANSITIVE_DEPENDENCIES = 460
 
 FORBIDDEN_CRATES = {"rfd"}
@@ -60,6 +60,8 @@ ALLOWED_EXTERNAL_OWNERS: dict[str, set[str]] = {
     "unicode-segmentation": {"rui-text"},
     # rui-layout
     "taffy": {"rui-layout"},
+    # rui-markdown
+    "pulldown-cmark": {"rui-markdown"},
     # rui-macros, rui-template
     "proc-macro2": {"rui-macros", "rui-template"},
     "quote": {"rui-macros", "rui-template"},

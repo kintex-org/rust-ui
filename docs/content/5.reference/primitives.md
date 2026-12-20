@@ -162,6 +162,7 @@ Roles and keyboard models follow the WAI-ARIA Authoring Practices (APG):
 | ToggleGroup | `group` with `radio` (single) or `button` items with `aria-pressed` (`multiple`) | arrows per orientation and Home/End only move the focus, Enter and space toggle |
 | Field | `group` (field and set), `alert` (error) | none of its own |
 | InputGroup | `group` (root and addons) | none of its own |
+| Command | `combobox` (input), `listbox`, `group`, `option`, `status` | ArrowUp/Down, Home/End move the highlight, Enter selects, optional looping; focus stays in the input |
 
 Pressable activates exactly once per press: Enter on key-down, space on
 key-up. Auto-repeat is ignored; if the element loses focus between down
@@ -255,6 +256,54 @@ invalid, and disabled state, so the frame can draw the focus ring. Root and
 field also know on which sides addons sit, for their padding. A click on an
 addon focuses the field through the `for` attribute; focusable content such as a
 button keeps its own click.
+
+## Command
+
+`command::Root` hosts a searchable, keyboard-driven list of actions, modeled
+on shadcn/ui's Command (cmdk). The parts are `Input` (role `combobox`), `List`
+(role `listbox`), `Group` (role `group`, named by its heading through
+`aria-labelledby`), `Item` (role `option`), `Empty`, `Loading` (both role
+`status` with `aria-live="polite"`), and `Separator`.
+
+- Filtering: each item has a `value` that is unique within its root, optional
+  `keywords`, `disabled`, and an `on_select` callback. The default filter ranks
+  exact, prefix, start of a word, contiguous, and scattered-letter matches,
+  ignores case, and works on Unicode scalar values. `Root::filter` replaces it;
+  an empty or whitespace-only search shows every item and never calls the
+  filter, and `filtering(false)` keeps every item visible for asynchronously
+  fetched results. `force_mount(true)` keeps an item or group visible. The
+  filter must depend only on its arguments: scores are cached once per search
+  and item revision, so filtering and navigation do not re-run the filter per
+  item and signal reads inside a filter do not trigger a new scoring pass.
+- Visibility: a group with no visible item hides together with its heading,
+  and `Separator` hides while the search text is non-empty. `Empty` shows when
+  no item is visible; `Loading` is mounted by the app while it waits.
+- Highlight and order: a changed search highlights the best ranked match (ties:
+  first in document order) and scrolls it into view. Arrow up/down, Home, and
+  End walk the visible, enabled items in document order. The DOM order stays
+  the document order of the composed children, because the parts mount as
+  static children; filtering updates reactive visibility on the mounted items
+  and never rebuilds unchanged item views. Navigation uses
+  `NodeRef::document_order` from the last published frame as `roving` does, so
+  `For` insertions and reorders work without remounting; new nodes wait for the
+  next frame before a highlight fallback uses their position.
+- Highlight behavior: when asynchronous items arrive, a highlight whose value
+  still exists stays, otherwise it falls back to the first visible item in
+  document order. Hovering highlights an item and a click selects it. The
+  highlighted item scrolls into view.
+- Keyboard and focus: the input has role `combobox` with `aria-expanded="true"`
+  and points at the highlighted option through `aria-activedescendant`. Arrow
+  up/down, Home, and End move the highlight in document order, Enter selects,
+  and `loops(true)` wraps at the ends, skipping disabled and hidden items.
+  Enter during an IME composition does not select. Items carry
+  `tabindex="-1"` and never enter the tab order or steal focus from the input;
+  the selected option exposes `aria-selected`.
+- State: the search text (`value`/`default_value`/`on_value_change`) and the
+  highlighted value
+  (`highlighted_value`/`default_highlighted_value`/`on_highlighted_value_change`)
+  are controlled or uncontrolled.
+- Dialog: inside `dialog::Content` the dialog's initial focus lands in the
+  command input, and Escape closes the dialog.
 
 ## Slider geometry
 
