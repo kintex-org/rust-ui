@@ -22,6 +22,7 @@ pub mod window;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 mod clipboard_formats;
 mod native;
+mod open_url;
 mod settings;
 #[cfg(target_os = "linux")]
 mod wayland_clipboard;
@@ -212,6 +213,34 @@ impl Wake for ProxyWake {
     }
 }
 
+/// Action chosen for a double click on the title bar or drag region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TitleBarDoubleClick {
+    ToggleMaximize,
+    Minimize,
+    None,
+}
+
+/// Maps the macOS `AppleActionOnDoubleClick` preference and the window's
+/// resizability to an action. Non-resizable windows never change size.
+fn title_bar_double_click_action(setting: Option<&str>, resizable: bool) -> TitleBarDoubleClick {
+    let action = match setting
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("minimize") => TitleBarDoubleClick::Minimize,
+        Some("none") => TitleBarDoubleClick::None,
+        Some("maximize") | Some("zoom") | None => TitleBarDoubleClick::ToggleMaximize,
+        Some(_) => TitleBarDoubleClick::ToggleMaximize,
+    };
+    if !resizable && action == TitleBarDoubleClick::ToggleMaximize {
+        TitleBarDoubleClick::None
+    } else {
+        action
+    }
+}
+
 /// Event-loop decision after a callback and its follow-up work completed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LoopDecision {
@@ -303,7 +332,9 @@ impl PlatformState {
                         pending_window.redraw_requested,
                         access,
                         pending_window.options.transparent,
+                        pending_window.options.titlebar,
                     );
+                    entry.apply_titlebar();
                     if pending_window.redraw_requested {
                         entry.window.request_redraw();
                     }
@@ -320,6 +351,9 @@ impl PlatformState {
     /// Translates one winit window event using the state of its window.
     fn translate_event(&mut self, id: WindowId, event: WinitWindowEvent) -> Option<InputEvent> {
         if let WinitWindowEvent::ThemeChanged(theme) = &event {
+            if let Some(entry) = self.windows.get_mut(&id) {
+                entry.apply_titlebar();
+            }
             return Some(self.theme_changed(id, theme_is_dark(*theme)));
         }
         let entry = self.windows.get_mut(&id)?;
@@ -348,11 +382,13 @@ impl PlatformState {
             WinitWindowEvent::Ime(ime) => Some(entry.translator.ime(&ime)),
             WinitWindowEvent::Focused(focused) => {
                 entry.set_focused(focused);
+                entry.apply_titlebar();
                 Some(focus_changed(focused))
             }
             WinitWindowEvent::Resized(physical) => {
                 let logical = logical_size(physical, entry.scale);
                 entry.size = logical;
+                entry.apply_titlebar();
                 Some(InputEvent::Window(InputWindowEvent::Resized(logical)))
             }
             WinitWindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -366,6 +402,7 @@ impl PlatformState {
                 entry.size = logical_size(entry.window.inner_size(), entry.scale);
                 entry.access.scale_changed(entry.scale);
                 entry.sync_ime();
+                entry.apply_titlebar();
                 Some(InputEvent::Window(InputWindowEvent::ScaleFactorChanged(
                     entry.scale,
                 )))
@@ -683,6 +720,12 @@ impl Platform for PlatformState {
             self.queue_close_requested(id);
             return;
         }
+        if let WindowCommand::OpenUrl(url) = &command {
+            if let Err(error) = Platform::open_url(self, url) {
+                eprintln!("rust-ui: failed to open URL: {error}");
+            }
+            return;
+        }
         let Some(entry) = self.windows.get(&id) else {
             return;
         };
@@ -698,8 +741,33 @@ impl Platform for PlatformState {
                 entry.window.set_maximized(!entry.window.is_maximized());
             }
             WindowCommand::SetTitle(title) => entry.window.set_title(&title),
+            WindowCommand::TitleBarDoubleClick => {
+                #[cfg(target_os = "macos")]
+                let setting = crate::native::title_bar_double_click_setting();
+                #[cfg(not(target_os = "macos"))]
+                let setting: Option<String> = None;
+                match title_bar_double_click_action(setting.as_deref(), entry.window.is_resizable())
+                {
+                    TitleBarDoubleClick::ToggleMaximize => {
+                        entry.window.set_maximized(!entry.window.is_maximized());
+                    }
+                    TitleBarDoubleClick::Minimize => entry.window.set_minimized(true),
+                    TitleBarDoubleClick::None => {}
+                }
+            }
+            WindowCommand::OpenUrl(_) => {}
             WindowCommand::Close => {}
         }
+    }
+
+    fn window_maximized(&self, id: WindowId) -> bool {
+        self.windows
+            .get(&id)
+            .is_some_and(|entry| entry.window.is_maximized())
+    }
+
+    fn open_url(&mut self, url: &str) -> Result<(), PlatformError> {
+        open_url::open(url)
     }
 }
 
@@ -835,7 +903,8 @@ impl<A: AppHandler> ApplicationHandler<UserEvent> for Runner<A> {
         }
         match event {
             WinitWindowEvent::RedrawRequested => {
-                if let Some(entry) = self.state.windows.get(&rui_id) {
+                if let Some(entry) = self.state.windows.get_mut(&rui_id) {
+                    entry.apply_titlebar();
                     let handle: Arc<dyn WindowHandle> = entry.window.clone();
                     let target = WindowTarget::new(
                         rui_id,
@@ -1183,6 +1252,14 @@ impl Platform for WinitPlatform {
         Platform::waker(&self.inner)
     }
 
+    fn window_maximized(&self, id: WindowId) -> bool {
+        Platform::window_maximized(&self.inner, id)
+    }
+
+    fn open_url(&mut self, url: &str) -> Result<(), PlatformError> {
+        Platform::open_url(&mut self.inner, url)
+    }
+
     fn window_command(&mut self, id: WindowId, command: WindowCommand) {
         Platform::window_command(&mut self.inner, id, command);
     }
@@ -1378,6 +1455,62 @@ mod tests {
             save_result.borrow().as_ref(),
             Some(Ok(Some(selected))) if selected == &path
         ));
+    }
+
+    #[test]
+    fn title_bar_double_click_maps_system_preference() {
+        assert_eq!(
+            title_bar_double_click_action(Some("Minimize"), true),
+            TitleBarDoubleClick::Minimize
+        );
+        assert_eq!(
+            title_bar_double_click_action(Some(" none "), true),
+            TitleBarDoubleClick::None
+        );
+        assert_eq!(
+            title_bar_double_click_action(Some("Maximize"), true),
+            TitleBarDoubleClick::ToggleMaximize
+        );
+        assert_eq!(
+            title_bar_double_click_action(None, true),
+            TitleBarDoubleClick::ToggleMaximize
+        );
+        assert_eq!(
+            title_bar_double_click_action(Some("Maximize"), false),
+            TitleBarDoubleClick::None
+        );
+        assert_eq!(
+            title_bar_double_click_action(None, false),
+            TitleBarDoubleClick::None
+        );
+        assert_eq!(
+            title_bar_double_click_action(Some("Minimize"), false),
+            TitleBarDoubleClick::Minimize
+        );
+    }
+
+    #[test]
+    fn pending_window_is_not_maximized() {
+        let mut state = PlatformState::new();
+        let window = Platform::create_window(&mut state, WindowOptions::default()).unwrap();
+        assert!(!Platform::window_maximized(&state, window));
+    }
+
+    #[test]
+    fn open_url_rejects_disallowed_schemes_before_launching() {
+        let mut state = PlatformState::new();
+        assert_eq!(
+            Platform::open_url(&mut state, "file:///etc/passwd"),
+            Err(PlatformError::Url(
+                rui_core::traits::UrlError::UnsupportedScheme(String::from("file"))
+            ))
+        );
+        assert_eq!(
+            Platform::open_url(&mut state, " https://example.com"),
+            Err(PlatformError::Url(
+                rui_core::traits::UrlError::LeadingWhitespace
+            ))
+        );
     }
 
     #[test]
