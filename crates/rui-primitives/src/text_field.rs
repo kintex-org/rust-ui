@@ -29,8 +29,11 @@ use rui_core::traits::{
     TextEditor, TextSelection,
 };
 use rui_core::tree::{BuildCx, DirtyFlags, NodeId, TreeHandle};
-use rui_core::view::{NodeRef, View, div, text};
+use rui_core::view::{Element, NodeRef, View, div, text};
 use rui_style::Class;
+
+use crate::field::{Attributes, connect_control, inherit_disabled, inherit_invalid};
+use crate::input_group::{InputGroupContext, connect_field};
 
 /// Platform conventions for text editing shortcuts.
 ///
@@ -834,13 +837,14 @@ impl TextField {
     /// mounting are owned by the field's node and disposed with it instead of
     /// leaking into whatever owner happened to be active at the call site.
     pub(crate) fn mount(self, cx: &mut BuildCx<'_>, kind: FieldKind) -> NodeId {
-        let props = self.props;
+        let mut props = self.props;
+        let connection = connect(&mut props, kind);
         let role = match kind {
             FieldKind::SingleLine => AccessRole::TextInput,
             FieldKind::MultiLine => AccessRole::MultilineTextInput,
         };
         let Some(factory) = cx.tree().editor_factory() else {
-            return mount_static(cx, &props, role);
+            return mount_static(cx, &props, role, connection);
         };
         let mut editor = factory.create_editor();
         let initial = props
@@ -941,7 +945,7 @@ impl TextField {
         if let Some(node_ref) = &props.node_ref {
             element = element.node_ref(node_ref.clone());
         }
-        let id = element.mount(cx);
+        let id = connection.apply(element).mount(cx);
         cx.tree_mut().set_editor(id, Some(editor));
 
         if let Some(handle) = &props.handle {
@@ -987,6 +991,40 @@ impl TextField {
             });
         }
         id
+    }
+}
+
+/// Links of a text field to the field and the input group around it.
+struct Connection {
+    attributes: Attributes,
+    group: Option<InputGroupContext>,
+}
+
+/// Registers the text field with its surroundings and merges their state.
+fn connect(props: &mut TextFieldProps, kind: FieldKind) -> Connection {
+    props.disabled = inherit_disabled(props.disabled.clone());
+    props.invalid = inherit_invalid(props.invalid.clone());
+    let mut attributes = connect_control(None);
+    let group = connect_field(
+        &mut attributes,
+        matches!(kind, FieldKind::MultiLine),
+        props.disabled.clone(),
+        props.invalid.clone(),
+    );
+    Connection { attributes, group }
+}
+
+impl Connection {
+    fn apply(self, mut element: Element) -> Element {
+        for (name, value) in self.attributes {
+            element = element.attr(name, value);
+        }
+        match self.group {
+            Some(group) => element
+                .on(Event::Focus, move |_cx| group.focused.set(true))
+                .on(Event::Blur, move |_cx| group.focused.set(false)),
+            None => element,
+        }
     }
 }
 
@@ -1725,7 +1763,12 @@ impl FieldCx {
 }
 
 /// Mounts a read-only rendering when the tree has no editor factory.
-fn mount_static(cx: &mut BuildCx<'_>, props: &TextFieldProps, role: AccessRole) -> NodeId {
+fn mount_static(
+    cx: &mut BuildCx<'_>,
+    props: &TextFieldProps,
+    role: AccessRole,
+    connection: Connection,
+) -> NodeId {
     let content = props
         .value
         .as_ref()
@@ -1763,6 +1806,7 @@ fn mount_static(cx: &mut BuildCx<'_>, props: &TextFieldProps, role: AccessRole) 
     if let Some(node_ref) = &props.node_ref {
         element = element.node_ref(node_ref.clone());
     }
+    element = connection.apply(element);
     if props.password {
         return element.mount(cx);
     }

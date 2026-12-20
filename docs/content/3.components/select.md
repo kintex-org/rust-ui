@@ -36,7 +36,7 @@ const CHEVRON_DOWN_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBo
 
 variants! {
     TriggerStyle {
-        base: "flex w-fit select-none items-center justify-between gap-2 whitespace-nowrap rounded-md border border-input bg-transparent px-3 py-2 text-sm text-foreground shadow-xs transition-[color,box-shadow] outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-input/30 dark:hover:bg-input/50 motion-reduce:transition-none",
+        base: "flex w-fit select-none items-center justify-between gap-2 whitespace-nowrap rounded-md border border-input bg-transparent px-3 py-2 text-sm text-foreground shadow-xs transition-[color,box-shadow] outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-input/30 data-[invalid=true]:border-destructive data-[invalid=true]:ring-destructive/20 dark:data-[invalid=true]:ring-destructive/40 dark:hover:bg-input/50 motion-reduce:transition-none",
         size: {
             md: "h-9",
             sm: "h-8",

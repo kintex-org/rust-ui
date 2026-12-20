@@ -5509,3 +5509,152 @@ fn rich_text_with_reactive_fragments_reflows_on_change() {
         Some("start alpha beta")
     );
 }
+
+/// Clicks the center of a 100 x 20 row and returns the focused test id.
+fn click_row(tree: &mut UiTree, row: u8) -> Option<String> {
+    let y = f32::from(row) * 20.0 + 10.0;
+    tree.handle_event(pointer(PointerPhase::Down, 10.0, y));
+    tree.handle_event(pointer(PointerPhase::Up, 10.0, y));
+    let focused = tree.focus().focused()?;
+    tree.node(focused)?.test_id().map(String::from)
+}
+
+#[test]
+fn a_label_with_for_activates_its_control() {
+    let clicks = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let record = |name: &'static str| {
+        let clicks = clicks.clone();
+        move |_cx: &mut rui_core::events::EventCtx<'_>| clicks.borrow_mut().push(name)
+    };
+    let row = |index: u8| abs_box(0.0, f32::from(index) * 20.0, 100.0, 20.0, "");
+    let disabled = signal(false);
+    let mut tree = UiTree::new();
+    tree.mount_view(
+        div()
+            .class(cls("relative w-[200px] h-[200px]"))
+            // The click bubbles out of the checkbox into its own label.
+            .child(
+                row(0).attr("for", "box").child(
+                    abs_box(50.0, 0.0, 50.0, 20.0, "")
+                        .role(AccessRole::Checkbox)
+                        .attr("id", "box")
+                        .attr("disabled", move || disabled.get())
+                        .test_id("box")
+                        .on(Event::Click, record("box")),
+                ),
+            )
+            .child(row(1).attr("for", "field"))
+            .child(
+                row(2)
+                    .role(AccessRole::TextInput)
+                    .attr("id", "field")
+                    .test_id("field")
+                    .on(Event::Click, record("field")),
+            )
+            .child(row(3).attr("for", "group"))
+            .child(
+                row(4)
+                    .role(AccessRole::RadioGroup)
+                    .attr("id", "group")
+                    .child(
+                        div()
+                            .role(AccessRole::Radio)
+                            .attr("tabindex", "-1")
+                            .test_id("first"),
+                    )
+                    .child(
+                        div()
+                            .role(AccessRole::Radio)
+                            .attr("tabindex", "0")
+                            .test_id("second")
+                            .on(Event::Click, record("second")),
+                    ),
+            )
+            .child(row(5).attr("for", "missing"))
+            .child(
+                row(6)
+                    .attr("for", "field")
+                    .on_capture(Event::Release, record("release"))
+                    .child(
+                        div()
+                            .class(cls("w-[100px] h-[20px]"))
+                            .role(AccessRole::Button)
+                            .test_id("button")
+                            .on(Event::Click, record("button")),
+                    ),
+            ),
+    );
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    frame_size(&mut tree, &mut layout, &mut text, Size::new(200.0, 200.0));
+    let taken = || std::mem::take(&mut *clicks.borrow_mut());
+
+    // A checkbox gets the focus and one click, from the label or directly.
+    assert_eq!(click_row(&mut tree, 0).as_deref(), Some("box"));
+    assert_eq!(taken(), ["box"]);
+    tree.handle_event(pointer(PointerPhase::Down, 60.0, 10.0));
+    tree.handle_event(pointer(PointerPhase::Up, 60.0, 10.0));
+    assert_eq!(taken(), ["box"]);
+
+    // A text field only gets the focus.
+    assert_eq!(click_row(&mut tree, 1).as_deref(), Some("field"));
+    assert!(taken().is_empty());
+
+    // A radio group passes the focus to its tab stop and selects nothing.
+    assert_eq!(click_row(&mut tree, 3).as_deref(), Some("second"));
+    assert!(taken().is_empty());
+
+    // Other focusable content of a label keeps its own click.
+    assert_eq!(click_row(&mut tree, 6).as_deref(), Some("button"));
+    assert_eq!(taken(), ["release", "button"]);
+
+    // Unknown and disabled controls stay untouched.
+    assert_eq!(click_row(&mut tree, 5), None);
+    disabled.set(true);
+    frame_size(&mut tree, &mut layout, &mut text, Size::new(200.0, 200.0));
+    assert_eq!(click_row(&mut tree, 0), None);
+    assert!(taken().is_empty());
+}
+
+#[test]
+fn a_toggle_button_publishes_its_pressed_state() {
+    let pressed = signal(false);
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(
+        div()
+            .role(AccessRole::Button)
+            .attr("aria-pressed", move || pressed.get().to_string()),
+    );
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    for (state, checked) in [(false, AccessChecked::False), (true, AccessChecked::True)] {
+        pressed.set(state);
+        let output = frame(&mut tree, &mut layout, &mut text);
+        let node = output.a11y.nodes.iter().find(|node| node.id == root);
+        let node = node.expect("button access node");
+        assert_eq!(node.role, AccessRole::Button);
+        assert_eq!(node.checked, Some(checked));
+        assert!(node.actions.contains(&AccessAction::Toggle));
+    }
+}
+
+#[test]
+fn an_empty_label_does_not_hide_the_referenced_one() {
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(
+        div()
+            .child(
+                div()
+                    .role(AccessRole::TextInput)
+                    .label("")
+                    .attr("aria-labelledby", "name"),
+            )
+            .child(div().attr("id", "name").child(text("Email"))),
+    );
+    let field = tree.node(root).expect("root").children()[0];
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    let output = frame(&mut tree, &mut layout, &mut text);
+    let node = output.a11y.nodes.iter().find(|node| node.id == field);
+    assert_eq!(node.expect("field").label.as_deref(), Some("Email"));
+}

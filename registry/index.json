@@ -256,6 +256,46 @@
       "version": "0.1.0",
       "categories": ["display"],
       "item": "items/icon.json"
+    },
+    {
+      "name": "collapsible",
+      "type": "component",
+      "description": "Section that a trigger shows and hides, with its expanded state for assistive technology",
+      "version": "0.1.0",
+      "categories": ["layout"],
+      "item": "items/collapsible.json"
+    },
+    {
+      "name": "toggle",
+      "type": "component",
+      "description": "Button with a pressed state in two variants and three sizes",
+      "version": "0.1.0",
+      "categories": ["form", "action"],
+      "item": "items/toggle.json"
+    },
+    {
+      "name": "toggle-group",
+      "type": "component",
+      "description": "Set of toggles with single or multiple selection, arrow keys, and joined or spaced items",
+      "version": "0.1.0",
+      "categories": ["form", "action"],
+      "item": "items/toggle-group.json"
+    },
+    {
+      "name": "field",
+      "type": "component",
+      "description": "Form field that connects a control with its label, description, and error, with sets, groups, and three layouts",
+      "version": "0.1.0",
+      "categories": ["form"],
+      "item": "items/field.json"
+    },
+    {
+      "name": "input-group",
+      "type": "component",
+      "description": "Input or textarea with text, icons, and buttons inside one frame that shows the focus ring",
+      "version": "0.1.0",
+      "categories": ["form"],
+      "item": "items/input-group.json"
     }
   ]
 }

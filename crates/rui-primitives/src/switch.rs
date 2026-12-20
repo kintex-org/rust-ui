@@ -24,6 +24,7 @@ use rui_core::reactive::{Callback, IntoCallback, IntoProp, Prop, provide_context
 use rui_core::view::{Children, SourceLocation, View, component};
 use rui_style::Class;
 
+use crate::field::{connect_control, inherit_disabled, invalid_attributes};
 use crate::shared::{Control, PartRoot, SpacePress, controllable};
 
 /// Context that [`Root`] provides to its parts.
@@ -283,6 +284,17 @@ pub fn Root(props: RootProps) -> impl View {
                 children,
             } = props;
             let control = controllable(checked, default_checked, on_change);
+            let disabled = inherit_disabled(disabled);
+            let field = connect_control(Some({
+                let control = control.clone();
+                Prop::closure(move || {
+                    String::from(if control.read.get() {
+                        "checked"
+                    } else {
+                        "unchecked"
+                    })
+                })
+            }));
             provide_context(SwitchContext {
                 control: control.clone(),
                 disabled: disabled.clone(),
@@ -294,6 +306,8 @@ pub fn Root(props: RootProps) -> impl View {
                 .role(Some(AccessRole::Switch))
                 .label(label)
                 .test_id(test_id)
+                .attrs(field)
+                .attrs(invalid_attributes())
                 .attr("disabled", {
                     let disabled = disabled.clone();
                     move || disabled.get()

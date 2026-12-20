@@ -4434,6 +4434,9 @@ impl UiTree {
                     let count = self.next_click_count(click_target, pointer.position, now);
                     let result = self.dispatch_event(Event::Click, input, click_target, true);
                     handled |= result.handled;
+                    if !result.default_prevented {
+                        handled |= self.activate_label(click_target, input);
+                    }
                     if count == 2 {
                         let result =
                             self.dispatch_event(Event::DoubleClick, input, click_target, true);
@@ -5601,6 +5604,61 @@ impl UiTree {
             current = node.logical_parent.or(node.parent);
         }
         None
+    }
+
+    /// Returns the element that a click on `id` activates through a label.
+    ///
+    /// The nearest ancestor with a `for` attribute names its control by `id`.
+    /// Focusable content between the two handles its own clicks. A control
+    /// that cannot take the focus itself, such as a radio group, passes it to
+    /// its first tab stop; a disabled control yields nothing. The flag tells
+    /// whether the element is the named control itself.
+    fn label_target(&self, id: NodeId) -> Option<(NodeId, bool)> {
+        let mut current = Some(id);
+        while let Some(node_id) = current {
+            let node = self.node(node_id)?;
+            if node.is_focusable() {
+                return None;
+            }
+            if let Some(reference) = node.attribute("for") {
+                let control = crate::pipeline::resolve_dom_id(self, &reference)?;
+                let control_node = self.node(control)?;
+                if control_node.is_focusable() {
+                    return Some((control, true));
+                }
+                if control_node.is_disabled() {
+                    return None;
+                }
+                let mut stops = Vec::new();
+                self.collect_tabbables(control, &mut stops, &mut 0);
+                return stops.first().map(|(_, _, stop)| (*stop, false));
+            }
+            current = node.logical_parent.or(node.parent);
+        }
+        None
+    }
+
+    /// Focuses the control of a clicked label and clicks it when it is a
+    /// button, checkbox, switch, or radio button.
+    fn activate_label(&mut self, id: NodeId, input: &InputEvent) -> bool {
+        let Some((target, direct)) = self.label_target(id) else {
+            return false;
+        };
+        let mut handled = self.set_focus(Some(target), false, input);
+        let Some(node) = self.node(target) else {
+            return handled;
+        };
+        let clickable = matches!(
+            node.resolved_role(),
+            AccessRole::Button | AccessRole::Checkbox | AccessRole::Switch | AccessRole::Radio
+        );
+        if direct && clickable {
+            let click = synthetic_pointer_input(PointerPhase::Up, node.bounds.center());
+            handled |= self
+                .dispatch_event(Event::Click, &click, target, true)
+                .handled;
+        }
+        handled
     }
 
     fn collect_tabbables(
@@ -6828,6 +6886,7 @@ impl UiTree {
                 | AccessRole::MenuItemCheckbox
                 | AccessRole::MenuItemRadio
         ) || node_ref.attribute("aria-checked").is_some()
+            || node_ref.attribute("aria-pressed").is_some()
         {
             actions.push(AccessAction::Toggle);
         }

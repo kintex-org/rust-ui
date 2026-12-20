@@ -10,8 +10,8 @@
 use rui::prelude::*;
 use rui::primitives::radio_group::{Item, ItemProps, Root, RootProps};
 
-const GROUP_CLASS: Class = tw!("grid gap-3");
-const ITEM_CLASS: Class = tw!("inline-flex size-4 shrink-0 items-center justify-center rounded-full border border-input text-primary shadow-xs transition-[color,box-shadow] outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-input/30 motion-reduce:transition-none");
+const GROUP_CLASS: Class = tw!("grid grid-cols-1 gap-3");
+const ITEM_CLASS: Class = tw!("inline-flex size-4 shrink-0 items-center justify-center rounded-full border border-input text-primary shadow-xs transition-[color,box-shadow] outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-input/30 data-[invalid=true]:border-destructive data-[invalid=true]:ring-destructive/20 dark:data-[invalid=true]:ring-destructive/40 motion-reduce:transition-none");
 const DOT_CLASS: Class = tw!("size-2 rounded-full bg-primary");
 
 /// The active value shared from [`RadioGroup`] to its items.

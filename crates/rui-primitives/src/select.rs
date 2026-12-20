@@ -60,6 +60,7 @@ use rui_core::reactive::{
 use rui_core::view::{Children, NodeRef, SourceLocation, View, component, text};
 use rui_style::Class;
 
+use crate::field::{connect_control, inherit_disabled, invalid_attributes};
 use crate::popper::{Align, DismissReason, Popper, PopperProps, Side, placed_panel};
 use crate::roving::{Orientation, RovingGroup, RovingItem};
 use crate::shared::{
@@ -750,6 +751,8 @@ pub fn Trigger(props: TriggerProps) -> impl View {
             } = props;
             let context = use_context::<SelectContext>()
                 .expect("Select.Trigger must be placed inside Select.Root");
+            let disabled = inherit_disabled(disabled);
+            let field = connect_control(None);
             let node_ref = context.trigger.clone();
             let open = context.open.clone();
             let context_for_press = context.clone();
@@ -763,6 +766,8 @@ pub fn Trigger(props: TriggerProps) -> impl View {
                 .label(label)
                 .test_id(test_id)
                 .node_ref(node_ref)
+                .attrs(field)
+                .attrs(invalid_attributes())
                 .attr("tabindex", "0")
                 .attr("aria-haspopup", "listbox")
                 .attr("aria-expanded", {
