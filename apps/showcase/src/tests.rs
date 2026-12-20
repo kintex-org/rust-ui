@@ -300,6 +300,17 @@ fn upload_toast_turns_into_success() {
     );
 }
 
+/// Returns the golden name of a view with shortcut labels.
+///
+/// macOS shows `⌘K` where other systems show `Ctrl+K`, so each has its golden.
+fn shortcut_golden(name: &str) -> String {
+    if cfg!(target_os = "macos") {
+        name.to_owned()
+    } else {
+        format!("{name}-ctrl")
+    }
+}
+
 /// Snapshot name, window size, and story.
 type Story = (&'static str, Size, fn() -> AnyView);
 
@@ -371,8 +382,12 @@ fn display_and_feedback_snapshots() {
         ) else {
             return;
         };
+        let golden = match *name {
+            "kbd" => shortcut_golden(name),
+            _ => (*name).to_owned(),
+        };
         // Endless animations run on the virtual clock, so their phase is fixed.
-        assert_themes(&mut app, name);
+        assert_themes(&mut app, &golden);
     }
 }
 
@@ -537,7 +552,11 @@ fn command_snapshots() {
         ) else {
             return;
         };
-        assert_themes(&mut app, name);
+        let golden = match *name {
+            "command" => shortcut_golden(name),
+            _ => (*name).to_owned(),
+        };
+        assert_themes(&mut app, &golden);
     }
     let Some(mut app) = app(
         Size::new(640., 480.),
@@ -546,7 +565,7 @@ fn command_snapshots() {
         return;
     };
     app.click(Query::by_name("Open command palette")).unwrap();
-    assert_themes(&mut app, "command-dialog");
+    assert_themes(&mut app, &shortcut_golden("command-dialog"));
 }
 
 /// A page without an endless animation settles, so the window stops drawing.
