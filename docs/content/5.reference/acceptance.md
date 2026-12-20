@@ -221,25 +221,32 @@ Implemented in the existing `agent-desktop` app (no parallel chat app):
   row and Markdown block node ids, append/finish/reset, follow_end growth,
   scroll-up release without jumps, scroll-to-end resume and Jump to latest,
   accessible follow/at_end status, Markdown/fenced-code rendering, text
-  selection and composer send. Existing interaction, virtual-list, sidebar,
-  palette, toast and snapshot tests remain green; light/dark goldens were
-  regenerated for the intentional Markdown/status UI change and inspected.
+  selection, composer send, and virtual-clock cancellation of `schedule_demo`
+  callbacks after reset/finish. State tests cover streaming plain-text copies
+  matching the displayed source prefix and ordinary composer reply prefixes.
+  Existing interaction, virtual-list, sidebar, palette, toast and snapshot
+  tests remain green; light/dark goldens were regenerated for the intentional
+  Markdown/status UI change and inspected.
 - Offscreen benchmark `cargo run --release -p agent-desktop --bin bench_chat`
-  (Taffy/Parley/wgpu, 1200×800 scale 2) emitted JSON with scenario size, chunk
+  (Taffy/Parley/wgpu, 1200×800 scale 2; `render_us` includes render submission
+  plus `device.poll(wait_indefinitely)`) emitted JSON with scenario size, chunk
   index, word/message counts, mounted rows/nodes, frame/work timings and
   follow/offset observations. Final summary (current host, no visible window):
-  short early `frame_us_mean` 1207.6 / late 1165.3 (ratio 0.96); long early
-  953.4 / late 7407.5 (ratio 7.77), late `tree_us_mean` 7014.1,
-  `render_us_mean` 141.1, `frame_us_p95` 14250.0, mounted rows 4–9. The run
+  short early `frame_us_mean` 5156.3 / late 3959.7 (ratio 0.77); long early
+  3027.0 / late 10295.4 (ratio 3.40), late `tree_us_mean` 7366.4,
+  `render_us_mean` 2622.5, `frame_us_p95` 18612.2, mounted rows 4–9. The run
   exposed and fixed an O(blocks × document) clone in registry Markdown
-  (late `event_us` dropped from ~15.5–16.7 ms to ~0.5 ms; details in
-  [performance](/reference/performance)).
+  (late `event_us` dropped from ~15.5–16.7 ms to ~0.45–0.71 ms). The reactive
+  path still scans the block list per block (`ids` O(B) plus per-block O(B)
+  lookups), so it remains superlinear in block count; details are in
+  [performance](/reference/performance).
 - Open/not met: no visible-window 120 Hz measurement was run, and the late
-  long-answer append frame in the offscreen release run is ~13.6–13.9 ms,
-  above one 8.33 ms frame, because registry Markdown relies on the engine's
-  documented root layout rebuild (no block-local layout/paint invalidation).
-  Real Linux/Windows, physical keyboard/layouts, screen readers, IME and
-  real GPU/window checks were not run in this milestone.
+  long-answer append frame in the offscreen release run is ~15.9–17.4 ms
+  (`frame_us_p95` 18.6 ms), above one 8.33 ms frame, because registry Markdown
+  relies on the engine's documented root layout rebuild (no block-local
+  layout/paint invalidation) and the reactive block lookups are not yet
+  indexed incrementally. Real Linux/Windows, physical keyboard/layouts, screen
+  readers, IME and real GPU/window checks were not run in this milestone.
 
 ## Supplementary M5 checks (mandatory program from AGENTS.md)
 

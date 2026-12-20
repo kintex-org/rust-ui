@@ -4,8 +4,9 @@
 //! Taffy layout, Parley text, and wgpu renderer into an offscreen texture,
 //! without presenting. Each streamed chunk is appended, then frames run until
 //! the measured list geometry is stable; the JSON output reports every
-//! chunk's frame/work timings, mounted rows/nodes, follow state, and offset,
-//! plus per-scenario early/late summaries so answer growth is visible.
+//! chunk's frame/work timings (render includes scene submission plus the GPU
+//! completion wait), mounted rows/nodes, follow state, and offset, plus
+//! per-scenario early/late summaries so answer growth is visible.
 //!
 //! Run with `cargo run --release -p agent-desktop --bin bench_chat -- [short|long]`.
 
@@ -125,11 +126,11 @@ impl Bench {
         self.renderer
             .render_to_texture(&output.scene, &target, SIZE, SCALE, &mut self.text)
             .map_err(|error| error.to_string())?;
-        let render = start.elapsed();
         self.renderer
             .device()
             .poll(wgpu::PollType::wait_indefinitely())
             .map_err(|error| error.to_string())?;
+        let render = start.elapsed();
         Ok(Sample {
             event,
             tree,

@@ -4,7 +4,9 @@ mod support;
 
 use std::time::Duration;
 
-use agent_desktop::scenario::{ANSWER_MESSAGE_ID, MESSAGE_COUNT, Scenario, ScenarioSession};
+use agent_desktop::scenario::{
+    ANSWER_MESSAGE_ID, MESSAGE_COUNT, Scenario, ScenarioSession, schedule_demo,
+};
 use agent_desktop::state::AppState;
 use rui::AccessRole;
 use rui::geom::Point;
@@ -470,6 +472,61 @@ fn text_selection_works_in_markdown_messages() {
         app.tree().clipboard().read().as_deref(),
         Some(selected.as_str())
     );
+}
+
+#[test]
+fn schedule_demo_reset_and_finish_invalidate_pending_callbacks() {
+    let session = ScenarioSession::short();
+    let Some(mut app) = support::app(&session.state) else {
+        return;
+    };
+    app.advance_time(Duration::ZERO).expect("initial frame");
+    let tree = app.tree().handle();
+
+    schedule_demo(&session, &tree);
+    tree.request_frame();
+    app.advance_time(Duration::from_millis(16))
+        .expect("first demo tick");
+    assert_eq!(session.chunk_index(), 1);
+
+    session.reset();
+    app.advance_time(Duration::from_millis(64))
+        .expect("stale demo ticks");
+    assert_eq!(session.chunk_index(), 0);
+    assert!(session.is_streaming());
+    assert_eq!(session.state.message_markdown(ANSWER_MESSAGE_ID), "");
+
+    schedule_demo(&session, &tree);
+    tree.request_frame();
+    app.advance_time(Duration::from_millis(16))
+        .expect("tick after reset");
+    assert_eq!(session.chunk_index(), 1);
+    session.finish();
+    app.advance_time(Duration::from_millis(128))
+        .expect("stale ticks after finish");
+    assert!(!session.is_streaming());
+    assert_eq!(session.chunk_index(), session.scenario().chunk_count());
+    assert_eq!(
+        session.state.message_markdown(ANSWER_MESSAGE_ID),
+        session.scenario().answer()
+    );
+
+    session.reset();
+    schedule_demo(&session, &tree);
+    tree.request_frame();
+    let chunks = session.scenario().chunk_count();
+    for _ in 0..chunks {
+        app.advance_time(Duration::from_millis(16))
+            .expect("chunk tick");
+    }
+    assert_eq!(session.chunk_index(), chunks);
+    assert!(session.is_streaming(), "the finish timer is still pending");
+    session.reset();
+    app.advance_time(Duration::from_millis(64))
+        .expect("stale finish tick");
+    assert_eq!(session.chunk_index(), 0);
+    assert!(session.is_streaming());
+    assert_eq!(session.state.message_markdown(ANSWER_MESSAGE_ID), "");
 }
 
 #[test]

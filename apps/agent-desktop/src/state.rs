@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use rui::Memo;
 use rui::events::TimerId;
+use rui::markdown::{Block as MarkdownBlock, Inline as MarkdownInline, MarkdownStream};
 use rui::prelude::*;
 use rui::primitives::toast::{Queue, ToastData};
 use rui::primitives::virtual_list::VirtualListHandle;
@@ -399,6 +400,20 @@ fn seed_messages() -> Vec<Message> {
 /// Text blocks are kept as Markdown; code blocks become fenced code blocks
 /// with their language label. The result feeds the registry Markdown item so
 /// messages share one parser and renderer.
+///
+/// # Example
+///
+/// ```rust
+/// use agent_desktop::{Block, message_markdown};
+///
+/// let source = message_markdown(&[Block::Text(String::from("Let's build:"))]);
+/// assert_eq!(source, "Let's build:");
+/// let code = message_markdown(&[Block::Code {
+///     lang: String::from("rust"),
+///     code: String::from("fn main() {}"),
+/// }]);
+/// assert_eq!(code, "```rust\nfn main() {}\n```");
+/// ```
 pub fn message_markdown(blocks: &[Block]) -> String {
     let mut source = String::new();
     for (index, block) in blocks.iter().enumerate() {
@@ -420,6 +435,104 @@ pub fn message_markdown(blocks: &[Block]) -> String {
         }
     }
     source
+}
+
+fn markdown_inline_text(inlines: &[MarkdownInline], out: &mut String) {
+    for inline in inlines {
+        match inline {
+            MarkdownInline::Text(text) | MarkdownInline::Code(text) => out.push_str(text),
+            MarkdownInline::Strong(inner)
+            | MarkdownInline::Emphasis(inner)
+            | MarkdownInline::Strikethrough(inner) => markdown_inline_text(inner, out),
+            MarkdownInline::Link { text, .. } => markdown_inline_text(text, out),
+            MarkdownInline::Image { alt, target, .. } => {
+                if alt.is_empty() {
+                    out.push_str(target);
+                } else {
+                    out.push_str(alt);
+                }
+            }
+            MarkdownInline::SoftBreak => out.push(' '),
+            MarkdownInline::HardBreak => out.push('\n'),
+        }
+    }
+}
+
+fn markdown_block_text(block: &MarkdownBlock, out: &mut String) {
+    match block {
+        MarkdownBlock::Heading { inlines, .. } | MarkdownBlock::Paragraph { inlines } => {
+            markdown_inline_text(inlines, out);
+        }
+        MarkdownBlock::List(list) => {
+            for item in &list.items {
+                let mut item_text = String::new();
+                for child in &item.blocks {
+                    if !item_text.is_empty() {
+                        item_text.push('\n');
+                    }
+                    markdown_block_text(child, &mut item_text);
+                }
+                if !item_text.is_empty() {
+                    if !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str(&item_text);
+                }
+            }
+        }
+        MarkdownBlock::Quote { blocks } => {
+            for child in blocks {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                markdown_block_text(child, out);
+            }
+        }
+        MarkdownBlock::CodeBlock { text, .. } => {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(text);
+        }
+        MarkdownBlock::Table(table) => {
+            for cell in &table.head {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                markdown_inline_text(cell, out);
+            }
+            for row in &table.rows {
+                for cell in row {
+                    out.push('\n');
+                    markdown_inline_text(cell, out);
+                }
+            }
+        }
+        MarkdownBlock::ThematicBreak => {}
+    }
+}
+
+fn markdown_plain_text(source: &str, finished: bool) -> String {
+    let mut stream = MarkdownStream::new();
+    if finished {
+        stream.set_source(source);
+        stream.finish();
+    } else {
+        stream.append(source);
+    }
+    let mut out = String::new();
+    for top in stream.blocks() {
+        let mut block_text = String::new();
+        markdown_block_text(&top.block, &mut block_text);
+        if block_text.is_empty() {
+            continue;
+        }
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&block_text);
+    }
+    out
 }
 
 /// The deterministic reply of the simulated agent to a user message.
@@ -643,8 +756,10 @@ impl AppState {
 
     /// Returns the plain text of a message for non-mounted selection copies.
     ///
-    /// The text is read reactively like [`AppState::message_markdown`] and
-    /// contains the displayed text of the blocks without Markdown markup.
+    /// The text is read reactively like [`AppState::message_markdown`]. While
+    /// a message is streaming, the copy is derived from the displayed
+    /// Markdown source prefix, so it neither runs ahead of the visible source
+    /// nor contains Markdown markup.
     ///
     /// # Example
     ///
@@ -655,28 +770,9 @@ impl AppState {
     /// assert!(state.message_text(1).contains("virtual list"));
     /// ```
     pub fn message_text(&self, message_id: u64) -> String {
-        let source = self.messages.with(|messages| {
-            let Some(message) = messages.iter().find(|message| message.id == message_id) else {
-                return String::new();
-            };
-            let mut out = String::new();
-            for block in &message.blocks {
-                if !out.is_empty() {
-                    out.push('\n');
-                }
-                match block {
-                    Block::Text(text) => out.push_str(text),
-                    Block::Code { code, .. } => out.push_str(code),
-                }
-            }
-            out
-        });
-        match self.typing.get() {
-            Some(typing) if typing.message_id == message_id => {
-                source.chars().take(typing.shown).collect()
-            }
-            _ => source,
-        }
+        let source = self.message_markdown(message_id);
+        let finished = !self.is_streaming_message(message_id);
+        markdown_plain_text(&source, finished)
     }
 
     /// Returns whether `message_id` is currently streaming.
@@ -1227,5 +1323,60 @@ mod tests {
         state.toasts_enabled.set(false);
         state.toast("Invisible");
         assert_eq!(state.queue.len(), 1);
+    }
+
+    #[test]
+    fn streaming_plain_text_follows_the_displayed_source_prefix() {
+        let state = AppState::new();
+        let full = state.message_markdown(2);
+        let code_start = full.find("let list").expect("seed code block");
+        let shown = full[..code_start].chars().count();
+        let total = full.chars().count();
+        state.typing.set(Some(Typing {
+            message_id: 2,
+            shown,
+            total,
+        }));
+        let displayed = state.message_markdown(2);
+        assert!(
+            !displayed.contains("let list"),
+            "the code is not visible yet: {displayed:?}"
+        );
+        let copied = state.message_text(2);
+        assert!(
+            copied.contains("VirtualList"),
+            "visible text is copied: {copied:?}"
+        );
+        assert!(
+            !copied.contains("let list"),
+            "copy must not include text beyond the displayed prefix: {copied:?}"
+        );
+        assert!(
+            !copied.contains("```") && !copied.contains("rust"),
+            "plain text has no fence or language markup: {copied:?}"
+        );
+
+        state.typing.set(None);
+        let full_plain = state.message_text(2);
+        assert!(full_plain.contains("let list = VirtualList::new"));
+        assert!(full_plain.contains(".row_height(32.0);"));
+        assert!(!full_plain.contains("```"));
+    }
+
+    #[test]
+    fn ordinary_composer_reply_keeps_its_typed_prefix() {
+        let state = AppState::new();
+        state.select_thread(1);
+        state.draft.set(String::from("Hello"));
+        state.send_message();
+        let typing = state.typing.get_untracked().expect("reply is typing");
+        let reply = agent_reply_text("Hello");
+        for shown in [1, 3, 10] {
+            state.typing.set(Some(Typing { shown, ..typing }));
+            let prefix: String = reply.chars().take(shown).collect();
+            assert_eq!(state.block_text(typing.message_id, 0), prefix);
+            assert_eq!(state.message_markdown(typing.message_id), prefix);
+            assert!(state.message_text(typing.message_id).chars().count() <= shown);
+        }
     }
 }

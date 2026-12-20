@@ -8,6 +8,18 @@
 //! reveals the next chunk, `finish` completes the answer, and `reset` returns
 //! to the empty streaming answer. No network, LLM, wall clock, or unseeded
 //! randomness is involved.
+//!
+//! # Example
+//!
+//! ```rust
+//! use agent_desktop::scenario::{Scenario, ScenarioSession};
+//!
+//! let session = ScenarioSession::new(Scenario::short());
+//! assert_eq!(session.append(), Some(0));
+//! assert!(!session.state.message_markdown(1_000).is_empty());
+//! session.reset();
+//! assert_eq!(session.state.message_markdown(1_000), "");
+//! ```
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -18,10 +30,33 @@ use rui::tree::TreeHandle;
 use crate::state::{AppState, Author, Block, Message, Typing};
 
 /// Number of messages in the scenario, including the streamed answer.
+///
+/// # Example
+///
+/// ```rust
+/// assert_eq!(agent_desktop::scenario::MESSAGE_COUNT, 1_000);
+/// ```
 pub const MESSAGE_COUNT: usize = 1_000;
 /// Stable id of the streamed Markdown answer message.
+///
+/// # Example
+///
+/// ```rust
+/// use agent_desktop::scenario::MESSAGE_COUNT;
+///
+/// assert_eq!(agent_desktop::scenario::ANSWER_MESSAGE_ID, MESSAGE_COUNT as u64);
+/// ```
 pub const ANSWER_MESSAGE_ID: u64 = MESSAGE_COUNT as u64;
 /// Fixed seed used for every generated scenario.
+///
+/// # Example
+///
+/// ```rust
+/// let first = agent_desktop::scenario::Scenario::short();
+/// let second = agent_desktop::scenario::Scenario::short();
+/// assert_eq!(first.answer(), second.answer());
+/// assert_ne!(agent_desktop::scenario::SCENARIO_SEED, 0);
+/// ```
 pub const SCENARIO_SEED: u64 = 0x5EED_C0DE_2026_1201;
 /// Target word count of the short answer variant.
 const SHORT_TARGET_WORDS: usize = 450;
@@ -41,6 +76,17 @@ const WORDS: &[&str] = &[
 ];
 
 /// Length variant of the streamed Markdown answer.
+///
+/// # Example
+///
+/// ```rust
+/// use agent_desktop::scenario::{AnswerLength, Scenario};
+///
+/// let short = Scenario::new(AnswerLength::Short);
+/// let long = Scenario::new(AnswerLength::Long);
+/// assert!(long.answer_words() >= 5_000);
+/// assert!(short.answer_words() < long.answer_words());
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnswerLength {
     /// A short answer of a few hundred words with fenced code.
@@ -298,9 +344,17 @@ impl Scenario {
 pub struct ScenarioSession {
     scenario: Rc<Scenario>,
     /// The application state driven by this session.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// let session = agent_desktop::scenario::ScenarioSession::short();
+    /// assert_eq!(session.state.messages.get_untracked().len(), 1_000);
+    /// ```
     pub state: AppState,
     chunk_index: Rc<Cell<usize>>,
     shown_words: Rc<Cell<usize>>,
+    generation: Rc<Cell<u64>>,
 }
 
 impl ScenarioSession {
@@ -321,6 +375,7 @@ impl ScenarioSession {
             state: AppState::new(),
             chunk_index: Rc::new(Cell::new(0)),
             shown_words: Rc::new(Cell::new(0)),
+            generation: Rc::new(Cell::new(0)),
         };
         session.reset();
         session
@@ -440,6 +495,7 @@ impl ScenarioSession {
     /// assert!(!session.is_streaming());
     /// ```
     pub fn finish(&self) {
+        self.generation.set(self.generation.get().wrapping_add(1));
         let total = self.scenario.answer_words();
         self.chunk_index.set(self.scenario.chunk_count());
         self.shown_words.set(total);
@@ -459,6 +515,7 @@ impl ScenarioSession {
     /// assert_eq!(session.state.message_markdown(1_000), "");
     /// ```
     pub fn reset(&self) {
+        self.generation.set(self.generation.get().wrapping_add(1));
         self.state.selected_project.set(1);
         self.state.selected_thread.set(Some(1));
         self.state.draft.set(String::new());
@@ -648,8 +705,11 @@ pub fn app_view(session: ScenarioSession) -> impl View + use<> {
 /// Schedules the demo's timer-driven streaming chunks on the tree clock.
 ///
 /// Each timer tick appends the next chunk every 16 ms of virtual tree time;
-/// the last chunk is followed by `finish`. Tests can instead call
-/// [`ScenarioSession::append`] directly with explicit virtual time.
+/// the last chunk is followed by `finish`. Calling
+/// [`ScenarioSession::reset`] or [`ScenarioSession::finish`] invalidates all
+/// pending demo callbacks, so an old timer cannot append after a reset or
+/// finish. Tests can instead call [`ScenarioSession::append`] directly with
+/// explicit virtual time.
 ///
 /// # Example
 ///
@@ -667,12 +727,21 @@ pub fn schedule_demo(session: &ScenarioSession, handle: &TreeHandle) {
 }
 
 fn schedule_next(session: &ScenarioSession, handle: &TreeHandle, interval: std::time::Duration) {
+    let generation = session.generation.get();
     let deadline = handle.now() + interval;
     let session = session.clone();
     let timer_handle = handle.clone();
     handle.clone().schedule_at(deadline, move || {
+        if generation != session.generation.get() {
+            return;
+        }
         if session.append().is_none() {
-            session.finish();
+            if generation == session.generation.get() {
+                session.finish();
+            }
+            return;
+        }
+        if generation != session.generation.get() {
             return;
         }
         if session.chunk_index() < session.scenario().chunk_count() {
@@ -681,7 +750,11 @@ fn schedule_next(session: &ScenarioSession, handle: &TreeHandle, interval: std::
             let finish = session.clone();
             let finish_handle = timer_handle.clone();
             let deadline = timer_handle.now() + interval;
-            finish_handle.schedule_at(deadline, move || finish.finish());
+            finish_handle.schedule_at(deadline, move || {
+                if generation == finish.generation.get() {
+                    finish.finish();
+                }
+            });
         }
     });
 }

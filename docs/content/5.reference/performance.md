@@ -401,20 +401,25 @@ observations.
 
 ### Measured results (current host, macOS, release, offscreen)
 
-Final run (2026-12-20, no visible window, no VSync/display claim):
+Final run (2026-12-20, no visible window, no VSync/display claim). `event_us`
+includes the reactive operation and effect flush, `tree_us` is
+`UiTree::frame` (style, layout, paint, accessibility), and `render_us` covers
+`render_to_texture` submission plus the `device.poll(wait_indefinitely)` GPU
+completion wait. `frame_us` is the sum event + tree + render per frame.
 
 ```json
-{"type":"summary","scenario":"short","seed":6840335469300290049,"messages":1000,"answer_words":584,"chunks":11,"initial_settle_frames":2,"early":{"from_chunk":0,"to_chunk":3,"frame_us_mean":1207.6,"tree_us_mean":766.6,"render_us_mean":415.8,"frame_us_p95":2960.6},"late":{"from_chunk":7,"to_chunk":10,"frame_us_mean":1165.3,"tree_us_mean":998.5,"render_us_mean":139.8,"frame_us_p95":2317.5},"late_over_early_frame":0.96}
-{"type":"summary","scenario":"long","seed":6840335469300290049,"messages":1000,"answer_words":6149,"chunks":108,"initial_settle_frames":2,"early":{"from_chunk":0,"to_chunk":3,"frame_us_mean":953.4,"tree_us_mean":629.7,"render_us_mean":308.2,"frame_us_p95":2577.0},"late":{"from_chunk":104,"to_chunk":107,"frame_us_mean":7407.5,"tree_us_mean":7014.1,"render_us_mean":141.1,"frame_us_p95":14250.0},"late_over_early_frame":7.77}
+{"type":"summary","scenario":"short","seed":6840335469300290049,"messages":1000,"answer_words":584,"chunks":11,"initial_settle_frames":2,"early":{"from_chunk":0,"to_chunk":3,"frame_us_mean":5156.3,"tree_us_mean":805.3,"render_us_mean":4323.7,"frame_us_p95":7330.3},"late":{"from_chunk":7,"to_chunk":10,"frame_us_mean":3959.7,"tree_us_mean":929.0,"render_us_mean":3005.4,"frame_us_p95":6221.7},"late_over_early_frame":0.77}
+{"type":"summary","scenario":"long","seed":6840335469300290049,"messages":1000,"answer_words":6149,"chunks":108,"initial_settle_frames":2,"early":{"from_chunk":0,"to_chunk":3,"frame_us_mean":3027.0,"tree_us_mean":571.9,"render_us_mean":2441.2,"frame_us_p95":4384.5},"late":{"from_chunk":104,"to_chunk":107,"frame_us_mean":10295.4,"tree_us_mean":7366.4,"render_us_mean":2622.5,"frame_us_p95":18612.2},"late_over_early_frame":3.40}
 ```
 
 Representative chunk observations: early long chunk 0 (`shown_words` 56,
-9 mounted rows, 539 nodes, `frame_first_us` 1695.1, following/at_end true,
-offset = max_offset 95477.00) versus late long chunk 105 (`shown_words` 6075,
-4 mounted rows, 7914 nodes, `event_us` 526.4, `tree_us` 6861.7,
-`render_us` 132.0, `frame_first_us` 13628.9, offset = max_offset 119625.50).
-The mounted row window stays bounded (4–9 rows) while the tree grows only with
-the rendered blocks of the single answer row.
+9 mounted rows, 539 nodes, `event_us` 27.8, `tree_us` 481.9, `render_us`
+2605.1, `frame_first_us` 4115.6, following/at_end true, offset = max_offset
+95477.00) versus late long chunk 105 (`shown_words` 6075, 4 mounted rows, 7914
+nodes, `event_us` 707.9, `tree_us` 7383.5, `render_us` 2588.2,
+`frame_first_us` 17383.6, offset = max_offset 119625.50). The mounted row
+window stays bounded (4–9 rows) while the tree grows only with the rendered
+blocks of the single answer row.
 
 ### Found and fixed bottleneck (registry Markdown)
 
@@ -427,18 +432,28 @@ code-source bindings), and its source effect reset the block list even when
 source/streaming state had not changed. The block list is now read through
 `Signal::with` per touched block, code block source/language closures clone
 only their own code block, and unchanged effect runs return early
-(`registry/items/markdown.rs`). The same run after the fix had late long
-`event_us` around 0.45–0.53 ms and `frame_us_mean: 7407.5`, with
-`tree_us_mean: 7014.1` remaining.
+(`registry/items/markdown.rs`). The first post-fix offscreen run (before the
+GPU wait was moved into the render timing) had late long `event_us` around
+0.45–0.71 ms and `frame_us_mean: 7407.5`.
 
-### Remaining scaling blocker
+### Remaining scaling blockers
 
-The remaining late long-answer cost is tree layout/paint, not reactive
-cloning: the registry Markdown item documents that a changed block marks its
-ancestors and root layout dirty and the engine has no block-local layout or
-paint invalidation, so each append lays out the growing set of blocks in the
-answer row (8,013 nodes at 6,149 words, `frame_first_us` ≈ 13.6–13.9 ms late,
-`frame_us_p95` 14,250 µs). The mean across the append and follow-settle frames
-is 7.4 ms, but the append frame itself exceeds one 8.33 ms 120 Hz frame on
-this host. No 120 Hz visible-window claim is made; fixing this would require
+Reactive path: this is improved but still not demonstrated linear in changed
+text. On each streaming update the id list still collects every block id, and
+each mounted block content closure and code-source lookup scans the full block
+list (`ids` is O(B), each per-block lookup is O(B), so lookups are O(B²) across
+mounted blocks) while cloning only the matching block. Measured late long
+`event_us` is still ~0.45–0.71 ms versus ~0.03 ms early and grows with the
+block count; incremental block indexing would be needed to make this path
+independent of total block count.
+
+Root layout/paint: the remaining dominant late long-answer cost is tree
+layout/paint. The registry Markdown item documents that a changed block marks
+its ancestors and root layout dirty and the engine has no block-local layout
+or paint invalidation, so each append lays out the growing set of blocks in
+the answer row (8,013 nodes at 6,149 words, late `tree_us_mean` 7366.4,
+`frame_first_us` 15.9–17.4 ms, `frame_us_p95` 18.6 ms; the mean across the
+append and follow-settle frames is 10.3 ms with render including the GPU
+wait). The late long append frame exceeds one 8.33 ms 120 Hz frame on this
+host. No 120 Hz visible-window claim is made; fixing this would require
 block-local layout/paint invalidation in the shared engine.

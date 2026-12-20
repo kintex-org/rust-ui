@@ -34,9 +34,10 @@
 // invalidation in the engine. On a streaming update the component reads the
 // block list through `Signal::with` per block instead of cloning the whole
 // document for every block, and an effect run with unchanged source and
-// streaming state returns without resetting the block list. The reactive
-// update cost therefore stays linear in the changed text rather than in blocks
-// times document size.
+// streaming state returns without resetting the block list. The ids list still
+// collects every block id and each mounted block content and code-source
+// closure scans the full block list, so the reactive update remains
+// superlinear in block count until block contents are indexed incrementally.
 //
 // Links and images never open or fetch anything. A link has the `link` role,
 // is tabbable and activates on click or Enter; activation calls `on_link`
