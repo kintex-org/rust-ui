@@ -1028,6 +1028,54 @@ pub trait TextLayout {
         &[]
     }
 
+    /// Returns the byte range of the word at a layout-local point.
+    ///
+    /// The range indexes [`text`](Self::text). A point on whitespace yields the
+    /// run of whitespace. The default splits at changes between whitespace,
+    /// alphanumeric characters and punctuation; text backends override it with
+    /// their Unicode word segmentation.
+    ///
+    /// ```rust
+    /// use rui_core::geom::Point;
+    /// use rui_core::traits::TextLayout;
+    ///
+    /// fn word(layout: &dyn TextLayout, point: Point) -> Option<&str> {
+    ///     layout.text().get(layout.word_range(point)?)
+    /// }
+    /// ```
+    fn word_range(&self, point: Point) -> Option<Range<usize>> {
+        fn class(character: char) -> u8 {
+            if character.is_whitespace() {
+                0
+            } else if character.is_alphanumeric() || character == '_' {
+                1
+            } else {
+                2
+            }
+        }
+        let text = self.text();
+        let byte = text.floor_char_boundary(self.hit_test(point)?.byte_index.min(text.len()));
+        let Some(kind) = text[byte..]
+            .chars()
+            .next()
+            .or_else(|| text.chars().next_back())
+            .map(class)
+        else {
+            return Some(0..0);
+        };
+        let start = text[..byte]
+            .char_indices()
+            .rev()
+            .take_while(|(_, character)| class(*character) == kind)
+            .last()
+            .map_or(byte, |(index, _)| index);
+        let end = text[byte..]
+            .char_indices()
+            .find(|(_, character)| class(*character) != kind)
+            .map_or(text.len(), |(index, _)| byte + index);
+        Some(start..end)
+    }
+
     /// Returns underline and strikethrough strokes for the visible lines.
     ///
     /// Each entry covers one decorated run on one visible line in layout-local

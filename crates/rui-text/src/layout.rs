@@ -476,6 +476,16 @@ impl TextLayout for ShapedLayout {
         })
     }
 
+    fn word_range(&self, point: Point) -> Option<Range<usize>> {
+        if self.visible_lines == 0 || !point.x.is_finite() || !point.y.is_finite() {
+            return None;
+        }
+        let y = point.y.clamp(0.0, (self.size.height - 0.001).max(0.0));
+        let range =
+            parley::editing::Selection::word_from_point(&self.layout, point.x, y).text_range();
+        Some(self.raw_to_clean(range.start)..self.raw_to_clean(range.end))
+    }
+
     fn caret_rect(&self, byte_index: usize, affinity: Affinity) -> Option<Rect> {
         let text_len = if self.identity_indices {
             self.layout.text_len()
