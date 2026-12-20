@@ -46,6 +46,7 @@ registry_item!(icon, "icon.rs");
 registry_item!(collapsible, "collapsible.rs");
 registry_item!(toggle, "toggle.rs");
 registry_item!(toggle_group, "toggle-group.rs");
+registry_item!(field, "field.rs");
 
 use rui::prelude::*;
 
@@ -676,5 +677,122 @@ pub(super) fn empty_demo() -> impl View {
                 <span class="text-xs text-muted-foreground">{move || status.get()}</span>
             </empty::EmptyContent>
         </empty::Empty>
+    }
+}
+
+/// Every control inside a field, with live validation of the email address.
+pub(super) fn field_demo() -> impl View {
+    use field::*;
+    let email = signal(String::from("ada@example"));
+    let invalid = move || !email.with(|email| email.contains('@') && email.contains('.'));
+    let plan = |value: &'static str, title: &'static str, hint: &'static str| {
+        view! {
+            <FieldLabel>
+                <Field orientation={Orientation::Horizontal}>
+                    <FieldContent>
+                        <FieldTitle>{title}</FieldTitle>
+                        <FieldDescription>{hint}</FieldDescription>
+                    </FieldContent>
+                    <radio_group::RadioGroupItem value={value} />
+                </Field>
+            </FieldLabel>
+        }
+    };
+    view! {
+        <FieldGroup class="max-w-md">
+            <FieldSet>
+                <FieldLegend>"Account"</FieldLegend>
+                <FieldDescription>"Used for sign-in and invoices."</FieldDescription>
+                <FieldGroup>
+                    <Field invalid={invalid}>
+                        <FieldLabel>"Email"</FieldLabel>
+                        <input::Input
+                            value={email}
+                            on:change={move |next: String| email.set(next)}
+                        />
+                        <Show when={invalid}>
+                            <FieldError>"Enter a complete email address."</FieldError>
+                        </Show>
+                    </Field>
+                    <Field>
+                        <FieldLabel>"Region"</FieldLabel>
+                        <select::Select value="eu">
+                            <select::SelectTrigger class="w-full"><select::SelectValue /></select::SelectTrigger>
+                            <select::SelectContent>
+                                <select::SelectItem value="eu" label="Europe" />
+                                <select::SelectItem value="us" label="North America" />
+                            </select::SelectContent>
+                        </select::Select>
+                        <FieldDescription>"Where your data is stored."</FieldDescription>
+                    </Field>
+                </FieldGroup>
+            </FieldSet>
+            <FieldSeparator>"Plan"</FieldSeparator>
+            <FieldSet compact=true>
+                <FieldLegend variant={Variant::Label}>"Billing period"</FieldLegend>
+                <radio_group::RadioGroup value="year">
+                    {plan("month", "Monthly", "Cancel at the end of any month.")}
+                    {plan("year", "Yearly", "Two months free.")}
+                </radio_group::RadioGroup>
+            </FieldSet>
+            <FieldSeparator />
+            <FieldGroup compact=true>
+                <Field orientation={Orientation::Horizontal}>
+                    <checkbox::Checkbox checked={checkbox::CheckState::Checked} />
+                    <FieldLabel>"Send a receipt by email"</FieldLabel>
+                </Field>
+                <Field orientation={Orientation::Horizontal} disabled=true>
+                    <checkbox::Checkbox />
+                    <FieldLabel>"Send a paper invoice"</FieldLabel>
+                </Field>
+            </FieldGroup>
+            <Field orientation={Orientation::Horizontal}>
+                <FieldContent>
+                    <FieldLabel>"Two-factor login"</FieldLabel>
+                    <FieldDescription>"Asks for a code on every new device."</FieldDescription>
+                </FieldContent>
+                <switch::Switch />
+            </Field>
+        </FieldGroup>
+    }
+}
+
+/// Responsive fields in a group of the given width, for the snapshots.
+#[cfg(test)]
+pub(super) fn responsive_fields(width: f32) -> impl View {
+    use field::*;
+    let width = Class::from_static("", &[]).merge(rui::style::Class {
+        decls: vec![rui::StyleDecl::new(
+            Condition::Always,
+            StyleProp::Width(rui::Length::Px(width)),
+        )]
+        .into(),
+        source: "width".into(),
+        group: false,
+    });
+    view! {
+        <div class={width}>
+            <FieldGroup>
+                <Field orientation={Orientation::Responsive}>
+                    <FieldContent>
+                        <FieldLabel>"Name"</FieldLabel>
+                        <FieldDescription>"As on your passport."</FieldDescription>
+                    </FieldContent>
+                    <input::Input class="max-w-60" placeholder="Ada Lovelace" />
+                </Field>
+                <FieldSeparator />
+                <Field orientation={Orientation::Responsive} invalid=true>
+                    <FieldContent>
+                        <FieldLabel>"Message"</FieldLabel>
+                        <FieldError errors={vec![
+                            String::from("At least 10 characters."),
+                            String::from("No links."),
+                            String::from("No links."),
+                        ]} />
+                    </FieldContent>
+                    <textarea::Textarea class="max-w-60" />
+                </Field>
+            </FieldGroup>
+        </div>
     }
 }

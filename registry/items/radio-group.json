@@ -6,5 +6,13 @@
   "crates": [],
   "registry_dependencies": [],
   "files": [{ "path": "radio-group.rs", "target": "src/ui/radio_group.rs" }],
+  "tokens": {
+    "light": {
+      "destructive": "oklch(0.577 0.245 27.325)"
+    },
+    "dark": {
+      "destructive": "oklch(0.704 0.191 22.216)"
+    }
+  },
   "categories": ["form"]
 }

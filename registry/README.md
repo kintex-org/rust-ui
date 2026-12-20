@@ -138,6 +138,11 @@ against it and produces a hostable registry directory with inline contents.
   - Toggle has no invalid state.
   - Toggle Group takes `multiple` instead of `type`, always uses a list as
     value, and also joins the items of a vertical group.
+  - Field sets the smaller gap around checkbox and radio groups through
+    `compact`, because it cannot select its children. In a vertical field
+    `SelectTrigger` needs `class="w-full"`, and in a horizontal one text fields
+    need a width. Descriptions have no `text-balance` and no smaller distance
+    as the next-to-last child.
   - AlertDialog lacks the small size and the media area, Tabs the line
     variant and the vertical orientation, Combobox chips, groups and the
     remove button.
@@ -190,6 +195,13 @@ against it and produces a hostable registry directory with inline contents.
     `lg`, reactive `pressed` and `disabled`).
   - Toggle Group (`ToggleGroupItem`; `multiple`, `orientation`, `spacing` in
     steps of 4 px, and `variant` and `size` of Toggle for all items).
+  - Field (`FieldLabel`, `FieldTitle`, `FieldDescription`, `FieldError`,
+    `FieldContent`, `FieldGroup`, `FieldSet`, `FieldLegend`, `FieldSeparator`;
+    layouts `Vertical`, `Horizontal` and `Responsive`, which is a row from a
+    `FieldGroup` width of 448 px). It connects Input, Textarea, Select,
+    Combobox, Checkbox, Switch and RadioGroup with their label, description and
+    error without ids and passes `invalid` and `disabled` on. It validates
+    nothing. A `FieldLabel` around a `Field` is a selectable card.
 - Overlay components: Dialog (Root, Trigger, Overlay, Content, Header, Title,
   Description, Body, Footer, Close; Body scrolls between a fixed header and
   footer; close cross in the corner, can be disabled via

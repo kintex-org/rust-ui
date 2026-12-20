@@ -76,6 +76,7 @@ catalog! {
         "combobox", "Combobox", "Searchable autocomplete input filtering a floating option list.", true, false, items::combobox::default;
         "toggle", "Toggle", "Button that stays pressed, in two variants and three sizes.", true, false, items::toggle::variants;
         "toggle-group", "Toggle Group", "Toggles that share a single or multiple selection, with arrow keys.", true, false, items::toggle_group::variants;
+        "field", "Field", "Connects a control with its label, description, and error.", true, false, items::field_demo;
     ]
     "Overlays" => [
         "dialog", "Dialog", "Modal window with focus trap, backdrop, Escape dismissal, and a scrolling body.", true, false, items::dialogs;

@@ -58,6 +58,7 @@ registry_item!(icon, "icon.rs");
 registry_item!(collapsible, "collapsible.rs");
 registry_item!(toggle, "toggle.rs");
 registry_item!(toggle_group, "toggle-group.rs");
+registry_item!(field, "field.rs");
 
 #[cfg(test)]
 mod tests {
@@ -76,9 +77,9 @@ mod tests {
 
     use super::{
         alert, alert_dialog, app_shell, avatar, badge, button, card, checkbox, collapsible,
-        combobox, context_menu, dialog, dropdown_menu, empty, icon, input, kbd, label, popover,
-        progress, radio_group, scroll_area, select, separator, settings_page, skeleton, slider,
-        spinner, switch, tabs, textarea, toast, toggle, toggle_group, tooltip,
+        combobox, context_menu, dialog, dropdown_menu, empty, field, icon, input, kbd, label,
+        popover, progress, radio_group, scroll_area, select, separator, settings_page, skeleton,
+        slider, spinner, switch, tabs, textarea, toast, toggle, toggle_group, tooltip,
     };
 
     fn headless_app(root: impl View) -> Option<HeadlessApp> {
@@ -3311,6 +3312,17 @@ mod tests {
                         <avatar::AvatarBadge>"Badge"</avatar::AvatarBadge>
                     </avatar::Avatar>
                     <avatar::AvatarGroupCount>"Count"</avatar::AvatarGroupCount>
+                    <field::FieldSet>
+                        <field::FieldLegend>"Legend"</field::FieldLegend>
+                        <field::FieldGroup>
+                            <field::Field invalid=true>
+                                <field::FieldLabel>"Invalid label"</field::FieldLabel>
+                                <field::FieldDescription>"Field description"</field::FieldDescription>
+                                <field::FieldError>"Field error"</field::FieldError>
+                            </field::Field>
+                            <field::FieldSeparator>"Separator text"</field::FieldSeparator>
+                        </field::FieldGroup>
+                    </field::FieldSet>
                     <empty::Empty>
                         <empty::EmptyMedia variant={empty::Variant::Icon}>"Media"</empty::EmptyMedia>
                         <empty::EmptyTitle>"Empty title"</empty::EmptyTitle>
@@ -3335,6 +3347,11 @@ mod tests {
                 ("Empty title", "background"),
                 ("Empty description", "background"),
                 ("Empty content", "background"),
+                ("Legend", "background"),
+                ("Invalid label", "background"),
+                ("Field description", "background"),
+                ("Field error", "background"),
+                ("Separator text", "background"),
             ] {
                 let node = app.query_one(&Query::by_text(text)).expect(text).node_id();
                 let style = app.tree().node(node).expect("node").computed_style();
@@ -3643,6 +3660,231 @@ mod tests {
             } else {
                 assert_eq!(radii, [(round, round); 3]);
             }
+        }
+    }
+
+    fn access(app: &mut HeadlessApp, query: &Query) -> rui::core::access::AccessNode {
+        let node = app.query_one(query).expect("one match").node_id();
+        app.access_map()[&node].clone()
+    }
+
+    /// A field around the control of the given kind.
+    fn field_with(kind: &str, invalid: Signal<bool>, disabled: Signal<bool>) -> impl View {
+        use field::*;
+        let control = match kind {
+            "input" => rui::AnyView::new(view! { <input::Input /> }),
+            "textarea" => rui::AnyView::new(view! { <textarea::Textarea /> }),
+            "checkbox" => rui::AnyView::new(view! { <checkbox::Checkbox /> }),
+            "switch" => rui::AnyView::new(view! { <switch::Switch /> }),
+            "combobox" => rui::AnyView::new(view! {
+                <combobox::Combobox><combobox::ComboboxInput /></combobox::Combobox>
+            }),
+            "radio-group" => rui::AnyView::new(view! {
+                <radio_group::RadioGroup>
+                    <radio_group::RadioGroupItem value="a" label="A" />
+                    <radio_group::RadioGroupItem value="b" label="B" />
+                </radio_group::RadioGroup>
+            }),
+            _ => rui::AnyView::new(view! {
+                <select::Select>
+                    <select::SelectTrigger><select::SelectValue /></select::SelectTrigger>
+                </select::Select>
+            }),
+        };
+        view! {
+            <Field invalid={invalid} disabled={disabled}>
+                <FieldLabel>"Caption"</FieldLabel>
+                {control}
+                <FieldDescription>"Help."</FieldDescription>
+                <Show when={invalid}>
+                    <FieldError>"Wrong."</FieldError>
+                </Show>
+            </Field>
+        }
+    }
+
+    #[test]
+    fn registry_field_connects_every_control() {
+        for (kind, role, focused_name) in [
+            ("input", AccessRole::TextInput, "Caption"),
+            ("textarea", AccessRole::MultilineTextInput, "Caption"),
+            ("select", AccessRole::ComboBox, "Caption"),
+            ("combobox", AccessRole::ComboBox, "Caption"),
+            ("checkbox", AccessRole::Checkbox, "Caption"),
+            ("switch", AccessRole::Switch, "Caption"),
+            ("radio-group", AccessRole::RadioGroup, "A"),
+        ] {
+            let (invalid, disabled) = (signal(false), signal(false));
+            let Some(mut app) = headless_app(field_with(kind, invalid, disabled)) else {
+                return;
+            };
+            let control = Query::by_role(role).name("Caption");
+            let node = access(&mut app, &control);
+            assert_eq!(node.description.as_deref(), Some("Help."), "{kind}");
+            assert_eq!(node.invalid, None, "{kind}");
+
+            app.click(Query::by_text("Caption")).expect("label");
+            let name = focused(&mut app).expect(kind).name;
+            assert_eq!(name.as_deref(), Some(focused_name), "{kind}");
+            if kind == "checkbox" {
+                // The checked border wins over the invalid one.
+                app.click(Query::by_text("Caption")).expect("uncheck");
+            }
+
+            invalid.set(true);
+            settle(&mut app);
+            let node = access(&mut app, &control);
+            assert_eq!(node.description.as_deref(), Some("Help. Wrong."), "{kind}");
+            assert!(node.invalid.is_some(), "{kind}");
+            app.query_one(&Query::by_role(AccessRole::Alert))
+                .expect("error");
+            if !matches!(kind, "switch" | "radio-group" | "combobox") {
+                let id = app.query_one(&control).expect("control").node_id();
+                let style = app.tree().node(id).expect("node").computed_style();
+                let border = style.border_color.to_u8();
+                assert_eq!(border, token_rgba("destructive", false), "{kind}");
+            }
+
+            disabled.set(true);
+            settle(&mut app);
+            app.click(Query::by_text("Caption")).expect("label");
+            assert!(focused(&mut app).is_none(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn registry_field_label_around_a_field_is_a_card() {
+        use field::*;
+        let Some(mut app) = headless_app(view! {
+            <radio_group::RadioGroup class="w-full">
+                <For each={|| vec!["Monthly", "Yearly"]} key={|name: &&str| *name}>
+                    <FieldLabel>
+                        <Field orientation={Orientation::Horizontal}>
+                            <FieldContent>
+                                <FieldTitle>{*item}</FieldTitle>
+                                <FieldDescription>"Cancel anytime."</FieldDescription>
+                            </FieldContent>
+                            <radio_group::RadioGroupItem value={item.to_string()} />
+                        </Field>
+                    </FieldLabel>
+                </For>
+            </radio_group::RadioGroup>
+        }) else {
+            return;
+        };
+        app.click(Query::by_text("Yearly")).expect("card");
+        settle(&mut app);
+        let yearly = access(&mut app, &Query::by_role(AccessRole::Radio).name("Yearly"));
+        assert_eq!(yearly.checked, Some(rui::core::access::AccessChecked::True));
+        assert_eq!(yearly.description.as_deref(), Some("Cancel anytime."));
+        let cards: Vec<_> = app
+            .tree()
+            .nodes()
+            .filter(|node| attr(&app, node.id(), "data-field").as_deref() == Some("true"))
+            .map(|node| (node.bounds().size.width, node.computed_style().border_color))
+            .collect();
+        // Both cards fill the group, and only the checked one is highlighted.
+        assert_eq!(
+            cards.iter().map(|card| card.0).collect::<Vec<_>>(),
+            [640.0; 2]
+        );
+        assert_eq!(
+            cards.iter().map(|card| card.1.to_u8()).collect::<Vec<_>>(),
+            [token_rgba("border", false), token_rgba("primary", false)]
+        );
+    }
+
+    #[test]
+    fn registry_field_follows_the_width_of_its_group() {
+        use field::*;
+        let wide = signal(false);
+        let width = move || {
+            if wide.get() {
+                tw!("w-[448px]")
+            } else {
+                tw!("w-[447px]")
+            }
+        };
+        let Some(mut app) = headless_app(view! {
+            <div class={width}>
+                <FieldGroup>
+                    <Field orientation={Orientation::Responsive}>
+                        <FieldLabel>"Name"</FieldLabel>
+                        <input::Input class="max-w-60" />
+                    </Field>
+                </FieldGroup>
+            </div>
+        }) else {
+            return;
+        };
+        for is_row in [false, true, false] {
+            wide.set(is_row);
+            settle(&mut app);
+            settle(&mut app);
+            let label = app
+                .query_one(&Query::by_text("Name"))
+                .expect("label")
+                .bounds;
+            let input = named_bounds(&mut app, AccessRole::TextInput, "Name");
+            assert_eq!(input.origin.x > label.origin.x, is_row);
+            assert_eq!(input.origin.y > label.origin.y, !is_row);
+        }
+    }
+
+    #[test]
+    fn registry_field_error_lists_each_text_once() {
+        let errors = signal(Vec::<String>::new());
+        let Some(mut app) = headless_app(view! {
+            <field::Field>
+                <input::Input label="Name" />
+                <field::FieldError errors={errors} />
+            </field::Field>
+        }) else {
+            return;
+        };
+        let alert = Query::by_role(AccessRole::Alert);
+        for (texts, expected) in [
+            (vec![], None),
+            (vec!["Too short."], Some("Too short.")),
+            (
+                vec!["Too short.", "No digits.", "Too short."],
+                Some("Too short. No digits."),
+            ),
+            (vec![""], None),
+        ] {
+            errors.set(texts.into_iter().map(String::from).collect());
+            settle(&mut app);
+            let shown = usize::from(expected.is_some());
+            assert_eq!(app.query(&alert).expect("query").len(), shown);
+            let input = access(&mut app, &Query::by_role(AccessRole::TextInput));
+            assert_eq!(input.description.as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn registry_field_set_is_a_named_group_and_keeps_the_legend_close() {
+        use field::*;
+        for compact in [false, true] {
+            let disabled = signal(false);
+            let Some(mut app) = headless_app(view! {
+                <FieldSet compact={compact} disabled={disabled}>
+                    <FieldLegend variant={Variant::Label}>"Address"</FieldLegend>
+                    <Field><FieldLabel>"City"</FieldLabel><input::Input /></Field>
+                </FieldSet>
+            }) else {
+                return;
+            };
+            app.query_one(&Query::by_role(AccessRole::Group).name("Address"))
+                .expect("named by the legend");
+            let legend = app.query_one(&Query::by_text("Address")).expect("legend");
+            let city = node_with_class(&app, "data-[in-label=true]");
+            let city = app.tree().node(city).expect("field").bounds();
+            let bottom = legend.bounds.origin.y + legend.bounds.size.height;
+            assert!((city.origin.y - bottom - 12.0).abs() < 0.01);
+            disabled.set(true);
+            settle(&mut app);
+            let input = Query::by_role(AccessRole::TextInput).name("City");
+            assert!(app.query_one(&input).expect("input").disabled);
         }
     }
 }

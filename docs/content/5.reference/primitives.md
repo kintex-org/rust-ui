@@ -8,7 +8,7 @@ order: 3
 This document defines the pattern that all headless primitives in
 `rui-primitives` follow. It describes the M3 primitives `pressable`,
 `checkbox`, `switch`, `radio_group`, `slider`, `tabs`, the later
-`collapsible`, `toggle`, and `toggle_group`, and the shared navigation in `roving`. Radix UI
+`collapsible`, `toggle`, `toggle_group`, and `field`, and the shared navigation in `roving`. Radix UI
 and Base UI are the role models: primitives
 provide behavior, state, and accessibility, but no pixel styling. The copied
 components in the project (registry) depend on this crate and bring the
@@ -101,6 +101,9 @@ components can style without knowing the primitives:
 | `data-state` | `open` / `closed` | Collapsible |
 | `data-state` | `on` / `off` | Toggle, ToggleGroup item |
 | `data-first`, `data-last` | `true` at the ends of the group | ToggleGroup item |
+| `data-invalid` | `true` when invalid | Field, its control, text fields |
+| `data-field`, `data-state` | `true` around a Field, with the state of its control | Field label |
+| `data-in-label` | `true` inside a label | Field |
 | `data-pressed` | present while pressed | Pressable |
 | `data-disabled` | present when disabled | all interactive parts |
 | `data-orientation` | `horizontal` / `vertical` | RadioGroup, Slider, Tabs, ToggleGroup |
@@ -155,6 +158,7 @@ Roles and keyboard models follow the WAI-ARIA Authoring Practices (APG):
 | Collapsible | `button` (trigger, with `aria-expanded`) | Enter and space open and close |
 | Toggle | `button` with `aria-pressed` | Enter and space toggle |
 | ToggleGroup | `group` with `radio` (single) or `button` items with `aria-pressed` (`multiple`) | arrows per orientation and Home/End only move the focus, Enter and space toggle |
+| Field | `group` (field and set), `alert` (error) | none of its own |
 
 Pressable activates exactly once per press: Enter on key-down, space on
 key-up. Auto-repeat is ignored; if the element loses focus between down
@@ -215,6 +219,30 @@ shows or hides the section. The trigger refers to the content through
   unless `force_mount(true)` keeps it mounted.
 
 The height changes at once, because the engine cannot animate it.
+
+## Field
+
+`field::Root` connects one control with its texts. No ids are needed: the first
+control inside registers itself, and the parts refer to each other.
+
+- `Label` and `Title` name the control through `aria-labelledby`. A control with
+  a non-empty `label` of its own keeps that name.
+- `Description` and `Error` describe it through `aria-describedby`, in this
+  order. `Error` has the role `alert`.
+- A click on `Label` focuses the control and also toggles a checkbox, a switch,
+  or a radio item. It uses the `for` attribute (contract 9 in
+  `architecture.md`), so the label itself takes no focus.
+- `disabled` and `invalid` of the field are merged with those of the control.
+  A field validates nothing.
+
+These controls connect: `text_input`, `text_area`, `select::Trigger`,
+`combobox::Input`, `checkbox`, `switch`, `radio_group::Root`, and
+`radio_group::Item` in a field of its own inside the group. The slider does not
+connect.
+
+A `Label` around a whole `Root` makes the field a card: the click area is the
+label, and its `data-state` follows the control. `field::Set` with `Legend`
+groups several fields, is named by the legend, and can disable all of them.
 
 ## Slider geometry
 

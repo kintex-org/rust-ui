@@ -280,6 +280,14 @@
       "version": "0.1.0",
       "categories": ["form", "action"],
       "item": "items/toggle-group.json"
+    },
+    {
+      "name": "field",
+      "type": "component",
+      "description": "Form field that connects a control with its label, description, and error, with sets, groups, and three layouts",
+      "version": "0.1.0",
+      "categories": ["form"],
+      "item": "items/field.json"
     }
   ]
 }

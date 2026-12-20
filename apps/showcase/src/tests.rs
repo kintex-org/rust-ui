@@ -348,6 +348,18 @@ fn display_and_feedback_snapshots() {
         ("toggle-group-icons", Size::new(240., 100.), || {
             AnyView::new(items::toggle_group::default())
         }),
+        ("field", Size::new(420., 440.), || {
+            AnyView::new(items::field::default())
+        }),
+        ("field-controls", Size::new(520., 960.), || {
+            AnyView::new(items::field_demo())
+        }),
+        ("field-responsive-wide", Size::new(560., 300.), || {
+            AnyView::new(items::responsive_fields(500.))
+        }),
+        ("field-responsive-narrow", Size::new(400., 440.), || {
+            AnyView::new(items::responsive_fields(340.))
+        }),
     ];
     for (name, size, build) in stories {
         let Some(mut app) = app(
