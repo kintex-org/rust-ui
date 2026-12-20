@@ -51,9 +51,9 @@
 //   rail is a non-focusable toggle button instead of an adjustable separator.
 //   Dragging ends when a move arrives without the primary button pressed.
 //   `SidebarState` replaces the React hook `useSidebar`.
-// - The mobile sheet, cookie persistence, and the app-wide Cmd/Ctrl+B
-//   shortcut are not part of this item; `use_sidebar().toggle()` can be called
-//   from an application shortcut handler.
+// - The mobile sheet and cookie persistence are not part of this item. The
+//   provider registers the app-wide Cmd/Ctrl+B shortcut through `use_shortcut`
+//   and toggles the sidebar with `use_sidebar().toggle()`.
 //
 // `class` is reactive on every part.
 
@@ -545,8 +545,9 @@ fn width_control(
 /// [`DEFAULT_WIDTH`]). `on_open_change` fires with the requested open state,
 /// `on_width_change` fires with the next width in pixels when the resizable
 /// rail is dragged or moved with the keyboard, and `class` is reactive on the
-/// wrapper. The provider also wraps its children in the tooltip provider with
-/// a zero delay.
+/// wrapper. The provider wraps its children in the tooltip provider with a
+/// zero delay and registers the app-wide `CmdOrCtrl+B` shortcut, which
+/// toggles the sidebar through [`use_sidebar`].
 #[component]
 pub fn SidebarProvider(
     #[prop(default = true)] open: Prop<bool>,
@@ -566,6 +567,14 @@ pub fn SidebarProvider(
         inset_count: signal(0),
     };
     provide_context(context.clone());
+    let sidebar = use_sidebar();
+    use_shortcut(
+        Shortcut::parse("CmdOrCtrl+B").expect("valid shortcut"),
+        move |_cx| {
+            sidebar.toggle();
+            true
+        },
+    );
     let merged = {
         let user = class;
         let context = context.clone();

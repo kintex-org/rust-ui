@@ -22,7 +22,6 @@ dependencies: ["button","dialog","dropdown-menu","input","select","toast","toolt
 // dialog that pushes a toast on creation. All state lives in signals and all
 // colors come from theme tokens.
 
-use rui::events::{InputEvent, Key, KeyState};
 use rui::prelude::*;
 use rui::primitives::pressable::{Pressable, PressableProps};
 use rui::view::NodeRef;
@@ -76,31 +75,14 @@ const FIELD_CLASS: Class = tw!("flex flex-col gap-1.5");
 const FIELD_LABEL_CLASS: Class = tw!("text-sm font-medium");
 const DIALOG_ACTIONS_CLASS: Class = tw!("flex flex-col-reverse gap-2 sm:flex-row sm:justify-end");
 
-/// Whether the event is the sidebar shortcut: Cmd+B on macOS, Ctrl+B elsewhere.
-fn is_sidebar_shortcut(cx: &EventCtx<'_>) -> bool {
-    let InputEvent::Key(key) = cx.input() else {
-        return false;
-    };
-    let command = if cfg!(target_os = "macos") {
-        key.modifiers.meta && !key.modifiers.control
-    } else {
-        key.modifiers.control && !key.modifiers.meta
-    };
-    key.state == KeyState::Pressed
-        && !key.repeat
-        && command
-        && !key.modifiers.alt
-        && !key.modifiers.shift
-        && matches!(&key.key, Key::Character(text) if text.eq_ignore_ascii_case("b"))
-}
-
 /// An app shell with sidebar, header, content, dialog, and toast.
 ///
 /// The block owns its state: the selected workspace and navigation section,
 /// the dialog open state, and the project name live in signals. "New project"
 /// opens the dialog; "Create" pushes an info toast with the entered name and
-/// closes the dialog. The header button and Cmd+B (macOS) or Ctrl+B hide and
-/// show the sidebar; the shortcut needs the focus inside the shell. `class` is reactive and merges over the shell style.
+/// closes the dialog. The header button and the app-wide Cmd+B (macOS) or
+/// Ctrl+B shortcut hide and show the sidebar; the modal new-project dialog
+/// blocks the shortcut. `class` is reactive and merges over the shell style.
 #[component]
 pub fn AppShell(class: Prop<Class>) -> impl View {
     let merged = {
@@ -117,22 +99,19 @@ pub fn AppShell(class: Prop<Class>) -> impl View {
     let sidebar_open = signal(true);
     let sidebar_toggle = NodeRef::new();
     let toggle_sidebar = move || sidebar_open.update(|open| *open = !*open);
-    let on_shell_key = move |cx: &mut EventCtx<'_>| {
-        if is_sidebar_shortcut(cx) {
-            toggle_sidebar();
-            cx.prevent_default();
-        }
-    };
-    // Hiding the sidebar removes the focused element with it, so the focus
-    // moves to the toggle first.
-    let on_sidebar_key = {
-        let toggle = sidebar_toggle.clone();
-        move |cx: &mut EventCtx<'_>| {
-            if is_sidebar_shortcut(cx) {
-                toggle.focus();
+    let shortcut_toggle = sidebar_toggle.clone();
+    use_shortcut(
+        Shortcut::parse("CmdOrCtrl+B").expect("valid shortcut"),
+        move |cx| {
+            // Hiding the sidebar removes a focused element inside it, so focus
+            // moves to the toggle while it is still mounted.
+            if let Some(node) = shortcut_toggle.id() {
+                cx.focus(node);
             }
-        }
-    };
+            toggle_sidebar();
+            true
+        },
+    );
 
     let open_dialog = move || dialog_open.set(true);
     let content = {
@@ -184,13 +163,9 @@ pub fn AppShell(class: Prop<Class>) -> impl View {
     view! {
         <toast::ToastProvider queue={queue.clone()}>
             <tooltip::TooltipProvider>
-                <div class={merged} tabindex="-1" on:key-down={on_shell_key}>
+                <div class={merged} tabindex="-1">
                     <Show when={sidebar_open}>
-                        <aside
-                            class={SIDEBAR_CLASS}
-                            tabindex="-1"
-                            on:key-down={on_sidebar_key.clone()}
-                        >
+                        <aside class={SIDEBAR_CLASS} tabindex="-1">
                             <div class={BRAND_ROW_CLASS}>
                                 <span class={BRAND_MARK_CLASS}>"A"</span>
                                 <span class={BRAND_CLASS}>"Acme Inc"</span>

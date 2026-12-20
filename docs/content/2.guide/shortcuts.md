@@ -20,6 +20,15 @@ whose variant names the bad token.
 
 ## Palette, sidebar and toast shortcuts
 
+The registry items use the same API: `SidebarProvider` registers
+`CmdOrCtrl+B` and toggles through `use_sidebar().toggle()`, `ToastViewport`
+registers `Alt+T` with `.allow_in_modal(true)` to focus its notification
+region, the command dialog story registers `CmdOrCtrl+K` with
+`.allow_in_modal(true)` to toggle the palette, and `AppShell` registers its
+own `CmdOrCtrl+B`. `Kbd`, `KbdGroup`, `DropdownMenuShortcut`,
+`ContextMenuShortcut` and `CommandShortcut` accept a `Shortcut` and show its
+platform label, parts and spoken label.
+
 The three app-shell shortcuts are direct calls in the component body:
 
 ```rust

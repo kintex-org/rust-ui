@@ -1706,6 +1706,29 @@ text fields, AltGr/IME, repeats, overlays, modal filtering, matching layouts,
 cleanup, dynamic handlers), unit tests in `rui-core::shortcut`, and the
 accelerator agreement test in `rui-platform::menus`.
 
+**Registry wiring:** `Kbd` and `KbdGroup` take an optional `Shortcut` while
+keeping children-based use: `Kbd` shows the whole platform label and
+`KbdGroup` lays out `parts()`, both exposing `spoken_label()` as their
+accessible label. `DropdownMenuShortcut`, `ContextMenuShortcut` and
+`CommandShortcut` take an optional `Shortcut` (label plus spoken label) and
+still accept children; they display only and register nothing. `SidebarProvider`
+registers `CmdOrCtrl+B` through `use_shortcut` and toggles with
+`use_sidebar().toggle()`. `ToastViewport` registers `Alt+T` with
+`allow_in_modal(true)`, focusing a notification-landmark node mounted in a
+notification layer so focus can move there from a trapping modal. `AppShell`
+registers `CmdOrCtrl+B` with `use_shortcut` (focusing the toggle before hiding
+a focused sidebar item and staying blocked by its modal dialog); its old
+key-down path is removed so one press toggles once. The command dialog story
+registers `CmdOrCtrl+K` with `allow_in_modal(true)` to toggle the palette.
+Tests: `registry_app_shell_shortcut_is_app_wide_and_modal_blocked`,
+`registry_sidebar_provider_shortcut_toggles_once_and_cleans_up`,
+`registry_shortcuts_render_platform_labels_and_keep_children`,
+`registry_toast_viewport_focuses_notifications_with_alt_t`,
+`registry_toast_shortcut_works_inside_a_modal_dialog`,
+`registry_command_dialog_story_toggles_with_cmd_k` in
+`apps/registry-fixture/src/lib.rs`, plus the Kbd light/dark showcase
+snapshots.
+
 ### Scroll, Signal Channels and Paint Culling (M1)
 
 - **Metric and size signals:** `TreeHandle::scroll_metrics(node)` yields a

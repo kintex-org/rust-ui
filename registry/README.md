@@ -217,8 +217,9 @@ against it and produces a hostable registry directory with inline contents.
     on a mouse move without the primary button pressed; pointer cancel sends a
     Release to the captured target, while window focus loss sends neither a
     Release nor a Cancel, so the rail relies on the next move's button state.
-    Cookie persistence and the app-wide Cmd/Ctrl+B shortcut are not part of the
-    item; `use_sidebar().toggle()` can be called from such a handler.
+    Cookie persistence is not part of the item. `SidebarProvider` registers the
+    app-wide Cmd/Ctrl+B shortcut with `use_shortcut` and toggles through
+    `use_sidebar().toggle()`.
     `SidebarMenuSkeleton` takes a deterministic `width` percentage (default 70)
     instead of a random width.
   - Sheet uses `bg-overlay` instead of `bg-black/50`, adds `max-h-full`,
@@ -254,8 +255,10 @@ against it and produces a hostable registry directory with inline contents.
     It targets frameless Linux and Windows windows; on macOS the native
     traffic lights exist instead, and the item does not hide itself there.
   - The app shell's sidebar collapses without animation because the engine
-    knows no width transitions; the keyboard shortcut works as long as focus
-    is in the app shell.
+    knows no width transitions; the Cmd/Ctrl+B shortcut uses `use_shortcut`,
+    works without focus inside the shell, moves focus to the toggle when
+    hiding a focused sidebar item, and is blocked while the modal new-project
+    dialog is open.
   - Command's group heading receives its classes through `heading_class`
     instead of a child selector, and an item's optional `icon` carries its
     size and muted color itself; icons placed in the item children are not
@@ -271,7 +274,8 @@ against it and produces a hostable registry directory with inline contents.
     while the dialog is open. `placeholder:text-muted-foreground` and
     `scroll-py-1` are omitted, and `border-b` gets `border-border`.
     `CommandLoading` has no shadcn/ui counterpart and follows `CommandEmpty`.
-    `CommandShortcut` only shows its text and registers no shortcut.
+    `CommandShortcut` accepts an optional `Shortcut` alongside its children
+    and registers no shortcut.
 - Each component file is independently copyable, carries a short header
   comment, English rustdoc and at least one `#[story]` for the later headless
   preview. It uses only the facade `rui` and theme tokens; primitives come as
@@ -311,8 +315,10 @@ against it and produces a hostable registry directory with inline contents.
   accessible names, a reactive maximize/restore label and destructive close
   hover).
 - Display and feedback components:
-  - Kbd (`Kbd` for one key, `KbdGroup` for a combination). It only shows its
-    children and registers no shortcut.
+  - Kbd (`Kbd` for one key, `KbdGroup` for a combination). Both accept an
+    optional `Shortcut` and show its platform label (`Kbd`) or parts
+    (`KbdGroup`) with the spoken label for accessibility; children-based use
+    still works. They register no shortcut.
   - Spinner (rotating ring, role `status`, `label` defaults to "Loading").
     With reduced motion the ring stands still.
   - Skeleton (pulsing placeholder, hidden from accessibility).
@@ -364,7 +370,8 @@ against it and produces a hostable registry directory with inline contents.
   slide-in/out from the chosen edge), AlertDialog (confirmation modal with
   safe cancel focus), Popover (non-modal floating panel with 4 px distance),
   DropdownMenu (Trigger, Content, Item, CheckboxItem, RadioGroup/RadioItem
-  with dot SVG, Label, Separator, Shortcut, variant `destructive`,
+  with dot SVG, Label, Separator, Shortcut (optional `Shortcut` or children),
+  variant `destructive`,
   Sub/SubTrigger with chevron SVG/SubContent; highlighting via
   `data-[highlighted=true]:`, checkmark as SVG with `currentColor` stroke),
   ContextMenu (right-click menu at the mouse pointer), Select (trigger with
@@ -382,8 +389,9 @@ against it and produces a hostable registry directory with inline contents.
   Tooltip (Provider, Root, Trigger, content
   factory with arrow; opens without delay unless `delay` is set) and Toast
   (Provider with queue, viewport with `item_class`, `close_class`,
-  `action_class` and `cancel_class`; icons for info, success, warning, error
-  and a spinner for loading, up to two action buttons, replacing by id). Trigger and
+  `action_class` and `cancel_class`; Alt+T focuses the notification region
+  with `allow_in_modal(true)`; icons for info, success, warning, error and a
+  spinner for loading, up to two action buttons, replacing by id). Trigger and
   Close render a ready-made shadcn button without `as_child` and directly
   adopt the first child element with `as_child`, so that e.g. an own button
   keeps a single focus stop.
@@ -396,7 +404,8 @@ against it and produces a hostable registry directory with inline contents.
   app shell (`app-shell`, type `block`) pulls in Button, Dialog, DropdownMenu,
   Input, Select, Toast and Tooltip via `registry_dependencies`: sidebar with
   workspace select and navigation, header with toggle for the sidebar (also
-  Cmd+B or Ctrl+B), help tooltip on an icon button and user dropdown menu,
+  the app-wide Cmd+B or Ctrl+B shortcut), help tooltip on an icon button and
+  user dropdown menu,
   content area with "New project" dialog (input and buttons), which triggers
   a toast on "Create"; the state (workspace, section, dialog, project name)
   is held in signals. The icon SVGs are own, minimal geometry.

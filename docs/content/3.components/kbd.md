@@ -31,46 +31,82 @@ const KBD_GROUP_CLASS: Class = tw!("inline-flex items-center gap-1");
 
 /// A label showing one keyboard key or shortcut.
 ///
-/// The component only displays its children; it registers no shortcut.
+/// With a `shortcut`, it shows the platform-aware label and exposes the spoken
+/// label to assistive technology; without one it shows `children`. It
+/// registers no shortcut.
 #[component]
-pub fn Kbd(class: Prop<Class>, children: rui::Children) -> impl View {
+pub fn Kbd(
+    #[prop(default)] shortcut: Option<Shortcut>,
+    class: Prop<Class>,
+    children: rui::Children,
+) -> impl View {
     let merged = {
         let user = class;
         move || KBD_CLASS.merge(user.get())
     };
-    view! {
-        <span class={merged}>{children}</span>
+    let mut body = children;
+    let mut spoken = None;
+    if body.is_empty()
+        && let Some(shortcut) = shortcut
+    {
+        spoken = Some(shortcut.spoken_label());
+        body = body.child(rui::text(shortcut.label()));
     }
+    let mut kbd = view! {
+        <span class={merged}>{body}</span>
+    };
+    if let Some(spoken) = spoken {
+        kbd = kbd.label(spoken);
+    }
+    kbd
 }
 
 /// A row of keys that belong to one shortcut.
+///
+/// With a `shortcut`, each platform-aware part gets its own [`Kbd`]; without
+/// one it shows `children`. The spoken label names the group.
 #[component]
-pub fn KbdGroup(class: Prop<Class>, children: rui::Children) -> impl View {
+pub fn KbdGroup(
+    #[prop(default)] shortcut: Option<Shortcut>,
+    class: Prop<Class>,
+    children: rui::Children,
+) -> impl View {
     let merged = {
         let user = class;
         move || KBD_GROUP_CLASS.merge(user.get())
     };
-    view! {
-        <span class={merged}>{children}</span>
+    let mut body = children;
+    let mut spoken = None;
+    if body.is_empty()
+        && let Some(shortcut) = shortcut
+    {
+        spoken = Some(shortcut.spoken_label());
+        for part in shortcut.parts() {
+            body = body.child(Kbd(
+                KbdProps::builder()
+                    .class(Prop::Value(Class::EMPTY))
+                    .children(rui::Children::new().child(rui::text(part)))
+                    .build(),
+            ));
+        }
     }
+    let mut group = view! {
+        <span class={merged}>{body}</span>
+    };
+    if let Some(spoken) = spoken {
+        group = group.label(spoken);
+    }
+    group
 }
 
-/// A kbd story with single keys and a key combination.
+/// A kbd story with a whole shortcut and one rendered as separate keys.
 #[story]
 pub fn default() -> impl View {
+    let shortcut = Shortcut::parse("CmdOrCtrl+Shift+K").expect("valid shortcut");
     view! {
         <div class="flex flex-col items-center gap-4">
-            <KbdGroup>
-                <Kbd>"⌘"</Kbd>
-                <Kbd>"⇧"</Kbd>
-                <Kbd>"⌥"</Kbd>
-                <Kbd>"⌃"</Kbd>
-            </KbdGroup>
-            <KbdGroup>
-                <Kbd>"Ctrl"</Kbd>
-                <span class="text-sm">"+"</span>
-                <Kbd>"B"</Kbd>
-            </KbdGroup>
+            <Kbd shortcut={shortcut} />
+            <KbdGroup shortcut={shortcut} />
         </div>
     }
 }
