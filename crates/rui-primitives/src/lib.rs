@@ -62,6 +62,9 @@ pub mod select;
 /// Combobox: role `combobox`, typing filters, supports asynchronous results.
 pub mod combobox;
 
+/// Command: searchable list of actions with ranked filtering and keyboard navigation.
+pub mod command;
+
 /// Tabs: roles `tablist` and `tab`, arrow keys, manual or automatic activation.
 pub mod tabs;
 
