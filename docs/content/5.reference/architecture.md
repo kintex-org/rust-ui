@@ -2922,8 +2922,10 @@ body size (`max_body_bytes`, HTTP 413), concurrent connections
 `wait_for` timeout (`max_wait_timeout_ms`); `request_timeout_ms` limits the
 waiting time on the UI thread. Rejected connections beyond `max_connections`
 receive a 503 answer for at most 250 ms (bounded number of parallel
-rejections; beyond that they are closed immediately); `shutdown()` also closes
-these sockets and interrupts their waiting time. Failing `accept` calls
+rejections; beyond that they are closed immediately). After the answer the
+worker closes its sending side and reads on for at most 100 ms, so a client
+that is still sending receives the answer instead of a reset; `shutdown()` also
+closes these sockets and interrupts their waiting time. Failing `accept` calls
 (e.g. `EMFILE`) wait with a short backoff interruptible by shutdown
 (10 ms to 250 ms) instead of spinning fully. `shutdown()` and `Drop` set the
 shutdown signal, wake the accept loop via loopback connection, close active and

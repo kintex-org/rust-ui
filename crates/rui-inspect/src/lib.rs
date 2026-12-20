@@ -46,8 +46,9 @@
 //! `Origin` headers must match the bound loopback address to block DNS
 //! rebinding. Header size, body size, concurrent connections, and read time
 //! are bounded by [InspectLimits]; rejected connections get a bounded 503
-//! drain, concurrent rejections are capped, and repeated accept errors back
-//! off in a shutdown-interruptible wait. Tokens never appear in `Debug`
+//! drain and a short linger after the answer, concurrent rejections are
+//! capped, and repeated accept errors back off in a shutdown-interruptible
+//! wait. Tokens never appear in `Debug`
 //! output or error messages. Dropping or shutting down the server joins the
 //! server thread and frees the port.
 //!
