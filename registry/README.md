@@ -153,12 +153,15 @@ against it and produces a hostable registry directory with inline contents.
     highlighting (`has-aria-expanded:`) and checkbox cells
     (`[&:has([role=checkbox])]:pr-0`, `[&>[role=checkbox]]:translate-y-[2px]`)
     do not exist; the last body row keeps its bottom border unless it overrides
-    it with `border-b-0`, and `selected` drives the selected row state.
-    `align-middle` and `caption-bottom` are unavailable (rows use
-    `items-center`, the table omits `caption-bottom`), the table uses
-    `w-[max-content] min-w-full` so the overflow container measures the
-    shared tracks, cells add `min-w-0 truncate` instead of widening, and
-    `border-border` and `motion-reduce:transition-none` are explicit.
+    it with `border-b-0`, `TableFooter` provides a context so its rows omit the
+    bottom border (with several footer rows every footer row omits it), and
+    `selected` drives the selected row state and publishes `aria-selected`
+    only when it is provided. `align-middle` and `caption-bottom` are
+    unavailable (header cells and rows use `items-center`, the table omits
+    `caption-bottom`), the table uses `w-[max-content] min-w-full` so the
+    overflow container measures the shared tracks, cells add `min-w-0 truncate`
+    instead of widening, and `border-border` and
+    `motion-reduce:transition-none` are explicit.
   - Resizable uses `data-[orientation=…]:` instead of `aria-[orientation=…]:`;
     the `after:` hit area becomes an absolute child, and the grip rotates from
     the orientation context instead of a child selector. `cursor-col-resize`

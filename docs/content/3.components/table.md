@@ -24,15 +24,18 @@ stories: ["default","horizontal_scroll"]
 //   template, so `TableRow` adds `grid` and `Table` takes a `columns` prop.
 // - `TableHeader`'s `[&_tr]:border-b`, `TableBody`'s
 //   `[&_tr:last-child]:border-0` and `TableFooter`'s `[&>tr]:last:border-b-0`
-//   need child selectors that do not exist; rows carry `border-b` themselves
-//   and the last body row keeps its bottom border unless it overrides it with
-//   `class="border-b-0"`.
+//   need child selectors that do not exist; rows carry `border-b` themselves,
+//   the last body row keeps its bottom border unless it overrides it with
+//   `class="border-b-0"`, and `TableFooter` provides a context so its rows
+//   omit the bottom border. With several footer rows every footer row omits
+//   it, not only the last one.
 // - `has-aria-expanded:bg-muted/50` and the checkbox-cell child selectors
 //   `[&:has([role=checkbox])]:pr-0` and
 //   `[&>[role=checkbox]]:translate-y-[2px]` do not exist; selected rows use
 //   `data-[state=selected]:` from the `selected` prop.
-// - `align-middle` and `caption-bottom` utilities do not exist: rows add
-//   `items-center` for vertical alignment and the table omits `caption-bottom`.
+// - `align-middle` and `caption-bottom` utilities do not exist: header cells
+//   and rows add `items-center` for vertical alignment and the table omits
+//   `caption-bottom`.
 // - `Table` uses `w-[max-content] min-w-full` instead of `w-full` so the
 //   overflow container measures the shared tracks; cells add
 //   `min-w-0 truncate` to truncate instead of widening the table (pass
@@ -40,8 +43,8 @@ stories: ["default","horizontal_scroll"]
 // - `border-border` and `motion-reduce:transition-none` are explicit because
 //   the engine has no default border color and reduced motion disables
 //   transitions everywhere.
-// - `TableRow` sets `aria-selected` from `selected`; `Table` takes an optional
-//   `label` for its accessible name.
+// - `TableRow` sets `aria-selected` only when `selected` is provided; `Table`
+//   takes an optional `label` for its accessible name.
 // `class` is reactive on every part.
 
 use rui::prelude::*;
@@ -55,14 +58,20 @@ const FOOTER_CLASS: Class = tw!("border-t border-border bg-muted/50 font-medium"
 const ROW_CLASS: Class = tw!(
     "border-b border-border transition-colors hover:bg-muted/50 data-[state=selected]:bg-muted grid items-center motion-reduce:transition-none"
 );
-const HEAD_CLASS: Class =
-    tw!("h-10 px-2 text-left font-medium whitespace-nowrap text-foreground min-w-0 truncate");
+const HEAD_CLASS: Class = tw!(
+    "h-10 px-2 text-left font-medium whitespace-nowrap text-foreground min-w-0 truncate flex flex-col justify-center"
+);
 const CELL_CLASS: Class = tw!("p-2 whitespace-nowrap min-w-0 truncate");
+const FOOTER_ROW_CLASS: Class = tw!("border-b-0");
 const CAPTION_CLASS: Class = tw!("mt-4 text-sm text-muted-foreground");
 
 /// Column template provided by [`Table`] to every row.
 #[derive(Clone)]
 struct TableColumns(Prop<Class>);
+
+/// Marks rows inside [`TableFooter`] so they omit their bottom border.
+#[derive(Clone)]
+struct TableFooterContext;
 
 /// A table with an explicit grid column template shared by all rows.
 ///
@@ -133,6 +142,7 @@ pub fn TableBody(class: Prop<Class>, children: rui::Children) -> impl View {
 /// `class` is reactive and merges over the footer style.
 #[component]
 pub fn TableFooter(class: Prop<Class>, children: rui::Children) -> impl View {
+    provide_context(TableFooterContext);
     let merged = {
         let user = class;
         move || FOOTER_CLASS.merge(user.get())
@@ -140,31 +150,95 @@ pub fn TableFooter(class: Prop<Class>, children: rui::Children) -> impl View {
     view! { <div class={merged}>{children}</div> }
 }
 
+/// Presence and value of a [`TableRow`]'s selected state.
+///
+/// The `selected` prop accepts a `bool`, signal, memo, or `Prop<bool>` through
+/// `IntoProp`; omitting it leaves the row without selection state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowSelection(Option<bool>);
+
+/// Marker selecting a plain boolean for [`RowSelection`].
+#[doc(hidden)]
+pub struct SelectionValueTag;
+/// Marker selecting a signal for [`RowSelection`].
+#[doc(hidden)]
+pub struct SelectionSignalTag;
+/// Marker selecting a memo for [`RowSelection`].
+#[doc(hidden)]
+pub struct SelectionMemoTag;
+/// Marker selecting a stored prop for [`RowSelection`].
+#[doc(hidden)]
+pub struct SelectionPropTag;
+
+impl rui::reactive::IntoProp<RowSelection, SelectionValueTag> for bool {
+    fn into_prop(self) -> Prop<RowSelection> {
+        Prop::Value(RowSelection(Some(self)))
+    }
+}
+
+impl rui::reactive::IntoProp<RowSelection, SelectionSignalTag> for rui::reactive::Signal<bool> {
+    fn into_prop(self) -> Prop<RowSelection> {
+        Prop::closure(move || RowSelection(Some(self.get())))
+    }
+}
+
+impl rui::reactive::IntoProp<RowSelection, SelectionMemoTag> for rui::reactive::Memo<bool> {
+    fn into_prop(self) -> Prop<RowSelection> {
+        Prop::closure(move || RowSelection(Some(self.get())))
+    }
+}
+
+impl rui::reactive::IntoProp<RowSelection, SelectionPropTag> for Prop<bool> {
+    fn into_prop(self) -> Prop<RowSelection> {
+        Prop::closure(move || RowSelection(Some(self.get())))
+    }
+}
+
 /// A row of the table, laid out on the shared column template.
 ///
 /// `selected` drives the selected row state (`data-state="selected"` and
-/// `aria-selected`) and may be reactive. `class` is reactive and merges over
-/// the row style.
+/// `aria-selected`); set it to `true` or `false` (or a reactive value) to
+/// publish `aria-selected`, and omit it for rows that are not selectable.
+/// `class` is reactive and merges over the row style.
 #[component]
 pub fn TableRow(
-    #[prop(default)] selected: Prop<bool>,
+    #[prop(default)] selected: Prop<RowSelection>,
     class: Prop<Class>,
     children: rui::Children,
 ) -> impl View {
     let columns = use_context::<TableColumns>()
         .map(|columns| columns.0)
         .unwrap_or(Prop::Value(DEFAULT_COLUMNS));
+    let in_footer = use_context::<TableFooterContext>().is_some();
     let merged = {
         let user = class;
-        move || ROW_CLASS.merge(columns.get()).merge(user.get())
+        move || {
+            let base = if in_footer {
+                ROW_CLASS.merge(FOOTER_ROW_CLASS)
+            } else {
+                ROW_CLASS
+            };
+            base.merge(columns.get()).merge(user.get())
+        }
     };
     let state = {
         let selected = selected.clone();
-        move || selected.get().then(|| String::from("selected"))
+        move || {
+            selected
+                .get()
+                .0
+                .filter(|selected| *selected)
+                .map(|_| String::from("selected"))
+        }
     };
     let aria_selected = {
         let selected = selected;
-        move || Some(if selected.get() { "true" } else { "false" }.to_string())
+        move || {
+            selected
+                .get()
+                .0
+                .map(|selected| if selected { "true" } else { "false" }.to_string())
+        }
     };
     view! {
         <div
@@ -193,9 +267,7 @@ pub fn TableHead(class: Prop<Class>, children: rui::Children) -> impl View {
     }
 }
 
-/// A body cell. The column can also use `role="rowheader"` through the
-/// primitive's role attribute when the first cell names its row; this helper
-/// renders the regular `cell` role.
+/// A body cell.
 ///
 /// `class` is reactive and merges over the cell style; long text truncates
 /// unless the class opts out.
@@ -238,7 +310,7 @@ pub fn default() -> impl View {
                 class="rounded-lg border border-border"
             >
                 <TableHeader>
-                    <TableRow selected={false}>
+                    <TableRow>
                         <TableHead>"Invoice"</TableHead>
                         <TableHead>"Status"</TableHead>
                         <TableHead class="text-right">"Method"</TableHead>
@@ -262,7 +334,7 @@ pub fn default() -> impl View {
                     </TableRow>
                 </TableBody>
                 <TableFooter>
-                    <TableRow selected={false}>
+                    <TableRow>
                         <TableCell class="col-span-2">"Total"</TableCell>
                         <TableCell class="text-right">"$2,500.00"</TableCell>
                     </TableRow>
@@ -291,7 +363,7 @@ pub fn horizontal_scroll() -> impl View {
                 class="rounded-lg border border-border"
             >
                 <TableHeader>
-                    <TableRow selected={false}>
+                    <TableRow>
                         <TableHead>"Workspace"</TableHead>
                         <TableHead>"Description"</TableHead>
                         <TableHead>"Status"</TableHead>
@@ -299,7 +371,7 @@ pub fn horizontal_scroll() -> impl View {
                 </TableHeader>
                 <TableBody>
                     <For each={rows.to_vec()} key={|row: &(&'static str, &'static str, &'static str)| row.0}>
-                        <TableRow selected={false}>
+                        <TableRow>
                             <TableCell>{item.0}</TableCell>
                             <TableCell>{item.1}</TableCell>
                             <TableCell>{item.2}</TableCell>
