@@ -335,6 +335,8 @@ struct CachedRichGeometry {
     layout: Rc<dyn TextLayout>,
     span_nodes: Vec<NodeId>,
     inline_nodes: Vec<InlineNode>,
+    /// Selection rectangles of every span of the layout.
+    span_rects: Vec<Vec<Rect>>,
     boxes: Vec<InlineBoxes>,
 }
 
@@ -2537,16 +2539,9 @@ fn line_index_for_y(boxes: &[(f32, f32)], y: f32) -> usize {
     boxes.len() - 1
 }
 
-fn span_line_fragments(
-    layout: &dyn TextLayout,
-    range: std::ops::Range<usize>,
-    boxes: &[(f32, f32)],
-) -> Vec<LineFragment> {
-    if range.start >= range.end {
-        return Vec::new();
-    }
+fn span_line_fragments(rects: &[Rect], boxes: &[(f32, f32)]) -> Vec<LineFragment> {
     let mut fragments = Vec::new();
-    for rect in layout.selection_rects(range) {
+    for rect in rects {
         if rect.size.width <= 0.0 || rect.size.height <= 0.0 {
             continue;
         }
@@ -2572,9 +2567,8 @@ fn span_line_fragments(
 fn collect_inline_fragments(
     tree: &UiTree,
     parent: NodeId,
-    layout: &dyn TextLayout,
     boxes: &[(f32, f32)],
-    span_ranges: &[std::ops::Range<usize>],
+    span_rects: &[Vec<Rect>],
     span_index_by_node: &FastMap<NodeId, usize>,
     fragments_by_node: &mut FastMap<NodeId, Vec<LineFragment>>,
 ) -> Vec<LineFragment> {
@@ -2594,9 +2588,8 @@ fn collect_inline_fragments(
                 let fragments = collect_inline_fragments(
                     tree,
                     child_id,
-                    layout,
                     boxes,
-                    span_ranges,
+                    span_rects,
                     span_index_by_node,
                     fragments_by_node,
                 );
@@ -2605,8 +2598,8 @@ fn collect_inline_fragments(
             NodeKind::Text { .. } => {
                 let fragments = span_index_by_node
                     .get(&child_id)
-                    .and_then(|index| span_ranges.get(*index).cloned())
-                    .map(|range| span_line_fragments(layout, range, boxes))
+                    .and_then(|index| span_rects.get(*index))
+                    .map(|rects| span_line_fragments(rects, boxes))
                     .unwrap_or_default();
                 fragments_by_node.insert(child_id, fragments.clone());
                 merge_line_fragments(&mut result, &fragments);
@@ -2615,9 +2608,8 @@ fn collect_inline_fragments(
                 let mut fragments = collect_inline_fragments(
                     tree,
                     child_id,
-                    layout,
                     boxes,
-                    span_ranges,
+                    span_rects,
                     span_index_by_node,
                     fragments_by_node,
                 );
@@ -2676,6 +2668,7 @@ fn compute_rich_text_geometry(
     tree: &UiTree,
     rich_id: NodeId,
     layout: &dyn TextLayout,
+    span_rects: &[Vec<Rect>],
     span_nodes: &[NodeId],
 ) -> Vec<InlineBoxes> {
     #[cfg(test)]
@@ -2684,7 +2677,6 @@ fn compute_rich_text_geometry(
         return Vec::new();
     };
     let boxes = line_boxes(layout);
-    let span_ranges = layout.span_ranges();
     let mut span_index_by_node = FastMap::default();
     for (index, node) in span_nodes.iter().enumerate() {
         span_index_by_node.insert(*node, index);
@@ -2693,9 +2685,8 @@ fn compute_rich_text_geometry(
     let _ = collect_inline_fragments(
         tree,
         rich_id,
-        layout,
         &boxes,
-        span_ranges,
+        span_rects,
         &span_index_by_node,
         &mut fragments_by_node,
     );
@@ -2767,13 +2758,16 @@ fn refresh_rich_geometry(tree: &UiTree, state: &mut RootState, id: NodeId) {
     }) {
         return;
     }
-    let boxes = compute_rich_text_geometry(tree, id, layout.as_ref(), &text.span_nodes);
+    let span_rects = layout.span_rects();
+    let boxes =
+        compute_rich_text_geometry(tree, id, layout.as_ref(), &span_rects, &text.span_nodes);
     state.rich_geometry.insert(
         id,
         CachedRichGeometry {
             layout: Rc::clone(layout),
             span_nodes: text.span_nodes.clone(),
             inline_nodes,
+            span_rects,
             boxes,
         },
     );
@@ -4405,25 +4399,20 @@ fn paint_rich_text_content(
     }
 
     // Decorations use the color of the span they underline or strike through.
-    // The span fragments are computed once per paint, not once per decoration.
+    // Their rectangles are known from the layout pass of the same layout.
     let decorations = layout.decorations();
-    let span_fragments: Vec<Vec<Rect>> = if decorations.is_empty() {
-        Vec::new()
-    } else {
-        span_ranges
-            .iter()
-            .map(|range| {
-                if range.start < range.end {
-                    layout.selection_rects(range.clone())
-                } else {
-                    Vec::new()
-                }
-            })
-            .collect()
+    let computed;
+    let span_fragments: &[Vec<Rect>] = match state.rich_geometry.get(&rich_id) {
+        _ if decorations.is_empty() => &[],
+        Some(cached) if Rc::ptr_eq(&cached.layout, layout) => &cached.span_rects,
+        _ => {
+            computed = layout.span_rects();
+            &computed
+        }
     };
     for decoration in decorations {
         let color = rich_decoration_color(
-            &span_fragments,
+            span_fragments,
             &span_colors,
             style.foreground,
             decoration.rect,

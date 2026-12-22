@@ -587,7 +587,9 @@ min and max content differ and text can shrink in flex lines.
   input span (empty ranges for spans dropped by whitespace collapsing or
   truncation; the ellipsis extends the range of the span whose style it uses;
   the returned slice has the input span count). Both new methods have defaults
-  (`""` and `&[]`) so that stubs keep compiling. `word_range(Point) ->
+  (`""` and `&[]`) so that stubs keep compiling. `span_rects() -> Vec<Vec<Rect>>`
+  returns the selection rectangles of every span; the default calls
+  `selection_rects` per span, Parley walks the lines once. `word_range(Point) ->
   Option<Range<usize>>` returns the word at a point; the default splits by character
   class, Parley by Unicode words. `LineMetrics { range, baseline, height }`
   describes a visible line. `TextDecorationLine { rect, color }` describes
@@ -1258,7 +1260,9 @@ other modules use safe wrappers.
      root. Inline descendants are not layout nodes; layout changes in their
      subtree mark the rich text node dirty, and after layout the pipeline derives
      per-line fragment rectangles for every inline text/element node from
-     `TextLayout::span_ranges`/`selection_rects` plus element padding. Each
+     `TextLayout::span_rects` plus element padding. They are kept relative to the
+     content origin and computed again only when the shaped layout or the inline
+     nodes (structure, visibility, padding) change. Each
      inline node's `bounds` is the union of its fragments (for `bounds()`,
      `scroll_into_view()` and accessibility); fragments are stored relative to the
      bounds for hit testing. Images without size specifications measure their intrinsic size via the
