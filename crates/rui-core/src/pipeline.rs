@@ -4137,15 +4137,31 @@ fn node_is_culled(
     }
 }
 
-fn span_index_for_byte(ranges: &[std::ops::Range<usize>], byte: usize) -> Option<usize> {
-    ranges
-        .iter()
-        .position(|range| range.start <= byte && byte < range.end)
-        .or_else(|| {
-            ranges
-                .iter()
-                .rposition(|range| range.end == byte && range.start < range.end)
-        })
+/// Finds the span that contains a byte of the laid-out text.
+struct SpanLookup {
+    /// Non-empty span ranges in text order with their span index.
+    spans: Vec<(std::ops::Range<usize>, usize)>,
+}
+
+impl SpanLookup {
+    fn new(ranges: &[std::ops::Range<usize>]) -> Self {
+        let mut spans: Vec<_> = ranges
+            .iter()
+            .enumerate()
+            .filter(|(_, range)| range.start < range.end)
+            .map(|(index, range)| (range.clone(), index))
+            .collect();
+        spans.sort_by_key(|(range, _)| range.start);
+        Self { spans }
+    }
+
+    /// Returns the span at `byte`. The end of a span belongs to it when no
+    /// other span starts there.
+    fn find(&self, byte: usize) -> Option<usize> {
+        let next = self.spans.partition_point(|(range, _)| range.start <= byte);
+        let (range, index) = self.spans.get(next.checked_sub(1)?)?;
+        (byte <= range.end).then_some(*index)
+    }
 }
 
 fn collect_rich_inline_elements(tree: &UiTree, parent: NodeId, out: &mut Vec<NodeId>) {
@@ -4367,11 +4383,12 @@ fn paint_rich_text_content(
 
     // Glyph runs, splitting at span color boundaries so one shaped layout can
     // paint multiple colors without reshaping.
+    let spans = SpanLookup::new(span_ranges);
     for run in layout.glyph_runs() {
         let mut current_color: Option<Rgba> = None;
         let mut glyphs = Vec::new();
         for mut glyph in run.glyphs {
-            let span = span_index_for_byte(span_ranges, glyph.cluster);
+            let span = spans.find(glyph.cluster);
             let color = span
                 .and_then(|index| span_colors.get(index).copied())
                 .unwrap_or(style.foreground);
@@ -6331,5 +6348,26 @@ mod tests {
         content.set(String::from("abc"));
         assert_eq!(frame(&mut tree), 1, "a new text computes once");
         assert_eq!(tree.node(run).unwrap().bounds.origin.x, 30.0);
+    }
+
+    #[test]
+    fn span_lookup_equals_a_scan_of_all_ranges() {
+        fn scan(ranges: &[std::ops::Range<usize>], byte: usize) -> Option<usize> {
+            ranges
+                .iter()
+                .position(|range| range.contains(&byte))
+                .or_else(|| {
+                    ranges
+                        .iter()
+                        .rposition(|range| range.end == byte && !range.is_empty())
+                })
+        }
+        // Empty spans keep `0..0`, and collapsed text can leave gaps.
+        let ranges = [0..0, 0..3, 3..4, 0..0, 6..9, 9..9, 9..12];
+        let lookup = SpanLookup::new(&ranges);
+        for byte in 0..15 {
+            assert_eq!(lookup.find(byte), scan(&ranges, byte), "byte {byte}");
+        }
+        assert_eq!(SpanLookup::new(&[]).find(0), None);
     }
 }
