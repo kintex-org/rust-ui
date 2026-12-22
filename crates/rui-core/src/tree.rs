@@ -2189,6 +2189,7 @@ impl UiTree {
         let animations_pending = self.has_pending_animations();
         if self.pipeline.roots.values().any(|state| {
             state.pending_frame
+                || state.has_cleanup_work()
                 || state
                     .presence_exits
                     .iter()
@@ -4145,12 +4146,8 @@ impl UiTree {
     /// assert!(tree.node(child).is_none());
     /// ```
     pub fn remove_subtree(&mut self, id: NodeId) {
-        let _ = self.remove_subtree_collect(id);
-    }
-
-    pub(crate) fn remove_subtree_collect(&mut self, id: NodeId) -> Vec<NodeId> {
         if self.node(id).is_none() {
-            return Vec::new();
+            return;
         }
         let root_id = self.root_ancestor(id);
         let mut subtree = Vec::new();
@@ -4335,11 +4332,6 @@ impl UiTree {
             self.set_focus_inner(None, false, &input, true);
         }
         self.pipeline.record_removed(root_id, &subtree, was_root);
-        if let Some(overlay_root) = self.overlay_root
-            && overlay_root != root_id
-        {
-            self.pipeline.record_removed(overlay_root, &subtree, false);
-        }
         {
             let mut shared = self.shared.borrow_mut();
             for node in &subtree {
@@ -4360,7 +4352,6 @@ impl UiTree {
         for node in &subtree {
             self.release_node_slot(*node);
         }
-        subtree
     }
 
     pub(crate) fn root_ancestor(&self, id: NodeId) -> NodeId {
