@@ -1738,7 +1738,10 @@ snapshots.
 - **Metric and size signals:** `TreeHandle::scroll_metrics(node)` yields a
   `Signal<ScrollMetrics>` (`offset`, `viewport`, `content`); `TreeHandle::size_signal(node)`
   a `Signal<Size>` (border box size, like a ResizeObserver). The signals arise
-  lazily in the tree's owner so that they outlive individual consumers. After every
+  lazily in the tree's owner so that they outlive individual consumers. When their
+  node is removed they are released at the end of the frame, or as soon as no effect
+  or memo observes them any more; read a handle that may outlive the node with
+  `try_get`. The position signals of closed overlays are released the same way. After every
   layout/scroll/structure round, `publish_metrics` collects changed values under a short
   borrow, releases them and only then sets the signals; this way effects run outside
   the borrow and can request new child updates, invalidations or

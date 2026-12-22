@@ -1189,7 +1189,9 @@ impl TreeHandle {
     /// Returns a reactive signal tracking the scroll metrics of a node.
     /// The signal is created lazily in the tree owner (so it outlives
     /// individual consumers) and updated after each layout pass when the
-    /// metrics actually change.
+    /// metrics actually change. It is released after the node is removed and
+    /// no effect or memo observes it any more; read a handle that may outlive
+    /// the node with [`Signal::try_get`](crate::reactive::Signal::try_get).
     ///
     /// ```rust
     /// use rui_core::tree::UiTree;
@@ -1223,6 +1225,7 @@ impl TreeHandle {
 
     /// Returns a reactive signal tracking the border-box size of a node,
     /// updated after each layout pass. Equivalent to a ResizeObserver.
+    /// It lives as long as the signal of [`TreeHandle::scroll_metrics`].
     ///
     /// ```rust
     /// use rui_core::tree::UiTree;
@@ -2036,6 +2039,8 @@ pub struct UiTree {
     pub(crate) force_frame: bool,
     focus_dispatch_depth: usize,
     pub(crate) pipeline: PipelineState,
+    /// Signals of removed nodes and overlays, released at the end of a frame.
+    retired_signals: Vec<crate::reactive::EntityId>,
     pub(crate) scroll_lock_count: usize,
     /// Monotonic counter bumped whenever a node's scroll offset changes.
     scroll_revision: u64,
@@ -2118,6 +2123,7 @@ impl UiTree {
             force_frame: false,
             focus_dispatch_depth: 0,
             pipeline: PipelineState::default(),
+            retired_signals: Vec::new(),
             scroll_lock_count: 0,
             scroll_revision: 0,
             sticky_node_count: 0,
@@ -3170,7 +3176,11 @@ impl UiTree {
         self.text_selection.reset();
         self.focus_dispatch_depth = 0;
         self.overlay_root = None;
-        self.overlay_entries.clear();
+        self.retired_signals.extend(
+            self.overlay_entries
+                .drain(..)
+                .map(|entry| entry.position_signal.entity_id()),
+        );
         self.shortcut_registry.borrow_mut().clear();
         self.overlay_next_id = 0;
         self.explicit_scroll_locks = 0;
@@ -4260,8 +4270,14 @@ impl UiTree {
                 self.mark_all_access_dirty();
             }
         }
-        self.overlay_entries
-            .retain(|entry| !removed_overlay_ids.contains(&entry.id));
+        let retired_signals = &mut self.retired_signals;
+        self.overlay_entries.retain(|entry| {
+            let removed = removed_overlay_ids.contains(&entry.id);
+            if removed {
+                retired_signals.push(entry.position_signal.entity_id());
+            }
+            !removed
+        });
         self.sync_overlay_layer_order();
         let (_, restore) = self
             .focus
@@ -4458,6 +4474,14 @@ impl UiTree {
         shared.timers.iter().map(|timer| timer.deadline).min()
     }
 
+    /// Releases the signals of removed nodes and overlays. The tree owns them,
+    /// so they would otherwise live as long as the tree. A signal that is
+    /// still observed waits until its last observer is gone.
+    fn release_retired_signals(&mut self) {
+        self.retired_signals
+            .retain(|id| !crate::reactive::release_unobserved_signal(*id));
+    }
+
     pub(crate) fn begin_frame(&self) {
         {
             let mut shared = self.shared.borrow_mut();
@@ -4467,7 +4491,8 @@ impl UiTree {
         self.publish_focus_state();
     }
 
-    pub(crate) fn end_frame(&self) {
+    pub(crate) fn end_frame(&mut self) {
+        self.release_retired_signals();
         let callback = {
             let mut shared = self.shared.borrow_mut();
             if shared.frame_requested {
@@ -6934,8 +6959,18 @@ impl UiTree {
             // Remove reactive signals associated with this node (C17).
             {
                 let mut shared = self.shared.borrow_mut();
-                shared.scroll_metrics_signals.remove(&id);
-                shared.size_signals.remove(&id);
+                self.retired_signals.extend(
+                    shared
+                        .scroll_metrics_signals
+                        .remove(&id)
+                        .map(|signal| signal.entity_id()),
+                );
+                self.retired_signals.extend(
+                    shared
+                        .size_signals
+                        .remove(&id)
+                        .map(|signal| signal.entity_id()),
+                );
                 self.text_selection.remove_rows(id);
             }
             if let Some(generation) = self.node_generations.get_mut(index) {

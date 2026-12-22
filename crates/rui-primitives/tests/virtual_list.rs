@@ -2596,3 +2596,46 @@ fn measured_width_change_remeasures_deviating_last_row() {
     );
     assert!(!app.needs_frame());
 }
+
+#[test]
+fn remounting_a_measured_list_releases_its_row_signals() {
+    let shown = signal(false);
+    let slot: Rc<RefCell<Option<VirtualListHandle>>> = Rc::new(RefCell::new(None));
+    let handle_slot = Rc::clone(&slot);
+    let view = div().child(move || {
+        let handle_slot = Rc::clone(&handle_slot);
+        shown.get().then(move || {
+            VirtualList::new(
+                (0..50_u32).collect::<Vec<_>>(),
+                |item| *item,
+                |item, _| div().child(text(format!("Row {item}"))),
+            )
+            .row_height_mode(RowHeightMode::Measured { estimated: 24.0 })
+            .follow_end(true)
+            .handle(handle_slot)
+            .class(style_class(|style| {
+                style.prop(StyleProp::Height(Length::Px(200.0)))
+            }))
+        })
+    });
+    let Some(mut app) = make_app(view) else {
+        return;
+    };
+    let toggle = |app: &mut HeadlessApp| {
+        shown.set(!shown.get_untracked());
+        for _ in 0..2 {
+            app.advance_time(Duration::from_millis(16)).expect("frame");
+        }
+        app.tree().owner().signals().len()
+    };
+    let mounted = toggle(&mut app);
+    let unmounted = toggle(&mut app);
+    for _ in 0..20 {
+        assert_eq!(toggle(&mut app), mounted);
+        assert_eq!(toggle(&mut app), unmounted);
+    }
+    // The app may still hold the handle of the list that is gone.
+    let handle = slot.borrow().clone().expect("handle");
+    handle.scroll_to_index(3, ScrollAlign::Nearest);
+    handle.scroll_to_end();
+}

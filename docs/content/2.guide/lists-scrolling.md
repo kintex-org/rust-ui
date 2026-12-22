@@ -59,7 +59,8 @@ Programmatically you control scroll containers via `TreeHandle` (from
 - `scroll_to(node, Point)`: sets the offset,
 - `scroll_into_view(node)`: scrolls the node into view,
 - `scroll_metrics(node)`: reactive `Signal<ScrollMetrics>` with `offset`,
-  `viewport` and `content`,
+  `viewport` and `content`; it is released with its node, so read a handle
+  that may outlive the node with `try_get`,
 - `UiTree::lock_scroll()` / `unlock_scroll()`: locks input-driven
   scrolling (nestable); programmatic `scroll_to` requests remain
   effective.

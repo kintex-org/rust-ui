@@ -230,8 +230,7 @@ struct OrientationContext {
 /// viewport has not mounted yet. Tracks both the outer context signal and
 /// the inner tree metrics signal.
 fn read_metrics(context: &ScrollAreaContext) -> Option<ScrollMetrics> {
-    let inner = context.metrics().get()?;
-    Some(inner.get())
+    context.metrics().get()?.try_get()
 }
 
 /// Props for [`Root`].
@@ -532,7 +531,7 @@ impl View for ViewportView {
                     .role(AccessRole::Group)
                     .label(label)
                     .attr("tabindex", move || {
-                        let metrics = published.get()?.get();
+                        let metrics = published.get()?.try_get()?;
                         let overflows = metrics.content.height > metrics.viewport.height
                             || metrics.content.width > metrics.viewport.width;
                         overflows.then(|| String::from("0"))
@@ -766,7 +765,9 @@ impl View for ScrollbarView {
                 else {
                     return;
                 };
-                let m = metrics_sig.get_untracked();
+                let Some(m) = metrics_sig.try_get_untracked() else {
+                    return;
+                };
                 let Some(pos) = cx.pointer_position() else {
                     return;
                 };
@@ -1008,7 +1009,7 @@ impl View for ThumbView {
             let Some(track_size) = track_size_for_class.get() else {
                 return Class::EMPTY;
             };
-            track_size.get();
+            let _ = track_size.try_get();
             let Some(track_node) = track_node_for_class.get() else {
                 return Class::EMPTY;
             };
@@ -1100,12 +1101,15 @@ impl View for ThumbView {
                 else {
                     return;
                 };
+                let Some(start_offset) = metrics_sig.try_get_untracked().map(|m| m.offset) else {
+                    return;
+                };
                 *drag_source_down.borrow_mut() = Some(cx.current_target());
                 dragging_down.set(true);
                 if let Some(pos) = cx.pointer_position() {
                     *drag_start_pointer_down.borrow_mut() = pos;
                 }
-                *drag_start_offset_down.borrow_mut() = metrics_sig.get_untracked().offset;
+                *drag_start_offset_down.borrow_mut() = start_offset;
                 cx.capture_pointer();
                 cx.prevent_default();
             })
@@ -1145,7 +1149,9 @@ impl View for ThumbView {
                     dragging_drag.set(false);
                     return;
                 };
-                let m = metrics_sig.get_untracked();
+                let Some(m) = metrics_sig.try_get_untracked() else {
+                    return;
+                };
                 let track_len = {
                     let Some(track_node) = track_node_for_drag.get_untracked() else {
                         return;

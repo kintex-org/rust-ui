@@ -5858,3 +5858,73 @@ fn color_scheme_override_reaches_the_window_frame() {
         ]
     );
 }
+
+/// Signals the tree itself holds, such as those behind `size_signal`.
+fn tree_signals(tree: &UiTree) -> usize {
+    tree.owner().signals().len()
+}
+
+#[test]
+fn signals_of_removed_nodes_are_released() {
+    let mut tree = UiTree::new();
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    let root = tree.mount_view(div());
+    let start = tree_signals(&tree);
+    for _ in 0..10 {
+        let child = tree.mount_child(root, div());
+        let size = tree.handle().size_signal(child);
+        let metrics = tree.handle().scroll_metrics(child);
+        assert_eq!(tree_signals(&tree), start + 2);
+        tree.remove_subtree(child);
+        frame(&mut tree, &mut layout, &mut text);
+        assert_eq!(size.try_get_untracked(), None);
+        assert_eq!(metrics.try_get_untracked(), None);
+    }
+    assert_eq!(tree_signals(&tree), start);
+}
+
+#[test]
+fn an_observed_signal_outlives_its_node_until_the_observer_is_gone() {
+    let mut tree = UiTree::new();
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    let root = tree.mount_view(div());
+    let start = tree_signals(&tree);
+    let child = tree.mount_child(root, div());
+    let size = tree.handle().size_signal(child);
+    let trigger = signal(0);
+    let runs = Rc::new(Cell::new(0));
+    let seen = Rc::clone(&runs);
+    let observer = effect(move || {
+        let _ = trigger.get();
+        let _ = size.get();
+        seen.set(seen.get() + 1);
+    });
+    tree.remove_subtree(child);
+    frame(&mut tree, &mut layout, &mut text);
+    // Reading the signal again must not hit a released handle.
+    trigger.set(1);
+    assert_eq!(runs.get(), 2);
+    observer.dispose();
+    frame(&mut tree, &mut layout, &mut text);
+    assert_eq!(size.try_get_untracked(), None);
+    assert_eq!(tree_signals(&tree), start);
+}
+
+#[test]
+fn closed_overlays_release_their_position_signal() {
+    let mut tree = UiTree::new();
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    let root = tree.mount_view(div());
+    let mut counts = Vec::new();
+    for _ in 0..5 {
+        let portal = tree.mount_child(root, Portal::new().child(div()));
+        frame(&mut tree, &mut layout, &mut text);
+        tree.remove_subtree(portal);
+        frame(&mut tree, &mut layout, &mut text);
+        counts.push(tree_signals(&tree));
+    }
+    assert_eq!(counts, vec![counts[0]; 5]);
+}
