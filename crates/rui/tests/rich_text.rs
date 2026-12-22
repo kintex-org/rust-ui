@@ -979,3 +979,157 @@ fn rich_text_inherits_ancestor_animated_foreground_like_plain_text() {
         rich_run.color.to_u8()
     );
 }
+
+/// Values an inline geometry depends on, one signal per step of the test.
+#[derive(Clone, Copy)]
+struct InlineState {
+    hidden: rui::Signal<bool>,
+    outer_padding: rui::Signal<bool>,
+    border: rui::Signal<bool>,
+    spacer: rui::Signal<bool>,
+    tail: rui::Signal<String>,
+}
+
+impl InlineState {
+    fn new() -> Self {
+        Self {
+            hidden: rui::signal(false),
+            outer_padding: rui::signal(false),
+            border: rui::signal(false),
+            spacer: rui::signal(false),
+            tail: rui::signal(String::from("and a tail")),
+        }
+    }
+
+    fn copy(self) -> Self {
+        Self {
+            hidden: rui::signal(self.hidden.get_untracked()),
+            outer_padding: rui::signal(self.outer_padding.get_untracked()),
+            border: rui::signal(self.border.get_untracked()),
+            spacer: rui::signal(self.spacer.get_untracked()),
+            tail: rui::signal(self.tail.get_untracked()),
+        }
+    }
+
+    fn view(self) -> rui::Element {
+        div()
+            .class(class("flex flex-col w-full"))
+            .child(div().class(move || class(if self.spacer.get() { "h-[37px]" } else { "h-0" })))
+            .child(
+                rich_text()
+                    .class(move || {
+                        class(if self.border.get() {
+                            "text-sm border-2 p-3"
+                        } else {
+                            "text-sm"
+                        })
+                    })
+                    .child(text("Some words before "))
+                    .child(
+                        div()
+                            .class(move || {
+                                // The summed padding of the span stays the same.
+                                class(if self.outer_padding.get() {
+                                    "bg-[#ff0000] px-2"
+                                } else {
+                                    "bg-[#ff0000] px-0"
+                                })
+                            })
+                            .child(
+                                div()
+                                    .class(move || {
+                                        class(if self.outer_padding.get() {
+                                            "bg-[#00ff00] px-0"
+                                        } else {
+                                            "bg-[#00ff00] px-2"
+                                        })
+                                    })
+                                    .child(text("a padded run that wraps")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .class(move || {
+                                class(if self.hidden.get() {
+                                    "hidden"
+                                } else {
+                                    "font-bold"
+                                })
+                            })
+                            .child(text(" a bold run that can hide ")),
+                    )
+                    .child(text(move || self.tail.get())),
+            )
+    }
+}
+
+/// Bounds and painted boxes, which show every inline fragment.
+fn inline_geometry(tree: &UiTree, output: &FrameOutput) -> (Vec<rui::Rect>, Vec<rui::Rect>) {
+    let mut bounds = Vec::new();
+    let mut stack = vec![tree.root().unwrap()];
+    while let Some(id) = stack.pop() {
+        let node = tree.node(id).unwrap();
+        bounds.push(node.bounds());
+        stack.extend(node.children().iter().copied());
+    }
+    let painted = quads(output).into_iter().map(|quad| quad.rect).collect();
+    (bounds, painted)
+}
+
+#[test]
+fn updated_inline_geometry_equals_a_fresh_mount() {
+    type Step = (&'static str, fn(InlineState, &mut f32, &mut f32));
+    let steps: [Step; 12] = [
+        ("nothing", |_, _, _| {}),
+        ("text", |state, _, _| {
+            state.tail.set("and a much longer tail".into())
+        }),
+        ("moved origin", |state, _, _| state.spacer.set(true)),
+        ("moved padding", |state, _, _| state.outer_padding.set(true)),
+        ("hidden span", |state, _, _| state.hidden.set(true)),
+        ("border", |state, _, _| state.border.set(true)),
+        ("scale", |_, _, scale| *scale = 1.5),
+        ("width", |_, width, _| *width = 150.0),
+        ("shown span", |state, _, _| state.hidden.set(false)),
+        ("origin back", |state, _, _| state.spacer.set(false)),
+        ("no border", |state, _, _| state.border.set(false)),
+        ("padding back", |state, _, _| state.outer_padding.set(false)),
+    ];
+    let frame = |tree: &mut UiTree, layout: &mut TaffyLayoutEngine, width: f32, scale: f32| {
+        let mut text_system = ParleyTextSystem::without_system_fonts();
+        let mut services = FrameServices::new(layout, &mut text_system);
+        tree.frame(
+            &mut services,
+            Size::new(width, 400.0),
+            scale,
+            Instant::now(),
+        )
+    };
+    let state = InlineState::new();
+    let (mut width, mut scale) = (210.0_f32, 1.0_f32);
+    let mut tree = UiTree::new();
+    let mut layout = TaffyLayoutEngine::new();
+    tree.mount_view(state.view());
+    let _ = frame(&mut tree, &mut layout, width, scale);
+    for (name, change) in steps {
+        change(state, &mut width, &mut scale);
+        for event in [
+            WindowEvent::Resized(Size::new(width, 400.0)),
+            WindowEvent::ScaleFactorChanged(scale),
+        ] {
+            tree.handle_event(InputEvent::Window(event));
+        }
+        let output = frame(&mut tree, &mut layout, width, scale);
+
+        let mut fresh = UiTree::new();
+        fresh.mount_view(state.copy().view());
+        let fresh_output = frame(&mut fresh, &mut TaffyLayoutEngine::new(), width, scale);
+        let (bounds, painted) = inline_geometry(&tree, &output);
+        assert!(painted.len() >= 2, "{name}: the runs must paint boxes");
+        assert_eq!(
+            (bounds, painted),
+            inline_geometry(&fresh, &fresh_output),
+            "{name}"
+        );
+    }
+}

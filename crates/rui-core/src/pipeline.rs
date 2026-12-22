@@ -241,6 +241,7 @@ impl RootState {
                 self.pending_layout_removals.push(layout_id);
             }
             self.text_layouts.remove(id);
+            self.rich_geometry.remove(id);
             self.highlights.remove(id);
             self.canvas.remove(id);
             self.resize_notified.remove(id);
@@ -273,6 +274,7 @@ pub(crate) struct RootState {
     root_layout: Option<LayoutId>,
     synthetic_root: Option<LayoutId>,
     text_layouts: FastMap<NodeId, CachedText>,
+    rich_geometry: FastMap<NodeId, CachedRichGeometry>,
     canvas: FastMap<NodeId, CachedCanvas>,
     /// Last (content size, scale bits) notified to each node's resize handlers.
     resize_notified: FastMap<NodeId, (Size, u32)>,
@@ -321,6 +323,35 @@ struct CachedText {
     /// Source text node of each span, in document order (empty for non-rich
     /// text nodes and editor placeholders).
     span_nodes: Vec<NodeId>,
+}
+
+/// Boxes of the inline nodes of one rich text, relative to its content origin.
+///
+/// Kept apart from [`CachedText`], which measuring replaces for every width
+/// the layout engine tries.
+struct CachedRichGeometry {
+    /// Layout the boxes were computed from. Holding it keeps the pointer
+    /// comparison valid.
+    layout: Rc<dyn TextLayout>,
+    span_nodes: Vec<NodeId>,
+    inline_nodes: Vec<InlineNode>,
+    boxes: Vec<InlineBoxes>,
+}
+
+/// What the geometry of a rich text reads from one inline node.
+#[derive(Clone, Copy, PartialEq)]
+struct InlineNode {
+    id: NodeId,
+    parent: Option<NodeId>,
+    hidden: bool,
+    padding: (f32, f32),
+}
+
+/// Bounds of an inline node and its line fragments relative to these bounds.
+struct InlineBoxes {
+    id: NodeId,
+    bounds: Rect,
+    fragments: Vec<Rect>,
 }
 
 /// Cached canvas draw output for one node.
@@ -2616,19 +2647,42 @@ fn rect_union_opt(rects: &[Rect]) -> Rect {
     iter.fold(first, rect_union)
 }
 
+#[cfg(test)]
+thread_local! {
+    static RICH_GEOMETRY_COMPUTATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Lists the inline nodes of a rich text in document order.
+fn collect_inline_nodes(tree: &UiTree, parent: NodeId, nodes: &mut Vec<InlineNode>) {
+    let Some(node) = tree.node(parent) else {
+        return;
+    };
+    for id in node.children.iter().copied() {
+        let Some(child) = tree.node(id) else {
+            continue;
+        };
+        nodes.push(InlineNode {
+            id,
+            parent: child.parent,
+            hidden: rich_node_hidden(child),
+            padding: inline_horizontal_padding(&child.computed_style),
+        });
+        collect_inline_nodes(tree, id, nodes);
+    }
+}
+
+/// Computes the boxes of all inline nodes relative to the content origin.
 fn compute_rich_text_geometry(
     tree: &UiTree,
     rich_id: NodeId,
     layout: &dyn TextLayout,
     span_nodes: &[NodeId],
-) -> Vec<(NodeId, Rect, Vec<Rect>)> {
+) -> Vec<InlineBoxes> {
+    #[cfg(test)]
+    RICH_GEOMETRY_COMPUTATIONS.with(|count| count.set(count.get() + 1));
     let Some(rich) = tree.node(rich_id) else {
         return Vec::new();
     };
-    let content_origin = Point::new(
-        rich.bounds.origin.x + rich.layout_border.left + rich.layout_padding.left,
-        rich.bounds.origin.y + rich.layout_border.top + rich.layout_padding.top,
-    );
     let boxes = line_boxes(layout);
     let span_ranges = layout.span_ranges();
     let mut span_index_by_node = FastMap::default();
@@ -2658,7 +2712,7 @@ fn compute_rich_text_geometry(
             continue;
         }
         let fragments = fragments_by_node.get(&id).map(Vec::as_slice).unwrap_or(&[]);
-        let absolute: Vec<Rect> = fragments
+        let relative: Vec<Rect> = fragments
             .iter()
             .filter_map(|fragment| {
                 let width = (fragment.right - fragment.left).max(0.0);
@@ -2666,15 +2720,15 @@ fn compute_rich_text_geometry(
                     return None;
                 }
                 Some(Rect::new(
-                    content_origin.x + fragment.left,
-                    content_origin.y + fragment.top,
+                    fragment.left,
+                    fragment.top,
                     width,
                     fragment.height,
                 ))
             })
             .collect();
-        let bounds = rect_union_opt(&absolute);
-        let local: Vec<Rect> = absolute
+        let bounds = rect_union_opt(&relative);
+        let fragments = relative
             .iter()
             .map(|rect| {
                 Rect::new(
@@ -2685,9 +2739,81 @@ fn compute_rich_text_geometry(
                 )
             })
             .collect();
-        updates.push((id, bounds, local));
+        updates.push(InlineBoxes {
+            id,
+            bounds,
+            fragments,
+        });
     }
     updates
+}
+
+/// Recomputes the inline boxes of a rich text unless its layout and inline
+/// nodes are the ones they were computed from.
+fn refresh_rich_geometry(tree: &UiTree, state: &mut RootState, id: NodeId) {
+    let Some(text) = state.text_layouts.get(&id) else {
+        return;
+    };
+    let Some(layout) = text.layout.as_ref() else {
+        state.rich_geometry.remove(&id);
+        return;
+    };
+    let mut inline_nodes = Vec::new();
+    collect_inline_nodes(tree, id, &mut inline_nodes);
+    if state.rich_geometry.get(&id).is_some_and(|cached| {
+        Rc::ptr_eq(&cached.layout, layout)
+            && cached.span_nodes == text.span_nodes
+            && cached.inline_nodes == inline_nodes
+    }) {
+        return;
+    }
+    let boxes = compute_rich_text_geometry(tree, id, layout.as_ref(), &text.span_nodes);
+    state.rich_geometry.insert(
+        id,
+        CachedRichGeometry {
+            layout: Rc::clone(layout),
+            span_nodes: text.span_nodes.clone(),
+            inline_nodes,
+            boxes,
+        },
+    );
+}
+
+/// Moves the cached inline boxes to the content origin of their rich text and
+/// returns the nodes whose bounds or fragments changed.
+///
+/// Every box is compared, so bounds that were shifted elsewhere are corrected.
+fn apply_rich_geometry(tree: &mut UiTree, state: &RootState, id: NodeId) -> Vec<NodeId> {
+    let mut changed = Vec::new();
+    let (Some(rich), Some(cached)) = (tree.node(id), state.rich_geometry.get(&id)) else {
+        return changed;
+    };
+    let origin = Point::new(
+        rich.bounds.origin.x + rich.layout_border.left + rich.layout_padding.left,
+        rich.bounds.origin.y + rich.layout_border.top + rich.layout_padding.top,
+    );
+    for inline in &cached.boxes {
+        let Some(node) = tree.node_mut(inline.id) else {
+            continue;
+        };
+        // Nodes without a visible fragment keep empty bounds at zero.
+        let bounds = if inline.fragments.is_empty() {
+            Rect::ZERO
+        } else {
+            Rect::new(
+                origin.x + inline.bounds.origin.x,
+                origin.y + inline.bounds.origin.y,
+                inline.bounds.size.width,
+                inline.bounds.size.height,
+            )
+        };
+        if node.bounds != bounds || node.inline_fragments != inline.fragments {
+            node.bounds = bounds;
+            node.inline_fragments.clone_from(&inline.fragments);
+            changed.push(inline.id);
+        }
+    }
+    changed
 }
 
 /// Measures a replaced element (image or SVG) from its intrinsic size.
@@ -2885,7 +3011,7 @@ fn refresh_text_layouts(
             targets.push((*node_id, *layout));
         }
     }
-    let mut geometry_updates: Vec<(NodeId, Rect, Vec<Rect>)> = Vec::new();
+    let mut rich_texts = Vec::new();
     for (node_id, layout) in targets {
         let Some(node) = tree.node(node_id) else {
             continue;
@@ -2912,7 +3038,7 @@ fn refresh_text_layouts(
                 .is_some_and(|cached| cached.key == key && cached.layout.is_some());
             if cached {
                 if let Some(cached) = state.text_layouts.get_mut(&node_id) {
-                    cached.span_nodes = request.span_nodes.clone();
+                    cached.span_nodes = request.span_nodes;
                 }
             } else {
                 let (size, layout) = shape_text_spans(
@@ -2929,24 +3055,12 @@ fn refresh_text_layouts(
                         key,
                         size,
                         layout,
-                        span_nodes: request.span_nodes.clone(),
+                        span_nodes: request.span_nodes,
                     },
                 );
             }
-            let extracted = state.text_layouts.get(&node_id).and_then(|cached| {
-                cached
-                    .layout
-                    .as_ref()
-                    .map(|layout| (Rc::clone(layout), cached.span_nodes.clone()))
-            });
-            if let Some((layout, span_nodes)) = extracted {
-                geometry_updates.extend(compute_rich_text_geometry(
-                    tree,
-                    node_id,
-                    layout.as_ref(),
-                    &span_nodes,
-                ));
-            }
+            refresh_rich_geometry(tree, state, node_id);
+            rich_texts.push(node_id);
             continue;
         }
         let Some((content, text_style, paragraph)) = text_layout_request(node) else {
@@ -2979,15 +3093,8 @@ fn refresh_text_layouts(
         );
     }
     let mut changed = Vec::new();
-    for (id, bounds, fragments) in geometry_updates {
-        let Some(node) = tree.node_mut(id) else {
-            continue;
-        };
-        if node.bounds != bounds || node.inline_fragments != fragments {
-            node.bounds = bounds;
-            node.inline_fragments = fragments;
-            changed.push(id);
-        }
+    for id in rich_texts {
+        changed.extend(apply_rich_geometry(tree, state, id));
     }
     for id in changed {
         tree.mark_node_dirty(id, DirtyFlags::PAINT | DirtyFlags::ACCESS);
@@ -5984,6 +6091,7 @@ mod tests {
                     + state.layout_states.len()
                     + state.layout_nodes.len()
                     + state.text_layouts.len()
+                    + state.rich_geometry.len()
                     + state.canvas.len()
                     + state.resize_notified.len()
                     + state.access_nodes.len()
@@ -6098,5 +6206,141 @@ mod tests {
         frame_at(&mut tree, &mut layout, 200.0);
         assert!(layout.nodes.is_empty());
         assert_eq!(state_entries(&tree), 0);
+    }
+
+    /// One line with ten pixels per byte, shared per text like the real cache.
+    struct MonoLayout {
+        text: String,
+        ranges: Vec<std::ops::Range<usize>>,
+    }
+
+    impl TextLayout for MonoLayout {
+        fn size(&self) -> Size {
+            Size::new(self.text.len() as f32 * 10.0, 20.0)
+        }
+
+        fn glyph_runs(&self) -> Vec<GlyphRun> {
+            Vec::new()
+        }
+
+        fn hit_test(&self, _point: Point) -> Option<crate::traits::TextHit> {
+            None
+        }
+
+        fn caret_rect(
+            &self,
+            _byte_index: usize,
+            _affinity: crate::traits::Affinity,
+        ) -> Option<Rect> {
+            None
+        }
+
+        fn selection_rects(&self, range: std::ops::Range<usize>) -> Vec<Rect> {
+            vec![Rect::new(
+                range.start as f32 * 10.0,
+                0.0,
+                range.len() as f32 * 10.0,
+                20.0,
+            )]
+        }
+
+        fn lines(&self) -> &[crate::traits::LineMetrics] {
+            &[]
+        }
+
+        fn span_ranges(&self) -> &[std::ops::Range<usize>] {
+            &self.ranges
+        }
+    }
+
+    #[derive(Default)]
+    struct MonoText {
+        layouts: Vec<Rc<MonoLayout>>,
+    }
+
+    impl TextSystem for MonoText {
+        fn register_font(
+            &mut self,
+            _name: &str,
+            _data: Vec<u8>,
+        ) -> Result<crate::traits::FontId, crate::traits::TextError> {
+            Err(crate::traits::TextError::Layout(String::new()))
+        }
+
+        fn layout(
+            &mut self,
+            spans: &[TextSpan],
+            _paragraph: &ParagraphStyle,
+            _max_width: Option<f32>,
+            _scale: f32,
+        ) -> Result<Rc<dyn TextLayout>, crate::traits::TextError> {
+            let mut text = String::new();
+            let mut ranges = Vec::new();
+            for span in spans {
+                let start = text.len();
+                text.push_str(&span.text);
+                ranges.push(start..text.len());
+            }
+            if let Some(layout) = self
+                .layouts
+                .iter()
+                .find(|layout| layout.text == text && layout.ranges == ranges)
+            {
+                let layout: Rc<dyn TextLayout> = layout.clone();
+                return Ok(layout);
+            }
+            let layout = Rc::new(MonoLayout { text, ranges });
+            self.layouts.push(Rc::clone(&layout));
+            Ok(layout)
+        }
+
+        fn rasterize_glyph(
+            &mut self,
+            _request: &crate::traits::GlyphRasterRequest<'_>,
+        ) -> Option<crate::traits::GlyphBitmap> {
+            None
+        }
+
+        fn create_editor(&mut self) -> Box<dyn crate::traits::TextEditor> {
+            unreachable!("these tests have no editors")
+        }
+    }
+
+    #[test]
+    fn inline_geometry_is_computed_once_per_layout() {
+        let content = crate::reactive::signal(String::from("ab"));
+        let run = crate::NodeRef::new();
+        let mut tree = UiTree::new();
+        let rich = tree.mount_view(
+            crate::view::rich_text()
+                .child(crate::view::text(move || content.get()))
+                .child(div().node_ref(run.clone()).child(crate::view::text("cd"))),
+        );
+        let mut layout = CountingLayout::default();
+        let mut text = MonoText::default();
+        let mut frame = |tree: &mut UiTree| {
+            let before = RICH_GEOMETRY_COMPUTATIONS.with(std::cell::Cell::get);
+            tree.mark_node_dirty(rich, DirtyFlags::LAYOUT);
+            let mut services = FrameServices::new(&mut layout, &mut text);
+            let _ = tree.frame(&mut services, Size::new(200.0, 100.0), 1.0, Instant::now());
+            RICH_GEOMETRY_COMPUTATIONS.with(std::cell::Cell::get) - before
+        };
+        let run = {
+            assert!(frame(&mut tree) >= 1, "the first layout computes");
+            run.id().unwrap()
+        };
+        let expected = Rect::new(20.0, 0.0, 20.0, 20.0);
+        assert_eq!(tree.node(run).unwrap().bounds, expected);
+
+        assert_eq!(frame(&mut tree), 0, "nothing changed");
+
+        // Bounds that something else moved are put back without computing.
+        tree.node_mut(run).unwrap().bounds.origin.x += 7.0;
+        assert_eq!(frame(&mut tree), 0);
+        assert_eq!(tree.node(run).unwrap().bounds, expected);
+
+        content.set(String::from("abc"));
+        assert_eq!(frame(&mut tree), 1, "a new text computes once");
+        assert_eq!(tree.node(run).unwrap().bounds.origin.x, 30.0);
     }
 }
