@@ -58,6 +58,9 @@ const DEFAULT_REM_PX: f32 = 16.0;
 /// Tolerance for comparing layout width with the requested maximum width.
 const WIDTH_EPSILON: f32 = 0.01;
 
+/// Distance of two tab stops in spaces, like `tab-size` of Tailwind's preflight.
+const TAB_SIZE: f32 = 4.0;
+
 /// Tabular-number feature for numeric columns.
 const TABULAR_FEATURES: [FontFeature; 1] = [FontFeature::new(Tag::new(b"tnum"), 1)];
 
@@ -401,8 +404,14 @@ impl ShapedLayout {
         } else {
             max_width.max(0.0)
         };
-        let glyph_runs =
-            collect_glyph_runs(&layout, fonts, visible, &raw_to_clean, &marker_offsets);
+        let glyph_runs = collect_glyph_runs(
+            &layout,
+            fonts,
+            visible,
+            &text,
+            &raw_to_clean,
+            &marker_offsets,
+        );
         let decorations = collect_decorations(&layout, visible);
         Self {
             layout,
@@ -836,16 +845,18 @@ fn inline_padding_break_override(cx: LineBreakContext) -> Option<bool> {
 static INLINE_PADDING_BREAK_OVERRIDE: &LineBreakOverrideFn =
     &(inline_padding_break_override as fn(LineBreakContext) -> Option<bool>);
 
-/// Shapes spans into a parley layout without applying ellipsis or clipping.
-fn shape_raw(
+/// Shapes spans without breaking lines and returns the layout, its raw text and
+/// the offsets of the internal markers.
+///
+/// `tabs` holds the extra letter spacing of each tab character in text order.
+fn shape_spans(
     fonts: &mut FontStore,
     spans: &[LayoutSpan],
     paragraph: &ParagraphStyle,
-    break_width: Option<f32>,
-    align_width: Option<f32>,
-) -> Result<BuiltText, TextError> {
-    let line_height = map_line_height(paragraph.line_height)?;
-    let min_content = break_width == Some(0.0);
+    line_height: ParleyLineHeight,
+    min_content: bool,
+    mut tabs: &[f32],
+) -> (Layout<Rgba>, String, Vec<usize>) {
     let root_style = match spans.first() {
         Some(span) => {
             let mut style = parley_style(&span.style, paragraph, line_height);
@@ -891,9 +902,27 @@ fn shape_raw(
             if min_content {
                 style.overflow_wrap = OverflowWrap::Normal;
             }
-            builder.push_style_span(style);
-            builder.push_text(&span.text);
-            builder.pop_style_span();
+            let mut rest = span.text.as_str();
+            while let Some(tab) = rest.find('\t').filter(|_| !tabs.is_empty()) {
+                let (spacing, later) = tabs.split_first().unwrap_or((&0.0, &[]));
+                let mut tab_style = style.clone();
+                tab_style.letter_spacing += spacing;
+                if tab > 0 {
+                    builder.push_style_span(style.clone());
+                    builder.push_text(&rest[..tab]);
+                    builder.pop_style_span();
+                }
+                builder.push_style_span(tab_style);
+                builder.push_text("\t");
+                builder.pop_style_span();
+                rest = &rest[tab + 1..];
+                tabs = later;
+            }
+            if !rest.is_empty() {
+                builder.push_style_span(style);
+                builder.push_text(rest);
+                builder.pop_style_span();
+            }
         }
         if span.padding_right > 0.0 {
             builder.push_text(WORD_JOINER);
@@ -911,7 +940,76 @@ fn shape_raw(
             record_last(&mut marker_offsets, fffc_len, end);
         }
     }
-    let (mut layout, raw_text) = builder.build();
+    let (layout, raw_text) = builder.build();
+    (layout, raw_text, marker_offsets)
+}
+
+/// Returns the extra letter spacing that ends every preserved tab at a tab stop.
+///
+/// Stops count from the last line break in the text, so they are exact unless
+/// the line wraps before the tab.
+fn tab_spacings(
+    fonts: &mut FontStore,
+    spans: &[LayoutSpan],
+    paragraph: &ParagraphStyle,
+    line_height: ParleyLineHeight,
+) -> Vec<f32> {
+    let preserved = matches!(paragraph.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap);
+    let Some(first) = spans.first() else {
+        return Vec::new();
+    };
+    if !preserved || !spans.iter().any(|span| span.text.contains('\t')) {
+        return Vec::new();
+    }
+    let mut space = first.clone();
+    space.text = String::from(" ");
+    space.padding_left = 0.0;
+    space.padding_right = 0.0;
+    let (mut layout, _, _) = shape_spans(fonts, &[space], paragraph, line_height, false, &[]);
+    layout.break_all_lines(None);
+    let space = layout.full_width();
+    let interval = space * TAB_SIZE;
+    if !interval.is_finite() || interval <= 0.0 {
+        return Vec::new();
+    }
+    let (mut layout, raw_text, _) = shape_spans(fonts, spans, paragraph, line_height, false, &[]);
+    layout.break_all_lines(None);
+    let mut spacings = Vec::new();
+    for line in layout.lines() {
+        let mut x = 0.0_f32;
+        for run in line.runs() {
+            for cluster in run.clusters() {
+                let advance = cluster.advance();
+                let byte = cluster.text_range().start;
+                if raw_text.as_bytes().get(byte) != Some(&b'\t') {
+                    x += advance;
+                    continue;
+                }
+                // A tab is at least half a space wide, as in CSS.
+                let stop = ((x + space * 0.5) / interval).ceil() * interval;
+                spacings.push((byte, stop - x - advance));
+                x = stop;
+            }
+        }
+    }
+    // Runs come in visual order, the spans in text order.
+    spacings.sort_unstable_by_key(|(byte, _)| *byte);
+    spacings.into_iter().map(|(_, spacing)| spacing).collect()
+}
+
+/// Shapes spans into a parley layout without applying ellipsis or clipping.
+fn shape_raw(
+    fonts: &mut FontStore,
+    spans: &[LayoutSpan],
+    paragraph: &ParagraphStyle,
+    break_width: Option<f32>,
+    align_width: Option<f32>,
+) -> Result<BuiltText, TextError> {
+    let line_height = map_line_height(paragraph.line_height)?;
+    let min_content = break_width == Some(0.0);
+    let tabs = tab_spacings(fonts, spans, paragraph, line_height);
+    let (mut layout, raw_text, marker_offsets) =
+        shape_spans(fonts, spans, paragraph, line_height, min_content, &tabs);
     let (text, raw_to_clean, padding_clean_positions) =
         clean_text_and_mapping(&raw_text, &marker_offsets);
     // When the break width is widened by the wrap tolerance, lines still
@@ -1448,6 +1546,7 @@ fn collect_glyph_runs(
     layout: &Layout<Rgba>,
     fonts: &mut FontStore,
     visible_lines: usize,
+    text: &str,
     raw_to_clean: &[usize],
     marker_offsets: &[usize],
 ) -> Vec<GlyphRun> {
@@ -1510,7 +1609,9 @@ fn collect_glyph_runs(
                 .enumerate()
                 .filter_map(|(index, glyph)| {
                     let raw = raw_offsets.get(index).copied().unwrap_or(fallback);
-                    if is_marker(raw) {
+                    let cluster = map_cluster(raw);
+                    // Fonts have no glyph for a tab and would draw a box.
+                    if is_marker(raw) || text.as_bytes().get(cluster) == Some(&b'\t') {
                         return None;
                     }
                     Some(PositionedGlyph {
@@ -1518,7 +1619,7 @@ fn collect_glyph_runs(
                         x: glyph.x,
                         y: glyph.y,
                         advance: glyph.advance,
-                        cluster: map_cluster(raw),
+                        cluster,
                     })
                 })
                 .collect();

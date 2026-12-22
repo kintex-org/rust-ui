@@ -610,6 +610,11 @@ min and max content differ and text can shrink in flex lines.
   `PositionedGlyph.cluster`) refer to the processed text: for `Normal`,
   `NoWrap` and `PreLine` to the text after whitespace collapsing, for `Pre` and
   `PreWrap` to the input text including tabs and line breaks.
+- **Tabs:** in `Pre` and `PreWrap` a tab ends at the next stop, every four spaces
+  of the first span (Tailwind's `tab-size: 4`), counted from the last line break in
+  the text. It stays one character and yields no glyph. Editors draw no glyph
+  either, but keep the fixed advance of the font, because Parley's editor has one
+  style for the whole buffer.
 - `TextStyle` (family, size, weight, slant, color, `decoration`,
   letter spacing, `line_height`) and `ParagraphStyle` (alignment, `max_lines`,
   line height, `white_space`, `text_overflow`, `tabular_numbers`). The same
