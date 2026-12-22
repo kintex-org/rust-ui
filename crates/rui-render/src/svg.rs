@@ -32,11 +32,19 @@ use std::sync::Arc;
 use rui_core::scene::Image;
 use rui_style::Rgba;
 
+use crate::frame_cache::FrameCache;
+
 /// Maximum dimension of a rasterized SVG bitmap.
 const MAX_SVG_DIMENSION: u32 = 4096;
 
-/// Maximum number of cached SVG bitmaps.
-const MAX_SVG_CACHE: usize = 64;
+/// Memory for bitmaps of SVGs that are not on screen.
+const SVG_CACHE_BYTES: usize = 32 << 20;
+
+/// Bookkeeping of one cached bitmap, which bounds the number of tiny ones.
+const SVG_ENTRY_BYTES: usize = 512;
+
+/// Number of SVGs remembered as broken.
+const MAX_FAILED_SVGS: usize = 4096;
 
 /// Maximum accepted SVG source size in bytes.
 const MAX_SVG_SOURCE_BYTES: usize = 1 << 20;
@@ -83,73 +91,49 @@ fn secure_svg_options() -> resvg::usvg::Options {
     }
 }
 
-/// Cache entry for a rasterized SVG.
-pub(crate) struct SvgCacheEntry {
-    /// Rasterized RGBA8 bitmap (straight alpha), shared for texture upload.
-    pub image: Arc<Image>,
-    /// Frame index when this entry was last used.
-    pub last_used: u64,
+/// CPU-side cache of rasterized SVG bitmaps.
+pub(crate) struct SvgCache {
+    /// Bitmaps in RGBA8 with straight alpha, shared for texture upload.
+    images: FrameCache<u64, Arc<Image>>,
+    /// Keys that failed to rasterize; not retried.
+    failed: FrameCache<u64, ()>,
 }
 
-/// CPU-side cache of rasterized SVG bitmaps.
-#[derive(Default)]
-pub(crate) struct SvgCache {
-    entries: std::collections::HashMap<u64, SvgCacheEntry>,
-    /// Keys that failed to rasterize; not retried.
-    failed: std::collections::HashSet<u64>,
+impl Default for SvgCache {
+    fn default() -> Self {
+        Self {
+            images: FrameCache::new(SVG_CACHE_BYTES),
+            failed: FrameCache::new(MAX_FAILED_SVGS),
+        }
+    }
 }
 
 impl SvgCache {
-    /// Returns the cached entry for `key`, updating its last-used frame.
-    pub(crate) fn get(&mut self, key: u64, frame: u64) -> Option<&SvgCacheEntry> {
-        if let Some(entry) = self.entries.get_mut(&key) {
-            entry.last_used = frame;
-            return Some(entry);
-        }
-        None
+    /// Returns the bitmap for `key` and marks it as drawn in `frame`.
+    pub(crate) fn get(&mut self, key: u64, frame: u64) -> Option<&Arc<Image>> {
+        self.images.get(&key, frame)
     }
 
     /// Returns whether this key previously failed to rasterize.
-    pub(crate) fn is_failed(&self, key: u64) -> bool {
-        self.failed.contains(&key)
+    pub(crate) fn is_failed(&mut self, key: u64, frame: u64) -> bool {
+        self.failed.get(&key, frame).is_some()
     }
 
     /// Records a rasterization failure so it is not retried every frame.
-    pub(crate) fn record_failure(&mut self, key: u64) {
-        if self.failed.len() >= MAX_SVG_CACHE {
-            // Clear the oldest half of failures to bound the negative cache.
-            let keys: Vec<u64> = self.failed.iter().copied().collect();
-            for k in keys.iter().take(MAX_SVG_CACHE / 2) {
-                self.failed.remove(k);
-            }
-        }
-        self.failed.insert(key);
+    pub(crate) fn record_failure(&mut self, key: u64, frame: u64) {
+        self.failed.insert(key, (), 1, frame);
     }
 
-    /// Inserts a rasterized SVG into the cache, evicting stale entries when full.
-    pub(crate) fn insert(&mut self, key: u64, entry: SvgCacheEntry, frame: u64) {
-        if self.entries.len() >= MAX_SVG_CACHE {
-            let mut stale: Vec<(u64, u64)> = self
-                .entries
-                .iter()
-                .filter(|(_, entry)| entry.last_used < frame)
-                .map(|(key, entry)| (*key, entry.last_used))
-                .collect();
-            stale.sort_unstable_by_key(|(_, last_used)| *last_used);
-            for (stale_key, _) in stale {
-                if self.entries.len() < MAX_SVG_CACHE {
-                    break;
-                }
-                self.entries.remove(&stale_key);
-            }
-        }
-        self.entries.insert(key, entry);
+    /// Stores a bitmap drawn in `frame`.
+    pub(crate) fn insert(&mut self, key: u64, image: Arc<Image>, frame: u64) {
+        let bytes = image.data.len() + SVG_ENTRY_BYTES;
+        self.images.insert(key, image, bytes, frame);
     }
 
-    /// Number of cached SVG bitmaps.
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
+    /// Reduces the cache to its budget, keeping everything drawn since `frame`.
+    pub(crate) fn evict_before(&mut self, frame: u64) {
+        self.images.evict_before(frame);
+        self.failed.evict_before(frame);
     }
 }
 
@@ -264,7 +248,7 @@ pub(crate) fn rasterize_svg(
     width_px: u32,
     height_px: u32,
     tint: Option<Rgba>,
-) -> Option<SvgCacheEntry> {
+) -> Option<Arc<Image>> {
     #[cfg(test)]
     RASTERIZE_CALLS.with(|calls| calls.set(calls.get() + 1));
     if width_px == 0 || height_px == 0 {
@@ -317,10 +301,7 @@ pub(crate) fn rasterize_svg(
     resvg::render(&tree, transform, &mut pixmap.as_mut());
 
     let data = pixmap.take_demultiplied();
-    Some(SvgCacheEntry {
-        image: Arc::new(Image::new(raster_w, raster_h, data)),
-        last_used: 0,
-    })
+    Some(Arc::new(Image::new(raster_w, raster_h, data)))
 }
 
 #[cfg(test)]
@@ -334,13 +315,13 @@ mod tests {
     #[test]
     fn rasterize_simple_svg() {
         let entry = rasterize_svg(SIMPLE_SVG, 20, 20, None).expect("SVG rasterizes");
-        assert_eq!(entry.image.width, 20);
-        assert_eq!(entry.image.height, 20);
+        assert_eq!(entry.width, 20);
+        assert_eq!(entry.height, 20);
         // Center should be red.
         let offset = (10 * 20 + 10) * 4;
-        assert!(entry.image.data[offset] > 200, "expected red fill");
-        assert_eq!(entry.image.data[offset + 1], 0);
-        assert_eq!(entry.image.data[offset + 2], 0);
+        assert!(entry.data[offset] > 200, "expected red fill");
+        assert_eq!(entry.data[offset + 1], 0);
+        assert_eq!(entry.data[offset + 2], 0);
     }
 
     #[test]
@@ -354,9 +335,9 @@ mod tests {
         .expect("tinted SVG rasterizes");
         // Center should be blue (the tint color).
         let offset = (5 * 10 + 5) * 4;
-        assert_eq!(entry.image.data[offset], 0);
-        assert_eq!(entry.image.data[offset + 1], 0);
-        assert!(entry.image.data[offset + 2] > 200, "expected blue tint");
+        assert_eq!(entry.data[offset], 0);
+        assert_eq!(entry.data[offset + 1], 0);
+        assert!(entry.data[offset + 2] > 200, "expected blue tint");
     }
 
     #[test]
@@ -486,7 +467,6 @@ mod tests {
         if let Some(entry) = rasterize_svg(svg, 10, 10, None) {
             assert!(
                 entry
-                    .image
                     .data
                     .as_chunks::<4>()
                     .0
@@ -533,17 +513,20 @@ mod tests {
     }
 
     #[test]
-    fn cache_evicts_stale_entries() {
+    fn visible_failures_are_remembered() {
         let mut cache = SvgCache::default();
-        for i in 0..MAX_SVG_CACHE + 8 {
-            let entry = rasterize_svg(SIMPLE_SVG, 10, 10, None).unwrap();
-            cache.insert(i as u64, entry, 1);
+        let count = MAX_FAILED_SVGS as u64 + 100;
+        for frame in 1..4 {
+            for key in 0..count {
+                assert_eq!(cache.is_failed(key, frame), frame > 1, "{key} in {frame}");
+                if frame == 1 {
+                    cache.record_failure(key, frame);
+                }
+            }
+            cache.evict_before(frame);
         }
-        for i in 0..MAX_SVG_CACHE + 8 {
-            let entry = rasterize_svg(SIMPLE_SVG, 10, 10, None).unwrap();
-            cache.insert(1000 + i as u64, entry, 100);
-        }
-        assert!(cache.len() <= MAX_SVG_CACHE);
+        cache.evict_before(4);
+        assert_eq!(cache.failed.len(), MAX_FAILED_SVGS);
     }
 
     #[test]
@@ -567,7 +550,6 @@ mod tests {
             if let Some(entry) = rasterize_svg(&svg, 4, 4, None) {
                 assert!(
                     entry
-                        .image
                         .data
                         .as_chunks::<4>()
                         .0
@@ -584,9 +566,9 @@ mod tests {
     fn hostile_svg_raster_stays_within_image_limits() {
         let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='100000' height='100000'><rect width='100000' height='100000' fill='red'/></svg>";
         let entry = rasterize_svg(svg, 100_000, 2, None).expect("rasterizes downscaled");
-        assert!(entry.image.width <= MAX_SVG_DIMENSION);
-        assert!(entry.image.height <= MAX_SVG_DIMENSION);
-        assert!(entry.image.data.len() <= crate::image_loader::MAX_DECODED_IMAGE_BYTES as usize);
+        assert!(entry.width <= MAX_SVG_DIMENSION);
+        assert!(entry.height <= MAX_SVG_DIMENSION);
+        assert!(entry.data.len() <= crate::image_loader::MAX_DECODED_IMAGE_BYTES as usize);
     }
 
     #[test]
@@ -595,7 +577,7 @@ mod tests {
         for icon in rui_icons::ALL {
             let entry = rasterize_svg(icon.svg(), 24, 24, tint)
                 .unwrap_or_else(|| panic!("{} does not parse", icon.name()));
-            let pixels = entry.image.data.as_chunks::<4>().0;
+            let pixels = entry.data.as_chunks::<4>().0;
             assert!(
                 pixels.iter().any(|pixel| pixel[3] > 128),
                 "{} is blank",

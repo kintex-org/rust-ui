@@ -65,6 +65,7 @@ pub mod atlas;
 pub mod blur;
 /// GPU device, queue, window surface, and headless capture context.
 pub mod context;
+mod frame_cache;
 /// File-based image loading with caching.
 pub mod image_loader;
 /// Intrinsic image sizes for layout measurement.
@@ -118,6 +119,7 @@ use crate::blur::{
     composite_uniform, plan_chain, push_uniform, record_blur_command,
 };
 use crate::context::{SurfaceControl, SurfacePoll, WindowSurface, drive_surface};
+use crate::frame_cache::FrameCache;
 use crate::image_loader::{ImageLoadOutcome, ImageLoadResult, ImageLoader};
 use crate::layers::{
     BlurAttachment, FramePlan, Kind, OffscreenPlan, OffscreenPool, Run, SceneBindGroups,
@@ -131,8 +133,11 @@ use crate::pipelines::{
 use crate::surface::SurfaceRegistry;
 use crate::svg::{SvgCache, rasterize_svg, svg_cache_key};
 
-/// Maximum number of cached raster images kept across frames.
-const MAX_IMAGE_CACHE: usize = 64;
+/// Texture memory for images that are not on screen.
+const IMAGE_CACHE_BYTES: usize = 64 << 20;
+
+/// Least texture memory of one image, since small textures take a whole page.
+const IMAGE_ENTRY_BYTES: usize = 4096;
 
 /// Upper bound for the negative glyph cache of missing or empty glyphs.
 const MAX_MISSING_GLYPHS: usize = 8192;
@@ -149,7 +154,6 @@ struct ImageEntry {
     /// be released together with their cache entries.
     image: std::sync::Weak<Image>,
     bind_group: BindGroup,
-    last_used: u64,
 }
 
 /// Persistent instance buffers, one per primitive kind plus the clip buffer.
@@ -232,7 +236,7 @@ pub struct WgpuRenderer {
     /// pre-pass, planning) never request the same glyph twice per frame even
     /// when the bounded negative cache evicts entries mid-frame.
     requested_glyphs: FastSet<GlyphKey>,
-    images: HashMap<usize, ImageEntry>,
+    images: FrameCache<usize, ImageEntry>,
     path_cache: PathCache,
     svg_cache: SvgCache,
     image_loader: ImageLoader,
@@ -364,7 +368,7 @@ impl WgpuRenderer {
             missing_glyphs: FastSet::default(),
             missing_order: VecDeque::new(),
             requested_glyphs: FastSet::default(),
-            images: HashMap::new(),
+            images: FrameCache::new(IMAGE_CACHE_BYTES),
             path_cache: PathCache::default(),
             svg_cache: SvgCache::default(),
             image_loader: ImageLoader::default(),
@@ -659,6 +663,9 @@ impl WgpuRenderer {
             };
             changed |= set_image_load_state(source, state);
         }
+        // Rendering has not drawn this frame yet, so what the previous one drew
+        // stays.
+        self.svg_cache.evict_before(frame.saturating_sub(1));
         self.image_loader.finish_frame(frame);
         changed
     }
@@ -670,14 +677,14 @@ impl WgpuRenderer {
         frame: u64,
     ) -> ImageLoadState {
         let key = svg_cache_key(markup, 1, 1, None);
-        if self.svg_cache.is_failed(key) {
+        if self.svg_cache.is_failed(key, frame) {
             return ImageLoadState::Failed;
         }
         if self.svg_cache.get(key, frame).is_some() {
             return ImageLoadState::Loaded;
         }
         let Some(entry) = rasterize_svg(markup, 1, 1, None) else {
-            self.svg_cache.record_failure(key);
+            self.svg_cache.record_failure(key, frame);
             return ImageLoadState::Failed;
         };
         self.svg_cache.insert(key, entry, frame);
@@ -695,21 +702,21 @@ impl WgpuRenderer {
         let width_px = (image.rect.size.width * scale).round().max(1.0) as u32;
         let height_px = (image.rect.size.height * scale).round().max(1.0) as u32;
         let key = svg_cache_key(svg_source, width_px, height_px, image.tint);
-        if self.svg_cache.is_failed(key) {
+        if self.svg_cache.is_failed(key, frame) {
             set_image_load_state(source, ImageLoadState::Failed);
             return None;
         }
-        if let Some(entry) = self.svg_cache.get(key, frame) {
+        if let Some(image) = self.svg_cache.get(key, frame) {
+            let image = Arc::clone(image);
             set_image_load_state(source, ImageLoadState::Loaded);
-            return Some(Arc::clone(&entry.image));
+            return Some(image);
         }
-        let Some(entry) = rasterize_svg(svg_source, width_px, height_px, image.tint) else {
-            self.svg_cache.record_failure(key);
+        let Some(decoded) = rasterize_svg(svg_source, width_px, height_px, image.tint) else {
+            self.svg_cache.record_failure(key, frame);
             set_image_load_state(source, ImageLoadState::Failed);
             return None;
         };
-        let decoded = Arc::clone(&entry.image);
-        self.svg_cache.insert(key, entry, frame);
+        self.svg_cache.insert(key, Arc::clone(&decoded), frame);
         set_image_load_state(source, ImageLoadState::Loaded);
         Some(decoded)
     }
@@ -920,9 +927,8 @@ impl WgpuRenderer {
         frame: u64,
     ) -> Result<Option<usize>, RenderError> {
         let key = Arc::as_ptr(source) as usize;
-        if let Some(entry) = self.images.get_mut(&key) {
+        if let Some(entry) = self.images.get(&key, frame) {
             if entry.image.strong_count() > 0 {
-                entry.last_used = frame;
                 return Ok(Some(key));
             }
             self.images.remove(&key);
@@ -985,24 +991,10 @@ impl WgpuRenderer {
             ImageEntry {
                 image: Arc::downgrade(source),
                 bind_group,
-                last_used: frame,
             },
+            expected.max(IMAGE_ENTRY_BYTES),
+            frame,
         );
-        if self.images.len() > MAX_IMAGE_CACHE {
-            let mut stale: Vec<(u64, usize)> = self
-                .images
-                .iter()
-                .filter(|(_, entry)| entry.last_used < frame)
-                .map(|(key, entry)| (entry.last_used, *key))
-                .collect();
-            stale.sort_unstable();
-            for (_, stale_key) in stale {
-                if self.images.len() <= MAX_IMAGE_CACHE {
-                    break;
-                }
-                self.images.remove(&stale_key);
-            }
-        }
         Ok(Some(key))
     }
 
@@ -1136,7 +1128,14 @@ impl WgpuRenderer {
             width_px,
             height_px,
         };
-        let plan = self.plan_scene(scene, pass, scale, frame)?;
+        let plan = self.plan_scene(scene, pass, scale, frame);
+        self.path_cache.evict_before(frame);
+        self.svg_cache.evict_before(frame);
+        // Textures whose image is gone can never be drawn again.
+        self.images
+            .retain_since(frame, |entry| entry.image.strong_count() > 0);
+        self.images.evict_before(frame);
+        let plan = plan?;
         self.image_loader.finish_frame(frame);
         let device = self.context.device().clone();
         let queue = self.context.queue().clone();
@@ -2791,7 +2790,7 @@ impl WgpuRenderer {
                         None => continue,
                     }
                 }
-                Some(TextureRef::Image(key)) => match self.images.get(&key) {
+                Some(TextureRef::Image(key)) => match self.images.peek(&key) {
                     Some(entry) => &entry.bind_group,
                     None => continue,
                 },
@@ -3859,5 +3858,107 @@ mod tests {
             crate::svg::rasterize_calls() <= 1,
             "inline SVG validation should be cached across frames"
         );
+    }
+
+    /// Text system for scenes without text.
+    struct NoText;
+
+    impl TextSystem for NoText {
+        fn register_font(
+            &mut self,
+            _name: &str,
+            _data: Vec<u8>,
+        ) -> Result<rui_core::traits::FontId, rui_core::traits::TextError> {
+            Err(rui_core::traits::TextError::Layout(String::new()))
+        }
+
+        fn layout(
+            &mut self,
+            _spans: &[rui_core::traits::TextSpan],
+            _paragraph: &rui_core::traits::ParagraphStyle,
+            _max_width: Option<f32>,
+            _scale: f32,
+        ) -> Result<std::rc::Rc<dyn rui_core::traits::TextLayout>, rui_core::traits::TextError>
+        {
+            Err(rui_core::traits::TextError::Layout(String::new()))
+        }
+
+        fn rasterize_glyph(
+            &mut self,
+            _request: &rui_core::traits::GlyphRasterRequest<'_>,
+        ) -> Option<rui_core::traits::GlyphBitmap> {
+            None
+        }
+
+        fn create_editor(&mut self) -> Box<dyn rui_core::traits::TextEditor> {
+            unreachable!("these scenes have no editors")
+        }
+    }
+
+    /// Scene with one distinct icon per number.
+    fn icon_scene(icons: std::ops::Range<usize>) -> Scene {
+        let mut layer = Layer::new(LayerId::ROOT);
+        for icon in icons {
+            layer.items.push(SceneItem::Image(ImagePrimitive {
+                rect: Rect::new((icon % 20) as f32 * 16.0, 0.0, 16.0, 16.0),
+                radii: rui_core::geom::Corners::ZERO,
+                source: ImageSource::Svg(Arc::from(format!(
+                    "<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'>\
+                     <rect width='{}' height='8' fill='red'/></svg>",
+                    icon + 1
+                ))),
+                fit: rui_style::ObjectFit::Fill,
+                tint: None,
+            }));
+        }
+        let mut scene = Scene::new();
+        scene.push_layer(layer);
+        scene
+    }
+
+    #[test]
+    fn visible_icons_are_rasterized_once() {
+        let Ok(mut renderer) = WgpuRenderer::try_new() else {
+            return;
+        };
+        let mut rasterized = |icons: std::ops::Range<usize>| {
+            crate::svg::reset_rasterize_calls();
+            renderer
+                .render_headless(&icon_scene(icons), Size::new(320.0, 16.0), 1.0, &mut NoText)
+                .unwrap();
+            crate::svg::rasterize_calls()
+        };
+        assert_eq!(rasterized(0..200), 200);
+        assert_eq!(rasterized(0..200), 0, "nothing changed");
+        // One new icon must not push out icons the frame has yet to draw.
+        for first in 1..6 {
+            assert_eq!(rasterized(first..first + 200), 1, "frame {first}");
+        }
+    }
+
+    #[test]
+    fn textures_without_an_image_are_released_after_the_frame() {
+        let Ok(mut renderer) = WgpuRenderer::try_new() else {
+            return;
+        };
+        let mut render = |scene: &Scene| {
+            renderer
+                .render_headless(scene, Size::new(320.0, 16.0), 1.0, &mut NoText)
+                .unwrap();
+            renderer.images.len()
+        };
+        let mut layer = Layer::new(LayerId::ROOT);
+        layer.items.push(SceneItem::Image(ImagePrimitive {
+            rect: Rect::new(0.0, 0.0, 8.0, 8.0),
+            radii: rui_core::geom::Corners::ZERO,
+            source: ImageSource::Rgba(Arc::new(Image::new(1, 1, vec![255; 4]))),
+            fit: rui_style::ObjectFit::Fill,
+            tint: None,
+        }));
+        let mut scene = Scene::new();
+        scene.push_layer(layer);
+        assert_eq!(render(&scene), 1);
+        drop(scene);
+        assert_eq!(render(&icon_scene(0..0)), 0);
     }
 }
