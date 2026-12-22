@@ -7878,22 +7878,30 @@ impl<'a> BuildCx<'a> {
 
     /// Mounts `child` and applies `patch` to its first element-like node (`as_child`).
     ///
-    /// Returns the patched element identifier, or the mounted root when the subtree
-    /// has no element-like node.
+    /// Returns the mounted root, which the caller attaches to its parent. That
+    /// is a fragment when `child` is one, so siblings of the patched element
+    /// stay in the tree and are removed with it. Bind a [`NodeRef`] through the
+    /// patch to reach the patched element itself.
     ///
     /// ```rust
     /// use rui_core::tree::{BuildCx, UiTree};
-    /// use rui_core::view::{div, AnyView, ElementPatch};
+    /// use rui_core::view::{AnyView, Children, ElementPatch, NodeRef, div};
     ///
     /// let mut tree = UiTree::new();
-    /// tree.mount_view(div());
+    /// let element = NodeRef::new();
     /// let mut cx = BuildCx::new(&mut tree);
-    /// let patched = cx.mount_as_child(AnyView::new(div()), ElementPatch::new());
-    /// assert!(tree.node(patched).is_some());
+    /// let root = cx.mount_as_child(
+    ///     AnyView::new(Children::new().child(div()).child("sibling")),
+    ///     ElementPatch::new().node_ref(element.clone()),
+    /// );
+    /// let children = tree.node(root).unwrap().children();
+    /// assert_eq!(children.len(), 2);
+    /// assert_eq!(element.id(), Some(children[0]));
     /// ```
     pub fn mount_as_child(&mut self, child: AnyView, patch: ElementPatch) -> NodeId {
         let root = untrack(|| child.mount(self));
-        self.apply_patch(root, patch).unwrap_or(root)
+        self.apply_patch(root, patch);
+        root
     }
 
     /// Binds a [`NodeRef`] to a node.

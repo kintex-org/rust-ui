@@ -1764,7 +1764,7 @@ fn element_patch_applies_props_and_mounts_as_child() {
     assert_eq!(capture_clicks.get(), 1);
 
     let child_ref = NodeRef::new();
-    let patched_child = {
+    let mounted = {
         let mut cx = BuildCx::new(&mut tree);
         cx.mount_as_child(
             AnyView::new(Children::new().child(div().child(rui_core::view::text("inner")))),
@@ -1773,7 +1773,8 @@ fn element_patch_applies_props_and_mounts_as_child() {
                 .node_ref(child_ref.clone()),
         )
     };
-    assert_eq!(child_ref.id(), Some(patched_child));
+    let patched_child = child_ref.id().expect("patched element");
+    assert_eq!(tree.node(mounted).unwrap().children(), &[patched_child]);
     assert!(tree.node(patched_child).unwrap().is_element());
     assert_eq!(
         attr_value(&tree, patched_child, "data-child").as_deref(),

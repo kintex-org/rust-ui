@@ -357,7 +357,9 @@ pub trait View: 'static {
 - `BuildCx`: `new(tree)`, `create_node(kind)`, `append_child`, `set_children`,
   `find_first_element`, `apply_patch`, `mount_as_child`, `bind_node_ref`, `handle()`.
 - `as_child`: a child is mounted and an `ElementPatch` is applied to the first real
-  element; fragments are skipped (`find_first_element`).
+  element; fragments are skipped (`find_first_element`). `mount_as_child` returns
+  the mounted root, so siblings of that element stay in the tree; the element
+  itself is reachable through the patch's `node_ref`.
 
 Reactive tree access without `&mut UiTree`:
 
