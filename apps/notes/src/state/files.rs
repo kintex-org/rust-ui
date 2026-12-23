@@ -25,7 +25,7 @@ pub(crate) struct Row {
 /// The lines of the tree: folders before notes, each sorted by name, with the
 /// content of the expanded folders.
 pub(crate) fn rows(index: &Index, expanded: &BTreeSet<NotePath>) -> Vec<Row> {
-    // Children per folder: folders first, then by name without case.
+    // Children per folder: folders first, then by the shown title without case.
     let mut children: BTreeMap<NotePath, Vec<(bool, String, NotePath)>> = BTreeMap::new();
     let entries = index
         .folders
@@ -36,7 +36,7 @@ pub(crate) fn rows(index: &Index, expanded: &BTreeSet<NotePath>) -> Vec<Row> {
         children
             .entry(path.parent())
             .or_default()
-            .push((!folder, fold(path.name()), path.clone()));
+            .push((!folder, fold(path.stem()), path.clone()));
     }
     for list in children.values_mut() {
         list.sort();
@@ -354,5 +354,24 @@ impl AppState {
             self.rescan();
             self.open_note(last);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MemoryFs;
+
+    #[test]
+    fn notes_sort_by_title_not_by_file_name() {
+        let fs = MemoryFs::new("Notes");
+        fs.write("Plan (copy).md", "");
+        fs.write("Plan.md", "");
+        let index = Index::scan(&fs, &Index::default()).unwrap();
+        let shown: Vec<_> = rows(&index, &BTreeSet::new())
+            .iter()
+            .map(|row| row.path.stem().to_owned())
+            .collect();
+        assert_eq!(shown, ["Plan", "Plan (copy)"]);
     }
 }
