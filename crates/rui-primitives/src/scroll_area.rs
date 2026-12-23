@@ -36,7 +36,9 @@ use std::rc::Rc;
 use rui_core::access::AccessRole;
 use rui_core::events::{Event, EventCtx, InputEvent, MouseButton, PointerKind};
 use rui_core::geom::{Point, Size};
-use rui_core::reactive::{Signal, effect, on_cleanup, provide_context, signal, use_context};
+use rui_core::reactive::{
+    IntoProp, Prop, Signal, effect, on_cleanup, provide_context, signal, use_context,
+};
 use rui_core::scroll::ScrollMetrics;
 use rui_core::tree::{BuildCx, NodeId};
 use rui_core::view::{Children, SourceLocation, View, component, div};
@@ -230,8 +232,7 @@ struct OrientationContext {
 /// viewport has not mounted yet. Tracks both the outer context signal and
 /// the inner tree metrics signal.
 fn read_metrics(context: &ScrollAreaContext) -> Option<ScrollMetrics> {
-    let inner = context.metrics().get()?;
-    Some(inner.get())
+    context.metrics().get()?.try_get()
 }
 
 /// Props for [`Root`].
@@ -244,10 +245,9 @@ fn read_metrics(context: &ScrollAreaContext) -> Option<ScrollMetrics> {
 /// let props = RootProps::builder().build();
 /// let _ = props;
 /// ```
-#[derive(Default)]
 pub struct RootProps {
-    /// Optional class applied to the root element.
-    pub class: Option<Class>,
+    /// Class applied to the root element; reactive bindings update it.
+    pub class: Prop<Class>,
     /// Child views (typically [`Viewport`] and [`Scrollbar`] parts).
     pub children: Children,
 }
@@ -255,7 +255,7 @@ pub struct RootProps {
 /// Builder for [`RootProps`].
 #[derive(Default)]
 pub struct RootPropsBuilder {
-    class: Option<Class>,
+    class: Option<Prop<Class>>,
     children: Children,
 }
 
@@ -283,8 +283,8 @@ impl RootPropsBuilder {
     /// let props = RootProps::builder().class(Class::EMPTY).build();
     /// let _ = props;
     /// ```
-    pub fn class(mut self, class: Class) -> Self {
-        self.class = Some(class);
+    pub fn class<M>(mut self, class: impl IntoProp<Class, M>) -> Self {
+        self.class = Some(class.into_prop());
         self
     }
 
@@ -329,7 +329,7 @@ impl RootPropsBuilder {
     /// ```
     pub fn build(self) -> RootProps {
         RootProps {
-            class: self.class,
+            class: self.class.unwrap_or(Prop::Value(Class::EMPTY)),
             children: self.children,
         }
     }
@@ -363,19 +363,18 @@ pub fn Root(props: RootProps) -> impl View {
 /// resolve it from the correct owner.
 struct RootView {
     context: ScrollAreaContext,
-    class: Option<Class>,
+    class: Prop<Class>,
     children: Children,
 }
 
 impl View for RootView {
     fn mount(self, cx: &mut BuildCx<'_>) -> NodeId {
         provide_context(self.context);
-        let element = div().attr("data-scroll-area-root", "").child(self.children);
-        let element = match self.class {
-            Some(class) => element.class(class),
-            None => element,
-        };
-        element.mount(cx)
+        div()
+            .attr("data-scroll-area-root", "")
+            .class(self.class)
+            .child(self.children)
+            .mount(cx)
     }
 }
 
@@ -389,10 +388,9 @@ impl View for RootView {
 /// let props = ViewportProps::builder().build();
 /// let _ = props;
 /// ```
-#[derive(Default)]
 pub struct ViewportProps {
-    /// Optional class applied to the viewport element.
-    pub class: Option<Class>,
+    /// Class applied to the viewport element; reactive bindings update it.
+    pub class: Prop<Class>,
     /// Accessible name of the tab stop the viewport becomes while its content
     /// overflows; without a name it is no tab stop.
     pub tab_stop: Option<String>,
@@ -403,7 +401,7 @@ pub struct ViewportProps {
 /// Builder for [`ViewportProps`].
 #[derive(Default)]
 pub struct ViewportPropsBuilder {
-    class: Option<Class>,
+    class: Option<Prop<Class>>,
     tab_stop: Option<String>,
     children: Children,
 }
@@ -432,8 +430,8 @@ impl ViewportPropsBuilder {
     /// let props = ViewportProps::builder().class(Class::EMPTY).build();
     /// let _ = props;
     /// ```
-    pub fn class(mut self, class: Class) -> Self {
-        self.class = Some(class);
+    pub fn class<M>(mut self, class: impl IntoProp<Class, M>) -> Self {
+        self.class = Some(class.into_prop());
         self
     }
 
@@ -494,7 +492,7 @@ impl ViewportPropsBuilder {
     /// ```
     pub fn build(self) -> ViewportProps {
         ViewportProps {
-            class: self.class,
+            class: self.class.unwrap_or(Prop::Value(Class::EMPTY)),
             tab_stop: self.tab_stop,
             children: self.children,
         }
@@ -504,7 +502,7 @@ impl ViewportPropsBuilder {
 /// View that mounts the viewport element and publishes its node and metrics
 /// signal into the context.
 struct ViewportView {
-    class: Option<Class>,
+    class: Prop<Class>,
     tab_stop: Option<String>,
     children: Children,
 }
@@ -519,11 +517,8 @@ impl View for ViewportView {
                 s.prop(StyleProp::OverflowX(Overflow::Auto))
                     .prop(StyleProp::OverflowY(Overflow::Auto))
             })
+            .class(self.class)
             .child(self.children);
-        let element = match self.class {
-            Some(class) => element.class(class),
-            None => element,
-        };
         // The metrics belong to the node, which only exists after the mount.
         let published: Signal<Option<Signal<ScrollMetrics>>> = signal(None);
         let element = match self.tab_stop {
@@ -532,7 +527,7 @@ impl View for ViewportView {
                     .role(AccessRole::Group)
                     .label(label)
                     .attr("tabindex", move || {
-                        let metrics = published.get()?.get();
+                        let metrics = published.get()?.try_get()?;
                         let overflows = metrics.content.height > metrics.viewport.height
                             || metrics.content.width > metrics.viewport.width;
                         overflows.then(|| String::from("0"))
@@ -592,8 +587,8 @@ pub fn Viewport(props: ViewportProps) -> impl View {
 pub struct ScrollbarProps {
     /// Orientation of this scrollbar.
     pub orientation: ScrollbarOrientation,
-    /// Optional class applied to the scrollbar track.
-    pub class: Option<Class>,
+    /// Class applied to the scrollbar track; reactive bindings update it.
+    pub class: Prop<Class>,
     /// Child views (typically a [`Thumb`]).
     pub children: Children,
 }
@@ -602,7 +597,7 @@ pub struct ScrollbarProps {
 #[derive(Default)]
 pub struct ScrollbarPropsBuilder {
     orientation: ScrollbarOrientation,
-    class: Option<Class>,
+    class: Option<Prop<Class>>,
     children: Children,
 }
 
@@ -645,8 +640,8 @@ impl ScrollbarPropsBuilder {
     /// let props = ScrollbarProps::builder().class(Class::EMPTY).build();
     /// let _ = props;
     /// ```
-    pub fn class(mut self, class: Class) -> Self {
-        self.class = Some(class);
+    pub fn class<M>(mut self, class: impl IntoProp<Class, M>) -> Self {
+        self.class = Some(class.into_prop());
         self
     }
 
@@ -692,7 +687,7 @@ impl ScrollbarPropsBuilder {
     pub fn build(self) -> ScrollbarProps {
         ScrollbarProps {
             orientation: self.orientation,
-            class: self.class,
+            class: self.class.unwrap_or(Prop::Value(Class::EMPTY)),
             children: self.children,
         }
     }
@@ -702,7 +697,7 @@ impl ScrollbarPropsBuilder {
 /// and handles track clicks for paging.
 struct ScrollbarView {
     orientation: ScrollbarOrientation,
-    class: Option<Class>,
+    class: Prop<Class>,
     children: Children,
 }
 
@@ -766,7 +761,9 @@ impl View for ScrollbarView {
                 else {
                     return;
                 };
-                let m = metrics_sig.get_untracked();
+                let Some(m) = metrics_sig.try_get_untracked() else {
+                    return;
+                };
                 let Some(pos) = cx.pointer_position() else {
                     return;
                 };
@@ -816,10 +813,7 @@ impl View for ScrollbarView {
                 cx.prevent_default();
             })
             .child(self.children);
-        let element = match self.class {
-            Some(class) => element.class(class),
-            None => element,
-        };
+        let element = element.class(self.class);
         let node = element.mount(cx);
         // Now that the node id is known, create the track size signal and
         // share it with the click handler and the thumb.
@@ -872,16 +866,15 @@ pub fn Scrollbar(props: ScrollbarProps) -> impl View {
 /// let props = ThumbProps::builder().build();
 /// let _ = props;
 /// ```
-#[derive(Default)]
 pub struct ThumbProps {
-    /// Optional class applied to the thumb element.
-    pub class: Option<Class>,
+    /// Class applied to the thumb element; reactive bindings update it.
+    pub class: Prop<Class>,
 }
 
 /// Builder for [`ThumbProps`].
 #[derive(Default)]
 pub struct ThumbPropsBuilder {
-    class: Option<Class>,
+    class: Option<Prop<Class>>,
 }
 
 impl ThumbProps {
@@ -908,8 +901,8 @@ impl ThumbPropsBuilder {
     /// let props = ThumbProps::builder().class(Class::EMPTY).build();
     /// let _ = props;
     /// ```
-    pub fn class(mut self, class: Class) -> Self {
-        self.class = Some(class);
+    pub fn class<M>(mut self, class: impl IntoProp<Class, M>) -> Self {
+        self.class = Some(class.into_prop());
         self
     }
 
@@ -922,7 +915,9 @@ impl ThumbPropsBuilder {
     /// let _ = props;
     /// ```
     pub fn build(self) -> ThumbProps {
-        ThumbProps { class: self.class }
+        ThumbProps {
+            class: self.class.unwrap_or(Prop::Value(Class::EMPTY)),
+        }
     }
 }
 
@@ -952,7 +947,7 @@ pub fn Thumb(props: ThumbProps) -> impl View {
 /// View that mounts the thumb element with reactive position, size, and drag
 /// handling.
 struct ThumbView {
-    class: Option<Class>,
+    class: Prop<Class>,
 }
 
 impl View for ThumbView {
@@ -1008,7 +1003,7 @@ impl View for ThumbView {
             let Some(track_size) = track_size_for_class.get() else {
                 return Class::EMPTY;
             };
-            track_size.get();
+            let _ = track_size.try_get();
             let Some(track_node) = track_node_for_class.get() else {
                 return Class::EMPTY;
             };
@@ -1100,12 +1095,15 @@ impl View for ThumbView {
                 else {
                     return;
                 };
+                let Some(start_offset) = metrics_sig.try_get_untracked().map(|m| m.offset) else {
+                    return;
+                };
                 *drag_source_down.borrow_mut() = Some(cx.current_target());
                 dragging_down.set(true);
                 if let Some(pos) = cx.pointer_position() {
                     *drag_start_pointer_down.borrow_mut() = pos;
                 }
-                *drag_start_offset_down.borrow_mut() = metrics_sig.get_untracked().offset;
+                *drag_start_offset_down.borrow_mut() = start_offset;
                 cx.capture_pointer();
                 cx.prevent_default();
             })
@@ -1145,7 +1143,9 @@ impl View for ThumbView {
                     dragging_drag.set(false);
                     return;
                 };
-                let m = metrics_sig.get_untracked();
+                let Some(m) = metrics_sig.try_get_untracked() else {
+                    return;
+                };
                 let track_len = {
                     let Some(track_node) = track_node_for_drag.get_untracked() else {
                         return;
@@ -1194,10 +1194,6 @@ impl View for ThumbView {
                 dragging_end.set(false);
                 *drag_source_release.borrow_mut() = None;
             });
-        let element = match self.class {
-            Some(class) => element.class(class),
-            None => element,
-        };
-        element.mount(cx)
+        element.class(self.class).mount(cx)
     }
 }

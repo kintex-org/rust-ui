@@ -457,6 +457,16 @@ impl AccessNode {
 pub struct AccessUpdate {
     /// Nodes that were created or changed in this update.
     pub nodes: Vec<AccessNode>,
+    /// Nodes whose only change is their position, for example inside a
+    /// scrolled container. Consumers apply the bounds to their stored node
+    /// instead of receiving a full copy; the core only moves nodes it
+    /// published in an earlier update.
+    ///
+    /// Consumers apply `nodes`, then `moved`, then `removed`. When updates
+    /// from several frames are merged into one, a later full node supersedes
+    /// earlier moves and removals of the same id, and a later removal
+    /// supersedes earlier nodes and moves.
+    pub moved: Vec<(NodeId, Rect)>,
     /// Node identifiers removed since the previous update.
     pub removed: Vec<NodeId>,
     /// Identifier of the newly focused node. `None` means unchanged unless
@@ -523,7 +533,8 @@ impl AccessUpdate {
         self.focus_cleared = true;
     }
 
-    /// Returns `true` when there are no changed or removed nodes and no focus change.
+    /// Returns `true` when there are no changed, moved, or removed nodes and no
+    /// focus change.
     ///
     /// ```rust
     /// use rui_core::access::AccessUpdate;
@@ -532,6 +543,7 @@ impl AccessUpdate {
     /// ```
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
+            && self.moved.is_empty()
             && self.removed.is_empty()
             && self.focus.is_none()
             && !self.focus_cleared

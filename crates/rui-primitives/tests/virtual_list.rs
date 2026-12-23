@@ -229,6 +229,40 @@ fn wheel_to_end_shows_last_rows() {
 }
 
 #[test]
+fn rows_announce_their_position_in_the_full_set() {
+    let Some(mut app) = make_app(fixed_list(10_000, 24.0)) else {
+        return;
+    };
+    pump(&mut app);
+
+    let assert_positions = |app: &HeadlessApp| {
+        let rows = row_nodes(app);
+        assert!(!rows.is_empty(), "rows must be mounted");
+        for row in rows {
+            let index = row_index(app, row);
+            assert_eq!(
+                attr_of(app, row, "aria-setsize").as_deref(),
+                Some("10000"),
+                "row {index} announces the full set size"
+            );
+            assert_eq!(
+                attr_of(app, row, "aria-posinset"),
+                Some((index + 1).to_string()),
+                "row {index} announces its 1-based position"
+            );
+        }
+    };
+    assert_positions(&app);
+
+    let container = container_node(&app);
+    app.tree()
+        .handle()
+        .scroll_to(container, Point::new(0.0, 5_000.0 * 24.0));
+    pump(&mut app);
+    assert_positions(&app);
+}
+
+#[test]
 fn row_node_ids_stay_same_when_scrolling_by_one_row() {
     let Some(mut app) = make_app(fixed_list(1000, 24.0)) else {
         return;
@@ -928,6 +962,56 @@ fn inserting_and_removing_above_keeps_fixed_content_anchored() {
     assert!(
         (offset - (55.0 * 24.0 + 8.0)).abs() <= 1.0,
         "offset must follow removal, got {offset}"
+    );
+    assert!(!app.needs_frame());
+}
+
+#[test]
+fn keep_offset_holds_the_viewport_when_rows_reorder() {
+    let items = signal((0_usize..100).collect::<Vec<_>>());
+    let Some(mut app) = make_app({
+        let container_class = style_class(|s| {
+            s.prop(StyleProp::Width(Length::Px(400.0)))
+                .prop(StyleProp::Height(Length::Px(300.0)))
+        });
+        VirtualList::new(
+            items,
+            |item| *item,
+            |item, _index| {
+                div()
+                    .class(style_class(|s| s.prop(StyleProp::Height(Length::Px(24.0)))))
+                    .child(text(format!("Row {item}")))
+            },
+        )
+        .row_height(24.0)
+        .keep_offset(true)
+        .class(container_class)
+    }) else {
+        return;
+    };
+    settle(&mut app);
+
+    let container = container_node(&app);
+    let target = 50.0 * 24.0 + 8.0;
+    app.tree()
+        .handle()
+        .scroll_to(container, Point::new(0.0, target));
+    settle(&mut app);
+
+    items.set((0_usize..100).rev().collect());
+    settle(&mut app);
+    let offset = app.tree().scroll_offset(container).y;
+    assert!((offset - target).abs() <= 1.0, "offset moved to {offset}");
+    let row = row_with_index(&app, 50).expect("row at the old position mounted");
+    assert!((row_viewport_top(&app, container, row) + 8.0).abs() < 1.0);
+
+    // A shorter list still clamps the offset to its end.
+    items.set((0_usize..20).collect());
+    settle(&mut app);
+    let offset = app.tree().scroll_offset(container).y;
+    assert!(
+        (offset - (20.0 * 24.0 - 300.0)).abs() <= 1.0,
+        "offset must be clamped, got {offset}"
     );
     assert!(!app.needs_frame());
 }
@@ -2595,4 +2679,47 @@ fn measured_width_change_remeasures_deviating_last_row() {
         spacer_height(&app)
     );
     assert!(!app.needs_frame());
+}
+
+#[test]
+fn remounting_a_measured_list_releases_its_row_signals() {
+    let shown = signal(false);
+    let slot: Rc<RefCell<Option<VirtualListHandle>>> = Rc::new(RefCell::new(None));
+    let handle_slot = Rc::clone(&slot);
+    let view = div().child(move || {
+        let handle_slot = Rc::clone(&handle_slot);
+        shown.get().then(move || {
+            VirtualList::new(
+                (0..50_u32).collect::<Vec<_>>(),
+                |item| *item,
+                |item, _| div().child(text(format!("Row {item}"))),
+            )
+            .row_height_mode(RowHeightMode::Measured { estimated: 24.0 })
+            .follow_end(true)
+            .handle(handle_slot)
+            .class(style_class(|style| {
+                style.prop(StyleProp::Height(Length::Px(200.0)))
+            }))
+        })
+    });
+    let Some(mut app) = make_app(view) else {
+        return;
+    };
+    let toggle = |app: &mut HeadlessApp| {
+        shown.set(!shown.get_untracked());
+        for _ in 0..2 {
+            app.advance_time(Duration::from_millis(16)).expect("frame");
+        }
+        app.tree().owner().signals().len()
+    };
+    let mounted = toggle(&mut app);
+    let unmounted = toggle(&mut app);
+    for _ in 0..20 {
+        assert_eq!(toggle(&mut app), mounted);
+        assert_eq!(toggle(&mut app), unmounted);
+    }
+    // The app may still hold the handle of the list that is gone.
+    let handle = slot.borrow().clone().expect("handle");
+    handle.scroll_to_index(3, ScrollAlign::Nearest);
+    handle.scroll_to_end();
 }

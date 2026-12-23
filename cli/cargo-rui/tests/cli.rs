@@ -762,6 +762,129 @@ fn add_refuses_overwrite_without_force() {
     assert!(dir.read("src/ui/button.rs").contains("variants!"));
 }
 
+/// Writes a registry where `top` depends on `base`.
+fn dependency_registry(dir: &TempDir, base_json: &str, base_rs: &str) {
+    dir.write(
+        "reg/index.json",
+        r#"{"schema":1,"items":[
+            {"name":"base","type":"component","description":"base item","version":"0.1.0","item":"items/base.json"},
+            {"name":"top","type":"component","description":"depends on base","version":"0.1.0","item":"items/top.json"}
+        ]}"#,
+    );
+    dir.write("reg/items/base.json", base_json);
+    dir.write("reg/items/base.rs", base_rs);
+    dir.write(
+        "reg/items/top.json",
+        r#"{"name":"top","type":"component","version":"0.1.0","registry_dependencies":["base"],"files":[{"path":"top.rs","target":"src/ui/top.rs"}]}"#,
+    );
+    dir.write("reg/items/top.rs", "// top v1\npub fn top() {}\n");
+    add_namespace(dir);
+}
+
+#[test]
+fn add_keeps_locked_dependency_with_local_changes() {
+    let dir = project("add-kept-dep");
+    dependency_registry(
+        &dir,
+        r#"{"name":"base","type":"component","version":"0.1.0","files":[{"path":"base.rs","target":"src/ui/base.rs"}]}"#,
+        "// base v1\npub fn base() {}\n",
+    );
+    let (code, _, _) = run(dir.path(), &["add", "@test/base"]);
+    assert_eq!(code, 0);
+    // Local edits to the dependency.
+    dir.write(
+        "src/ui/base.rs",
+        "// base v1\npub fn base() { /* local */ }\n",
+    );
+    let lock_before = dir.read(".rui/lock.json");
+    let original_before = dir.read(".rui/original/base/src/ui/base.rs");
+
+    // Adding the dependent item keeps the locked dependency untouched.
+    let (code, text, _) = run(dir.path(), &["add", "@test/top"]);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(
+        dir.read("src/ui/base.rs"),
+        "// base v1\npub fn base() { /* local */ }\n"
+    );
+    assert!(dir.join("src/ui/top.rs").is_file());
+    assert!(text.contains("kept base@0.1.0"), "{text}");
+    let (code, _, json) = run(dir.path(), &["add", "@test/top", "--json"]);
+    assert_eq!(code, 0);
+    let items = json.get("items").and_then(Json::as_array).expect("items");
+    let base = items
+        .iter()
+        .find(|item| item.get("name").and_then(Json::as_str) == Some("base"))
+        .expect("base item");
+    assert_eq!(base.get("status").and_then(Json::as_str), Some("kept"));
+    // The lock entry and the stored original are unchanged for base.
+    let lock_after = Json::parse(&dir.read(".rui/lock.json")).expect("lock json");
+    let lock_before = Json::parse(&lock_before).expect("lock json");
+    assert_eq!(
+        lock_after.get("items").and_then(|items| items.get("base")),
+        lock_before.get("items").and_then(|items| items.get("base")),
+        "base lock entry must be unchanged"
+    );
+    assert_eq!(
+        dir.read(".rui/original/base/src/ui/base.rs"),
+        original_before
+    );
+
+    // An explicitly named item still raises the conflict.
+    let (code, _, json) = run(dir.path(), &["add", "@test/base", "--json"]);
+    assert_eq!(code, 1);
+    assert_eq!(json.get("code").and_then(Json::as_str), Some("RUI0007"));
+
+    // A dependency that is not in the lock file still raises it.
+    let dir = project("add-kept-dep-unlocked");
+    dependency_registry(
+        &dir,
+        r#"{"name":"base","type":"component","version":"0.1.0","files":[{"path":"base.rs","target":"src/ui/base.rs"}]}"#,
+        "// base v1\npub fn base() {}\n",
+    );
+    dir.write("src/ui/base.rs", "// local file not from the registry\n");
+    let (code, _, json) = run(dir.path(), &["add", "@test/top", "--json"]);
+    assert_eq!(code, 1);
+    assert_eq!(json.get("code").and_then(Json::as_str), Some("RUI0007"));
+}
+
+#[test]
+fn add_ensures_tokens_and_features_of_kept_dependency() {
+    let dir = project("add-kept-dep-tokens");
+    dependency_registry(
+        &dir,
+        r##"{"name":"base","type":"component","version":"0.1.0","features":["icons"],"files":[{"path":"base.rs","target":"src/ui/base.rs"}],"tokens":{"light":{"brand":"#112233"}}}"##,
+        "// base v1\npub fn base() {}\n",
+    );
+    dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"test-app\"\nversion = \"0.1.0\"\n\n[dependencies]\nrui = \"0.1\"\n",
+    );
+    let (code, _, _) = run(dir.path(), &["add", "@test/base"]);
+    assert_eq!(code, 0);
+    dir.write("src/ui/base.rs", "// base v1 local edit\n");
+
+    // Upstream moves to 0.2.0 with a changed file, a new token, and a new
+    // feature; the kept dependency still gets tokens and features ensured.
+    dir.write(
+        "reg/items/base.json",
+        r##"{"name":"base","type":"component","version":"0.2.0","features":["icons","markdown"],"files":[{"path":"base.rs","target":"src/ui/base.rs"}],"tokens":{"light":{"brand":"#112233","highlight":"#445566"}}}"##,
+    );
+    dir.write("reg/items/base.rs", "// base v2\npub fn base() {}\n");
+    let (code, text, _) = run(dir.path(), &["add", "@test/top"]);
+    assert_eq!(code, 0, "{text}");
+    // Files and lock entry of base stay at 0.1.0.
+    assert_eq!(dir.read("src/ui/base.rs"), "// base v1 local edit\n");
+    let lock = Json::parse(&dir.read(".rui/lock.json")).expect("lock json");
+    let base = lock
+        .get("items")
+        .and_then(|items| items.get("base"))
+        .expect("base entry");
+    assert_eq!(base.get("version").and_then(Json::as_str), Some("0.1.0"));
+    // The new token and feature are ensured anyway.
+    assert!(dir.read("theme.toml").contains("highlight = \"#445566\""));
+    assert!(dir.read("Cargo.toml").contains("\"markdown\""));
+}
+
 #[test]
 fn add_rejects_path_escape() {
     let dir = project("add-escape");
@@ -996,6 +1119,169 @@ fn update_dry_run_writes_nothing() {
     assert_eq!(code, 0);
     assert_eq!(dir.read("src/ui/dep.rs"), before);
     assert!(dir.read(".rui/lock.json").contains("0.1.0"));
+}
+
+#[test]
+fn add_accepts_unchanged_crlf_file() {
+    let dir = project("add-crlf");
+    test_registry(&dir);
+    add_namespace(&dir);
+    let (code, _, _) = run(dir.path(), &["add", "@test/dep"]);
+    assert_eq!(code, 0);
+    // Convert the copied file to CRLF without changing its content.
+    let copied = dir.read("src/ui/dep.rs");
+    let crlf = copied.replace('\n', "\r\n");
+    dir.write("src/ui/dep.rs", &crlf);
+    // Re-adding is a no-op, not an RUI0007 conflict.
+    let (code, text, _) = run(dir.path(), &["add", "@test/dep"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("unchanged"), "{text}");
+    assert_eq!(dir.read("src/ui/dep.rs"), crlf);
+}
+
+#[test]
+fn update_merges_crlf_file_and_keeps_its_line_endings() {
+    let dir = project("update-crlf");
+    test_registry(&dir);
+    add_namespace(&dir);
+    let (code, _, _) = run(dir.path(), &["add", "@test/dep"]);
+    assert_eq!(code, 0);
+    // Local edit in a CRLF file.
+    let local = dir
+        .read("src/ui/dep.rs")
+        .replace('\n', "\r\n")
+        .replace("pub fn dep() {}", "pub fn dep() { /* local */ }");
+    dir.write("src/ui/dep.rs", &local);
+    // Upstream changes different lines (LF content).
+    dir.write(
+        "reg/items/dep.rs",
+        "// dep v2\npub fn dep() {}\npub fn upstream() {}\n",
+    );
+    dir.write(
+        "reg/items/dep.json",
+        r#"{"name":"dep","type":"component","version":"0.2.0","files":[{"path":"dep.rs","target":"src/ui/dep.rs"}]}"#,
+    );
+    let (code, text, _) = run(dir.path(), &["update", "@test/dep"]);
+    assert_eq!(code, 0, "{text}");
+    let merged = dir.read("src/ui/dep.rs");
+    assert!(merged.contains("/* local */"), "{merged}");
+    assert!(merged.contains("// dep v2"), "{merged}");
+    assert!(merged.contains("pub fn upstream() {}"), "{merged}");
+    assert!(!merged.contains("<<<<<<<"), "{merged}");
+    // The merged file keeps the CRLF line ending of the local file.
+    assert!(merged.contains("\r\n"), "{merged:?}");
+    assert!(!merged.replace("\r\n", "").contains('\n'), "{merged:?}");
+}
+
+/// Bumps the test registry's `dep` item to 0.2.0 with a second file.
+fn bump_dep_with_extra_file(dir: &TempDir) {
+    dir.write("reg/items/extra.rs", "// extra\npub fn extra() {}\n");
+    dir.write(
+        "reg/items/dep.json",
+        r#"{"name":"dep","type":"component","version":"0.2.0","files":[{"path":"dep.rs","target":"src/ui/dep.rs"},{"path":"extra.rs","target":"src/ui/extra.rs"}]}"#,
+    );
+    dir.write("reg/items/dep.rs", "// dep v2\npub fn dep() {}\n");
+}
+
+#[test]
+fn update_wires_mod_lines_for_new_upstream_files() {
+    let dir = project("update-wire");
+    test_registry(&dir);
+    add_namespace(&dir);
+    let (code, _, _) = run(dir.path(), &["add", "@test/dep"]);
+    assert_eq!(code, 0);
+    bump_dep_with_extra_file(&dir);
+
+    let (code, text, json) = run(dir.path(), &["update", "@test/dep"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(
+        text.contains("wired src/ui/mod.rs (pub mod extra;)"),
+        "{text}"
+    );
+    assert!(dir.join("src/ui/extra.rs").is_file());
+    let module = dir.read("src/ui/mod.rs");
+    assert!(module.contains("pub mod dep;"), "{module}");
+    assert!(module.contains("pub mod extra;"), "{module}");
+    let modules = json
+        .get("modules")
+        .and_then(Json::as_array)
+        .expect("modules");
+    assert_eq!(modules.len(), 1);
+    assert_eq!(
+        modules[0].get("target").and_then(Json::as_str),
+        Some("src/ui/mod.rs")
+    );
+    let added: Vec<&str> = modules[0]
+        .get("added")
+        .and_then(Json::as_array)
+        .expect("added")
+        .iter()
+        .filter_map(Json::as_str)
+        .collect();
+    assert_eq!(added, ["extra"]);
+
+    // Dry-run reports the wiring without writing anything.
+    let dir = project("update-wire-dry");
+    test_registry(&dir);
+    add_namespace(&dir);
+    let (code, _, _) = run(dir.path(), &["add", "@test/dep"]);
+    assert_eq!(code, 0);
+    bump_dep_with_extra_file(&dir);
+    let before = dir.read("src/ui/mod.rs");
+    let (code, text, _) = run(dir.path(), &["update", "@test/dep", "--dry-run"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("would wire src/ui/mod.rs"), "{text}");
+    assert_eq!(dir.read("src/ui/mod.rs"), before);
+    assert!(!dir.join("src/ui/extra.rs").exists());
+}
+
+#[test]
+fn update_enables_new_item_features() {
+    let dir = project("update-features");
+    feature_registry(&dir, &[("featured", r#"["icons"]"#)]);
+    dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"test-app\"\nversion = \"0.1.0\"\n\n[dependencies]\nrui = \"0.1\"\n",
+    );
+    let (code, _, _) = run(dir.path(), &["add", "@test/featured"]);
+    assert_eq!(code, 0);
+    assert!(dir.read("Cargo.toml").contains("\"icons\""));
+
+    // Upstream 0.2.0 requests an additional feature.
+    dir.write(
+        "reg/items/featured.json",
+        r#"{"name":"featured","type":"component","version":"0.2.0","features":["icons","markdown"],"files":[{"path":"featured.rs","target":"src/ui/featured.rs"}]}"#,
+    );
+    let (code, text, json) = run(dir.path(), &["update", "@test/featured"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("added features: markdown"), "{text}");
+    let cargo = dir.read("Cargo.toml");
+    assert!(cargo.contains("\"markdown\""), "{cargo}");
+    let added: Vec<&str> = json
+        .get("features")
+        .and_then(|features| features.get("added"))
+        .and_then(Json::as_array)
+        .expect("added")
+        .iter()
+        .filter_map(Json::as_str)
+        .collect();
+    assert_eq!(added, ["markdown"]);
+
+    // An uneditable dependency form prints the manual instruction.
+    let dir = project("update-features-manual");
+    feature_registry(&dir, &[("featured", r#"["icons"]"#)]);
+    let manifest = "[package]\nname = \"test-app\"\nversion = \"0.1.0\"\n\n[dependencies]\nrui = { workspace = true }\n";
+    dir.write("Cargo.toml", manifest);
+    let (code, _, _) = run(dir.path(), &["add", "@test/featured"]);
+    assert_eq!(code, 0);
+    let (code, text, _) = run(dir.path(), &["update", "@test/featured"]);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(dir.read("Cargo.toml"), manifest);
+    assert!(text.contains("Cargo.toml left unchanged"), "{text}");
+    assert!(
+        text.contains("rui = { workspace = true, features = [\"icons\"] }"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -2368,8 +2654,8 @@ impl Drop for TestServer {
 fn added_components_compile_in_an_offline_library_project() {
     let dir = TempDir::new("e2e-check");
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
+        .ancestors()
+        .nth(2)
         .expect("workspace root");
     let rui_path = workspace
         .join("crates/rui")
@@ -2432,8 +2718,8 @@ fn added_components_compile_in_an_offline_library_project() {
 fn add_icon_enables_the_facade_feature_and_compiles_offline() {
     let dir = TempDir::new("e2e-icon");
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
+        .ancestors()
+        .nth(2)
         .expect("workspace root");
     let rui_path = workspace
         .join("crates/rui")
@@ -2478,8 +2764,8 @@ fn add_icon_enables_the_facade_feature_and_compiles_offline() {
 fn add_settings_page_block_copies_dependencies_and_compiles_offline() {
     let dir = TempDir::new("e2e-settings-page");
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
+        .ancestors()
+        .nth(2)
         .expect("workspace root");
     let rui_path = workspace
         .join("crates/rui")
@@ -2550,8 +2836,8 @@ fn add_settings_page_block_copies_dependencies_and_compiles_offline() {
 fn add_app_shell_block_copies_dependencies_tokens_and_compiles_offline() {
     let dir = TempDir::new("e2e-app-shell");
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
+        .ancestors()
+        .nth(2)
         .expect("workspace root");
     let rui_path = workspace
         .join("crates/rui")
@@ -2631,8 +2917,8 @@ fn add_app_shell_block_copies_dependencies_tokens_and_compiles_offline() {
 fn add_all_registry_items_compile_and_screenshot_offline() {
     let dir = TempDir::new("e2e-all-items");
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
+        .ancestors()
+        .nth(2)
         .expect("workspace root");
     let rui_path = workspace
         .join("crates/rui")

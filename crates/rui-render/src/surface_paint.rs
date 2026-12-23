@@ -5,7 +5,10 @@
 //! the renderer queries at `SceneItem::Surface` before the UI pass: it paints
 //! into a renderer-owned texture at the element's physical size and registers
 //! that texture for display. Window rendering and headless capture share this
-//! path, so neither needs extra wiring.
+//! path, so neither needs extra wiring. The painted texture is displayed
+//! through the image pipeline, so paint functions must produce **premultiplied**
+//! sRGB values (blend with `One` / `OneMinusSrcAlpha` or write color channels
+//! already multiplied by alpha).
 //!
 //! The paint function runs inside a signal observer (`SignalObserver` from
 //! `rui_core::reactive`): signals it reads are
@@ -50,9 +53,10 @@ pub struct SurfacePaintCx<'a> {
     pub target: &'a wgpu::TextureView,
     /// The format of the target texture.
     pub format: wgpu::TextureFormat,
-    /// Target width in physical pixels.
+    /// Target width in physical pixels, clamped to the device texture limit
+    /// when the element's physical size is larger.
     pub width: u32,
-    /// Target height in physical pixels.
+    /// Target height in physical pixels, clamped like [`Self::width`].
     pub height: u32,
 }
 

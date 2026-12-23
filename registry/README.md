@@ -456,7 +456,7 @@ CLI tests derive their "all items" lists from `index.json`):
    `registry/items/` (or inline `content` for a URL-style item).
 2. `registry/index.json`: add the item entry (`name`, `type`, `description`,
    `version`, `categories`, `item`).
-3. `apps/registry-fixture/src/lib.rs`: add one `registry_item!(...)` line so
+3. `fixtures/registry-fixture/src/lib.rs`: add one `registry_item!(...)` line so
    the fixture compiles the source verbatim; add fixture tests when the item
    needs behavior coverage.
 4. `apps/showcase/src/items.rs`: add one `registry_item!(...)` line, and
@@ -509,7 +509,7 @@ M4 (cli-core): format, schema, embedding and all registry commands (`add`,
 `diff`, `update`, `search`, `registry build`) implemented and secured with
 tests in `cli/cargo-rui/tests/cli.rs`. The reference registry provides
 shadcn/ui-styled components and blocks; `init` creates `src/ui/mod.rs`
-and `add` wires the copied modules. The fixture `apps/registry-fixture`
+and `add` wires the copied modules. The fixture `fixtures/registry-fixture`
 compiles every registry item verbatim and checks mounting, basic interactions
 (Dialog, AlertDialog, Popover, menu, ContextMenu, Select, Combobox, Command,
 Checkbox, RadioGroup, Slider, Textarea, ScrollArea, Table, Resizable, Sheet,

@@ -1,4 +1,4 @@
-// Measurement constants, identical to apps/perf/src/lib.rs so both sides
+// Measurement constants, identical to bench/perf/src/lib.rs so both sides
 // render the same list.
 export const ROW_COUNT = 10_000
 export const ROW_HEIGHT = 32

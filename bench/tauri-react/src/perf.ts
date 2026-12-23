@@ -4,7 +4,7 @@ import type { LaunchConfig } from './config'
 import { ROW_COUNT } from './rows'
 import { fixed3, summarize } from './stats'
 
-// Same settle phase as apps/perf: window-server lifecycle events during the
+// Same settle phase as bench/perf: window-server lifecycle events during the
 // first seconds after a window opens must not pollute the idle window.
 const SETTLE_SECONDS = 3
 
@@ -55,7 +55,7 @@ async function runScroll(targetFrames: number): Promise<void> {
       // One row per frame, aligned to the top like ScrollAlign::Start.
       controller.current?.scrollToRow(frame)
       controller.current?.forceLayout()
-      // The first frame is warmup and excluded, like apps/perf.
+      // The first frame is warmup and excluded, like bench/perf.
       if (frame > 1) works.push(performance.now() - workStart)
       if (frame < targetFrames) requestAnimationFrame(step)
       else resolve()
@@ -73,13 +73,13 @@ async function runScroll(targetFrames: number): Promise<void> {
 }
 
 async function runIdle(seconds: number): Promise<void> {
-  // Clamp like apps/perf (.max(1)).
+  // Clamp like bench/perf (.max(1)).
   const windowSeconds = Math.max(1, seconds)
   await new Promise((resolve) => {
     callbacks.timers += 1
     setTimeout(resolve, SETTLE_SECONDS * 1000)
   })
-  // Like apps/perf, no frame is requested during the idle window: it is
+  // Like bench/perf, no frame is requested during the idle window: it is
   // waited out with a single timer. rAF callbacks that still fire during
   // the window are counted (without a request there are none); WebView-
   // internal frames are not observable from JS without requesting them.

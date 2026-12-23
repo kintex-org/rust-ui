@@ -292,10 +292,15 @@ pub(super) fn render_flatpak_manifest(
 }
 
 /// Renders the WiX Toolset v4 source for the MSI installer.
+///
+/// `arch` is the WiX architecture (`x86`, `x64`, `arm64`) the package is
+/// built for; the install folder matches it (`ProgramFilesFolder` for
+/// x86, `ProgramFiles64Folder` otherwise).
 pub(super) fn render_wix_source(
     meta: &AppMetadata,
     binary_source: &str,
     icon_source: Option<&str>,
+    arch: &str,
 ) -> String {
     let guid = upgrade_guid(&meta.identifier);
     let name = xml_escape(&meta.name);
@@ -322,7 +327,12 @@ pub(super) fn render_wix_source(
             xml_escape(icon)
         );
     }
-    out.push_str("    <StandardDirectory Id=\"ProgramFiles64Folder\">\n");
+    let program_files = if arch == "x86" {
+        "ProgramFilesFolder"
+    } else {
+        "ProgramFiles64Folder"
+    };
+    let _ = writeln!(out, "    <StandardDirectory Id=\"{program_files}\">");
     let _ = writeln!(
         out,
         "      <Directory Id=\"INSTALLFOLDER\" Name=\"{name}\">"
@@ -586,7 +596,7 @@ mod tests {
 
     #[test]
     fn wix_source_golden_escapes_and_keeps_stable_upgrade_code() {
-        let rendered = render_wix_source(&plain_meta(), "hello.exe", None);
+        let rendered = render_wix_source(&plain_meta(), "hello.exe", None, "x64");
         let expected = r#"<?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="Hello" Manufacturer="Hello" Version="1.2.3" UpgradeCode="{4DE8C7CF-E666-4548-A54A-A070035F7211}" Language="1033" Scope="perMachine">
@@ -617,7 +627,12 @@ mod tests {
 "#;
         assert_eq!(rendered, expected);
 
-        let escaped = render_wix_source(&sample_meta(), "C:\\A&B\\hello.exe", Some("icon&.ico"));
+        let escaped = render_wix_source(
+            &sample_meta(),
+            "C:\\A&B\\hello.exe",
+            Some("icon&.ico"),
+            "x64",
+        );
         assert!(escaped.contains("Name=\"Hello &amp; &lt;Friends&gt;\""));
         assert!(escaped.contains("Manufacturer=\"Rust UI &amp; &lt;Devs&gt;\""));
         assert!(!escaped.contains("Manufacturer=\"Copyright"));
@@ -627,6 +642,24 @@ mod tests {
         assert!(escaped.contains("Value=\"&quot;[INSTALLFOLDER]hello.exe&quot; &quot;%1&quot;\""));
         assert!(escaped.contains("Key=\"Software\\dev.rustui.hello\""));
         assert!(escaped.contains("Key=\".rui\""));
+    }
+
+    #[test]
+    fn wix_source_uses_the_program_files_folder_of_the_architecture() {
+        let x86 = render_wix_source(&plain_meta(), "hello.exe", None, "x86");
+        assert!(x86.contains("<StandardDirectory Id=\"ProgramFilesFolder\">"));
+        assert!(!x86.contains("ProgramFiles64Folder"));
+        for arch in ["x64", "arm64"] {
+            let rendered = render_wix_source(&plain_meta(), "hello.exe", None, arch);
+            assert!(
+                rendered.contains("<StandardDirectory Id=\"ProgramFiles64Folder\">"),
+                "{arch}"
+            );
+            assert!(
+                !rendered.contains("<StandardDirectory Id=\"ProgramFilesFolder\">"),
+                "{arch}"
+            );
+        }
     }
 
     #[test]
@@ -648,7 +681,7 @@ mod tests {
         let appstream = render_appstream(&meta);
         assert!(!appstream.contains("<evil/>"));
         assert!(appstream.contains("]]&gt;&lt;evil/&gt;"));
-        let wix = render_wix_source(&meta, "hello.exe", None);
+        let wix = render_wix_source(&meta, "hello.exe", None, "x64");
         assert!(!wix.contains("<script>"));
         assert!(wix.contains("&lt;/string&gt;&lt;script&gt;"));
         let desktop = render_desktop_entry(&meta);

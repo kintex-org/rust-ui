@@ -8,7 +8,8 @@
 //!   Escape closes, and the trigger points at the content through
 //!   `aria-describedby`
 //! - Pointer: opens after the configured delay on hover; leaving closes
-//!   immediately
+//!   immediately, and pressing the trigger closes it and keeps it closed
+//!   until the pointer leaves and returns
 //! - Shared delay: after one tooltip closes, another tooltip in the same
 //!   provider opens without delay for the length of the skip window
 //! - Placement: anchored at the trigger through [`Popper`](crate::popper::Popper)
@@ -61,7 +62,7 @@
 //! assert!(tree.node(root).is_some());
 //! ```
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -69,7 +70,10 @@ use std::time::Duration;
 use rui_core::access::AccessRole;
 use rui_core::events::{Event, EventCtx, InputEvent, TimerId};
 use rui_core::overlay::DismissReason;
-use rui_core::reactive::{Callback, IntoCallback, IntoProp, Prop, provide_context, use_context};
+use rui_core::reactive::{
+    Callback, IntoCallback, IntoProp, Prop, on_cleanup, provide_context, use_context,
+};
+use rui_core::tree::{BuildCx, NodeId, TreeHandle};
 use rui_core::view::{AnyView, Children, NodeRef, Presence, SourceLocation, View, component};
 use rui_style::Class;
 
@@ -111,6 +115,9 @@ struct Context {
     trigger: NodeRef,
     prefix: String,
     pending: Rc<Cell<Option<TimerId>>>,
+    /// Tree handle captured at mount, so the trigger cleanup can cancel a
+    /// pending open timer.
+    tree: Rc<RefCell<Option<TreeHandle>>>,
 }
 
 impl Context {
@@ -172,6 +179,32 @@ fn close_now(
     if open.get() {
         provider.last_closed.set(Some(cx.now()));
         set_open(false);
+    }
+}
+
+/// Cancels a pending open when the trigger unmounts, so the timer callback
+/// never writes the disposed open signal of a removed tooltip.
+fn cancel_pending_on_cleanup(context: &Context) {
+    let Some(handle) = context.tree.borrow().clone() else {
+        return;
+    };
+    if let Some(timer) = context.pending.take() {
+        handle.cancel_timer(timer);
+    }
+}
+
+/// Captures the tree handle at mount into `tree`, so the cleanup of a part
+/// can cancel timers that are still pending when the part unmounts.
+struct CaptureHandle<V> {
+    child: V,
+    tree: Rc<RefCell<Option<TreeHandle>>>,
+}
+
+impl<V: View> View for CaptureHandle<V> {
+    fn mount(self, cx: &mut BuildCx<'_>) -> NodeId {
+        let id = self.child.mount(cx);
+        *self.tree.borrow_mut() = Some(cx.handle());
+        id
     }
 }
 
@@ -545,6 +578,7 @@ pub fn Root(props: RootProps) -> impl View {
                 trigger: NodeRef::new(),
                 prefix: next_id_prefix(),
                 pending: Rc::new(Cell::new(None)),
+                tree: Rc::new(RefCell::new(None)),
             };
             let state = {
                 let open = context.open.clone();
@@ -556,12 +590,19 @@ pub fn Root(props: RootProps) -> impl View {
                     }
                 }
             };
-            provide_context(context);
-            PartRoot::new(as_child)
-                .class(class)
-                .test_id(test_id)
-                .attr("data-state", state)
-                .finish(children)
+            provide_context(context.clone());
+            on_cleanup({
+                let context = context.clone();
+                move || cancel_pending_on_cleanup(&context)
+            });
+            CaptureHandle {
+                child: PartRoot::new(as_child)
+                    .class(class)
+                    .test_id(test_id)
+                    .attr("data-state", state)
+                    .finish(children),
+                tree: Rc::clone(&context.tree),
+            }
         },
     )
 }
@@ -710,7 +751,9 @@ impl TriggerPropsBuilder {
 }
 
 /// Renders the trigger; hover opens after the delay, keyboard focus
-/// immediately, and `aria-describedby` points at the open content.
+/// immediately, a pointer press closes the tooltip and suppresses reopening
+/// until the pointer leaves and returns, and `aria-describedby` points at the
+/// open content.
 ///
 /// # Example
 ///
@@ -743,6 +786,10 @@ pub fn Trigger(props: TriggerProps) -> impl View {
         SourceLocation::new(file!(), line!(), column!()),
         move || {
             let context = Context::require("Tooltip.Trigger");
+            on_cleanup({
+                let context = context.clone();
+                move || cancel_pending_on_cleanup(&context)
+            });
             let state = {
                 let open = context.open.clone();
                 move || {
@@ -759,6 +806,9 @@ pub fn Trigger(props: TriggerProps) -> impl View {
                 move || if open.get() { Some(id.clone()) } else { None }
             };
             let node_ref = context.trigger.clone();
+            // A pointer press on the trigger closes the tooltip and suppresses
+            // reopening until the pointer leaves and returns.
+            let suppressed = Rc::new(Cell::new(false));
             PartRoot::new(as_child)
                 .class(class)
                 .role(Some(AccessRole::Button))
@@ -769,11 +819,12 @@ pub fn Trigger(props: TriggerProps) -> impl View {
                 .node_ref(node_ref)
                 .on(Event::PointerEnter, {
                     let context = context.clone();
+                    let suppressed = Rc::clone(&suppressed);
                     move |cx| {
                         // The tree re-runs the hover hit test after a frame and
                         // dispatches a synthetic enter; only a real pointer
                         // moving in counts as hover.
-                        if !matches!(cx.input(), InputEvent::Pointer(_)) {
+                        if !matches!(cx.input(), InputEvent::Pointer(_)) || suppressed.get() {
                             return;
                         }
                         request_open(
@@ -788,10 +839,29 @@ pub fn Trigger(props: TriggerProps) -> impl View {
                 })
                 .on(Event::PointerLeave, {
                     let context = context.clone();
+                    let suppressed = Rc::clone(&suppressed);
                     move |cx| {
                         if !matches!(cx.input(), InputEvent::Pointer(_)) {
                             return;
                         }
+                        suppressed.set(false);
+                        close_now(
+                            &context.set_open,
+                            &context.provider,
+                            &context.pending,
+                            &context.open,
+                            cx,
+                        );
+                    }
+                })
+                .on(Event::Press, {
+                    let context = context.clone();
+                    let suppressed = Rc::clone(&suppressed);
+                    move |cx| {
+                        if !matches!(cx.input(), InputEvent::Pointer(_)) {
+                            return;
+                        }
+                        suppressed.set(true);
                         close_now(
                             &context.set_open,
                             &context.provider,
@@ -803,10 +873,16 @@ pub fn Trigger(props: TriggerProps) -> impl View {
                 })
                 .on(Event::Focus, {
                     let context = context.clone();
+                    let suppressed = Rc::clone(&suppressed);
                     move |cx| {
                         // Tab focus arrives with a synthetic window event, a
-                        // pointer press with a pointer event.
+                        // pointer press with a pointer event. Keyboard focus
+                        // always opens; a pointer press focuses without
+                        // reopening what the press just closed.
                         let keyboard = !matches!(cx.input(), InputEvent::Pointer(_));
+                        if !keyboard && suppressed.get() {
+                            return;
+                        }
                         request_open(
                             &context.open,
                             &context.set_open,

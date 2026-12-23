@@ -8,6 +8,43 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::error::{Error, codes};
 
+/// Resolves a path like [`std::fs::canonicalize`], without the `\\?\` prefix
+/// that Windows puts in front of the result.
+///
+/// Cargo and the bundle tools get these paths as arguments and in generated
+/// manifests, and many programs do not accept the prefixed form.
+pub(crate) fn canonicalize(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path).map(without_verbatim_prefix)
+}
+
+#[cfg(windows)]
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    /// Longer paths work only in the prefixed form.
+    const MAX_PATH: usize = 260;
+    match path.to_str().and_then(plain_windows_path) {
+        Some(plain) if plain.len() < MAX_PATH => PathBuf::from(plain),
+        _ => path,
+    }
+}
+
+#[cfg(not(windows))]
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    path
+}
+
+/// Turns `\\?\C:\dir` into `C:\dir` and `\\?\UNC\server\share` into
+/// `\\server\share`; other paths have no plain form.
+#[cfg(any(windows, test))]
+fn plain_windows_path(path: &str) -> Option<String> {
+    let rest = path.strip_prefix(r"\\?\")?;
+    if let Some(share) = rest.strip_prefix(r"UNC\") {
+        return Some(format!(r"\\{share}"));
+    }
+    let bytes = rest.as_bytes();
+    let drive = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == br":\";
+    drive.then(|| rest.to_string())
+}
+
 /// Validates a project-relative path from untrusted registry content.
 ///
 /// Rejects empty paths, absolute paths, and any `..` component with
@@ -71,7 +108,7 @@ pub(crate) fn validate_relative(raw: &str) -> Result<PathBuf, Error> {
 /// Components that do not exist yet cannot be symlinks, so checking the
 /// deepest existing ancestor covers the whole path.
 pub(crate) fn ensure_within_root(root: &Path, relative: &Path) -> Result<PathBuf, Error> {
-    let root_canon = std::fs::canonicalize(root).map_err(|error| {
+    let root_canon = canonicalize(root).map_err(|error| {
         Error::new(
             codes::NOT_INITIALIZED,
             format!("cannot resolve project root {}: {error}", root.display()),
@@ -103,7 +140,7 @@ pub(crate) fn ensure_within_dir(
 ) -> Result<PathBuf, Error> {
     let dir_abs = root.join(dir_rel);
     let candidate = dir_abs.join(relative);
-    let Ok(dir_canon) = std::fs::canonicalize(&dir_abs) else {
+    let Ok(dir_canon) = canonicalize(&dir_abs) else {
         return Ok(candidate);
     };
     let ancestor = deepest_existing_ancestor(&candidate).ok_or_else(|| {
@@ -129,7 +166,7 @@ fn deepest_existing_ancestor(path: &Path) -> Option<&Path> {
 }
 
 fn ancestor_canon(ancestor: &Path) -> Result<PathBuf, Error> {
-    std::fs::canonicalize(ancestor).map_err(|error| {
+    canonicalize(ancestor).map_err(|error| {
         Error::new(
             codes::PATH_ESCAPE,
             format!("cannot resolve {}: {error}", ancestor.display()),
@@ -158,6 +195,18 @@ fn ensure_canonical_within(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verbatim_windows_paths_get_their_plain_form() {
+        let plain = plain_windows_path;
+        assert_eq!(plain(r"\\?\C:\app\src").as_deref(), Some(r"C:\app\src"));
+        assert_eq!(
+            plain(r"\\?\UNC\server\share\app").as_deref(),
+            Some(r"\\server\share\app")
+        );
+        assert_eq!(plain(r"\\?\Volume{0}\app"), None);
+        assert_eq!(plain(r"C:\app"), None);
+    }
 
     #[test]
     fn rejects_absolute_and_parent_paths() {

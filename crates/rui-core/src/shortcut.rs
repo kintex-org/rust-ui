@@ -44,6 +44,7 @@
 use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::rc::{Rc, Weak};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use crate::events::{
@@ -61,7 +62,8 @@ use crate::tree::{NodeId, UiTree};
 /// primary selection is a Linux convention. [`TextPlatform::default`] follows
 /// the compile target; tests pass an explicit platform to
 /// [`Shortcut::parse_for`], [`Shortcut::label_for`], [`Shortcut::parts_for`]
-/// and [`Shortcut::spoken_label_for`].
+/// and [`Shortcut::spoken_label_for`], or pin one with [`TextPlatform::pin`]
+/// when a rendered view must look the same on every host.
 ///
 /// # Example
 ///
@@ -89,8 +91,14 @@ pub enum TextPlatform {
     Windows,
 }
 
+/// The platform pinned with [`TextPlatform::pin`], when a test pinned one.
+static PINNED_PLATFORM: OnceLock<TextPlatform> = OnceLock::new();
+
 impl Default for TextPlatform {
     fn default() -> Self {
+        if let Some(pinned) = PINNED_PLATFORM.get() {
+            return *pinned;
+        }
         if cfg!(target_os = "macos") {
             Self::MacOs
         } else if cfg!(target_os = "windows") {
@@ -102,6 +110,40 @@ impl Default for TextPlatform {
 }
 
 impl TextPlatform {
+    /// Pins the platform that [`TextPlatform::default`] returns for the rest
+    /// of the process.
+    ///
+    /// Shortcut labels follow the host platform, so a view that shows them
+    /// renders different pixels on macOS than on other systems. Snapshot
+    /// tests pin the platform their goldens were recorded on, which keeps the
+    /// pictures comparable on every host. Call it once at the start of the
+    /// test, before any view is built. Pinning the same platform again is a
+    /// no-op; pinning a different one panics.
+    ///
+    /// The example is `no_run` because the pin holds for the whole process
+    /// and doc tests share one: a running example would change the platform
+    /// other doc tests see.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui_core::shortcut::{Shortcut, TextPlatform};
+    ///
+    /// TextPlatform::pin(TextPlatform::MacOs);
+    /// assert_eq!(TextPlatform::default(), TextPlatform::MacOs);
+    /// assert_eq!(Shortcut::parse("CmdOrCtrl+K").unwrap().label(), "⌘K");
+    /// ```
+    pub fn pin(platform: TextPlatform) {
+        if let Some(pinned) = PINNED_PLATFORM.get() {
+            assert!(
+                *pinned == platform,
+                "TextPlatform::pin called with {platform:?} after {pinned:?} was already pinned"
+            );
+            return;
+        }
+        let _ = PINNED_PLATFORM.set(platform);
+    }
+
     fn is_mac(&self) -> bool {
         matches!(self, Self::MacOs)
     }
@@ -1835,6 +1877,22 @@ fn registration_in_modal(tree: &UiTree, modal_index: usize, overlay: Option<Over
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pin_holds_the_platform_for_the_process() {
+        // Pin the host's own platform so the test cannot change what other
+        // tests in this binary see, on any host.
+        let host = TextPlatform::default();
+        TextPlatform::pin(host);
+        TextPlatform::pin(host);
+        assert_eq!(TextPlatform::default(), host);
+        assert_eq!(
+            Shortcut::parse("CmdOrCtrl+K").unwrap().label(),
+            Shortcut::parse_for("CmdOrCtrl+K", host)
+                .unwrap()
+                .label_for(host)
+        );
+    }
 
     #[test]
     fn parse_errors_name_the_bad_part() {

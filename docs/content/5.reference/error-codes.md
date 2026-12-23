@@ -21,7 +21,7 @@ The ranges are reserved; codes not listed within a range are not yet assigned.
 | RUI0001–RUI0999 | `cargo-rui` | CLI, registry, project commands |
 | RUI1000–RUI1999 | `rui-style` | Class parser, tokens, variants (assigned: RUI1001–RUI1005) |
 | RUI2000–RUI2999 | `rui-core` | Element tree, reactivity, events, pipeline |
-| RUI3000–RUI3999 | `rui-macros` | `view!`, `variants!`, `#[component]`, `#[story]` (assigned: RUI3001–RUI3006) |
+| RUI3000–RUI3999 | `rui-macros` | `view!`, `variants!`, `#[component]`, `#[story]` (assigned: RUI3001–RUI3007) |
 | RUI4000–RUI4999 | `rui-layout` | Taffy backend |
 | RUI5000–RUI5999 | `rui-text` | Parley/Fontique, editor, IME |
 | RUI6000–RUI6999 | `rui-render` | wgpu renderer, glyph atlas, capture |
@@ -111,6 +111,7 @@ adopt the style parser's diagnostics (`RUI1001`–`RUI1005`).
 | RUI3004 | `RUI3004_VARIANTS_SYNTAX` | Syntax error in the `variants!` DSL | use `name: "…"` entries and axis blocks |
 | RUI3005 | `RUI3005_COMPONENT_ERROR` | Invalid use of `#[component]`, unsupported signature, or missing required prop | use function with simple parameters; set required props before `build()` |
 | RUI3006 | `RUI3006_STORY_STORE_ERROR` | Invalid use of `#[story]` or `#[derive(Store)]` | fix arguments or field form |
+| RUI3007 | `RUI3007_UNKNOWN_ROLE` | Unknown `role` string literal in `view!` | use a known role name, e.g. `role="button"`, or pass a dynamic value |
 
 ## Assigned Codes: rui
 

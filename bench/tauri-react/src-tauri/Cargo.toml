@@ -1,7 +1,7 @@
 [package]
 name = "tauri-react-perf"
 version = "0.1.0"
-description = "Tauri 2 + React benchmark counterpart to apps/perf and apps/bench-rui"
+description = "Tauri 2 + React benchmark counterpart to bench/perf and bench/bench-rui"
 edition = "2021"
 publish = false
 

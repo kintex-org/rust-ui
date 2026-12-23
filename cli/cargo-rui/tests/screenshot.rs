@@ -58,9 +58,10 @@ impl Drop for TempDir {
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
+        .ancestors()
+        .nth(2)
         .expect("workspace root")
+        .to_path_buf()
 }
 
 fn toml_string(path: &Path) -> String {
@@ -376,7 +377,11 @@ fn list_covers_modules_crates_and_stable_schema() {
         }
         let id = story.get("id").and_then(Json::as_str).unwrap();
         let source = story.get("source_file").and_then(Json::as_str).unwrap();
-        assert!(id.starts_with(source), "{id} vs {source}");
+        // The id comes from `file!()`, which keeps the separators of Windows.
+        assert!(
+            id.replace('\\', "/").starts_with(source),
+            "{id} vs {source}"
+        );
         assert!(source.ends_with(".rs"), "{source}");
     }
     // Sorted by source_file, id, and name.
@@ -494,7 +499,27 @@ fn runner_directories_are_unique_per_project_under_metadata_target() {
         );
     }
     let after = runner_dirs();
-    let created: Vec<&String> = after.difference(&before).collect();
+    // Other test runs may create folders at the same time.
+    let own = [first.path(), second.path()].map(|dir| {
+        // Manifests hold the path with slashes and without the Windows prefix.
+        std::fs::canonicalize(dir)
+            .expect("fixture path")
+            .display()
+            .to_string()
+            .trim_start_matches(r"\\?\")
+            .replace('\\', "/")
+    });
+    let created: Vec<&String> = after
+        .difference(&before)
+        .filter(|name| {
+            let manifest = workspace_root()
+                .join("target/rui-runner")
+                .join(name)
+                .join("Cargo.toml");
+            std::fs::read_to_string(manifest)
+                .is_ok_and(|text| own.iter().any(|path| text.contains(path.as_str())))
+        })
+        .collect();
     assert_eq!(
         created.len(),
         2,
@@ -785,18 +810,15 @@ fn dry_run_plans_safe_predictable_paths_and_json_schema() {
             .unwrap_or_else(|| panic!("missing story {component}/{name}: {by_story:?}"))
     };
     assert_eq!(
-        find("button", "outline"),
-        dir.path()
-            .join("shots/button/outline.png")
-            .display()
-            .to_string()
+        Path::new(&find("button", "outline")),
+        dir.path().join("shots/button/outline.png")
     );
-    let slash_path = find("card", "a/b");
-    let question_path = find("card", "a?b");
+    let slash_path = find("card", "a/b").replace('\\', "/");
+    let question_path = find("card", "a?b").replace('\\', "/");
     assert_ne!(slash_path, question_path);
     assert!(slash_path.ends_with("card/a_b.png"), "{slash_path}");
     assert!(question_path.ends_with("card/a_b-2.png"), "{question_path}");
-    let hostile = find("boom", "../../escape");
+    let hostile = find("boom", "../../escape").replace('\\', "/");
     assert!(
         hostile.ends_with("boom/______escape.png"),
         "unexpected hostile path {hostile}"

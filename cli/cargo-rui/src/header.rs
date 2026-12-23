@@ -117,4 +117,20 @@ mod tests {
             "// just a comment\ncode\n"
         );
     }
+
+    #[test]
+    fn strip_handles_crlf_files() {
+        let header = Header {
+            name: "button".to_string(),
+            version: "0.1.0".to_string(),
+            sha256: "abc123".to_string(),
+            source: "registry".to_string(),
+        };
+        let line = render("src/ui/button.rs", &header).replace('\n', "\r\n");
+        let content = format!("{line}pub fn Button() {{}}\r\n");
+        let (parsed, rest) = parse(&content).expect("header parses");
+        assert_eq!(parsed, header);
+        assert_eq!(rest, "pub fn Button() {}\r\n");
+        assert_eq!(strip(&content), "pub fn Button() {}\r\n");
+    }
 }

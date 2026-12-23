@@ -8,7 +8,7 @@ useSeoMeta({
 })
 
 const copied = ref(false)
-const installCmd = 'cargo install --git https://github.com/kintex-org/rust-ui --tag 0.2.0 --locked cargo-rui' // x-release-please-version
+const installCmd = 'cargo install --git https://github.com/kintex-org/rust-ui --tag 0.4.0 --locked cargo-rui' // x-release-please-version
 
 async function copyInstall() {
   if (!import.meta.client) return

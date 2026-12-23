@@ -951,7 +951,7 @@ fn relative_project_root_is_made_absolute_before_planning() {
         "root {root:?} is not absolute"
     );
     assert_eq!(
-        Path::new(root),
+        std::fs::canonicalize(root).expect("canonical root"),
         std::fs::canonicalize(&child).expect("canonical child")
     );
     if cfg!(target_os = "macos") {
@@ -1094,11 +1094,11 @@ fn prepare_hello_config(hello: &Path) -> HelloFilesGuard {
     let icon_path = hello.join("icon.png");
     assert!(
         !config_path.exists(),
-        "apps/hello/rui.toml must not exist before this test"
+        "fixtures/hello/rui.toml must not exist before this test"
     );
     assert!(
         !icon_path.exists(),
-        "apps/hello/icon.png must not exist before this test"
+        "fixtures/hello/icon.png must not exist before this test"
     );
     let guard = HelloFilesGuard(vec![config_path.clone(), icon_path.clone()]);
     let source = TempDir::new("hello-icon-source");
@@ -1122,11 +1122,11 @@ fn prepare_hello_config(hello: &Path) -> HelloFilesGuard {
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "builds apps/hello in release mode (slow); run with cargo test -p cargo-rui --test bundle -- --ignored"]
+#[ignore = "builds fixtures/hello in release mode (slow); run with cargo test -p cargo-rui --test bundle -- --ignored"]
 fn real_app_bundle_of_hello_on_macos() {
     let _lock = HELLO_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let hello = repo.join("apps/hello");
+    let hello = repo.join("fixtures/hello");
     let _guard = prepare_hello_config(&hello);
     let out = TempDir::new("hello-app");
     let output = Command::new(env!("CARGO_BIN_EXE_cargo-rui"))
@@ -1157,7 +1157,9 @@ fn real_app_bundle_of_hello_on_macos() {
     let plist = std::fs::read_to_string(&plist_path).expect("plist");
     assert!(plist.contains("<string>dev.rustui.hello</string>"));
     assert!(plist.contains("<string>hello</string>"));
-    assert!(plist.contains("<string>0.1.0</string>"));
+    // hello and cargo-rui share the workspace version.
+    let version = env!("CARGO_PKG_VERSION");
+    assert!(plist.contains(&format!("<string>{version}</string>")));
     assert!(plist.contains("<string>icon.icns</string>"));
     let plutil = Command::new("plutil")
         .args(["-lint"])
@@ -1210,11 +1212,11 @@ impl Drop for MountGuard {
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "builds apps/hello in release mode (slow); run with cargo test -p cargo-rui --test bundle -- --ignored"]
+#[ignore = "builds fixtures/hello in release mode (slow); run with cargo test -p cargo-rui --test bundle -- --ignored"]
 fn real_dmg_of_hello_mounts_with_app_and_applications_link() {
     let _lock = HELLO_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let hello = repo.join("apps/hello");
+    let hello = repo.join("fixtures/hello");
     let _guard = prepare_hello_config(&hello);
     let out = TempDir::new("hello-dmg");
     let output = Command::new(env!("CARGO_BIN_EXE_cargo-rui"))

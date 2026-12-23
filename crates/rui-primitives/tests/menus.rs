@@ -500,6 +500,76 @@ fn pointer_click_activates_an_item_and_closes_the_menu() {
 }
 
 #[test]
+fn items_without_value_and_label_keep_distinct_identities() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let plain_item = |test_id: &str, log: &Rc<RefCell<Vec<String>>>| {
+        let log = Rc::clone(log);
+        Item(
+            ItemProps::builder()
+                .test_id(test_id)
+                .class(class("w-[200px] h-[28px]"))
+                .on_select(move |value: String| log.borrow_mut().push(value))
+                .build(),
+        )
+    };
+    let mut harness = TreeHarness::new(Root(
+        RootProps::builder()
+            .children(
+                Children::new()
+                    .child(Trigger(
+                        TriggerProps::builder()
+                            .label("Edit")
+                            .test_id("trigger")
+                            .class(class("w-[120px] h-[32px]"))
+                            .build(),
+                    ))
+                    .child(Content(
+                        ContentProps::builder()
+                            .test_id("menu")
+                            .class(class("w-[200px] h-[320px]"))
+                            .children(
+                                Children::new()
+                                    .child(plain_item("plain-a", &log))
+                                    .child(plain_item("plain-b", &log)),
+                            )
+                            .build(),
+                    )),
+            )
+            .build(),
+    ));
+    open_menu_by_keyboard(&mut harness);
+    assert!(
+        highlighted(&harness, "plain-a"),
+        "the first item is highlighted"
+    );
+    assert!(
+        !highlighted(&harness, "plain-b"),
+        "the second item does not share the first item's identity"
+    );
+    let plain_a = harness.find("plain-a").expect("plain a");
+    let plain_b = harness.find("plain-b").expect("plain b");
+    assert_ne!(
+        harness.attr(plain_a, "id"),
+        harness.attr(plain_b, "id"),
+        "the items have distinct DOM ids"
+    );
+
+    harness.key(NamedKey::ArrowDown);
+    assert!(
+        highlighted(&harness, "plain-b"),
+        "arrow down moves the highlight to the second item"
+    );
+    assert!(!highlighted(&harness, "plain-a"));
+
+    harness.click(plain_b);
+    assert_eq!(
+        log.borrow().as_slice(),
+        [""],
+        "the public callback receives the empty value, not the internal identity"
+    );
+}
+
+#[test]
 fn click_outside_and_focus_outside_close_the_menu() {
     let log = Rc::new(RefCell::new(Vec::new()));
     let mut harness = TreeHarness::new(
@@ -654,6 +724,49 @@ fn releasing_early_cancels_the_long_press() {
 }
 
 #[test]
+fn removing_the_context_menu_with_a_pending_long_press_does_not_panic() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut harness = TreeHarness::new(context_menu(&log));
+    let center = trigger_center(&harness, "cm-trigger");
+    harness.pointer_with_button(PointerPhase::Down, center, MouseButton::Left, true);
+    assert!(
+        !visible(&harness, "cm-menu"),
+        "the long-press timer is pending"
+    );
+
+    harness.remove_component("cm-root");
+    harness.advance(Duration::from_millis(600));
+    harness.frame();
+    harness.frame();
+    assert!(
+        !visible(&harness, "cm-menu"),
+        "the pending long press never opens the menu after the removal"
+    );
+    assert!(log.borrow().is_empty(), "no app callback runs");
+}
+
+#[test]
+fn removing_the_context_menu_trigger_cancels_the_pending_long_press() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut harness = TreeHarness::new(context_menu(&log));
+    let center = trigger_center(&harness, "cm-trigger");
+    harness.pointer_with_button(PointerPhase::Down, center, MouseButton::Left, true);
+    assert!(
+        !visible(&harness, "cm-menu"),
+        "the long-press timer is pending"
+    );
+
+    harness.remove_component("cm-trigger");
+    harness.advance(Duration::from_millis(600));
+    harness.frame();
+    assert!(
+        !visible(&harness, "cm-menu"),
+        "the pending long press never opens the menu after the trigger unmounted"
+    );
+    assert!(log.borrow().is_empty(), "no app callback runs");
+}
+
+#[test]
 fn shift_f10_and_the_menu_key_open_the_context_menu() {
     let log = Rc::new(RefCell::new(Vec::new()));
     let mut harness = TreeHarness::new(context_menu(&log));
@@ -676,6 +789,105 @@ fn shift_f10_and_the_menu_key_open_the_context_menu() {
         visible(&harness, "cm-menu"),
         "the menu key opens without modifiers"
     );
+}
+
+/// A context menu whose only entry is a submenu with an item and a checkbox
+/// item.
+fn context_submenu(log: &Rc<RefCell<Vec<String>>>) -> impl View {
+    let row = || class("w-[160px] h-[28px]");
+    let checked = Rc::clone(log);
+    context_menu::Root(
+        context_menu::RootProps::builder()
+            .child(context_menu::Trigger(
+                context_menu::TriggerProps::builder()
+                    .label("Tab")
+                    .test_id("cm-trigger")
+                    .class(class("w-[300px] h-[40px]"))
+                    .build(),
+            ))
+            .child(context_menu::Content(
+                context_menu::ContentProps::builder()
+                    .test_id("cm-menu")
+                    .class(class("w-[160px] h-[40px]"))
+                    .child(context_menu::Sub(
+                        context_menu::SubProps::builder()
+                            .child(context_menu::SubTrigger(
+                                context_menu::SubTriggerProps::builder()
+                                    .label("Move to")
+                                    .test_id("move-trigger")
+                                    .class(row())
+                                    .build(),
+                            ))
+                            .child(context_menu::SubContent(
+                                context_menu::SubContentProps::builder()
+                                    .test_id("move-menu")
+                                    .class(class("w-[160px] h-[60px]"))
+                                    .children(
+                                        Children::new()
+                                            .child(context_menu::Item(item(
+                                                "left", "left", "Left", log,
+                                            )))
+                                            .child(context_menu::CheckboxItem(
+                                                context_menu::CheckboxItemProps::builder()
+                                                    .value("pin")
+                                                    .label("Pinned")
+                                                    .test_id("pin")
+                                                    .class(row())
+                                                    .on_checked_change(move |next: bool| {
+                                                        checked
+                                                            .borrow_mut()
+                                                            .push(format!("pin={next}"));
+                                                    })
+                                                    .build(),
+                                            )),
+                                    )
+                                    .build(),
+                            ))
+                            .build(),
+                    ))
+                    .build(),
+            ))
+            .build(),
+    )
+}
+
+/// Opens the context menu and its submenu, leaving the first submenu entry
+/// focused.
+fn open_context_submenu(harness: &mut TreeHarness) {
+    let center = trigger_center(harness, "cm-trigger");
+    harness.pointer_with_button(PointerPhase::Down, center, MouseButton::Right, true);
+    harness.pointer_with_button(PointerPhase::Up, center, MouseButton::Right, false);
+    press_key(harness, NamedKey::ArrowDown);
+    assert_eq!(harness.focused(), harness.find("move-trigger"));
+    press_key(harness, NamedKey::ArrowRight);
+    assert!(
+        visible(harness, "move-menu"),
+        "ArrowRight opens the submenu"
+    );
+    assert_eq!(harness.focused(), harness.find("left"));
+}
+
+#[test]
+fn a_context_menu_submenu_is_operated_by_keyboard() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut harness = TreeHarness::new(context_submenu(&log));
+    open_context_submenu(&mut harness);
+    press_key(&mut harness, NamedKey::Enter);
+    assert_eq!(log.borrow().as_slice(), ["left"]);
+    assert!(!visible(&harness, "move-menu"));
+    assert!(!visible(&harness, "cm-menu"));
+}
+
+#[test]
+fn a_checkbox_item_in_a_submenu_toggles_by_keyboard() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut harness = TreeHarness::new(context_submenu(&log));
+    open_context_submenu(&mut harness);
+    press_key(&mut harness, NamedKey::ArrowDown);
+    let pin = harness.find("pin").expect("checkbox item");
+    assert_eq!(harness.focused(), Some(pin));
+    press_key(&mut harness, NamedKey::Enter);
+    assert_eq!(log.borrow().as_slice(), ["pin=true"]);
 }
 
 /// Select with three sizes and a value log.
@@ -1091,6 +1303,45 @@ fn hovering_a_submenu_trigger_opens_it_after_the_delay() {
 fn hover(harness: &mut TreeHarness, test_id: &str) {
     let center = trigger_center(harness, test_id);
     harness.pointer(PointerPhase::Move, center, false);
+}
+
+#[test]
+fn removing_the_menu_with_a_pending_submenu_hover_timer_does_not_panic() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut harness = TreeHarness::new(edit_menu(&log));
+    open_menu(&mut harness);
+    hover(&mut harness, "share-trigger");
+    assert!(
+        !visible(&harness, "share-menu"),
+        "the hover-open timer is pending"
+    );
+
+    harness.remove_component("root");
+    harness.advance(Duration::from_millis(400));
+    harness.frame();
+    harness.frame();
+    assert!(log.borrow().is_empty(), "no app callback runs");
+}
+
+#[test]
+fn removing_a_submenu_trigger_cancels_its_pending_hover_open() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut harness = TreeHarness::new(edit_menu(&log));
+    open_menu(&mut harness);
+    hover(&mut harness, "share-trigger");
+    assert!(
+        !visible(&harness, "share-menu"),
+        "the hover-open timer is pending"
+    );
+
+    harness.remove_component("share-trigger");
+    harness.advance(Duration::from_millis(400));
+    harness.frame();
+    assert!(
+        !visible(&harness, "share-menu"),
+        "the pending hover open never fires after the trigger unmounted"
+    );
+    assert!(log.borrow().is_empty(), "no app callback runs");
 }
 
 #[test]

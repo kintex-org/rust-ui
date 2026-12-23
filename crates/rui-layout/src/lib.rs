@@ -530,7 +530,10 @@ impl LayoutEngine for TaffyLayoutEngine {
 
 fn map_available_space(space: TaffyAvailableSpace) -> AvailableSpace {
     match space {
-        TaffyAvailableSpace::Definite(value) => AvailableSpace::Definite(value),
+        // Taffy can pass negative definite sizes, for example a content box
+        // whose padding exceeds the box width. Measured nodes reject negative
+        // widths, so clamp them to zero.
+        TaffyAvailableSpace::Definite(value) => AvailableSpace::Definite(value.max(0.0)),
         TaffyAvailableSpace::MinContent => AvailableSpace::MinContent,
         TaffyAvailableSpace::MaxContent => AvailableSpace::MaxContent,
     }
