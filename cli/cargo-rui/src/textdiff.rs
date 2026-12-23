@@ -7,6 +7,7 @@
 //! identical changes collapse, and overlapping different changes become
 //! conflict markers.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// One changed region in base coordinates.
@@ -36,6 +37,19 @@ const MAX_LCS_CELLS: usize = 4_000_000;
 /// Splits content into lines; joining with `"\n"` restores the input exactly.
 pub(crate) fn split_lines(content: &str) -> Vec<&str> {
     content.split('\n').collect()
+}
+
+/// Returns `text` with CRLF line endings normalized to LF.
+///
+/// Comparing and merging happen on normalized text so a file's line
+/// ending style never turns into a whole-file change; writers convert
+/// the result back to the local file's line ending.
+pub(crate) fn normalize_lf(text: &str) -> Cow<'_, str> {
+    if text.contains('\r') {
+        Cow::Owned(text.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(text)
+    }
 }
 
 /// Computes the changed regions that turn `base` into `new`.
@@ -309,13 +323,16 @@ fn increasing_subsequence(candidates: &[(usize, usize)]) -> Vec<(usize, usize)> 
 
 /// Renders a unified diff (context 3) between `base` and `new`.
 ///
-/// Returns an empty string when the inputs are equal. Like [`diff_hunks`],
-/// the common prefix and suffix are stripped first, and a middle above
-/// [`MAX_LCS_CELLS`] cells is diffed in linear space, so a near-limit input
-/// cannot allocate hundreds of megabytes.
+/// Returns an empty string when the inputs are equal. Both inputs are
+/// LF-normalized first ([`normalize_lf`]), so CRLF files diff cleanly.
+/// Like [`diff_hunks`], the common prefix and suffix are stripped first,
+/// and a middle above [`MAX_LCS_CELLS`] cells is diffed in linear space,
+/// so a near-limit input cannot allocate hundreds of megabytes.
 pub(crate) fn unified_diff(base: &str, new: &str, from_label: &str, to_label: &str) -> String {
-    let base_lines = split_lines(base);
-    let new_lines = split_lines(new);
+    let base = normalize_lf(base);
+    let new = normalize_lf(new);
+    let base_lines = split_lines(&base);
+    let new_lines = split_lines(&new);
     if base_lines == new_lines {
         return String::new();
     }
@@ -451,9 +468,12 @@ fn apply_region(base: &[&str], from: usize, to: usize, hunks: &[Hunk]) -> Vec<St
 
 /// Three-way merge of `local` and `remote` against their common `base`.
 ///
-/// Clean regions from either side are applied; overlapping different
-/// changes produce conflict markers framed by `local_label` and
-/// `remote_label`, and are counted in the result.
+/// All three inputs are LF-normalized first ([`normalize_lf`]), so files
+/// with CRLF line endings merge on their content; the returned text uses
+/// LF and callers write it back with the local file's line ending. Clean
+/// regions from either side are applied; overlapping different changes
+/// produce conflict markers framed by `local_label` and `remote_label`,
+/// and are counted in the result.
 pub(crate) fn merge3(
     base: &str,
     local: &str,
@@ -461,27 +481,30 @@ pub(crate) fn merge3(
     local_label: &str,
     remote_label: &str,
 ) -> Merge {
+    let base = normalize_lf(base);
+    let local = normalize_lf(local);
+    let remote = normalize_lf(remote);
     if local == remote {
         return Merge {
-            text: local.to_string(),
+            text: local.into_owned(),
             conflicts: 0,
         };
     }
     if local == base {
         return Merge {
-            text: remote.to_string(),
+            text: remote.into_owned(),
             conflicts: 0,
         };
     }
     if remote == base {
         return Merge {
-            text: local.to_string(),
+            text: local.into_owned(),
             conflicts: 0,
         };
     }
-    let base_lines = split_lines(base);
-    let local_hunks = diff_hunks(&base_lines, &split_lines(local));
-    let remote_hunks = diff_hunks(&base_lines, &split_lines(remote));
+    let base_lines = split_lines(&base);
+    let local_hunks = diff_hunks(&base_lines, &split_lines(&local));
+    let remote_hunks = diff_hunks(&base_lines, &split_lines(&remote));
 
     let mut out: Vec<String> = Vec::new();
     let mut conflicts = 0_usize;
@@ -828,6 +851,41 @@ mod tests {
         let diff = unified_diff(&small_base, &small_new, "a", "b");
         assert!(diff.contains("-line-50\n+changed\n"), "{diff}");
         assert!(diff.contains(" line-49\n"), "context missing: {diff}");
+    }
+
+    #[test]
+    fn crlf_inputs_merge_on_normalized_lines() {
+        // A CRLF local file with one edit merges cleanly against an LF
+        // base and remote; the result is LF and callers convert it back.
+        let merged = merge3(
+            "a\nb\nc\n",
+            "a\r\nB\r\nc\r\n",
+            "a\nb\nC\n",
+            "local",
+            "registry",
+        );
+        assert_eq!(merged.conflicts, 0);
+        assert_eq!(merged.text, "a\nB\nC\n");
+
+        // Line-ending-only differences are not changes.
+        let same = merge3("a\nb\n", "a\r\nb\r\n", "a\nb\n", "local", "registry");
+        assert_eq!(same.conflicts, 0);
+        assert_eq!(same.text, "a\nb\n");
+    }
+
+    #[test]
+    fn unified_diff_normalizes_crlf() {
+        let diff = unified_diff("a\r\nb\r\n", "a\nx\n", "old", "new");
+        assert!(diff.contains("-b\n+x\n"), "{diff}");
+        assert!(!diff.contains('\r'), "{diff}");
+        assert_eq!(unified_diff("a\r\nb\r\n", "a\nb\n", "old", "new"), "");
+    }
+
+    #[test]
+    fn conflict_markers_are_detected_in_crlf_text() {
+        assert!(has_conflict_markers(
+            "a\r\n<<<<<<< local\r\nx\r\n=======\r\ny\r\n>>>>>>> registry\r\nb\r\n"
+        ));
     }
 
     #[test]

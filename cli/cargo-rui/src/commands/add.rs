@@ -13,6 +13,7 @@ use crate::project::{
     self, CratePlan, FeaturePlan, Lock, LockEntry, LockedFile, Project, TokenPlan,
 };
 use crate::registry::{Loader, Reference, RegistryItem, Source, parse_reference};
+use crate::textdiff::normalize_lf;
 use crate::{CommandOutput, Context};
 
 use super::{output, result_json};
@@ -459,7 +460,11 @@ impl Plan {
                             format!("cannot read {}: {error}", absolute.display()),
                         )
                     })?;
-                    if header::strip(&current) == file.content {
+                    // Compare on LF-normalized text so a CRLF file with
+                    // unchanged content counts as unchanged (RUI0007 would
+                    // otherwise refuse it).
+                    if normalize_lf(header::strip(&current)) == normalize_lf(file.content.as_str())
+                    {
                         FileStatus::Unchanged
                     } else if ctx.is_force() {
                         FileStatus::Overwritten

@@ -9,7 +9,7 @@ use crate::json::Json;
 use crate::paths;
 use crate::project::{self, CratePlan, LockedFile, TokenPlan};
 use crate::registry::Loader;
-use crate::textdiff::{has_conflict_markers, merge3, unified_diff};
+use crate::textdiff::{has_conflict_markers, merge3, normalize_lf, unified_diff};
 use crate::{CommandOutput, Context};
 
 use super::{load_locked, output, result_json, target_names};
@@ -17,7 +17,9 @@ use super::{load_locked, output, result_json, target_names};
 /// Runs `update` for the given components (all locked items when empty).
 ///
 /// For every locked file the original (`.rui/original/`), the current
-/// project file, and the new registry version are merged three-way.
+/// project file, and the new registry version are merged three-way on
+/// LF-normalized text, so CRLF files merge cleanly and are written back
+/// with the local file's line ending.
 /// Non-overlapping changes apply cleanly; overlapping different changes
 /// write `<<<<<<< local` / `>>>>>>> registry` conflict markers and the exit
 /// code is 4. A file that still contains conflict markers from an earlier
@@ -111,6 +113,11 @@ pub fn update(ctx: &Context, names: &[String]) -> Result<CommandOutput, Error> {
                 )
             })?;
             let local = header::strip(&local_raw);
+            // Compare and merge on LF-normalized text so CRLF files do not
+            // turn every line into a change; the merged file is written
+            // back with the local file's line ending.
+            let local_lf: &str = &normalize_lf(local);
+            let crlf = local_raw.contains("\r\n");
             // Refuse files that still carry conflict markers from an
             // earlier run — before the up-to-date shortcut, which would
             // otherwise leave the markers in place forever (RUI0023).
@@ -155,27 +162,30 @@ pub fn update(ctx: &Context, names: &[String]) -> Result<CommandOutput, Error> {
                 ]));
                 continue;
             }
-            let merged = merge3(&base, local, remote_content, "local", &remote_label);
+            let merged = merge3(&base, local_lf, remote_content, "local", &remote_label);
             item_conflicts += merged.conflicts;
             let status = if merged.conflicts > 0 {
                 "conflict"
-            } else if merged.text == local {
+            } else if merged.text == local_lf {
                 "up-to-date"
             } else {
                 "merged"
             };
-            if merged.text != local {
+            if merged.text != local_lf {
                 let header = Header {
                     name: entry.name.clone(),
                     version: item.version.clone(),
                     sha256: remote_sha.clone(),
                     source: entry.source.clone(),
                 };
-                let content = format!(
+                let mut content = format!(
                     "{}{}",
                     header::render(&locked_file.target, &header),
                     merged.text
                 );
+                if crlf {
+                    content = content.replace('\n', "\r\n");
+                }
                 writes.push((absolute, content));
             }
             // The stored original always advances to the new upstream
@@ -218,7 +228,9 @@ pub fn update(ctx: &Context, names: &[String]) -> Result<CommandOutput, Error> {
                         format!("cannot read {}: {error}", absolute.display()),
                     )
                 })?;
-                if header::strip(&current) != file.content && !ctx.is_force() {
+                if normalize_lf(header::strip(&current)) != normalize_lf(file.content.as_str())
+                    && !ctx.is_force()
+                {
                     let diff = unified_diff(
                         header::strip(&current),
                         &file.content,

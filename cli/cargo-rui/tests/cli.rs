@@ -999,6 +999,58 @@ fn update_dry_run_writes_nothing() {
 }
 
 #[test]
+fn add_accepts_unchanged_crlf_file() {
+    let dir = project("add-crlf");
+    test_registry(&dir);
+    add_namespace(&dir);
+    let (code, _, _) = run(dir.path(), &["add", "@test/dep"]);
+    assert_eq!(code, 0);
+    // Convert the copied file to CRLF without changing its content.
+    let copied = dir.read("src/ui/dep.rs");
+    let crlf = copied.replace('\n', "\r\n");
+    dir.write("src/ui/dep.rs", &crlf);
+    // Re-adding is a no-op, not an RUI0007 conflict.
+    let (code, text, _) = run(dir.path(), &["add", "@test/dep"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("unchanged"), "{text}");
+    assert_eq!(dir.read("src/ui/dep.rs"), crlf);
+}
+
+#[test]
+fn update_merges_crlf_file_and_keeps_its_line_endings() {
+    let dir = project("update-crlf");
+    test_registry(&dir);
+    add_namespace(&dir);
+    let (code, _, _) = run(dir.path(), &["add", "@test/dep"]);
+    assert_eq!(code, 0);
+    // Local edit in a CRLF file.
+    let local = dir
+        .read("src/ui/dep.rs")
+        .replace('\n', "\r\n")
+        .replace("pub fn dep() {}", "pub fn dep() { /* local */ }");
+    dir.write("src/ui/dep.rs", &local);
+    // Upstream changes different lines (LF content).
+    dir.write(
+        "reg/items/dep.rs",
+        "// dep v2\npub fn dep() {}\npub fn upstream() {}\n",
+    );
+    dir.write(
+        "reg/items/dep.json",
+        r#"{"name":"dep","type":"component","version":"0.2.0","files":[{"path":"dep.rs","target":"src/ui/dep.rs"}]}"#,
+    );
+    let (code, text, _) = run(dir.path(), &["update", "@test/dep"]);
+    assert_eq!(code, 0, "{text}");
+    let merged = dir.read("src/ui/dep.rs");
+    assert!(merged.contains("/* local */"), "{merged}");
+    assert!(merged.contains("// dep v2"), "{merged}");
+    assert!(merged.contains("pub fn upstream() {}"), "{merged}");
+    assert!(!merged.contains("<<<<<<<"), "{merged}");
+    // The merged file keeps the CRLF line ending of the local file.
+    assert!(merged.contains("\r\n"), "{merged:?}");
+    assert!(!merged.replace("\r\n", "").contains('\n'), "{merged:?}");
+}
+
+#[test]
 fn search_finds_embedded_and_namespace_items() {
     let dir = project("search");
     test_registry(&dir);
