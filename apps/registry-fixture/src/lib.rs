@@ -2167,6 +2167,92 @@ mod tests {
     }
 
     #[test]
+    fn registry_app_shell_navigation_is_keyboard_operable() {
+        let Some(mut app) = headless_app(view! {
+            <div class="w-full">
+                <app_shell::AppShell />
+            </div>
+        }) else {
+            return;
+        };
+        let nav = |name: &str| Query::by_role(AccessRole::Button).name(name);
+        // The nav entries are buttons with accessible names, and the active
+        // entry exposes aria-current.
+        let overview = app
+            .query_one(&nav("Overview"))
+            .expect("overview button")
+            .node_id();
+        assert_eq!(
+            attr(&app, overview, "aria-current").as_deref(),
+            Some("page")
+        );
+        assert_eq!(attr(&app, overview, "data-active").as_deref(), Some("true"));
+        let projects = app
+            .query_one(&nav("Projects"))
+            .expect("projects button")
+            .node_id();
+        assert_eq!(attr(&app, projects, "aria-current"), None);
+        assert_eq!(attr(&app, projects, "data-active"), None);
+
+        // Tab reaches the nav entries.
+        let mut reached = false;
+        for _ in 0..16 {
+            app.key("Tab").expect("tab");
+            let Some(focused) = focused(&mut app) else {
+                continue;
+            };
+            if focused.role == AccessRole::Button && focused.name.as_deref() == Some("Projects") {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "Tab reaches the Projects nav entry");
+
+        // Enter activates the focused entry and moves aria-current.
+        app.key("Enter").expect("activate with Enter");
+        app.advance_time(Duration::ZERO).expect("frame");
+        app.query_one(&Query::by_role(AccessRole::Heading).name("Projects"))
+            .expect("section title follows the nav entry");
+        let projects = app
+            .query_one(&nav("Projects"))
+            .expect("projects button")
+            .node_id();
+        assert_eq!(
+            attr(&app, projects, "aria-current").as_deref(),
+            Some("page")
+        );
+        assert_eq!(attr(&app, projects, "data-active").as_deref(), Some("true"));
+        let overview = app
+            .query_one(&nav("Overview"))
+            .expect("overview button")
+            .node_id();
+        assert_eq!(attr(&app, overview, "aria-current"), None);
+        assert_eq!(attr(&app, overview, "data-active"), None);
+
+        // Space activates the next entry as well.
+        app.key("Tab").expect("tab to settings");
+        let focused = focused(&mut app).expect("focused nav entry");
+        assert_eq!(focused.name.as_deref(), Some("Settings"));
+        app.key("Space").expect("activate with Space");
+        app.advance_time(Duration::ZERO).expect("frame");
+        app.query_one(&Query::by_role(AccessRole::Heading).name("Settings"))
+            .expect("section title follows the nav entry");
+        let settings = app
+            .query_one(&nav("Settings"))
+            .expect("settings button")
+            .node_id();
+        assert_eq!(
+            attr(&app, settings, "aria-current").as_deref(),
+            Some("page")
+        );
+        let projects = app
+            .query_one(&nav("Projects"))
+            .expect("projects button")
+            .node_id();
+        assert_eq!(attr(&app, projects, "aria-current"), None);
+    }
+
+    #[test]
     fn registry_app_shell_toggles_the_sidebar() {
         let Some(mut app) = headless_app(view! {
             <div class="w-full">
