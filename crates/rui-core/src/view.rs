@@ -913,6 +913,12 @@ impl For {
     /// The `each` property is tracked in a reactive effect. When the key sequence changes
     /// the fragment reconciles its children by key in O(n) using a hash map: kept keys keep
     /// their nodes, removed keys dispose their subtrees, and new keys mount fresh children.
+    /// Each row mounts in its own child owner of the list owner, so the signals, memos,
+    /// effects, cleanups, and shortcuts a row closure creates are released when the row is
+    /// removed, the way `Show` releases a replaced branch; a handle kept beyond its row's
+    /// lifetime must use the `try_` accessors. Reused rows keep their owner, context lookups
+    /// from a row still reach the list's ancestors, and disposing the list disposes every
+    /// row owner.
     /// A changed item with an unchanged key does not rebuild its row; read signals inside
     /// the item (or use a reactive child view) to update content in place. Pending changes
     /// are discarded when the keys return to the currently mounted sequence before the next
@@ -951,7 +957,7 @@ impl For {
         let mount = Box::new(move |cx: &mut BuildCx<'_>| {
             let id = cx.create_node(NodeKind::Fragment);
             let owner = cx.child_owner(id);
-            let entries: Rc<RefCell<Vec<(K, NodeId)>>> = Rc::new(RefCell::new(Vec::new()));
+            let entries: Rc<RefCell<Vec<(K, NodeId, Owner)>>> = Rc::new(RefCell::new(Vec::new()));
             let initial: ForQueue<T, K> = Rc::new(RefCell::new(None));
             let pending: ForQueue<T, K> = Rc::new(RefCell::new(None));
             let scheduled = Rc::new(Cell::new(false));
@@ -981,7 +987,7 @@ impl For {
                             && entries
                                 .iter()
                                 .zip(keys.iter())
-                                .all(|((old, _), new)| old == new)
+                                .all(|((old, _, _), new)| old == new)
                     };
                     if same {
                         *pending_for_effect.borrow_mut() = None;
@@ -1008,10 +1014,14 @@ impl For {
                             };
                             cx.in_owner(owner.clone(), |cx| {
                                 let old_entries = std::mem::take(&mut *entries.borrow_mut());
-                                // Keep old node IDs in original order for
-                                // deterministic removal.
+                                // Keep old node IDs and row owners in original
+                                // order for deterministic removal.
                                 let old_node_ids: Vec<NodeId> =
-                                    old_entries.iter().map(|(_, id)| *id).collect();
+                                    old_entries.iter().map(|(_, id, _)| *id).collect();
+                                let old_owners: Vec<Owner> = old_entries
+                                    .iter()
+                                    .map(|(_, _, row_owner)| row_owner.clone())
+                                    .collect();
                                 // Build a key -> first-old-index map for O(1)
                                 // lookups. Duplicate keys in the old list: only
                                 // the first entry is available for reuse; later
@@ -1022,30 +1032,51 @@ impl For {
                                 // loses a node silently.
                                 let mut key_map: std::collections::HashMap<K, usize> =
                                     std::collections::HashMap::with_capacity(old_entries.len());
-                                for (index, (k, _)) in old_entries.into_iter().enumerate() {
+                                for (index, (k, _, _)) in old_entries.into_iter().enumerate() {
                                     key_map.entry(k).or_insert(index);
                                 }
                                 let mut reused = vec![false; old_node_ids.len()];
-                                let mut new_entries: Vec<(K, NodeId)> =
+                                let mut new_entries: Vec<(K, NodeId, Owner)> =
                                     Vec::with_capacity(keys.len());
                                 let mut child_ids: Vec<NodeId> = Vec::with_capacity(keys.len());
                                 for (item, key_value) in items.iter().zip(keys) {
-                                    let child_id = match key_map.get(&key_value) {
+                                    let (child_id, row_owner) = match key_map.get(&key_value) {
                                         Some(&old_index) if !reused[old_index] => {
                                             reused[old_index] = true;
-                                            old_node_ids[old_index]
+                                            (old_node_ids[old_index], old_owners[old_index].clone())
                                         }
-                                        _ => untrack(|| children(item).mount(cx)),
+                                        _ => {
+                                            // Each row mounts in its own child
+                                            // owner of the list owner, so the
+                                            // row's signals, effects, and
+                                            // cleanups are released when the
+                                            // row is removed.
+                                            let row_owner = owner.child();
+                                            let child_id = cx.in_owner(row_owner.clone(), |cx| {
+                                                untrack(|| children(item).mount(cx))
+                                            });
+                                            (child_id, row_owner)
+                                        }
                                     };
                                     child_ids.push(child_id);
-                                    new_entries.push((key_value, child_id));
+                                    new_entries.push((key_value, child_id, row_owner));
                                 }
                                 // Remove old entries that were not reused, in
-                                // their original order for deterministic cleanup.
+                                // their original order for deterministic
+                                // cleanup: detach the nodes in one batch, then
+                                // dispose the row owners like Show disposes a
+                                // replaced branch.
+                                let mut removed_ids: Vec<NodeId> = Vec::new();
+                                let mut removed_owners: Vec<Owner> = Vec::new();
                                 for (index, node_id) in old_node_ids.iter().enumerate() {
                                     if !reused[index] {
-                                        cx.tree_mut().remove_subtree(*node_id);
+                                        removed_ids.push(*node_id);
+                                        removed_owners.push(old_owners[index].clone());
                                     }
+                                }
+                                cx.tree_mut().remove_subtrees(&removed_ids);
+                                for row_owner in removed_owners {
+                                    row_owner.dispose();
                                 }
                                 *entries.borrow_mut() = new_entries;
                                 cx.set_children(id, &child_ids);
@@ -1056,6 +1087,7 @@ impl For {
             });
             cx.add_effect(id, effect_handle);
             let initial = initial.borrow_mut().take();
+            let row_parent = owner.clone();
             cx.in_owner(owner, |cx| {
                 let Some((items, keys)) = initial else {
                     return;
@@ -1063,9 +1095,11 @@ impl For {
                 let mut entries_for_mount = Vec::with_capacity(items.len());
                 let mut child_ids = Vec::with_capacity(items.len());
                 for (item, key_value) in items.iter().zip(keys) {
-                    let child_id = untrack(|| children(item).mount(cx));
+                    let row_owner = row_parent.child();
+                    let child_id =
+                        cx.in_owner(row_owner.clone(), |cx| untrack(|| children(item).mount(cx)));
                     child_ids.push(child_id);
-                    entries_for_mount.push((key_value, child_id));
+                    entries_for_mount.push((key_value, child_id, row_owner));
                 }
                 *entries.borrow_mut() = entries_for_mount;
                 cx.set_children(id, &child_ids);
