@@ -48,14 +48,14 @@ Add the framework to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-rui = { git = "https://github.com/kintex-org/rust-ui", tag = "0.3.0" }
+rui = { git = "https://github.com/kintex-org/rust-ui", tag = "0.4.0" }
 ```
 
 Install the CLI, or download a binary from the
 [releases](https://github.com/kintex-org/rust-ui/releases):
 
 ```bash
-cargo install --git https://github.com/kintex-org/rust-ui --tag 0.3.0 --locked cargo-rui
+cargo install --git https://github.com/kintex-org/rust-ui --tag 0.4.0 --locked cargo-rui
 ```
 
 <!-- x-release-please-end -->
