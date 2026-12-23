@@ -21,9 +21,57 @@ use rui_style::Rgba;
 
 const RED: Rgba = Rgba::new(1.0, 0.0, 0.0, 1.0);
 const BLUE: Rgba = Rgba::new(0.0, 0.0, 1.0, 1.0);
+const WHITE: Rgba = Rgba::new(1.0, 1.0, 1.0, 1.0);
 
 const WIDTH: u32 = 16;
 const HEIGHT: u32 = 16;
+
+/// Renders `scene` into a fresh target texture of `format` and `width` x
+/// `height` through the window path, without reading it back.
+///
+/// The texture always carries `COPY_SRC` for the readback; `copy_src` controls
+/// what the window path believes about the target, which is what selects the
+/// intermediate-texture fallback.
+fn render_no_readback(
+    renderer: &mut WgpuRenderer,
+    scene: &Scene,
+    format: TextureFormat,
+    copy_src: bool,
+    width: u32,
+    height: u32,
+    text: &mut DummyText,
+) {
+    let device = renderer.device().clone();
+    let texture = device.create_texture(&rui_render::wgpu::TextureDescriptor {
+        label: Some("rui-render test target"),
+        size: Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format,
+        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = texture.create_view(&TextureViewDescriptor::default());
+    let target = ExternalTarget {
+        texture: &texture,
+        view: &view,
+        format,
+        copy_src,
+    };
+    expect_ok(renderer.render_to_texture(
+        scene,
+        &target,
+        Size::new(width as f32, height as f32),
+        1.0,
+        text,
+    ));
+}
 
 /// Renders `scene` into a fresh target texture of `format` through the window
 /// path and reads it back as RGBA8 (swizzling BGRA formats).
@@ -248,4 +296,82 @@ fn external_target_matches_capture_without_blur() {
             assert_eq!(pixel(&nocopy, x, y), expected, "nocopy pixel ({x}, {y})");
         }
     }
+}
+
+#[test]
+fn resize_steps_do_not_accumulate_window_sized_intermediates() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let mut text = DummyText::new();
+    // A backdrop blur on a Bgra8 target forces a window-sized exact
+    // intermediate every frame; each step uses a new target size.
+    let scene = blur_scene();
+    for step in 0..40u32 {
+        render_no_readback(
+            &mut renderer,
+            &scene,
+            TextureFormat::Bgra8Unorm,
+            true,
+            800 - step * 8,
+            600 - step * 8,
+            &mut text,
+        );
+    }
+    let sizes = renderer.offscreen_texture_sizes();
+    let bytes: usize = sizes
+        .iter()
+        .map(|&(w, h)| w as usize * h as usize * 4)
+        .sum();
+    // At most a few frames of window-sized intermediates may be live. Without
+    // the pool byte budget and the stale exact-size drop, the 30 frame
+    // retention keeps about 29 MiB here.
+    assert!(
+        bytes <= 4 * 800 * 600 * 4,
+        "pool holds {bytes} bytes after 40 resize steps: {sizes:?}"
+    );
+}
+
+#[test]
+fn pool_byte_budget_evicts_least_recently_used_textures() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let mut text = DummyText::new();
+    // Growing blur regions on a copyable target allocate new aligned chain
+    // textures every frame (each region rounds to a new 64 pixel size), so
+    // the pool grows far past any reasonable budget without eviction.
+    for step in 0..20u32 {
+        let side = 300.0 + 64.0 * step as f32;
+        let scene = scene(vec![
+            SceneItem::Quad(quad(0.0, 0.0, 1600.0, 1600.0, WHITE)),
+            SceneItem::Blur(Blur {
+                rect: Rect::new(0.0, 0.0, side, side),
+                radii: Corners::ZERO,
+                radius: 4.0,
+                backdrop: true,
+            }),
+        ]);
+        render_no_readback(
+            &mut renderer,
+            &scene,
+            OFFSCREEN_FORMAT,
+            true,
+            1600,
+            1600,
+            &mut text,
+        );
+    }
+    let sizes = renderer.offscreen_texture_sizes();
+    let bytes: usize = sizes
+        .iter()
+        .map(|&(w, h)| w as usize * h as usize * 4)
+        .sum();
+    // With the 32 MiB budget the least recently used textures are evicted and
+    // only the current frame plus one frame of flagged textures stay live;
+    // without a budget all 20 frames stay pooled (about 100 MiB here).
+    assert!(
+        bytes <= 64 << 20,
+        "pool holds {bytes} bytes after 20 growing blur frames: {sizes:?}"
+    );
 }

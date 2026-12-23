@@ -767,7 +767,10 @@ offscreen layers only for group opacity below 1, non-translation transforms or
 clip overflow. If a shifted group consists only of a borderless `Quad`, its
 opacity is computed directly into the fill color without an offscreen layer.
 Offscreen textures are cropped to the visible content, rounded to 64
-pixels and released after a period of disuse. Input colors are
+pixels and released after a period of disuse; the pool also holds a byte
+budget and evicts the least recently used textures first, never those of
+the current frame, and window-sized exact intermediates are dropped as soon
+as the target size changes. Input colors are
 straight-alpha sRGB; mixing happens browser-style in sRGB space, premultiplied in
 unorm targets (`Rgba8Unorm`; windows prefer a non-sRGB format from the capabilities
 or use a non-sRGB `view_formats` view, otherwise sRGB fallback); `scale` maps
