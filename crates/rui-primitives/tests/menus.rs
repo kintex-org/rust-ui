@@ -500,6 +500,76 @@ fn pointer_click_activates_an_item_and_closes_the_menu() {
 }
 
 #[test]
+fn items_without_value_and_label_keep_distinct_identities() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let plain_item = |test_id: &str, log: &Rc<RefCell<Vec<String>>>| {
+        let log = Rc::clone(log);
+        Item(
+            ItemProps::builder()
+                .test_id(test_id)
+                .class(class("w-[200px] h-[28px]"))
+                .on_select(move |value: String| log.borrow_mut().push(value))
+                .build(),
+        )
+    };
+    let mut harness = TreeHarness::new(Root(
+        RootProps::builder()
+            .children(
+                Children::new()
+                    .child(Trigger(
+                        TriggerProps::builder()
+                            .label("Edit")
+                            .test_id("trigger")
+                            .class(class("w-[120px] h-[32px]"))
+                            .build(),
+                    ))
+                    .child(Content(
+                        ContentProps::builder()
+                            .test_id("menu")
+                            .class(class("w-[200px] h-[320px]"))
+                            .children(
+                                Children::new()
+                                    .child(plain_item("plain-a", &log))
+                                    .child(plain_item("plain-b", &log)),
+                            )
+                            .build(),
+                    )),
+            )
+            .build(),
+    ));
+    open_menu_by_keyboard(&mut harness);
+    assert!(
+        highlighted(&harness, "plain-a"),
+        "the first item is highlighted"
+    );
+    assert!(
+        !highlighted(&harness, "plain-b"),
+        "the second item does not share the first item's identity"
+    );
+    let plain_a = harness.find("plain-a").expect("plain a");
+    let plain_b = harness.find("plain-b").expect("plain b");
+    assert_ne!(
+        harness.attr(plain_a, "id"),
+        harness.attr(plain_b, "id"),
+        "the items have distinct DOM ids"
+    );
+
+    harness.key(NamedKey::ArrowDown);
+    assert!(
+        highlighted(&harness, "plain-b"),
+        "arrow down moves the highlight to the second item"
+    );
+    assert!(!highlighted(&harness, "plain-a"));
+
+    harness.click(plain_b);
+    assert_eq!(
+        log.borrow().as_slice(),
+        [""],
+        "the public callback receives the empty value, not the internal identity"
+    );
+}
+
+#[test]
 fn click_outside_and_focus_outside_close_the_menu() {
     let log = Rc::new(RefCell::new(Vec::new()));
     let mut harness = TreeHarness::new(

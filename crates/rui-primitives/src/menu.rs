@@ -1752,13 +1752,23 @@ pub fn Item(props: ItemProps) -> impl View {
             } = props;
             let context =
                 use_context::<MenuContext>().expect("Menu.Item must be placed inside Menu.Root");
-            let identity = value.unwrap_or_else(|| label_text(&label));
+            // The value the public callbacks receive: the given value or the
+            // label text.
+            let value = value.unwrap_or_else(|| label_text(&label));
+            // Items without value and label would all share the empty identity
+            // and collapse into one registration; they get a unique internal
+            // identity that never reaches the public callbacks.
+            let identity = if value.is_empty() {
+                next_id_prefix("menu-item")
+            } else {
+                value.clone()
+            };
             let activate: Rc<dyn Fn()> = {
                 let on_select = on_select.clone();
                 let context = context.clone();
-                let identity = identity.clone();
+                let value = value.clone();
                 Rc::new(move || {
-                    on_select.call(identity.clone());
+                    on_select.call(value.clone());
                     if close_on_select {
                         context.close_all();
                     }
@@ -2123,18 +2133,28 @@ pub fn CheckboxItem(props: CheckboxItemProps) -> impl View {
             } = props;
             let context = use_context::<MenuContext>()
                 .expect("Menu.CheckboxItem must be placed inside Menu.Root");
-            let identity = value.unwrap_or_else(|| label_text(&label));
+            // The value the public callbacks receive: the given value or the
+            // label text.
+            let value = value.unwrap_or_else(|| label_text(&label));
+            // Items without value and label would all share the empty identity
+            // and collapse into one registration; they get a unique internal
+            // identity that never reaches the public callbacks.
+            let identity = if value.is_empty() {
+                next_id_prefix("menu-item")
+            } else {
+                value.clone()
+            };
             let control = controllable(checked, default_checked, on_checked_change);
             let state = control.read.clone();
             let activate: Rc<dyn Fn()> = {
                 let control = control.clone();
                 let on_select = on_select.clone();
-                let identity = identity.clone();
+                let value = value.clone();
                 let context = context.clone();
                 Rc::new(move || {
                     let next = !control.read.get();
                     (control.write)(next);
-                    on_select.call(identity.clone());
+                    on_select.call(value.clone());
                     if close_on_select {
                         context.close_all();
                     }
