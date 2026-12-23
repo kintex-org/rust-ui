@@ -41,3 +41,42 @@ fn main_screens() -> Result<(), TestError> {
     }
     Ok(())
 }
+
+#[test]
+fn welcome_dialog_and_reading_view() -> Result<(), TestError> {
+    for dark in [false, true] {
+        let theme = if dark { "dark" } else { "light" };
+        let size = rui::geom::Size::new(support::WIDTH, support::HEIGHT);
+        let state = notes::AppState::new(std::rc::Rc::new(|job| job()), None);
+        let view = notes::app_view(state);
+        let mut app = if dark {
+            HeadlessApp::new_with_dark_mode(size, 1.0, view, true)?
+        } else {
+            HeadlessApp::new(size, 1.0, view)?
+        };
+        settle(&mut app);
+        check(&format!("welcome-{theme}"), &mut app)?;
+
+        let fs = sample();
+        let inline: notes::BlockingRunner = std::rc::Rc::new(|job| job());
+        let (mut app, state) = open_with(fs.clone(), inline, dark);
+        click(&mut app, tree_row("Ideas"))?;
+        app.type_text("Edited here. ")?;
+        fs.write("Ideas.md", "Edited elsewhere.");
+        settle(&mut app);
+        check(&format!("conflict-{theme}"), &mut app)?;
+        click(&mut app, rui::test::Query::by_test_id("load-theirs"))?;
+        click(&mut app, tree_row("work"))?;
+        click(&mut app, tree_row("Project plan"))?;
+        state.menu("show-preview");
+        settle(&mut app);
+        check(&format!("reading-{theme}"), &mut app)?;
+        state.menu("new-note");
+        settle(&mut app);
+        app.type_text("con")?;
+        app.key("Enter")?;
+        settle(&mut app);
+        check(&format!("name-{theme}"), &mut app)?;
+    }
+    Ok(())
+}
