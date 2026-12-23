@@ -870,7 +870,7 @@ pub(super) fn release_binary_path(root: &Path, binary: &str) -> PathBuf {
 }
 
 fn workspace_root(root: &Path) -> PathBuf {
-    let start = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let start = crate::paths::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     for directory in start.ancestors() {
         let manifest = directory.join("Cargo.toml");
         let Ok(text) = std::fs::read_to_string(&manifest) else {
@@ -949,7 +949,7 @@ pub(super) fn executable_from_cargo_output(
             ),
         ));
     }
-    std::fs::canonicalize(&path).map_err(|error| {
+    crate::paths::canonicalize(&path).map_err(|error| {
         Error::new(
             codes::IO_FAILED,
             format!("cannot resolve release binary {}: {error}", path.display()),
@@ -1251,7 +1251,7 @@ pub(super) fn check_conflicts(plan: &TargetPlan, out: &Path, force: bool) -> Res
     if !out.exists() {
         return Ok(());
     }
-    let out_canon = std::fs::canonicalize(out).map_err(|error| {
+    let out_canon = crate::paths::canonicalize(out).map_err(|error| {
         Error::new(
             codes::IO_FAILED,
             format!("cannot resolve output directory {}: {error}", out.display()),
@@ -1289,7 +1289,7 @@ pub(super) fn ensure_out(out: &Path) -> Result<PathBuf, Error> {
             format!("cannot create output directory {}: {error}", out.display()),
         )
     })?;
-    let out_canon = std::fs::canonicalize(out).map_err(|error| {
+    let out_canon = crate::paths::canonicalize(out).map_err(|error| {
         Error::new(
             codes::IO_FAILED,
             format!("cannot resolve output directory {}: {error}", out.display()),
@@ -1387,7 +1387,7 @@ fn write_planned_file(out_canon: &Path, file: &PlannedFile, force: bool) -> Resu
             format!("cannot create {}: {error}", parent.display()),
         )
     })?;
-    let parent_canon = std::fs::canonicalize(parent).map_err(|error| {
+    let parent_canon = crate::paths::canonicalize(parent).map_err(|error| {
         Error::new(
             codes::IO_FAILED,
             format!("cannot resolve {}: {error}", parent.display()),
@@ -1469,7 +1469,7 @@ fn confine_output(out_canon: &Path, rel: &Path) -> Result<PathBuf, Error> {
             )
         })?;
     }
-    let resolved = std::fs::canonicalize(ancestor).map_err(|error| {
+    let resolved = crate::paths::canonicalize(ancestor).map_err(|error| {
         Error::new(
             codes::IO_FAILED,
             format!("cannot resolve {}: {error}", ancestor.display()),
@@ -1626,6 +1626,26 @@ mod tests {
         }
     }
 
+    /// Joined paths mix both separators on Windows; the tools accept either.
+    fn slashed(command: &CommandSpec) -> CommandSpec {
+        CommandSpec {
+            program: command.program.clone(),
+            args: command
+                .args
+                .iter()
+                .map(|arg| arg.replace('\\', "/"))
+                .collect(),
+        }
+    }
+
+    fn slashed_commands(commands: &[CommandSpec]) -> Vec<CommandSpec> {
+        commands.iter().map(slashed).collect()
+    }
+
+    fn slash_string(path: &Path) -> String {
+        path.display().to_string().replace('\\', "/")
+    }
+
     fn file_rel(plan: &TargetPlan) -> Vec<String> {
         plan.files
             .iter()
@@ -1648,7 +1668,7 @@ mod tests {
         let outside = base.join("outside");
         std::fs::create_dir_all(&out).expect("out");
         std::fs::create_dir_all(&outside).expect("outside");
-        let out_canon = std::fs::canonicalize(&out).expect("canon");
+        let out_canon = crate::paths::canonicalize(&out).expect("canon");
         assert!(confine_output(&out_canon, Path::new("a/b.txt")).is_ok());
         assert!(confine_output(&out_canon, Path::new("../escape.txt")).is_err());
         #[cfg(unix)]
@@ -1721,7 +1741,7 @@ mod tests {
             "keep"
         );
         assert!(std::fs::symlink_metadata(foreign.join(MARKER_FILE)).is_err());
-        let foreign_canon = std::fs::canonicalize(&foreign).expect("canon");
+        let foreign_canon = crate::paths::canonicalize(&foreign).expect("canon");
         let error = clear_and_write(&plan, &foreign_canon, true).expect_err("no marker deletion");
         assert_eq!(error.code, codes::REFUSING_OVERWRITE);
         assert_eq!(
@@ -1806,10 +1826,10 @@ mod tests {
         let appdir = out.join("linux-appimage/Hello.AppDir");
         let image = out.join("linux-appimage/Hello.AppImage");
         assert_eq!(
-            plan.commands,
+            slashed_commands(&plan.commands),
             vec![CommandSpec::new(
                 "appimagetool",
-                vec![appdir.display().to_string(), image.display().to_string()],
+                vec![slash_string(&appdir), slash_string(&image)],
             )]
         );
         assert_eq!(
@@ -1884,24 +1904,24 @@ mod tests {
         let manifest_abs = out.join("linux-flatpak/dev.rustui.hello.json");
         let bundle = out.join("linux-flatpak/Hello.flatpak");
         assert_eq!(
-            plan.commands,
+            slashed_commands(&plan.commands),
             vec![
                 CommandSpec::new(
                     "flatpak-builder",
                     vec![
                         "--force-clean".to_string(),
                         "--default-branch=stable".to_string(),
-                        format!("--repo={}", repo.display()),
-                        build.display().to_string(),
-                        manifest_abs.display().to_string(),
+                        format!("--repo={}", slash_string(&repo)),
+                        slash_string(&build),
+                        slash_string(&manifest_abs),
                     ],
                 ),
                 CommandSpec::new(
                     "flatpak",
                     vec![
                         "build-bundle".to_string(),
-                        repo.display().to_string(),
-                        bundle.display().to_string(),
+                        slash_string(&repo),
+                        slash_string(&bundle),
                         "dev.rustui.hello".to_string(),
                         "stable".to_string(),
                     ],
@@ -1970,14 +1990,14 @@ mod tests {
         let wxs_abs = out.join("windows-msi/dev.rustui.hello.wxs");
         let msi_abs = out.join("windows-msi/Hello.msi");
         assert_eq!(
-            plan.commands,
+            slashed_commands(&plan.commands),
             vec![CommandSpec::new(
                 "wix",
                 vec![
                     "build".to_string(),
-                    wxs_abs.display().to_string(),
+                    slash_string(&wxs_abs),
                     "-o".to_string(),
-                    msi_abs.display().to_string(),
+                    slash_string(&msi_abs),
                     "-arch".to_string(),
                     expected_arch.to_string(),
                 ],
@@ -2044,32 +2064,27 @@ mod tests {
         assert!(plist.contains("<string>icon.icns</string>"));
         let icns_abs = out.join("macos-app/Hello.app/Contents/Resources/icon.icns");
         assert_eq!(
-            plan.commands[0],
+            slashed(&plan.commands[0]),
             CommandSpec::new(
                 "sips",
                 vec![
                     "-s".to_string(),
                     "format".to_string(),
                     "icns".to_string(),
-                    png.path.display().to_string(),
+                    slash_string(&png.path),
                     "--out".to_string(),
-                    icns_abs.display().to_string(),
+                    slash_string(&icns_abs),
                 ],
             )
         );
-        let codesign = &plan.commands[1];
+        let codesign = slashed(&plan.commands[1]);
         assert_eq!(codesign.program, "codesign");
         assert!(!codesign.args.iter().any(|arg| arg == "--deep"));
         assert!(codesign.args.contains(&"--sign".to_string()));
         assert!(codesign.args.contains(&"-".to_string()));
         assert_eq!(
             codesign.args.last().map(String::as_str),
-            Some(
-                out.join("macos-app/Hello.app")
-                    .display()
-                    .to_string()
-                    .as_str()
-            )
+            Some(slash_string(&out.join("macos-app/Hello.app")).as_str())
         );
 
         let icns = icon_source(&base, "icon.icns", IconFormat::Icns);
@@ -2114,28 +2129,23 @@ mod tests {
             programs,
             vec!["/bin/cp", "hdiutil", "codesign", "xcrun", "xcrun"]
         );
-        let hdiutil = &plan.commands[1];
+        let hdiutil = slashed(&plan.commands[1]);
         assert!(hdiutil.args.contains(&"-srcfolder".to_string()));
         let stage = out.join("macos-dmg/stage");
-        assert!(hdiutil.args.contains(&stage.display().to_string()));
+        assert!(hdiutil.args.contains(&slash_string(&stage)));
         assert!(
             hdiutil
                 .args
-                .contains(&out.join("macos-dmg/Hello.dmg").display().to_string())
+                .contains(&slash_string(&out.join("macos-dmg/Hello.dmg")))
         );
-        let codesign = &plan.commands[2];
+        let codesign = slashed(&plan.commands[2]);
         assert_eq!(codesign.program, "codesign");
         assert!(!codesign.args.iter().any(|arg| arg == "--deep"));
         assert!(codesign.args.contains(&"--options".to_string()));
         assert!(codesign.args.contains(&"--timestamp".to_string()));
         assert_eq!(
             codesign.args.last().map(String::as_str),
-            Some(
-                out.join("macos-dmg/Hello.dmg")
-                    .display()
-                    .to_string()
-                    .as_str()
-            )
+            Some(slash_string(&out.join("macos-dmg/Hello.dmg")).as_str())
         );
         assert_eq!(plan.commands[3].args[0..2], ["notarytool", "submit"]);
         assert_eq!(plan.remove, vec![PathBuf::from("macos-dmg")]);
@@ -2152,12 +2162,12 @@ mod tests {
         std::fs::write(&exe, "bin").expect("exe");
         let json = format!(
             "warning: unrelated\n{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"first\",\"kind\":[\"bin\"]}},\"executable\":\"{}\"}}\n{{\"reason\":\"compiler-artifact\",\"target\":{{\"name\":\"second\",\"kind\":[\"bin\"]}},\"executable\":\"{}\"}}\n",
-            root.join("first").display(),
-            exe.display()
+            slash_string(&root.join("first")),
+            slash_string(&exe)
         );
         let found =
             executable_from_cargo_output(json.as_bytes(), "second", &root).expect("executable");
-        assert_eq!(found, std::fs::canonicalize(&exe).expect("canon"));
+        assert_eq!(found, crate::paths::canonicalize(&exe).expect("canon"));
         let error = executable_from_cargo_output(json.as_bytes(), "missing", &root)
             .expect_err("missing executable");
         assert_eq!(error.code, codes::BUNDLE_FAILED);

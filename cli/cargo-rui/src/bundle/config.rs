@@ -831,7 +831,7 @@ fn discover_auto_bins(root: &Path, package_name: &str, claimed_paths: &[PathBuf]
 }
 
 fn workspace_package_field(root: &Path, field: &str) -> Option<String> {
-    let start = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let start = crate::paths::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     for directory in start.ancestors() {
         let manifest = directory.join("Cargo.toml");
         let Ok(text) = std::fs::read_to_string(&manifest) else {

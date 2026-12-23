@@ -238,7 +238,7 @@ fn resolve_rui_dependency(
         } else {
             base_dir.join(raw_path)
         };
-        let resolved = std::fs::canonicalize(&resolved).map_err(|error| {
+        let resolved = crate::paths::canonicalize(&resolved).map_err(|error| {
             build_error(format!(
                 "rui path dependency {} cannot be resolved: {error}; check the path in Cargo.toml",
                 resolved.display()
@@ -296,7 +296,7 @@ fn workspace_patches(
                 } else {
                     workspace_root.join(raw_path)
                 };
-                let resolved = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+                let resolved = crate::paths::canonicalize(&resolved).unwrap_or(resolved);
                 dep_table.insert(
                     "path".to_string(),
                     toml::Value::String(path_string(&resolved)),
@@ -1025,7 +1025,7 @@ pub(super) fn build_runner(
     locked: bool,
     offline: bool,
 ) -> Result<BuiltRunner, Error> {
-    let project_root = std::fs::canonicalize(project_root).map_err(|error| {
+    let project_root = crate::paths::canonicalize(project_root).map_err(|error| {
         build_error(format!(
             "cannot resolve project root {}: {error}",
             project_root.display()
@@ -1046,8 +1046,8 @@ pub(super) fn build_runner(
         )));
     }
     let metadata = load_metadata(&project_root)?;
-    let workspace_root =
-        std::fs::canonicalize(&metadata.workspace_root).unwrap_or(metadata.workspace_root.clone());
+    let workspace_root = crate::paths::canonicalize(&metadata.workspace_root)
+        .unwrap_or(metadata.workspace_root.clone());
     let workspace_manifest = if workspace_root.join("Cargo.toml").is_file() {
         Some(parse_toml_value(
             &workspace_root.join("Cargo.toml"),
@@ -1768,7 +1768,7 @@ mod tests {
         assert!(Path::new(path).is_absolute(), "{path}");
         assert_eq!(
             Path::new(path),
-            std::fs::canonicalize(&rui_dir).expect("canonical rui dir")
+            crate::paths::canonicalize(&rui_dir).expect("canonical rui dir")
         );
         assert_eq!(
             table.get("version").and_then(toml::Value::as_str),
@@ -1817,7 +1817,7 @@ mod tests {
             .expect("path");
         assert_eq!(
             Path::new(path),
-            std::fs::canonicalize(&rui_dir).expect("canonical rui dir")
+            crate::paths::canonicalize(&rui_dir).expect("canonical rui dir")
         );
     }
 
@@ -1840,7 +1840,7 @@ mod tests {
             .expect("patch path");
         assert_eq!(
             Path::new(patch_path),
-            std::fs::canonicalize(&vendor).expect("canonical vendor")
+            crate::paths::canonicalize(&vendor).expect("canonical vendor")
         );
         root.write("Cargo.lock", "version = 4\n");
         let runner_dir = root.path.join("runner");
