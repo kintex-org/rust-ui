@@ -238,8 +238,7 @@ impl Schedule {
                 deliver(Update::CommandLine(key, line));
             }
             Command::End { key, how } => {
-                let result =
-                    end_process(self.sampler.as_mut(), i64::from(key.pid), key.start, how);
+                let result = end_process(self.sampler.as_mut(), i64::from(key.pid), key.start, how);
                 // The list should show the outcome, also while paused.
                 self.due = Some(self.due.map_or(now + SETTLE, |due| due.min(now + SETTLE)));
                 deliver(Update::Ended { key, how, result });

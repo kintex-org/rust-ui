@@ -259,7 +259,8 @@ mod tests {
 
     #[test]
     fn messages_of_taskkill_become_reasons() {
-        let denied = "ERROR: The process with PID 4 could not be terminated.\r\nReason: Access is denied.";
+        let denied =
+            "ERROR: The process with PID 4 could not be terminated.\r\nReason: Access is denied.";
         assert_eq!(classify(4, denied), SignalError::Denied(4));
         let gone = "ERROR: The process \"99\" not found.";
         assert_eq!(classify(99, gone), SignalError::Gone(99));

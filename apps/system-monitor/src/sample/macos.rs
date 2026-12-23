@@ -271,14 +271,9 @@ fn parse_sysctl(text: &str) -> Option<System> {
         .filter_map(|value| value.replace(',', ".").parse::<f64>().ok());
     let load = [load.next()?, load.next()?, load.next()?];
     let swap = lines.next()?;
-    let booted = lines.next().and_then(|line| {
-        line.split("sec = ")
-            .nth(1)?
-            .split(',')
-            .next()?
-            .parse()
-            .ok()
-    });
+    let booted = lines
+        .next()
+        .and_then(|line| line.split("sec = ").nth(1)?.split(',').next()?.parse().ok());
     Some(System {
         memory,
         cores,
@@ -299,7 +294,11 @@ fn parse_swap(line: &str, key: &str) -> Option<u64> {
         'G' => 1024.0 * 1024.0 * 1024.0,
         _ => return None,
     };
-    let number: f64 = value.trim_end_matches(unit).replace(',', ".").parse().ok()?;
+    let number: f64 = value
+        .trim_end_matches(unit)
+        .replace(',', ".")
+        .parse()
+        .ok()?;
     Some((number * factor) as u64)
 }
 
@@ -314,7 +313,11 @@ mod tests {
     #[test]
     fn reads_a_recorded_process_list() {
         let processes: Vec<ProcessInfo> = PS_LIST.lines().filter_map(parse_process).collect();
-        assert_eq!(processes.len(), PS_LIST.lines().count(), "every line parses");
+        assert_eq!(
+            processes.len(),
+            PS_LIST.lines().count(),
+            "every line parses"
+        );
 
         let launchd = &processes[0];
         assert_eq!(launchd.key.pid, 1);

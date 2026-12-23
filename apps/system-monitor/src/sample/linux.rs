@@ -193,7 +193,10 @@ fn parse_machine_stat(text: &str) -> Option<Machine> {
         let mut fields = line.split_whitespace();
         match fields.next() {
             Some("cpu") => {
-                let values: Vec<u64> = fields.take(8).map_while(|field| field.parse().ok()).collect();
+                let values: Vec<u64> = fields
+                    .take(8)
+                    .map_while(|field| field.parse().ok())
+                    .collect();
                 if values.len() < 4 {
                     return None;
                 }
@@ -377,8 +380,8 @@ mod tests {
 
     #[test]
     fn cpu_time_counts_user_and_system_ticks() {
-        let stat = parse_stat("9 (a) R 1 9 9 0 -1 0 0 0 0 0 250 50 0 0 20 0 3 0 10 0 0")
-            .expect("stat");
+        let stat =
+            parse_stat("9 (a) R 1 9 9 0 -1 0 0 0 0 0 250 50 0 0 20 0 3 0 10 0 0").expect("stat");
         assert_eq!(stat.cpu_ticks, 300);
         assert_eq!(stat.threads, 3);
         assert_eq!(stat.state, ProcessState::Running);

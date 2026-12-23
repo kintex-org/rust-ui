@@ -127,17 +127,20 @@ impl Tracker {
                 Process { info, cpu }
             })
             .collect();
-        let cpu = previous.as_ref().zip(elapsed).and_then(|(previous, elapsed)| {
-            let share = match (previous.ticks, snapshot.ticks) {
-                (Some(before), Some(after)) => {
-                    let total = after.total.checked_sub(before.total)?;
-                    let busy = after.busy.saturating_sub(before.busy);
-                    (total > 0).then(|| busy as f64 / total as f64)?
-                }
-                _ => used / (elapsed * f64::from(snapshot.cores.max(1))),
-            };
-            Some((share * 100.0).clamp(0.0, 100.0) as f32)
-        });
+        let cpu = previous
+            .as_ref()
+            .zip(elapsed)
+            .and_then(|(previous, elapsed)| {
+                let share = match (previous.ticks, snapshot.ticks) {
+                    (Some(before), Some(after)) => {
+                        let total = after.total.checked_sub(before.total)?;
+                        let busy = after.busy.saturating_sub(before.busy);
+                        (total > 0).then(|| busy as f64 / total as f64)?
+                    }
+                    _ => used / (elapsed * f64::from(snapshot.cores.max(1))),
+                };
+                Some((share * 100.0).clamp(0.0, 100.0) as f32)
+            });
         self.previous = Some(Previous {
             at,
             now: snapshot.now,
@@ -167,7 +170,10 @@ mod tests {
 
     fn process(pid: u32, millis: u64, started: u64) -> ProcessInfo {
         ProcessInfo {
-            key: ProcessKey { pid, start: started },
+            key: ProcessKey {
+                pid,
+                start: started,
+            },
             cpu_time: Duration::from_millis(millis),
             started: Some(started),
             ..ProcessInfo::default()
@@ -236,12 +242,16 @@ mod tests {
         };
         tracker.derive(ticks(100, 1_000), Duration::ZERO);
         assert_eq!(
-            tracker.derive(ticks(150, 1_200), Duration::from_secs(2)).cpu,
+            tracker
+                .derive(ticks(150, 1_200), Duration::from_secs(2))
+                .cpu,
             Some(25.0)
         );
         // Counters that stand still give no value instead of a division by zero.
         assert_eq!(
-            tracker.derive(ticks(150, 1_200), Duration::from_secs(4)).cpu,
+            tracker
+                .derive(ticks(150, 1_200), Duration::from_secs(4))
+                .cpu,
             None
         );
     }
