@@ -787,7 +787,9 @@ on the GPU: with `backdrop: true`, the running pass is ended before the item; th
 affected area plus a radius-dependent margin is copied from the current target (window or
 surrounding group layer) into a texture, downscaled in stages, blurred,
 upscaled and inserted with the round corners as a mask; afterwards a new pass continues painting with
-`LoadOp::Load`. If the element with the backdrop blur itself lies in an
+`LoadOp::Load`. Every sampling pass clamps its UVs half a texel inside the
+copied region, so the alignment padding of the rounded pool textures is never
+sampled. If the element with the backdrop blur itself lies in an
 offscreen layer (own opacity below 1, transform or clip), the renderer
 copies the area instead from the enclosing pass at the point where the layer
 is inserted, and draws the blurred result at the bottom into the layer: it lies in

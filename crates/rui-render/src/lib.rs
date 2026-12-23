@@ -116,7 +116,7 @@ use wgpu::{
 use crate::atlas::{AtlasKind, GlyphAtlas, GlyphKey, subpixel_level};
 use crate::blur::{
     BLUR_UNIFORM_BYTES, BlurCommand, BlurComposite, BlurPipelines, blur_margin_px,
-    composite_uniform, plan_chain, push_uniform, record_blur_command,
+    composite_uniform, plan_chain, push_uniform, record_blur_command, texel_clamp_uv,
 };
 use crate::context::{SurfaceControl, SurfacePoll, WindowSurface, drive_surface};
 use crate::frame_cache::FrameCache;
@@ -188,7 +188,7 @@ struct ActiveClip {
 struct BackdropDraw {
     /// Pool slot holding the blurred backdrop in enclosing-pass pixels.
     result_slot: usize,
-    /// Aligned pixel size of the result slot texture.
+    /// Logical pixel size of the copied region in the result slot texture.
     result_size: (u32, u32),
     /// Origin of the copied region in enclosing-pass pixels.
     region_origin: (f32, f32),
@@ -1484,7 +1484,6 @@ impl WgpuRenderer {
                         );
                         plan.blur_uniform_count = next_uniform;
                         if let Some(copy_target) = copy_target {
-                            let (chain_w, chain_h) = rounded_offscreen_size(region_w, region_h);
                             backdrop_cmd = Some(BlurCommand {
                                 copy: Some((
                                     [rx0 as u32, ry0 as u32, region_w, region_h],
@@ -1496,7 +1495,7 @@ impl WgpuRenderer {
                             });
                             backdrop_draw = Some(BackdropDraw {
                                 result_slot,
-                                result_size: (chain_w, chain_h),
+                                result_size: (region_w, region_h),
                                 region_origin: (rx0, ry0),
                                 parent_rect: [ex0, ey0, ex1, ey1],
                             });
@@ -2224,6 +2223,7 @@ impl WgpuRenderer {
             [pass.width_px as f32, pass.height_px as f32],
             element,
             radii_px,
+            texel_clamp_uv(region_w, region_h),
         );
         let uniform_slot = push_uniform(
             &mut plan.blur_uniforms,
@@ -2287,11 +2287,12 @@ impl WgpuRenderer {
         }
         // Source UV rect within the chain result: the element's rect in the
         // enclosing pass, mapped onto the aligned pool texture.
+        let (alloc_w, alloc_h) = rounded_offscreen_size(draw.result_size.0, draw.result_size.1);
         let uv = [
-            (draw.parent_rect[0] - draw.region_origin.0) / draw.result_size.0 as f32,
-            (draw.parent_rect[1] - draw.region_origin.1) / draw.result_size.1 as f32,
-            (draw.parent_rect[2] - draw.region_origin.0) / draw.result_size.0 as f32,
-            (draw.parent_rect[3] - draw.region_origin.1) / draw.result_size.1 as f32,
+            (draw.parent_rect[0] - draw.region_origin.0) / alloc_w as f32,
+            (draw.parent_rect[1] - draw.region_origin.1) / alloc_h as f32,
+            (draw.parent_rect[2] - draw.region_origin.0) / alloc_w as f32,
+            (draw.parent_rect[3] - draw.region_origin.1) / alloc_h as f32,
         ];
         let radii = clamp_radii(blur.radii, blur.rect.size.width, blur.rect.size.height);
         let radii_px = [
@@ -2307,6 +2308,7 @@ impl WgpuRenderer {
             [pass.width_px as f32, pass.height_px as f32],
             element,
             radii_px,
+            texel_clamp_uv(draw.result_size.0, draw.result_size.1),
         );
         let mut next_uniform = plan.blur_uniform_count;
         let uniform_slot = push_uniform(
