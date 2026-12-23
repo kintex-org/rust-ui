@@ -7,6 +7,9 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rui_core::FrameServices;
+// rui-test does not depend on rui-style directly; `__rt::style` is the
+// re-export through which crates that only know rui-core reach style types.
+use rui_core::__rt::style::Overflow;
 use rui_core::access::AccessNode;
 use rui_core::dialog::{DialogQueueGuard, DialogRequest, take_dialog_requests};
 use rui_core::events::{
@@ -58,6 +61,17 @@ pub enum TestError {
     InvalidArgument(String),
     /// No visible element matched the query.
     NotFound(Query),
+    /// A query target resolved to an element whose center cannot receive
+    /// pointer input: it lies outside the window or is clipped away by an
+    /// ancestor scroll container.
+    UnreachableTarget {
+        /// The query that resolved to the unreachable element.
+        query: Query,
+        /// The element's center in window logical pixels.
+        center: Point,
+        /// Why the center cannot receive pointer input.
+        reason: &'static str,
+    },
     /// More than one visible element matched where exactly one was required.
     Ambiguous {
         /// The query that matched several elements.
@@ -93,6 +107,15 @@ impl fmt::Display for TestError {
             Self::Render(message) => write!(f, "headless render error: {message}"),
             Self::InvalidArgument(message) => write!(f, "invalid argument: {message}"),
             Self::NotFound(query) => write!(f, "no element matches {query}"),
+            Self::UnreachableTarget {
+                query,
+                center,
+                reason,
+            } => write!(
+                f,
+                "{query} resolved to a center at ({}, {}) that is {reason}; scroll the element into view or enlarge the window",
+                center.x, center.y
+            ),
             Self::Ambiguous { query, matches } => {
                 write!(f, "{matches} elements match {query}; narrow the query")
             }
@@ -1377,7 +1400,12 @@ impl HeadlessApp {
 
     fn resolve_target(&mut self, target: &Target) -> Result<Point, TestError> {
         match target {
-            Target::Query(query) => Ok(self.query_one(query)?.center()),
+            Target::Query(query) => {
+                let element = self.query_one(query)?;
+                let center = element.center();
+                self.ensure_reachable(query, &element)?;
+                Ok(center)
+            }
             Target::Point(point) => {
                 if !point.x.is_finite() || !point.y.is_finite() {
                     return Err(TestError::InvalidArgument(format!(
@@ -1388,6 +1416,47 @@ impl HeadlessApp {
                 Ok(*point)
             }
         }
+    }
+
+    /// Fails when the center of a query-resolved element cannot receive
+    /// pointer input: it lies outside the window viewport or is clipped away
+    /// by an ancestor scroll container. Hit testing applies the same clips, so
+    /// a click at such a point would never reach the element. Explicit point
+    /// targets skip this check.
+    fn ensure_reachable(&self, query: &Query, element: &Element) -> Result<(), TestError> {
+        let center = element.center();
+        let size = self.size;
+        if center.x < 0.0 || center.y < 0.0 || center.x >= size.width || center.y >= size.height {
+            return Err(TestError::UnreachableTarget {
+                query: query.clone(),
+                center,
+                reason: "outside the window",
+            });
+        }
+        let mut ancestor = self
+            .tree
+            .node(element.node_id())
+            .and_then(|node| node.parent());
+        while let Some(id) = ancestor {
+            let Some(node) = self.tree.node(id) else {
+                break;
+            };
+            let style = node.computed_style();
+            let clips =
+                style.overflow_x != Overflow::Visible || style.overflow_y != Overflow::Visible;
+            if clips
+                && let Some(padding) = self.tree.handle().padding_box(id)
+                && !padding.contains(center)
+            {
+                return Err(TestError::UnreachableTarget {
+                    query: query.clone(),
+                    center,
+                    reason: "clipped away by a scroll container",
+                });
+            }
+            ancestor = node.parent();
+        }
+        Ok(())
     }
 
     fn dispatch_pointer(&mut self, phase: PointerPhase, point: Point) {
@@ -1469,6 +1538,7 @@ impl Drop for HeadlessApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Tolerance, compare_images};
     use rui_core::events::{Event, EventCtx};
     use rui_core::overlay::Portal;
     use rui_core::reactive::signal;
@@ -1504,8 +1574,8 @@ mod tests {
     }
 
     /// Builds a headless app or skips the test when no adapter is available.
-    fn app_or_skip(root: impl rui_core::view::View) -> Option<HeadlessApp> {
-        match HeadlessApp::new(Size::new(320.0, 200.0), 1.0, root) {
+    fn app_or_skip(size: Size, root: impl rui_core::view::View) -> Option<HeadlessApp> {
+        match HeadlessApp::new(size, 1.0, root) {
             Ok(app) => Some(app),
             Err(error) => {
                 if std::env::var_os("CI").is_some() || std::env::var_os("RUI_REQUIRE_GPU").is_some()
@@ -1543,7 +1613,7 @@ mod tests {
                 },
                 div,
             ));
-        let Some(mut app) = app_or_skip(root) else {
+        let Some(mut app) = app_or_skip(Size::new(320.0, 200.0), root) else {
             return;
         };
         assert_eq!(
@@ -1567,5 +1637,87 @@ mod tests {
             clicked.get_untracked(),
             "overlay content is clickable through a query"
         );
+    }
+
+    #[test]
+    fn snapshot_comparison_rejects_a_changed_glyph() {
+        let label = signal(String::from("Total: 100"));
+        let root = div().child(text(move || label.get()));
+        let Some(mut app) = app_or_skip(Size::new(800.0, 600.0), root) else {
+            return;
+        };
+        let before = app.screenshot().expect("initial screenshot");
+        label.set(String::from("Total: 700"));
+        let after = app.screenshot().expect("screenshot after the text change");
+        let diff = compare_images(&before, &after, Tolerance::default());
+        assert!(
+            diff.different_pixels > 0,
+            "the glyph change must produce differing pixels"
+        );
+        assert!(
+            !diff.is_match(),
+            "a changed glyph must not match (fraction {:.6}): {diff:?}",
+            diff.fraction()
+        );
+        assert!(compare_images(&before, &before, Tolerance::default()).is_match());
+    }
+
+    /// Builds one 20px-high line div with a `line-{index}` test id.
+    fn line(index: usize) -> impl rui_core::view::View {
+        use rui_core::__rt::style::Length;
+        div()
+            .test_id(format!("line-{index}"))
+            .style(|style| style.height(Length::px(20.0)))
+    }
+
+    #[test]
+    fn query_click_outside_the_window_is_rejected() {
+        let root = div().children((0..40).map(line));
+        let Some(mut app) = app_or_skip(Size::new(200.0, 200.0), root) else {
+            return;
+        };
+        // Line 30 lies at y 600..620, far below the 200px-high window.
+        let error = app.click(Query::by_test_id("line-30")).unwrap_err();
+        match error {
+            TestError::UnreachableTarget { reason, .. } => {
+                assert_eq!(reason, "outside the window")
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        // Explicit point targets stay unchanged.
+        app.click(Point::new(500.0, 500.0)).expect("point click");
+        // A line inside the window still clicks.
+        app.click(Query::by_test_id("line-0"))
+            .expect("visible line");
+    }
+
+    #[test]
+    fn query_click_clipped_by_a_scroll_container_is_rejected() {
+        use rui_core::__rt::style::{Length, Prop};
+        let scroller = div()
+            .test_id("scroller")
+            .style(|style| {
+                style
+                    .height(Length::px(100.0))
+                    .prop(Prop::OverflowY(Overflow::Auto))
+            })
+            .children((0..40).map(line));
+        let Some(mut app) = app_or_skip(Size::new(200.0, 200.0), scroller) else {
+            return;
+        };
+        // Line 7 lies at y 140..160: inside the 200px-high window but below
+        // the 100px-high scroll container, so it is clipped away.
+        let error = app.click(Query::by_test_id("line-7")).unwrap_err();
+        match error {
+            TestError::UnreachableTarget { reason, .. } => {
+                assert_eq!(reason, "clipped away by a scroll container")
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        // Scrolling the container brings the line into view.
+        app.scroll(Query::by_test_id("scroller"), 0.0, 100.0)
+            .expect("scroll");
+        app.click(Query::by_test_id("line-7"))
+            .expect("scrolled into view");
     }
 }
