@@ -16,7 +16,7 @@ import {
 } from './screens'
 
 // The app shell: sidebar with the four screens, header, screen area, modal
-// dialog and animation overlay. Mirrors apps/bench-rui/src/lib.rs app_view.
+// dialog and animation overlay. Mirrors bench/bench-rui/src/lib.rs app_view.
 // Screen switches unmount the old screen and mount the new one, like the
 // keyed For in the rust-ui side.
 export function Shell() {

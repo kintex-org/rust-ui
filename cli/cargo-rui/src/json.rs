@@ -5,6 +5,7 @@
 //! their raw literal, object keys keep insertion order, and parsing is capped
 //! in depth and input size because registry content is untrusted.
 
+use std::collections::HashMap;
 use std::fmt;
 
 /// A parsed JSON value.
@@ -598,6 +599,9 @@ impl Parser<'_> {
     fn object(&mut self, depth: usize) -> Result<Json, String> {
         self.pos += 1;
         let mut entries: Vec<(String, Json)> = Vec::new();
+        // Key -> index in `entries`, so duplicate detection stays O(1) per
+        // key instead of scanning all previous keys.
+        let mut seen: HashMap<String, usize> = HashMap::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
@@ -616,10 +620,12 @@ impl Parser<'_> {
             self.pos += 1;
             self.skip_ws();
             let value = self.value(depth + 1)?;
-            if let Some(existing) = entries.iter_mut().find(|(k, _)| *k == key) {
-                existing.1 = value;
-            } else {
-                entries.push((key, value));
+            match seen.get(key.as_str()) {
+                Some(&index) => entries[index].1 = value,
+                None => {
+                    seen.insert(key.clone(), entries.len());
+                    entries.push((key, value));
+                }
             }
             self.skip_ws();
             match self.peek() {
@@ -647,6 +653,32 @@ mod tests {
         let serialized = value.to_string();
         let reparsed = Json::parse(&serialized).expect("reparses");
         assert_eq!(value, reparsed);
+    }
+
+    #[test]
+    fn many_keys_parse_quickly_and_keep_duplicate_semantics() {
+        // 200k distinct keys would need ~2e10 key comparisons with a linear
+        // duplicate scan; the parser must track seen keys in a hash map.
+        let mut source = String::from("{");
+        for index in 0..200_000 {
+            if index > 0 {
+                source.push(',');
+            }
+            source.push_str(&format!("\"key{index}\":{index}"));
+        }
+        // A duplicate key keeps the first position and the last value.
+        source.push_str(",\"key0\":-1}");
+        let start = std::time::Instant::now();
+        let value = Json::parse(&source).expect("parses");
+        let elapsed = start.elapsed();
+        assert!(elapsed.as_secs() < 10, "parsing 200k keys took {elapsed:?}");
+        let entries = value.as_object().expect("object");
+        assert_eq!(entries.len(), 200_000);
+        assert_eq!(entries[0].0, "key0");
+        assert_eq!(entries[0].1.as_i64(), Some(-1));
+        assert_eq!(entries[1].0, "key1");
+        assert_eq!(entries[199_999].0, "key199999");
+        assert_eq!(value.get("key99999").and_then(Json::as_i64), Some(99999));
     }
 
     #[test]

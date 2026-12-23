@@ -22,12 +22,13 @@ use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::rc::Rc;
 
-use parley::editing::{Generation, PlainEditor};
+use parley::editing::PlainEditor;
 use parley::style::{
     FontFamily, FontStyle as ParleyFontStyle, FontWeight, GenericFamily,
     LineHeight as ParleyLineHeight, OverflowWrap, StyleProperty, TextWrapMode, WhiteSpaceCollapse,
 };
-use rui_core::geom::Point;
+use rui_core::geom::{Point, Size};
+use rui_core::hash::FastMap;
 use rui_core::traits::{
     CursorMovement, DeleteGranularity, Preedit, SelectionMode, TextEditor, TextLayout,
     TextSelection, TextStyle,
@@ -101,6 +102,12 @@ struct DeleteContext {
 /// Mutable editor state behind the `RefCell`.
 struct EditorInner {
     editor: PlainEditor<Rgba>,
+    /// Separate editor shaped only for intrinsic measurement, so measuring at
+    /// another width never reshapes the live editor.
+    measurement: PlainEditor<Rgba>,
+    /// Measured sizes by requested width, valid until the shaped content
+    /// changes (see `invalidate_shape`).
+    measured: FastMap<Option<u32>, Size>,
     /// Wrap width requested by the caller.
     width: Option<f32>,
     /// Width currently set on the parley editor, see `apply_width`.
@@ -113,8 +120,10 @@ struct EditorInner {
     open: Option<usize>,
     /// Bytes of old and new text retained in the undo stack.
     undo_bytes: usize,
-    /// Converted layout cache keyed by the parley generation.
-    cached: Option<(Generation, Rc<dyn TextLayout>)>,
+    /// Converted layout cache. Cleared wherever the shaped content or the
+    /// applied width changes; selection changes keep it, because caret and
+    /// selection geometry is computed from the layout on demand.
+    cached: Option<Rc<dyn TextLayout>>,
     /// State from before a composition that replaced a selection; recorded as
     /// an undo group when the composition ends, so the replaced text stays
     /// undoable and a commit insert merges into the same group.
@@ -129,17 +138,58 @@ impl EditorInner {
     /// made each keystroke in a single-line field shape the text repeatedly.
     /// Left-aligned text that never wraps looks the same at any width.
     fn apply_width(&mut self) {
-        let width = if !self.wrap && self.align == TextAlign::Left {
-            None
-        } else {
-            self.width
-        };
+        let width = effective_width(self.wrap, self.align, self.width);
         if self.applied_width != width {
             self.applied_width = width;
             self.editor.set_width(width);
-            self.cached = None;
+            self.invalidate_layout();
         }
     }
+
+    /// Drops the converted layout cache; the next `layout` call rebuilds it
+    /// from the current parley layout.
+    fn invalidate_layout(&mut self) {
+        self.cached = None;
+    }
+
+    /// Drops the converted layout cache and the intrinsic measurements;
+    /// called wherever the shaped content, style, alignment, or wrap mode
+    /// changes.
+    fn invalidate_shape(&mut self) {
+        self.cached = None;
+        self.measured.clear();
+    }
+}
+
+/// Returns the width parley shapes at for a requested width: left-aligned
+/// text that never wraps looks the same at any width, so the width is
+/// dropped there.
+fn effective_width(wrap: bool, align: TextAlign, width: Option<f32>) -> Option<f32> {
+    if !wrap && align == TextAlign::Left {
+        None
+    } else {
+        width
+    }
+}
+
+/// Size a converted layout reports for a shaped parley layout: the layout
+/// width and the sum of the line heights.
+fn shaped_size(layout: &parley::Layout<Rgba>) -> Size {
+    let height = layout
+        .lines()
+        .map(|line| f64::from(line.metrics().line_height))
+        .sum::<f64>() as f32;
+    Size::new(layout.width(), height)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Number of times the live editor's parley layout was refreshed from
+    /// the measure and paint paths, counted for the shaping regression
+    /// tests. Edits that shape inside parley's driver are not counted here.
+    static LIVE_SHAPES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Number of times the separate measurement editor was shaped.
+    static MEASUREMENT_SHAPES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A [`TextEditor`] backed by parley's `PlainEditor`.
@@ -203,10 +253,17 @@ impl ParleyEditor {
         ));
         styles.insert(StyleProperty::TextWrapMode(TextWrapMode::Wrap));
         styles.insert(StyleProperty::OverflowWrap(OverflowWrap::BreakWord));
+        // The measurement editor mirrors the live buffer and styles on every
+        // use; it only needs the same shaping defaults (scale 1.0, no
+        // quantization).
+        let mut measurement = PlainEditor::new(16.0);
+        measurement.set_quantize(false);
         Self {
             fonts,
             inner: RefCell::new(EditorInner {
                 editor,
+                measurement,
+                measured: FastMap::default(),
                 width: None,
                 applied_width: None,
                 align: TextAlign::Left,
@@ -304,7 +361,7 @@ impl ParleyEditor {
         };
         {
             let mut inner = self.inner.borrow_mut();
-            inner.cached = None;
+            inner.invalidate_shape();
             inner.editor.set_text(&display);
             let len = display.len();
             let anchor = clamp_boundary(&display, selection.anchor.min(len));
@@ -371,17 +428,29 @@ impl ParleyEditor {
         Some((real_start..real_end, old))
     }
 
-    /// Runs a closure with the parley driver and the inner state.
+    /// Runs a closure with the parley driver and the inner state. Selection-only
+    /// operations keep the cached layout: caret and selection geometry is
+    /// computed from the layout on demand.
     fn with_driver<R>(
         &mut self,
         f: impl FnOnce(&mut parley::editing::PlainEditorDriver<'_, Rgba>) -> R,
     ) -> R {
         let mut inner = self.inner.borrow_mut();
-        inner.cached = None;
         let mut fonts = self.fonts.borrow_mut();
         let (font_cx, layout_cx) = fonts.contexts();
         let mut driver = inner.editor.driver(font_cx, layout_cx);
         f(&mut driver)
+    }
+
+    /// Runs a closure with the parley driver after invalidating the cached
+    /// layout and measurements: the closure edits text, style, or the IME
+    /// preedit, all of which change the shaped output.
+    fn with_edit_driver<R>(
+        &mut self,
+        f: impl FnOnce(&mut parley::editing::PlainEditorDriver<'_, Rgba>) -> R,
+    ) -> R {
+        self.inner.borrow_mut().invalidate_shape();
+        self.with_driver(f)
     }
 
     /// Captures the state a delete operation needs for mirroring.
@@ -427,7 +496,7 @@ impl TextEditor for ParleyEditor {
             inner.undo.clear();
             inner.redo.clear();
             inner.undo_bytes = 0;
-            inner.cached = None;
+            inner.invalidate_shape();
             inner.compose_start = None;
             inner.editor.set_text(&display);
             let len = display.len();
@@ -524,7 +593,7 @@ impl TextEditor for ParleyEditor {
             .unwrap_or_default()
             .to_string();
         let obscured = self.obscured;
-        self.with_driver(|driver| {
+        self.with_edit_driver(|driver| {
             if obscured {
                 driver.insert_or_replace_selection(&obscure_text(text));
             } else {
@@ -550,7 +619,7 @@ impl TextEditor for ParleyEditor {
     fn delete_backward(&mut self, granularity: DeleteGranularity) {
         let sel_before = self.selection();
         let context = self.delete_context();
-        self.with_driver(|driver| match granularity {
+        self.with_edit_driver(|driver| match granularity {
             DeleteGranularity::Character => backdelete_cluster(driver),
             DeleteGranularity::Word => driver.backdelete_word(),
             DeleteGranularity::Line => {
@@ -581,7 +650,7 @@ impl TextEditor for ParleyEditor {
     fn delete_forward(&mut self, granularity: DeleteGranularity) {
         let sel_before = self.selection();
         let context = self.delete_context();
-        self.with_driver(|driver| match granularity {
+        self.with_edit_driver(|driver| match granularity {
             DeleteGranularity::Character => delete_cluster(driver),
             DeleteGranularity::Word => driver.delete_word(),
             DeleteGranularity::Line => {
@@ -652,7 +721,7 @@ impl TextEditor for ParleyEditor {
             self.inner.borrow_mut().compose_start = Some(start);
         }
         let obscured = self.obscured;
-        self.with_driver(|driver| match &active {
+        self.with_edit_driver(|driver| match &active {
             Some(preedit) => {
                 // Obscured fields shape one replacement character per
                 // character, so the preedit must not reveal the real text.
@@ -750,7 +819,7 @@ impl TextEditor for ParleyEditor {
             || style.line_height != self.style.line_height;
         if shape_changed {
             let mut inner = self.inner.borrow_mut();
-            inner.cached = None;
+            inner.invalidate_shape();
             let styles = inner.editor.edit_styles();
             styles.insert(StyleProperty::FontSize(style.font_size));
             styles.insert(StyleProperty::FontFamily(match &style.font_family {
@@ -804,7 +873,7 @@ impl TextEditor for ParleyEditor {
             return;
         }
         inner.align = align;
-        inner.cached = None;
+        inner.invalidate_shape();
         inner.editor.set_alignment(map_alignment(align));
         inner.apply_width();
     }
@@ -815,7 +884,7 @@ impl TextEditor for ParleyEditor {
             return;
         }
         inner.wrap = wrap;
-        inner.cached = None;
+        inner.invalidate_shape();
         let styles = inner.editor.edit_styles();
         if wrap {
             styles.insert(StyleProperty::TextWrapMode(TextWrapMode::Wrap));
@@ -831,18 +900,87 @@ impl TextEditor for ParleyEditor {
         let mut fonts = self.fonts.borrow_mut();
         let mut inner = self.inner.borrow_mut();
         let (font_cx, layout_cx) = fonts.contexts();
-        inner.editor.refresh_layout(font_cx, layout_cx);
-        let generation = inner.editor.generation();
-        if let Some((cached_generation, cached)) = &inner.cached
-            && *cached_generation == generation
-        {
+        // A dirty parley layout means the shaped content changed, so the
+        // converted cache is dropped and rebuilt from the fresh layout.
+        // Selection changes never dirty the parley layout, so moving the
+        // caret or extending the selection keeps the cached layout; caret
+        // and selection geometry is computed from it on demand.
+        if inner.editor.try_layout().is_none() {
+            inner.invalidate_layout();
+            inner.editor.refresh_layout(font_cx, layout_cx);
+            #[cfg(test)]
+            LIVE_SHAPES.with(|count| count.set(count.get() + 1));
+        }
+        if let Some(cached) = &inner.cached {
             return Some(Rc::clone(cached));
         }
         let layout = inner.editor.try_layout()?.clone();
         let text = inner.editor.raw_text().to_string();
         let shaped: Rc<dyn TextLayout> = Rc::new(shaped_from_layout(layout, text, &mut fonts));
-        inner.cached = Some((generation, Rc::clone(&shaped)));
+        inner.cached = Some(Rc::clone(&shaped));
         Some(shaped)
+    }
+
+    fn measure(&self, width: Option<f32>) -> Option<Size> {
+        let mut fonts = self.fonts.borrow_mut();
+        let mut inner = self.inner.borrow_mut();
+        let key = width.map(f32::to_bits);
+        if let Some(size) = inner.measured.get(&key) {
+            return Some(*size);
+        }
+        let (font_cx, layout_cx) = fonts.contexts();
+        let effective = effective_width(inner.wrap, inner.align, width);
+        // Live path: the requested effective width equals the width the live
+        // editor is already shaped at (applied_width derives from the same
+        // wrap mode and alignment). Some(0.0) is excluded: the min-content
+        // convention measures the longest unbreakable word with
+        // OverflowWrap::Normal, which the live editor does not use. Refreshing
+        // the live layout here changes no observable state — painting would
+        // shape at this width anyway — and painting reuses the same parley
+        // layout, so an edit at a stable width shapes the text once instead
+        // of once per measurement plus once for painting.
+        if effective != Some(0.0) && effective == inner.applied_width {
+            if inner.editor.try_layout().is_none() {
+                inner.invalidate_layout();
+                inner.editor.refresh_layout(font_cx, layout_cx);
+                #[cfg(test)]
+                LIVE_SHAPES.with(|count| count.set(count.get() + 1));
+            }
+            let size = inner.editor.try_layout().map(shaped_size)?;
+            inner.measured.insert(key, size);
+            return Some(size);
+        }
+        // Shape a dedicated measurement editor that mirrors the live buffer
+        // (including an active preedit and password obscuring) and styles at
+        // the requested width. The live editor keeps its own width and
+        // layout, so measuring at another width never reshapes it. The
+        // preedit underline is not mirrored: it is a decoration and does not
+        // affect metrics.
+        {
+            let EditorInner {
+                editor,
+                measurement,
+                align,
+                ..
+            } = &mut *inner;
+            measurement.set_text(editor.raw_text());
+            *measurement.edit_styles() = editor.get_styles().clone();
+            measurement.set_alignment(map_alignment(*align));
+            if effective == Some(0.0) {
+                // Min-content convention: measure the longest unbreakable
+                // word instead of breaking words apart at width zero.
+                measurement
+                    .edit_styles()
+                    .insert(StyleProperty::OverflowWrap(OverflowWrap::Normal));
+            }
+            measurement.set_width(effective);
+            measurement.refresh_layout(font_cx, layout_cx);
+            #[cfg(test)]
+            MEASUREMENT_SHAPES.with(|count| count.set(count.get() + 1));
+        }
+        let size = inner.measurement.try_layout().map(shaped_size)?;
+        inner.measured.insert(key, size);
+        Some(size)
     }
 
     fn selected_text(&self) -> String {
@@ -876,7 +1014,7 @@ impl TextEditor for ParleyEditor {
         {
             let mut inner = self.inner.borrow_mut();
             inner.open = None;
-            inner.cached = None;
+            inner.invalidate_shape();
             inner.editor.set_text(&display);
             let mut fonts = self.fonts.borrow_mut();
             let (font_cx, layout_cx) = fonts.contexts();
@@ -967,7 +1105,7 @@ impl TextEditor for ParleyEditor {
             .get(real_start..real_end)
             .unwrap_or_default()
             .to_string();
-        self.with_driver(|driver| {
+        self.with_edit_driver(|driver| {
             driver.select_byte_range(start, end);
             driver.delete_selection();
         });
@@ -1190,4 +1328,180 @@ fn merge_group(
     }
     last.sel_after = sel_after;
     last.bytes() - before
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn new_editor() -> ParleyEditor {
+        ParleyEditor::new(Rc::new(RefCell::new(FontStore::new(false))))
+    }
+
+    /// (live shapes, measurement shapes) since the last `reset_shapes`.
+    fn shapes() -> (usize, usize) {
+        (
+            LIVE_SHAPES.with(|count| count.get()),
+            MEASUREMENT_SHAPES.with(|count| count.get()),
+        )
+    }
+
+    fn reset_shapes() {
+        LIVE_SHAPES.with(|count| count.set(0));
+        MEASUREMENT_SHAPES.with(|count| count.set(0));
+    }
+
+    /// One edit in a normal wrapped field at a stable width shapes the text
+    /// exactly once across the edit, the measure and the paint: measuring at
+    /// the width the live editor is already shaped at reuses its layout
+    /// instead of shaping a mirrored copy.
+    #[test]
+    fn one_edit_shapes_once_including_measure_and_paint() {
+        let mut editor = new_editor();
+        editor.set_wrap(true);
+        editor.set_width(Some(200.0));
+        editor.insert_text("hello world, this is a wrapped field");
+        editor.layout();
+        reset_shapes();
+        editor.insert_text("!");
+        // Parley's driver shapes during the edit itself; count that shape so
+        // the assertion holds whether the edit or the measure path shaped.
+        let shaped_in_edit = usize::from(editor.inner.borrow().editor.try_layout().is_some());
+        let measured = editor
+            .measure(Some(200.0))
+            .expect("measure at the live width");
+        let painted = editor.layout().expect("paint layout").size();
+        let (live, measurement) = shapes();
+        assert_eq!(measurement, 0, "the measurement editor stays cold");
+        assert_eq!(
+            shaped_in_edit + live,
+            1,
+            "edit, measure and paint shape the text exactly once"
+        );
+        assert_eq!(measured, painted, "measure and paint report the same size");
+        // Repeated measure and paint hit the caches without new shaping.
+        editor.measure(Some(200.0));
+        editor.layout();
+        assert_eq!(shapes(), (live, measurement), "caches avoid reshaping");
+    }
+
+    /// Intrinsic widths (min-content, max-content) and any definite width
+    /// other than the applied one keep using the measurement editor; the
+    /// live editor keeps its layout.
+    #[test]
+    fn other_widths_shape_only_the_measurement_editor() {
+        let mut editor = new_editor();
+        editor.set_wrap(true);
+        editor.set_width(Some(200.0));
+        editor.insert_text("hello world, this is a wrapped field");
+        editor.layout();
+        reset_shapes();
+        editor.measure(Some(0.0));
+        editor.measure(None);
+        editor.measure(Some(320.0));
+        let (live, measurement) = shapes();
+        assert_eq!(live, 0, "the live editor is never reshaped");
+        assert_eq!(
+            measurement, 3,
+            "each other width shapes the measurement editor once"
+        );
+    }
+
+    /// Some(0.0) keeps the min-content convention (the longest unbreakable
+    /// word, shaped with OverflowWrap::Normal) even when the live editor
+    /// happens to be shaped at width zero: it must not take the live path.
+    #[test]
+    fn zero_width_never_takes_the_live_path() {
+        let mut editor = new_editor();
+        editor.set_wrap(true);
+        editor.set_width(Some(0.0));
+        editor.insert_text("a bb ccc");
+        editor.layout();
+        reset_shapes();
+        let min_content = editor.measure(Some(0.0)).expect("min-content measure");
+        let (live, measurement) = shapes();
+        assert_eq!(live, 0, "Some(0.0) never refreshes the live editor");
+        assert_eq!(measurement, 1, "Some(0.0) shapes the measurement editor");
+        // The min-content width is the longest word, not the whole text and
+        // not the width-zero live layout (which breaks words apart).
+        let mut word = new_editor();
+        word.set_wrap(false);
+        word.insert_text("ccc");
+        let longest_word = word.measure(None).expect("max-content measure");
+        assert!(
+            (min_content.width - longest_word.width).abs() < 0.01,
+            "min-content width {} is the longest word width {}",
+            min_content.width,
+            longest_word.width
+        );
+    }
+
+    /// Measures at `width` once through the live path and once through the
+    /// measurement path (forced by desynchronizing `applied_width`) and
+    /// asserts both report the same size.
+    fn assert_paths_agree(setup: impl FnOnce(&mut ParleyEditor), width: Option<f32>) {
+        let mut editor = new_editor();
+        setup(&mut editor);
+        editor.layout();
+        let live = editor.measure(width).expect("live path measure");
+        {
+            let mut inner = editor.inner.borrow_mut();
+            inner.applied_width = Some(-1.0);
+            inner.invalidate_shape();
+        }
+        let measured = editor.measure(width).expect("measurement path measure");
+        assert_eq!(live, measured, "live and measurement path sizes differ");
+    }
+
+    /// Sizes from the live path equal sizes from the measurement path for
+    /// wrapped, unwrapped, centered, obscured, and preedit text.
+    #[test]
+    fn live_path_and_measurement_path_agree() {
+        assert_paths_agree(
+            |editor| {
+                editor.set_wrap(true);
+                editor.set_width(Some(200.0));
+                editor.insert_text("hello world, this is a wrapped field");
+            },
+            Some(200.0),
+        );
+        // Unwrapped and left aligned: the effective width is always None.
+        assert_paths_agree(
+            |editor| {
+                editor.set_wrap(false);
+                editor.insert_text("hello world");
+            },
+            None,
+        );
+        assert_paths_agree(
+            |editor| {
+                editor.set_wrap(true);
+                editor.set_alignment(TextAlign::Center);
+                editor.set_width(Some(200.0));
+                editor.insert_text("hello world, this is a wrapped field");
+            },
+            Some(200.0),
+        );
+        assert_paths_agree(
+            |editor| {
+                editor.set_wrap(true);
+                editor.set_width(Some(200.0));
+                editor.set_obscured(true);
+                editor.insert_text("secret password");
+            },
+            Some(200.0),
+        );
+        assert_paths_agree(
+            |editor| {
+                editor.set_wrap(true);
+                editor.set_width(Some(200.0));
+                editor.insert_text("hello ");
+                editor.set_preedit(Some(Preedit {
+                    text: "wor".to_string(),
+                    cursor: None,
+                }));
+            },
+            Some(200.0),
+        );
+    }
 }

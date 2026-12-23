@@ -1124,6 +1124,34 @@ pub(crate) fn signal_subscriber_count(id: EntityId) -> usize {
     })
 }
 
+/// Releases a signal before its owner is disposed, unless an effect or memo
+/// still observes it. Returns whether the signal is gone.
+pub(crate) fn release_unobserved_signal(id: EntityId) -> bool {
+    let removed = RT.with(|rt| {
+        let mut rt = rt.borrow_mut();
+        match rt.nodes.get(id) {
+            None => Some(None),
+            Some(node) if node.subscribers.len() > 0 => None,
+            Some(_) => Some(rt.take_node(id)),
+        }
+    });
+    let Some(node) = removed else {
+        return false;
+    };
+    if let Some(owner) = node
+        .as_ref()
+        .and_then(|node| node.owner.as_ref())
+        .and_then(Weak::upgrade)
+    {
+        let mut owned = owner.owned_nodes.borrow_mut();
+        // Short-lived signals are usually among the newest.
+        if let Some(index) = owned.iter().rposition(|owned| *owned == id) {
+            owned.remove(index);
+        }
+    }
+    true
+}
+
 fn stale_signal(id: EntityId) -> ! {
     panic!(
         "signal was disposed: its owner is gone or the handle is stale (index {}, generation {})",
@@ -1132,6 +1160,11 @@ fn stale_signal(id: EntityId) -> ! {
 }
 
 impl<T: 'static> Signal<T> {
+    /// Returns the reactive graph identifier of this signal.
+    pub(crate) fn entity_id(&self) -> EntityId {
+        self.id
+    }
+
     fn expect_lookup(&self) -> (CellAny, u64) {
         signal_lookup(self.id).unwrap_or_else(|| stale_signal(self.id))
     }

@@ -80,6 +80,19 @@ pub(crate) fn windows_filter_specs(filters: &[FileFilter]) -> Vec<(String, Strin
         .collect()
 }
 
+/// Returns the file filters an open dialog should apply.
+///
+/// A folder picker selects directories, so file filters are dropped there
+/// instead of being set on the dialog.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn open_dialog_filters(options: &OpenDialogOptions) -> &[FileFilter] {
+    if options.select_directories {
+        &[]
+    } else {
+        &options.filters
+    }
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn portal_filters(filters: &[FileFilter]) -> Vec<(String, Vec<(u32, String)>)> {
     filters
@@ -708,6 +721,21 @@ mod tests {
         );
         assert!(windows_filter_specs(&[filter(&[])]).is_empty());
         assert!(portal_filters(&[filter(&[""])]).is_empty());
+    }
+
+    #[test]
+    fn folder_picker_drops_file_filters() {
+        let mut options = OpenDialogOptions {
+            filters: vec![filter(&["png"])],
+            ..OpenDialogOptions::default()
+        };
+        assert_eq!(open_dialog_filters(&options), options.filters.as_slice());
+
+        options.select_directories = true;
+        assert!(
+            open_dialog_filters(&options).is_empty(),
+            "a folder picker must not set file filters"
+        );
     }
 
     #[test]

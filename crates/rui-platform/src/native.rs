@@ -26,6 +26,96 @@ pub(crate) fn app_kit_window(
     }
 }
 
+#[cfg(target_os = "macos")]
+objc2::define_class!(
+    // SAFETY: NSObject has no subclassing requirements and the class does not
+    // implement Drop.
+    #[unsafe(super(objc2::runtime::NSObject))]
+    #[thread_kind = objc2::MainThreadOnly]
+    #[ivars = Box<dyn Fn()>]
+    struct FrameClockTarget;
+
+    impl FrameClockTarget {
+        #[unsafe(method(tick:))]
+        fn tick(&self, _link: &objc2::runtime::AnyObject) {
+            use objc2::DefinedClass as _;
+            (self.ivars())();
+        }
+    }
+);
+
+/// Calls back once per refresh of the display that shows a window.
+#[cfg(target_os = "macos")]
+pub(crate) struct FrameClock {
+    link: objc2::rc::Retained<objc2::runtime::AnyObject>,
+}
+
+#[cfg(target_os = "macos")]
+impl FrameClock {
+    /// Creates a paused clock. Returns `None` before macOS 14, which has no
+    /// display link for views.
+    pub(crate) fn new(window: &winit::window::Window, tick: Box<dyn Fn()>) -> Option<Self> {
+        use objc2::rc::Retained;
+        use objc2::runtime::{AnyObject, NSObjectProtocol as _};
+        use objc2::{MainThreadMarker, MainThreadOnly as _, msg_send, sel};
+        use objc2_foundation::{NSRunLoop, NSRunLoopCommonModes};
+
+        let main_thread = MainThreadMarker::new()?;
+        let view = app_kit_window(window)?.contentView()?;
+        if !view.respondsToSelector(sel!(displayLinkWithTarget:selector:)) {
+            return None;
+        }
+        let target = FrameClockTarget::alloc(main_thread).set_ivars(tick);
+        // SAFETY: `init` of NSObject takes no arguments. The view answers the
+        // selector (checked above), the target implements `tick:` with one
+        // object argument, and the link retains its target. The run loop is
+        // the one of the main thread, which also runs winit.
+        let link = unsafe {
+            let target: Retained<FrameClockTarget> = msg_send![super(target), init];
+            let link: Option<Retained<AnyObject>> = msg_send![
+                &*view,
+                displayLinkWithTarget: &*target,
+                selector: sel!(tick:)
+            ];
+            let link = link?;
+            let _: () = msg_send![&*link, setPaused: true];
+            let _: () = msg_send![
+                &*link,
+                addToRunLoop: &*NSRunLoop::currentRunLoop(),
+                forMode: NSRunLoopCommonModes
+            ];
+            link
+        };
+        Some(Self { link })
+    }
+
+    pub(crate) fn set_running(&self, running: bool) {
+        // SAFETY: `setPaused:` of CADisplayLink takes one BOOL.
+        let _: () = unsafe { objc2::msg_send![&*self.link, setPaused: !running] };
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for FrameClock {
+    fn drop(&mut self) {
+        // SAFETY: `invalidate` takes no arguments; it removes the link from the
+        // run loop and releases the target.
+        let _: () = unsafe { objc2::msg_send![&*self.link, invalidate] };
+    }
+}
+
+/// Returns whether macOS reports that no part of the window can be seen.
+#[cfg(target_os = "macos")]
+pub(crate) fn window_hidden(window: &winit::window::Window) -> bool {
+    use objc2_app_kit::NSWindowOcclusionState;
+
+    app_kit_window(window).is_some_and(|window| {
+        !window
+            .occlusionState()
+            .contains(NSWindowOcclusionState::Visible)
+    })
+}
+
 /// Reads the macOS preference for double-clicking the window title bar.
 #[cfg(target_os = "macos")]
 pub(crate) fn title_bar_double_click_setting() -> Option<String> {
@@ -34,6 +124,72 @@ pub(crate) fn title_bar_double_click_setting() -> Option<String> {
     NSUserDefaults::standardUserDefaults()
         .stringForKey(&NSString::from_str("AppleActionOnDoubleClick"))
         .map(|value| value.to_string())
+}
+
+/// Returns the current pointer position in the window's logical coordinates.
+///
+/// During an OS file drag the window receives no cursor-move events, so the
+/// tracked position can be stale. macOS and Windows answer the position from
+/// the OS; other systems return `None` so the caller keeps its fallback.
+#[cfg(target_os = "macos")]
+pub(crate) fn pointer_position(
+    window: &winit::window::Window,
+    _scale: f32,
+) -> Option<rui_core::geom::Point> {
+    let ns_window = app_kit_window(window)?;
+    let location = ns_window.mouseLocationOutsideOfEventStream();
+    let height = ns_window.contentView()?.frame().size.height;
+    Some(crate::input::top_left_point(location.x, location.y, height))
+}
+
+/// Returns the current pointer position in the window's logical coordinates.
+///
+/// During an OS file drag the window receives no cursor-move events, so the
+/// tracked position can be stale. macOS and Windows answer the position from
+/// the OS; other systems return `None` so the caller keeps its fallback.
+#[cfg(target_os = "windows")]
+pub(crate) fn pointer_position(
+    window: &winit::window::Window,
+    scale: f32,
+) -> Option<rui_core::geom::Point> {
+    use raw_window_handle::HasWindowHandle as _;
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    let handle = window.window_handle().ok()?;
+    let raw_window_handle::RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return None;
+    };
+    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
+    let mut point = POINT::default();
+    // SAFETY: `point` is a valid out parameter; the call only reads the
+    // cursor position of the interactive session.
+    if unsafe { GetCursorPos(&mut point) }.is_err() {
+        return None;
+    }
+    // SAFETY: `hwnd` belongs to the live window retained by the caller and
+    // `point` is a valid in/out parameter for the conversion.
+    if !unsafe { ScreenToClient(hwnd, &mut point) }.as_bool() {
+        return None;
+    }
+    Some(crate::input::logical_point(
+        winit::dpi::PhysicalPosition::new(f64::from(point.x), f64::from(point.y)),
+        scale,
+    ))
+}
+
+/// Returns the current pointer position in the window's logical coordinates.
+///
+/// During an OS file drag the window receives no cursor-move events, so the
+/// tracked position can be stale. macOS and Windows answer the position from
+/// the OS; other systems return `None` so the caller keeps its fallback.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub(crate) fn pointer_position(
+    _window: &winit::window::Window,
+    _scale: f32,
+) -> Option<rui_core::geom::Point> {
+    None
 }
 
 /// Applies the macOS title bar traffic-light position.
@@ -242,7 +398,7 @@ mod com {
     };
     use windows::core::{GUID, HRESULT, IUnknown, Interface, PCWSTR};
 
-    use crate::dialogs::windows_filter_specs;
+    use crate::dialogs::{open_dialog_filters, windows_filter_specs};
 
     pub(crate) struct DialogParent {
         hwnd: isize,
@@ -323,12 +479,16 @@ mod com {
                     .encode_wide()
                     .chain(std::iter::once(0))
                     .collect::<Vec<_>>();
-                let folder: IShellItem =
-                    SHCreateItemFromParsingName(PCWSTR(path.as_ptr()), None::<&IBindCtx>)
-                        .map_err(|error| com_error("open initial dialog folder", error))?;
-                dialog
-                    .SetDefaultFolder(&folder)
-                    .map_err(|error| com_error("set initial dialog folder", error))?;
+                // A start folder that cannot be resolved (for example a
+                // disconnected drive) is ignored instead of failing the
+                // whole dialog.
+                let folder: Result<IShellItem, windows::core::Error> =
+                    SHCreateItemFromParsingName(PCWSTR(path.as_ptr()), None::<&IBindCtx>);
+                if let Ok(folder) = folder {
+                    dialog
+                        .SetDefaultFolder(&folder)
+                        .map_err(|error| com_error("set initial dialog folder", error))?;
+                }
             }
             let filters = windows_filter_specs(filters)
                 .iter()
@@ -437,7 +597,7 @@ mod com {
             &options.title,
             options.directory.as_deref(),
             None,
-            &options.filters,
+            open_dialog_filters(options),
             flags,
         )?;
         if !show_dialog(&dialog, parent)? {

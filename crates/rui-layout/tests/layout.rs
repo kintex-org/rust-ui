@@ -1610,3 +1610,47 @@ fn space_change_only_dirties_affected_children() {
     assert_rect(&output, first, Rect::new(0.0, 0.0, 50.0, 20.0));
     assert_rect(&output, second, Rect::new(0.0, 28.0, 50.0, 20.0));
 }
+
+#[test]
+fn measure_receives_non_negative_definite_space() {
+    let mut engine = TaffyLayoutEngine::new();
+    let root = node(
+        &mut engine,
+        ComputedStyle {
+            width: px(100.0),
+            ..ComputedStyle::default()
+        },
+    );
+    // Padding wider than the box makes taffy pass a negative definite content
+    // width to the measure callback.
+    let leaf = node(
+        &mut engine,
+        ComputedStyle {
+            width: px(100.0),
+            padding_left: px(60.0),
+            padding_right: px(60.0),
+            ..ComputedStyle::default()
+        },
+    );
+    engine.mark_measured(leaf, true);
+    engine.set_children(root, &[leaf]);
+
+    let mut seen: Vec<AvailableSpace> = Vec::new();
+    let _ = engine.compute(root, Size::new(800.0, 600.0), 1.0, &mut |input| {
+        seen.push(input.available_width);
+        Size::new(10.0, 10.0)
+    });
+
+    assert!(!seen.is_empty());
+    assert!(
+        seen.iter().all(|space| match space {
+            AvailableSpace::Definite(value) => *value >= 0.0,
+            _ => true,
+        }),
+        "definite measure space must never be negative: {seen:?}"
+    );
+    assert!(
+        seen.contains(&AvailableSpace::Definite(0.0)),
+        "the negative content width must clamp to zero: {seen:?}"
+    );
+}

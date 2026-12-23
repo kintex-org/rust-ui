@@ -40,10 +40,12 @@ const INDICATOR_CLASS: Class =
 const EMPTY_CLASS: Class =
     tw!("flex w-full justify-center py-2 text-center text-sm text-muted-foreground");
 
-/// The selected value shared from [`Combobox`] to [`ComboboxItem`].
+/// The current text shared from [`Combobox`] to [`ComboboxItem`]. It is the
+/// same value the primitive compares against each option label for
+/// `aria-selected`, so the checkmark and `aria-selected` always agree.
 #[derive(Clone)]
 struct ComboboxState {
-    selected: Signal<String>,
+    value: Prop<String>,
 }
 
 /// The combobox root holding the typed query, open state, and selection.
@@ -56,21 +58,37 @@ pub fn Combobox(
     on_select: rui::Callback<String>,
     children: rui::Children,
 ) -> impl View {
-    let selected = signal(String::new());
     let mut builder = RootProps::builder()
         .disabled(disabled)
-        .on_select(move |chosen: String| {
-            selected.set(chosen.clone());
-            on_select.call(chosen);
-        })
-        .on_value_change(move |next: String| on_value_change.call(next))
+        .on_select(move |chosen: String| on_select.call(chosen))
         .class(class)
         .children(children);
-    builder = match value {
-        Prop::Value(initial) => builder.default_value(initial),
-        value => builder.value(value),
+    let state = match value {
+        // Uncontrolled: the primitive keeps its own value and reports every
+        // edit and commit through `on_value_change`; the mirror follows it.
+        Prop::Value(initial) => {
+            let current = signal(initial.clone());
+            let mirror = current;
+            builder = builder
+                .default_value(initial)
+                .on_value_change(move |next: String| {
+                    mirror.set(next.clone());
+                    on_value_change.call(next);
+                });
+            ComboboxState {
+                value: Prop::signal(current),
+            }
+        }
+        // Controlled: the primitive reads the prop itself, so the items read
+        // the same prop.
+        value => {
+            builder = builder
+                .value(value.clone())
+                .on_value_change(move |next: String| on_value_change.call(next));
+            ComboboxState { value }
+        }
     };
-    provide_context(ComboboxState { selected });
+    provide_context(state);
     Root(builder.build())
 }
 
@@ -168,9 +186,9 @@ pub fn ComboboxItem(
         label.clone()
     };
     let is_selected = {
-        let selected = state.selected;
-        let value = value.clone();
-        Prop::closure(move || selected.get() == value)
+        let value = state.value;
+        let text = text.clone();
+        Prop::closure(move || value.get() == text)
     };
     let indicator = view! {
         <span class={INDICATOR_CLASS}>

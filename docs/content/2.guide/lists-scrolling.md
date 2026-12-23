@@ -59,7 +59,8 @@ Programmatically you control scroll containers via `TreeHandle` (from
 - `scroll_to(node, Point)`: sets the offset,
 - `scroll_into_view(node)`: scrolls the node into view,
 - `scroll_metrics(node)`: reactive `Signal<ScrollMetrics>` with `offset`,
-  `viewport` and `content`,
+  `viewport` and `content`; it is released with its node, so read a handle
+  that may outlive the node with `try_get`,
 - `UiTree::lock_scroll()` / `unlock_scroll()`: locks input-driven
   scrolling (nestable); programmatic `scroll_to` requests remain
   effective.
@@ -137,7 +138,7 @@ does not call the row builder.
 The container class sets size and appearance (the container scrolls
 vertically automatically); `row_height`, `row_height_mode`, `overscan`,
 `class`, `role` (default `List`, with `ListBox` rows become `Option`),
-`label`, `handle` and `follow_end` are builder methods.
+`label`, `handle`, `follow_end` and `keep_offset` are builder methods.
 
 ### `VirtualList::new`
 
@@ -216,6 +217,68 @@ You get a `VirtualListHandle` via
 `Rc<RefCell<Option<VirtualListHandle>>>` with `VirtualList::handle`;
 `scroll_to_index(index, align)` scrolls with `ScrollAlign::Start`, `Center`,
 `End` or `Nearest` to the row.
+
+### Lists that reorder (`keep_offset`)
+
+The anchor follows the first visible row. In a list that sorts by a live value,
+such as a process table sorted by CPU use, that row moves with every update and
+takes the viewport with it. `keep_offset(true)` keeps the scroll offset when the
+items change instead. It is off by default. The offset is still clamped to the
+new content, and a list with `follow_end` that is following stays at its end.
+`apps/system-monitor` uses it for its process table.
+
+```rust
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Instant;
+
+use rui::backend::{ParleyTextSystem, TaffyLayoutEngine};
+use rui::pipeline::FrameServices;
+use rui::prelude::*;
+use rui::primitives::virtual_list::{VirtualList, VirtualListHandle};
+
+fn main() {
+    let ranking = signal((0..100_u32).collect::<Vec<_>>());
+    let handle: Rc<RefCell<Option<VirtualListHandle>>> = Rc::default();
+    let list = VirtualList::new(
+        ranking,
+        |entry: &u32| *entry,
+        |entry: &u32, _index| rui::text(format!("Process {entry}")),
+    )
+    .row_height(20.0)
+    .keep_offset(true)
+    .handle(Rc::clone(&handle))
+    .class(tw!("h-[100px] w-[200px]"));
+
+    let mut tree = UiTree::new();
+    tree.mount_view(list);
+    let mut layout = TaffyLayoutEngine::new();
+    let mut text = ParleyTextSystem::without_system_fonts();
+    let mut services = FrameServices::new(&mut layout, &mut text);
+    let mut frames = |tree: &mut UiTree| {
+        // The list needs a few frames to measure itself and mount its rows.
+        for _ in 0..3 {
+            tree.frame(&mut services, Size::new(200.0, 100.0), 1.0, Instant::now());
+        }
+    };
+    frames(&mut tree);
+
+    // The element that scrolls carries `data-virtual-list`.
+    let scroller = tree
+        .nodes()
+        .find(|node| node.attributes().iter().any(|(name, _)| name == "data-virtual-list"))
+        .map(|node| node.id())
+        .expect("list container");
+    tree.set_scroll_offset(scroller, Point::new(0.0, 400.0));
+    frames(&mut tree);
+    assert_eq!(tree.scroll_offset(scroller).y, 400.0);
+
+    // A new ranking moves the visible rows elsewhere; the viewport stays.
+    ranking.update(|entries| entries.reverse());
+    frames(&mut tree);
+    assert_eq!(tree.scroll_offset(scroller).y, 400.0);
+}
+```
 
 ### Following the end (chat)
 

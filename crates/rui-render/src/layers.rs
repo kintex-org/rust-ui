@@ -93,6 +93,9 @@ pub(crate) struct OffscreenPlan {
     /// instead of up front with the other offscreen passes. Inline passes
     /// sample their enclosing pass and must run after its earlier draws.
     pub(crate) inline: bool,
+    /// Whether a partial frame leaves this pass out because nothing in the
+    /// damage shows its result.
+    pub(crate) skipped: bool,
 }
 
 /// All GPU data produced while planning one frame.
@@ -116,6 +119,9 @@ pub(crate) struct FramePlan {
     /// Blur commands attached after the given number of target runs.
     pub(crate) target_blurs: Vec<BlurAttachment>,
     pub(crate) offscreen: Vec<OffscreenPlan>,
+    /// Rectangles of the target a partial frame clears and redraws; the rest
+    /// keeps its content. `None` clears the whole target.
+    pub(crate) damage: Option<Vec<[u32; 4]>>,
     /// Encoded blur uniform slots for all blur commands of this frame.
     pub(crate) blur_uniforms: Vec<u8>,
     /// Number of blur uniform slots used by this frame.
@@ -265,6 +271,17 @@ pub(crate) const OFFSCREEN_ALIGN: u32 = 64;
 /// Number of unused frames before a pooled offscreen texture is released.
 pub(crate) const OFFSCREEN_RETENTION_FRAMES: u64 = 30;
 
+/// Byte budget of the offscreen pool. When the pool grows past it, the least
+/// recently used textures are evicted; textures of the current frame are never
+/// evicted, so a frame that alone exceeds the budget keeps what it drew.
+pub(crate) const OFFSCREEN_POOL_BUDGET_BYTES: usize = 32 << 20;
+
+/// Bytes of one pooled texture; pool textures always use [`OFFSCREEN_FORMAT`]
+/// (`Rgba8Unorm`, four bytes per pixel).
+fn offscreen_texture_bytes(width: u32, height: u32) -> usize {
+    width as usize * height as usize * 4
+}
+
 /// Rounds requested physical dimensions up to the pool alignment.
 pub(crate) fn rounded_offscreen_size(width: u32, height: u32) -> (u32, u32) {
     let round = |value: u32| {
@@ -285,6 +302,12 @@ pub(crate) struct OffscreenTexture {
     pub(crate) bind_group: BindGroup,
     used: bool,
     last_used: u64,
+    /// Selected for eviction; removed at the next [`OffscreenPool::begin_frame`]
+    /// so that slot indices stay stable within a frame.
+    evict: bool,
+    /// Exact-size intermediate (a window-sized transfer target), as opposed to
+    /// an alignment-rounded layer or blur chain texture.
+    exact: bool,
 }
 
 /// Reusable pool of cropped offscreen textures.
@@ -292,16 +315,26 @@ pub(crate) struct OffscreenTexture {
 pub(crate) struct OffscreenPool {
     textures: Vec<OffscreenTexture>,
     current_frame: u64,
+    bytes: usize,
 }
 
 impl OffscreenPool {
-    /// Releases textures unused for longer than the retention period and marks
-    /// the remaining ones free for a new frame.
+    /// Releases textures flagged for eviction or unused for longer than the
+    /// retention period and marks the remaining ones free for a new frame.
+    ///
+    /// This is the only place textures are removed: frame plans hold slot
+    /// indices into the pool, so removal must happen between frames.
     pub(crate) fn begin_frame(&mut self, frame: u64) {
         self.current_frame = frame;
         let retention = OFFSCREEN_RETENTION_FRAMES;
-        self.textures
-            .retain(|texture| frame.saturating_sub(texture.last_used) <= retention);
+        let bytes = &mut self.bytes;
+        self.textures.retain(|texture| {
+            let keep = !texture.evict && frame.saturating_sub(texture.last_used) <= retention;
+            if !keep {
+                *bytes -= offscreen_texture_bytes(texture.width, texture.height);
+            }
+            keep
+        });
         for texture in &mut self.textures {
             texture.used = false;
         }
@@ -321,7 +354,7 @@ impl OffscreenPool {
         height: u32,
     ) -> usize {
         let (width, height) = rounded_offscreen_size(width, height);
-        self.acquire_exact(device, layouts, sampler, width, height)
+        self.acquire_sized(device, layouts, sampler, width, height, false)
     }
 
     /// Acquires a cleared-on-use offscreen texture with exact dimensions.
@@ -329,7 +362,10 @@ impl OffscreenPool {
     /// Unlike [`OffscreenPool::acquire`], dimensions are not rounded up.
     /// Window-sized intermediate targets must match the frame viewport
     /// exactly, so the clip-space mapping, scissors, and blur viewports stay
-    /// consistent with rendering directly into the target.
+    /// consistent with rendering directly into the target. When the requested
+    /// size matches no free texture, unused exact-size intermediates of other
+    /// sizes are flagged for eviction: once the target size changes they only
+    /// cost memory.
     pub(crate) fn acquire_exact(
         &mut self,
         device: &wgpu::Device,
@@ -338,14 +374,39 @@ impl OffscreenPool {
         width: u32,
         height: u32,
     ) -> usize {
+        self.acquire_sized(device, layouts, sampler, width, height, true)
+    }
+
+    fn acquire_sized(
+        &mut self,
+        device: &wgpu::Device,
+        layouts: &GpuLayouts,
+        sampler: &wgpu::Sampler,
+        width: u32,
+        height: u32,
+        exact: bool,
+    ) -> usize {
         if let Some(index) = self
             .textures
             .iter()
             .position(|entry| !entry.used && entry.width == width && entry.height == height)
         {
-            self.textures[index].used = true;
-            self.textures[index].last_used = self.current_frame;
+            let entry = &mut self.textures[index];
+            entry.used = true;
+            entry.last_used = self.current_frame;
+            entry.evict = false;
             return index;
+        }
+        if exact {
+            // No free texture matches: flag unused exact-size intermediates of
+            // other sizes for removal at the next frame boundary, since once
+            // the target size changes they only cost memory. Textures of the
+            // current frame are never flagged.
+            for entry in &mut self.textures {
+                if entry.exact && !entry.used && (entry.width != width || entry.height != height) {
+                    entry.evict = true;
+                }
+            }
         }
         let texture = device.create_texture(&TextureDescriptor {
             label: Some("rui-render offscreen layer"),
@@ -367,6 +428,7 @@ impl OffscreenPool {
         });
         let view = texture.create_view(&TextureViewDescriptor::default());
         let bind_group = layouts.texture_bind_group(device, &view, sampler);
+        self.bytes += offscreen_texture_bytes(width, height);
         self.textures.push(OffscreenTexture {
             width,
             height,
@@ -375,8 +437,45 @@ impl OffscreenPool {
             bind_group,
             used: true,
             last_used: self.current_frame,
+            evict: false,
+            exact,
         });
+        self.enforce_budget();
         self.textures.len() - 1
+    }
+
+    /// Flags the least recently used textures for eviction until the pool is
+    /// back within [`OFFSCREEN_POOL_BUDGET_BYTES`]. Textures of the current
+    /// frame are never flagged; flagged textures are removed at the next
+    /// [`OffscreenPool::begin_frame`], which keeps slot indices stable within
+    /// a frame.
+    fn enforce_budget(&mut self) {
+        let flagged: usize = self
+            .textures
+            .iter()
+            .filter(|texture| texture.evict)
+            .map(|texture| offscreen_texture_bytes(texture.width, texture.height))
+            .sum();
+        if self.bytes - flagged <= OFFSCREEN_POOL_BUDGET_BYTES {
+            return;
+        }
+        let mut candidates: Vec<(u64, usize)> = self
+            .textures
+            .iter()
+            .enumerate()
+            .filter(|(_, texture)| !texture.evict && texture.last_used < self.current_frame)
+            .map(|(index, texture)| (texture.last_used, index))
+            .collect();
+        candidates.sort_unstable_by_key(|&(last_used, _)| last_used);
+        let mut projected = self.bytes - flagged;
+        for (_, index) in candidates {
+            if projected <= OFFSCREEN_POOL_BUDGET_BYTES {
+                break;
+            }
+            let texture = &mut self.textures[index];
+            texture.evict = true;
+            projected -= offscreen_texture_bytes(texture.width, texture.height);
+        }
     }
 
     pub(crate) fn get(&self, index: usize) -> Option<&OffscreenTexture> {

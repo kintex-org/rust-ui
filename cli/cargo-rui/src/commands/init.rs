@@ -195,7 +195,7 @@ pub fn init(ctx: &Context) -> Result<CommandOutput, Error> {
             ),
         ));
     }
-    let name = std::fs::canonicalize(root)
+    let name = crate::paths::canonicalize(root)
         .ok()
         .and_then(|path| {
             path.file_name()

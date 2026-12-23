@@ -22,6 +22,7 @@ use rui_core::dialog::{DialogQueueGuard, drain_dialog_requests};
 use rui_core::events::{AccessEvent, InputEvent, WindowEvent};
 use rui_core::geom::Size;
 use rui_core::reactive::{register_platform_waker, run_ready_tasks};
+use rui_core::scene::Scene;
 use rui_core::traits::{
     AppHandler, MenuSpec, Platform, PlatformError, RenderError, Renderer, TextSystem, TraySpec,
     WindowCommand, WindowId, WindowOptions, WindowTarget, validate_open_url,
@@ -128,6 +129,7 @@ pub struct App {
     tray: Option<TraySpec>,
     frame_handler: Option<FrameHandler>,
     frame_stats_handler: Option<FrameStatsHandler>,
+    device_lost_handler: Option<Box<dyn FnMut() + 'static>>,
 }
 
 impl App {
@@ -154,6 +156,7 @@ impl App {
             tray: None,
             frame_handler: None,
             frame_stats_handler: None,
+            device_lost_handler: None,
         }
     }
 
@@ -177,6 +180,13 @@ impl App {
     /// The context's device and queue are used for glyph atlases, instance
     /// buffers, and window surfaces, so the application can display textures it
     /// rendered with the same device.
+    ///
+    /// The application keeps control of the device: when it is lost, the loss
+    /// is reported through [`on_device_lost`](Self::on_device_lost) and
+    /// [`GpuContext::is_device_lost`], but the runner does not replace the
+    /// application-owned device. Note that [`GpuContext::from_parts`] installs
+    /// a device-lost callback on the device, replacing any callback the
+    /// application registered itself (wgpu keeps only one).
     ///
     /// # Example
     ///
@@ -266,6 +276,13 @@ impl App {
     /// `false` to keep the window open. Item ids share one namespace with the
     /// tray context menu of [`tray`](Self::tray), whose activations run through
     /// the same handler.
+    ///
+    /// On macOS the platform installs its own application menu (About,
+    /// Services, Hide, Hide Others, Show All, Quit) in front of the app's
+    /// entries, also when the app sets no menu. Its Quit item sends
+    /// `CloseRequested` to every window, so the configured close handler
+    /// decides whether the app exits; quitting from the Dock or on logout
+    /// still bypasses the close handler.
     ///
     /// On Linux/BSD winit exposes no native menu bar handle, so installing a
     /// menu reports `PlatformError::Unsupported`: [`run`](Self::run) prints a
@@ -384,6 +401,44 @@ impl App {
         self
     }
 
+    /// Runs a handler when the GPU device is lost (driver reset, TDR, eGPU
+    /// removal).
+    ///
+    /// The handler runs exactly once per loss episode, also when several
+    /// rebuild attempts are needed; a new loss after a presented frame notifies
+    /// again.
+    ///
+    /// When the renderer owns its device, the app runner rebuilds the renderer
+    /// after the loss: all caches, atlases, and pipelines are recreated, and
+    /// painted surfaces repaint on the next frame. Failed rebuilds are retried
+    /// with a doubling backoff capped at 1 s, up to 10 attempts per episode, so
+    /// a driver reset that takes seconds can recover; after the last attempt
+    /// the runner stops scheduling wakeups and keeps the window open.
+    /// Textures registered through `WgpuRenderer::register_surface` belong to
+    /// the old device and are lost; the handler runs so the application can
+    /// re-register them on the next frame (check `WgpuRenderer::has_surface`
+    /// in `on_frame`).
+    ///
+    /// When the application shares its own GPU context through
+    /// [`with_gpu_context`](Self::with_gpu_context), the runner does not
+    /// replace the device and schedules no retries; the handler still runs once
+    /// so the application can react.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui::Size;
+    /// use rui::app::App;
+    ///
+    /// let app = App::window("Demo", Size::new(400.0, 300.0)).on_device_lost(|| {
+    ///     eprintln!("GPU device lost; re-registering textures");
+    /// });
+    /// ```
+    pub fn on_device_lost(mut self, handler: impl FnMut() + 'static) -> Self {
+        self.device_lost_handler = Some(Box::new(handler));
+        self
+    }
+
     /// Opens the window, mounts `root`, and runs the event loop until the last
     /// window closes.
     ///
@@ -428,6 +483,7 @@ impl App {
         let pending_text = self
             .system_fonts
             .then(ParleyTextSystem::start_with_system_fonts);
+        let shared_gpu_context = self.gpu_context.is_some();
         let pending_renderer = self
             .gpu_context
             .is_none()
@@ -460,7 +516,11 @@ impl App {
             menu_handler: self.menu_handler,
             frame_handler: self.frame_handler,
             frame_stats_handler: self.frame_stats_handler,
+            device_lost_handler: self.device_lost_handler,
+            recovery: DeviceRecovery::new(shared_gpu_context),
+            rebuild_renderer: Box::new(WgpuRenderer::try_new),
             frame_meter: FrameMeter::default(),
+            render_retry: RenderRetry::new(),
             wakeups: 0,
             hot_reload: DevHook::from_env(),
             started: Instant::now(),
@@ -547,7 +607,16 @@ struct AppRunner {
     menu_handler: Option<MenuHandler>,
     frame_handler: Option<FrameHandler>,
     frame_stats_handler: Option<FrameStatsHandler>,
+    /// Handler invoked once per device-loss episode.
+    device_lost_handler: Option<Box<dyn FnMut() + 'static>>,
+    /// Recovery state machine for a lost GPU device.
+    recovery: DeviceRecovery,
+    /// Builds a replacement renderer after a device loss. Injected so tests
+    /// can substitute a stub without a GPU.
+    rebuild_renderer: Box<dyn FnMut() -> Result<WgpuRenderer, RenderError>>,
     frame_meter: FrameMeter,
+    /// Backoff state for retried skipped or failed frames.
+    render_retry: RenderRetry,
     /// Event-loop wakeups processed since the loop started.
     wakeups: u64,
     hot_reload: DevHook,
@@ -570,6 +639,225 @@ struct AppRunner {
 /// handler returning `false` vetoes.
 fn close_allowed(handler: &mut Option<Box<dyn FnMut() -> bool>>) -> bool {
     handler.as_mut().is_none_or(|handler| handler())
+}
+
+/// Backoff state for retrying frames that were skipped or failed to render.
+///
+/// A skipped frame presented nothing, and a render error can be transient
+/// (for example a surface timeout), so the frame is retried after a delay
+/// that doubles up to a cap. The delay keeps the event loop out of a tight
+/// redraw loop while a surface recovers.
+#[derive(Debug)]
+struct RenderRetry {
+    delay: Duration,
+    deadline: Option<Instant>,
+    last_error: Option<String>,
+}
+
+impl RenderRetry {
+    /// Delay before the first retry.
+    const INITIAL_DELAY: Duration = Duration::from_millis(50);
+    /// Upper bound of the backoff delay.
+    const MAX_DELAY: Duration = Duration::from_secs(1);
+
+    fn new() -> Self {
+        Self {
+            delay: Self::INITIAL_DELAY,
+            deadline: None,
+            last_error: None,
+        }
+    }
+
+    /// Records a skipped or failed frame and returns the wakeup deadline for
+    /// the retry. A pending deadline that is still in the future wins so a
+    /// steady stream of failures cannot push the retry out indefinitely.
+    fn record_failure(&mut self, now: Instant) -> Instant {
+        let deadline = now + self.delay;
+        self.delay = (self.delay * 2).min(Self::MAX_DELAY);
+        self.deadline = Some(match self.deadline {
+            Some(pending) if pending > now => pending.min(deadline),
+            _ => deadline,
+        });
+        self.deadline.expect("deadline was just set")
+    }
+
+    /// Records a presented frame and resets the backoff.
+    fn record_success(&mut self) {
+        self.delay = Self::INITIAL_DELAY;
+        self.deadline = None;
+        self.last_error = None;
+    }
+
+    /// Returns the pending retry deadline, if any.
+    fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// Handles a wakeup: returns `true` when the retry is due and the frame
+    /// should be requested again. A deadline still in the future is kept so
+    /// the caller can re-arm it.
+    fn poll(&mut self, now: Instant) -> bool {
+        if self.deadline.is_some_and(|deadline| deadline <= now) {
+            self.deadline = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns whether an error with this message should be logged, recording
+    /// it so a persisting error reaches stderr only once.
+    fn should_log(&mut self, message: &str) -> bool {
+        if self.last_error.as_deref() == Some(message) {
+            false
+        } else {
+            self.last_error = Some(message.to_owned());
+            true
+        }
+    }
+}
+
+/// What the app runner should do next about a lost GPU device, as decided by
+/// [`DeviceRecovery`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecoveryStep {
+    /// Run the app's device-lost handler, then ask again.
+    Notify,
+    /// Attempt a renderer rebuild now.
+    Rebuild,
+    /// Schedule a wakeup at this deadline and ask again when it fires.
+    Wait(Instant),
+    /// Do nothing more and schedule nothing. `report` asks for the one-time
+    /// final log message.
+    Stop { report: bool },
+}
+
+/// Recovery state for a lost GPU device, without any GPU access.
+///
+/// One loss episode starts when a render returns [`RenderError::DeviceLost`]
+/// and ends when a frame is presented ([`DeviceRecovery::presented_frame`]) or
+/// the rebuild budget is exhausted. The runner asks [`DeviceRecovery::step`]
+/// what to do: notify the app (once per episode), rebuild now, wait until a
+/// deadline, or stop. The first rebuild attempt is immediate; later attempts
+/// back off from 50 ms, doubling up to 1 s, and are limited to
+/// [`DeviceRecovery::MAX_ATTEMPTS`] per episode so a permanently broken GPU
+/// does not loop. A rebuild that succeeded but was lost again before any
+/// presented frame counts against the same budget. A device shared with the
+/// application is never rebuilt: the episode notifies once and stops.
+#[derive(Debug)]
+struct DeviceRecovery {
+    /// Whether the GPU device is owned by the application.
+    shared: bool,
+    /// Whether the app has been notified about this episode.
+    notified: bool,
+    /// Rebuild attempts started in this episode.
+    attempts: u32,
+    /// Backoff delay before the next attempt.
+    delay: Duration,
+    /// Deadline of the next rebuild attempt, if one is scheduled.
+    deadline: Option<Instant>,
+    /// Whether recovery has stopped (budget exhausted or shared device).
+    stopped: bool,
+}
+
+impl DeviceRecovery {
+    /// Maximum rebuild attempts per loss episode.
+    const MAX_ATTEMPTS: u32 = 10;
+    /// Backoff delay before the second attempt; the first is immediate.
+    const INITIAL_DELAY: Duration = Duration::from_millis(50);
+    /// Upper bound of the backoff delay.
+    const MAX_DELAY: Duration = Duration::from_secs(1);
+
+    fn new(shared: bool) -> Self {
+        Self {
+            shared,
+            notified: false,
+            attempts: 0,
+            delay: Self::INITIAL_DELAY,
+            deadline: None,
+            stopped: false,
+        }
+    }
+
+    /// Decides the next action for the current loss episode.
+    ///
+    /// The runner calls this in a loop, executing [`RecoveryStep::Notify`]
+    /// and asking again, until it receives [`RecoveryStep::Rebuild`],
+    /// [`RecoveryStep::Wait`], or [`RecoveryStep::Stop`]. After a rebuild
+    /// attempt the runner asks again only when the attempt failed; a
+    /// successful rebuild waits for the next redraw instead.
+    fn step(&mut self, now: Instant) -> RecoveryStep {
+        if self.stopped {
+            return RecoveryStep::Stop { report: false };
+        }
+        if !self.notified {
+            self.notified = true;
+            return RecoveryStep::Notify;
+        }
+        if self.shared {
+            // The application owns the device and keeps control; the loss was
+            // already reported with the notification.
+            self.stopped = true;
+            return RecoveryStep::Stop { report: false };
+        }
+        if let Some(deadline) = self.deadline {
+            if deadline > now {
+                return RecoveryStep::Wait(deadline);
+            }
+            self.deadline = None;
+        } else if self.attempts > 0 {
+            // The previous attempt failed, or the rebuilt device was lost
+            // again before any frame was presented: back off before the next
+            // attempt so a broken GPU cannot spin in a tight loop.
+            if self.attempts >= Self::MAX_ATTEMPTS {
+                self.stopped = true;
+                return RecoveryStep::Stop { report: true };
+            }
+            let deadline = now + self.delay;
+            self.delay = (self.delay * 2).min(Self::MAX_DELAY);
+            self.deadline = Some(deadline);
+            return RecoveryStep::Wait(deadline);
+        }
+        self.attempts += 1;
+        RecoveryStep::Rebuild
+    }
+
+    /// Ends the episode after a presented frame: the next loss notifies again
+    /// and starts with a fresh rebuild budget.
+    fn presented_frame(&mut self) {
+        self.notified = false;
+        self.attempts = 0;
+        self.delay = Self::INITIAL_DELAY;
+        self.deadline = None;
+        self.stopped = false;
+    }
+
+    /// Returns the pending rebuild deadline, if any.
+    fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// Returns whether recovery has stopped and nothing will be scheduled.
+    fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// Returns whether a loss episode is active or has stopped, as opposed to
+    /// no loss having occurred yet.
+    fn in_episode(&self) -> bool {
+        self.notified || self.attempts > 0 || self.stopped
+    }
+
+    /// Returns whether the episode blocks redraw requests: a rebuild wait is
+    /// pending or recovery has stopped.
+    fn blocking(&self) -> bool {
+        self.is_stopped() || self.deadline.is_some()
+    }
+
+    /// Returns whether the GPU device is owned by the application.
+    fn is_shared(&self) -> bool {
+        self.shared
+    }
 }
 
 fn menu_requests_close(handler: &mut Option<MenuHandler>, id: &str) -> Option<bool> {
@@ -704,6 +992,175 @@ impl AppRunner {
             }
         }
     }
+
+    /// Drives the device-loss recovery state machine: notifies the app once
+    /// per episode, attempts renderer rebuilds through the injected builder,
+    /// and schedules the backoff wakeups. Once recovery has stopped, nothing
+    /// is scheduled; the window and the event loop stay alive either way so
+    /// the application can still save its data and close normally.
+    fn drive_device_recovery(&mut self, platform: &mut dyn Platform, now: Instant) {
+        loop {
+            match self.recovery.step(now) {
+                RecoveryStep::Notify => {
+                    if let Some(handler) = &mut self.device_lost_handler {
+                        handler();
+                    }
+                    if self.recovery.is_shared() {
+                        eprintln!(
+                            "rust-ui: GPU device lost (application-shared context); not rebuilding the renderer"
+                        );
+                    } else {
+                        eprintln!("rust-ui: GPU device lost; attempting to rebuild the renderer");
+                    }
+                }
+                RecoveryStep::Rebuild => {
+                    // Drop the old renderer and build a new one. All caches,
+                    // atlases, pools, and pipelines belong to the renderer and
+                    // are rebuilt with it. Painted surfaces repaint on the
+                    // next frame because the paint registry is thread-local
+                    // and the new renderer's paint textures are empty.
+                    // Textures registered through `register_surface` belong to
+                    // the old device and are lost; the app was notified above
+                    // and can re-register them on the next frame.
+                    self.renderer = None;
+                    match (self.rebuild_renderer)() {
+                        Ok(mut renderer) => {
+                            // Reapply everything the runner installs on a
+                            // fresh renderer.
+                            renderer.set_image_waker(platform.waker());
+                            self.renderer = Some(renderer);
+                            self.tree.handle().request_frame();
+                            eprintln!("rust-ui: renderer rebuilt after GPU device loss");
+                            break;
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "rust-ui: failed to rebuild renderer after GPU device loss: {error}"
+                            );
+                            // Ask the state machine again: it backs off with a
+                            // scheduled wakeup or stops after the last attempt.
+                        }
+                    }
+                }
+                RecoveryStep::Wait(deadline) => {
+                    platform.schedule_wakeup(deadline);
+                    break;
+                }
+                RecoveryStep::Stop { report } => {
+                    if report {
+                        eprintln!(
+                            "rust-ui: GPU device lost; giving up after {} rebuild attempts; the window stays open",
+                            DeviceRecovery::MAX_ATTEMPTS
+                        );
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Handles a recovery wakeup: attempts the pending rebuild when its
+    /// deadline is due and re-arms a deadline still in the future, so a redraw
+    /// or wakeup really retries although no renderer is installed.
+    fn poll_device_recovery(&mut self, platform: &mut dyn Platform, now: Instant) {
+        match self.recovery.deadline() {
+            Some(deadline) if deadline <= now => self.drive_device_recovery(platform, now),
+            Some(deadline) => platform.schedule_wakeup(deadline),
+            None => {}
+        }
+    }
+
+    fn request_needed_frame(&self, platform: &mut dyn Platform, window: WindowId) {
+        if tree_needs_frame(&self.tree, platform, window) {
+            platform.request_redraw(window);
+        }
+    }
+
+    /// Runs one tree frame, hands its results to the platform, and returns the
+    /// scene. Timers run and state changes apply here, drawn or not.
+    fn update_tree(
+        &mut self,
+        platform: &mut dyn Platform,
+        window: WindowId,
+        now: Instant,
+    ) -> Scene {
+        let output = {
+            let mut services = FrameServices::new(&mut self.layout, &mut self.text);
+            self.tree.frame(&mut services, self.size, self.scale, now)
+        };
+        if !output.a11y.is_empty() {
+            #[cfg(all(debug_assertions, feature = "inspect"))]
+            if let Some(inspect) = &mut self.inspect {
+                // Keep the inspect map in sync with frames the app drives
+                // itself, so tool calls never answer from a stale tree.
+                inspect.merge_access_update(&output.a11y);
+            }
+            platform.update_access(window, output.a11y);
+        }
+        platform.set_cursor(window, output.cursor);
+        drive_ime(&self.tree, platform, window, output.ime_area);
+        self.next_wakeup = output.next_wakeup;
+        if let Some(deadline) = output.next_wakeup {
+            platform.schedule_wakeup(deadline);
+        }
+        output.scene
+    }
+
+    /// Draws the scene and handles skipped frames and a lost device. Returns
+    /// `false` without a renderer.
+    fn render_scene(
+        &mut self,
+        platform: &mut dyn Platform,
+        target: &WindowTarget,
+        scene: &Scene,
+        now: Instant,
+    ) -> bool {
+        let (render, skipped, image_layout_changes) = match &mut self.renderer {
+            Some(renderer) => {
+                let result = renderer.render(scene, target, &mut self.text);
+                let skipped = renderer.take_frame_skipped();
+                if let Some(deadline) = renderer.next_image_wakeup() {
+                    platform.schedule_wakeup(deadline);
+                }
+                if renderer.take_image_wakeup() {
+                    self.tree.handle().request_frame();
+                }
+                let changes = renderer.take_image_layout_changes();
+                (result, skipped, changes)
+            }
+            None => return false,
+        };
+        if !image_layout_changes.is_empty() {
+            self.tree.invalidate_images(&image_layout_changes);
+            self.tree.handle().request_frame();
+        }
+        match render {
+            Ok(()) if !skipped => {
+                self.render_retry.record_success();
+                // A presented frame ends the loss episode: the next loss
+                // notifies again and starts with a fresh rebuild budget.
+                self.recovery.presented_frame();
+            }
+            Ok(()) => {
+                // The surface acquired no texture, so the frame presented
+                // nothing. Retry after a backoff delay instead of requesting
+                // the next redraw immediately.
+                let deadline = self.render_retry.record_failure(now);
+                platform.schedule_wakeup(deadline);
+            }
+            Err(RenderError::DeviceLost) => {
+                self.drive_device_recovery(platform, now);
+            }
+            Err(error) => {
+                if self.render_retry.should_log(&error.to_string()) {
+                    eprintln!("rust-ui: render failed: {error}");
+                }
+                let deadline = self.render_retry.record_failure(now);
+                platform.schedule_wakeup(deadline);
+            }
+        }
+        true
+    }
 }
 
 /// Waits for the background renderer initialization and maps its result to a
@@ -745,16 +1202,29 @@ fn drive_ime(
     platform.set_ime_allowed(window, true);
 }
 
+/// Returns whether the tree has work for another frame. An animation that is
+/// running in a hidden window is none, because nobody sees it.
+fn tree_needs_frame(tree: &UiTree, platform: &dyn Platform, window: WindowId) -> bool {
+    if platform.window_occluded(window) {
+        tree.needs_hidden_frame()
+    } else {
+        tree.needs_frame()
+    }
+}
+
+/// Returns whether a hidden window has to update its tree right away because
+/// a deadline is due; nobody would deliver a redraw for it in time.
 fn drive_wakeup(
     tree: &mut UiTree,
     platform: &mut dyn Platform,
     window: Option<WindowId>,
     next_wakeup: Option<Instant>,
     now: Instant,
-) {
+) -> bool {
+    let due = next_wakeup.is_some_and(|deadline| deadline <= now);
     // A due frame wakeup (for example a caret blink toggle) must mark the
     // tree dirty, otherwise no redraw would be requested.
-    if next_wakeup.is_some_and(|deadline| deadline <= now) {
+    if due {
         tree.handle().request_frame();
     } else if let Some(deadline) = next_wakeup {
         // The platform consumes its deadline when firing; restore a future one.
@@ -762,6 +1232,15 @@ fn drive_wakeup(
     }
     if let Some(window) = window {
         flush_tree_commands(tree, platform, window);
+        if platform.window_occluded(window) {
+            if due {
+                return true;
+            }
+            if tree_needs_frame(tree, platform, window) {
+                platform.request_redraw(window);
+            }
+            return false;
+        }
         // A scheduled wakeup from `FrameOutput::next_wakeup` fires when an
         // animation delay elapses; at that point `needs_frame()` is still
         // false because the animation has not produced a new value yet.
@@ -771,6 +1250,7 @@ fn drive_wakeup(
             platform.request_redraw(window);
         }
     }
+    false
 }
 
 impl AppHandler for AppRunner {
@@ -820,8 +1300,8 @@ impl AppHandler for AppRunner {
             self.flush_commands(platform, window);
             if close_allowed(&mut self.close_handler) {
                 self.close(platform, window);
-            } else if self.tree.needs_frame() {
-                platform.request_redraw(window);
+            } else {
+                self.request_needed_frame(platform, window);
             }
             return;
         }
@@ -852,63 +1332,37 @@ impl AppHandler for AppRunner {
             self.tree
                 .set_window_maximized(platform.window_maximized(window));
         }
-        if self.tree.needs_frame() {
-            platform.request_redraw(window);
-        }
+        self.request_needed_frame(platform, window);
     }
 
     fn redraw(&mut self, platform: &mut dyn Platform, target: &WindowTarget) {
         if self.window != Some(target.window) {
             return;
         }
-        // The renderer is joined here, on first use, so its background
-        // initialization overlapped platform setup and window creation.
-        if !self.ensure_renderer(platform, target.window) {
-            return;
+        if self.renderer.is_none() {
+            if self.pending_renderer.is_some() {
+                // The renderer is joined here, on first use, so its background
+                // initialization overlapped platform setup and window creation.
+                if !self.ensure_renderer(platform, target.window) {
+                    return;
+                }
+            } else if self.recovery.in_episode() {
+                // A rebuild after a device loss is pending or has stopped. The
+                // recovery state machine decides what happens next; the window
+                // stays open either way so the app can still save and close.
+                self.drive_device_recovery(platform, Instant::now());
+                return;
+            } else {
+                return;
+            }
         }
         self.size = target.size;
         self.scale = target.scale;
         let now = Instant::now();
-        let output = {
-            let mut services = FrameServices::new(&mut self.layout, &mut self.text);
-            self.tree
-                .frame(&mut services, target.size, target.scale, now)
-        };
-        if !output.a11y.is_empty() {
-            #[cfg(all(debug_assertions, feature = "inspect"))]
-            if let Some(inspect) = &mut self.inspect {
-                // Keep the inspect map in sync with frames the app drives
-                // itself, so tool calls never answer from a stale tree.
-                inspect.merge_access_update(&output.a11y);
-            }
-            platform.update_access(target.window, output.a11y);
-        }
-        platform.set_cursor(target.window, output.cursor);
-        drive_ime(&self.tree, platform, target.window, output.ime_area);
-        self.next_wakeup = output.next_wakeup;
-        if let Some(deadline) = output.next_wakeup {
-            platform.schedule_wakeup(deadline);
-        }
-        let (render, image_layout_changes) = match &mut self.renderer {
-            Some(renderer) => {
-                let result = renderer.render(&output.scene, target, &mut self.text);
-                if let Some(deadline) = renderer.next_image_wakeup() {
-                    platform.schedule_wakeup(deadline);
-                }
-                if renderer.take_image_wakeup() {
-                    self.tree.handle().request_frame();
-                }
-                let changes = renderer.take_image_layout_changes();
-                (result, changes)
-            }
-            None => return,
-        };
-        if !image_layout_changes.is_empty() {
-            self.tree.invalidate_images(&image_layout_changes);
-            self.tree.handle().request_frame();
-        }
-        if let Err(error) = render {
-            eprintln!("rust-ui: render failed: {error}");
+        let scene = self.update_tree(platform, target.window, now);
+        let hidden = platform.window_occluded(target.window);
+        if !hidden && !self.render_scene(platform, target, &scene, now) {
+            return;
         }
         if let Some(handler) = &mut self.frame_stats_handler {
             let stats = self.frame_meter.record(now, now.elapsed(), self.wakeups);
@@ -940,13 +1394,30 @@ impl AppHandler for AppRunner {
         let smoke_pending = self
             .smoke_frame_limit
             .is_some_and(|limit| self.frames_drawn < limit);
-        if self.tree.needs_frame() || smoke_pending {
+        // While a retry is pending the wakeup at its deadline drives the next
+        // frame; requesting a redraw here as well would spin in a tight loop.
+        // The same holds while a device-loss rebuild wait is pending or
+        // recovery has stopped.
+        if (tree_needs_frame(&self.tree, platform, target.window) || smoke_pending)
+            && self.render_retry.deadline().is_none()
+            && !self.recovery.blocking()
+        {
             platform.request_redraw(target.window);
         }
     }
 
     fn wakeup(&mut self, platform: &mut dyn Platform) {
         self.wakeups = self.wakeups.wrapping_add(1);
+        let now = Instant::now();
+        if self.render_retry.poll(now) {
+            // A skipped or failed frame is retried now.
+            self.tree.handle().request_frame();
+        } else if let Some(deadline) = self.render_retry.deadline() {
+            // The platform consumes its deadline when firing; restore a
+            // future one.
+            platform.schedule_wakeup(deadline);
+        }
+        self.poll_device_recovery(platform, now);
         if let Some(renderer) = &self.renderer {
             let retry_due = renderer
                 .next_image_wakeup()
@@ -964,13 +1435,14 @@ impl AppHandler for AppRunner {
         // Tasks and cross-thread signals may have queued dialog requests;
         // dispatch them even without a window so a parent-less dialog can open.
         drain_dialog_requests(platform);
-        drive_wakeup(
-            &mut self.tree,
-            platform,
-            self.window,
-            self.next_wakeup,
-            Instant::now(),
-        );
+        let now = Instant::now();
+        let update_hidden =
+            drive_wakeup(&mut self.tree, platform, self.window, self.next_wakeup, now);
+        if update_hidden && let Some(window) = self.window {
+            let _ = self.update_tree(platform, window, now);
+            self.flush_commands(platform, window);
+            self.request_needed_frame(platform, window);
+        }
     }
 
     fn menu_event(&mut self, platform: &mut dyn Platform, id: &str) {
@@ -990,9 +1462,7 @@ impl AppHandler for AppRunner {
         }
         if let Some(window) = self.window {
             self.flush_commands(platform, window);
-            if self.tree.needs_frame() {
-                platform.request_redraw(window);
-            }
+            self.request_needed_frame(platform, window);
         }
     }
 
@@ -1061,6 +1531,7 @@ mod tests {
         ime: Vec<ImeCall>,
         maximized_queries: Cell<u32>,
         opened_urls: Vec<String>,
+        occluded: bool,
     }
 
     impl DeadlinePlatform {
@@ -1150,6 +1621,10 @@ mod tests {
 
         fn waker(&self) -> Waker {
             Waker::noop().clone()
+        }
+
+        fn window_occluded(&self, _id: WindowId) -> bool {
+            self.occluded
         }
 
         fn window_maximized(&self, _id: WindowId) -> bool {
@@ -1256,7 +1731,11 @@ mod tests {
             menu_handler: None,
             frame_handler: None,
             frame_stats_handler: None,
+            device_lost_handler: None,
+            recovery: DeviceRecovery::new(false),
+            rebuild_renderer: Box::new(|| Err(RenderError::Other(String::from("no GPU in tests")))),
             frame_meter: FrameMeter::default(),
+            render_retry: RenderRetry::new(),
             wakeups: 0,
             hot_reload: DevHook::from_env(),
             started: Instant::now(),
@@ -1311,6 +1790,347 @@ mod tests {
         let app = App::window("Hello", Size::new(640.0, 400.0));
         assert_eq!(app.initial_size(), Size::new(640.0, 400.0));
         assert_eq!(app.options.title, "Hello");
+    }
+
+    #[test]
+    fn render_retry_backs_off_and_resets_on_success() {
+        let start = Instant::now();
+        let mut retry = RenderRetry::new();
+        assert_eq!(retry.deadline(), None);
+
+        // The first failure retries after the initial delay.
+        let first = retry.record_failure(start);
+        assert_eq!(first, start + RenderRetry::INITIAL_DELAY);
+        assert_eq!(retry.deadline(), Some(first));
+
+        // A failure while a future deadline is pending keeps the earlier one.
+        let second = retry.record_failure(start + Duration::from_millis(10));
+        assert_eq!(second, first, "a pending future deadline wins");
+
+        // A failure after the pending deadline passed replaces it with
+        // now + the doubled delay.
+        let third = retry.record_failure(first + Duration::from_millis(1));
+        assert_eq!(
+            third,
+            first + Duration::from_millis(1) + Duration::from_millis(200)
+        );
+
+        // The backoff caps at MAX_DELAY.
+        let mut retry = RenderRetry::new();
+        let mut now = start;
+        for _ in 0..16 {
+            now = retry.record_failure(now) + Duration::from_millis(1);
+        }
+        let capped = retry.record_failure(now);
+        assert_eq!(capped, now + RenderRetry::MAX_DELAY);
+
+        // A presented frame resets the backoff and clears the deadline.
+        retry.record_success();
+        assert_eq!(retry.deadline(), None);
+        assert_eq!(
+            retry.record_failure(start),
+            start + RenderRetry::INITIAL_DELAY
+        );
+    }
+
+    #[test]
+    fn render_retry_polls_due_deadlines_and_deduplicates_errors() {
+        let start = Instant::now();
+        let mut retry = RenderRetry::new();
+        assert!(!retry.poll(start), "no deadline is never due");
+
+        let deadline = retry.record_failure(start);
+        assert!(!retry.poll(start), "a future deadline is not due");
+        assert_eq!(retry.deadline(), Some(deadline), "kept for re-arming");
+        assert!(retry.poll(deadline), "the deadline is due at its instant");
+        assert_eq!(retry.deadline(), None, "a due deadline is consumed");
+        assert!(!retry.poll(deadline));
+
+        // A persisting error is logged once; a different or recovered error
+        // logs again.
+        assert!(retry.should_log("surface lost"));
+        assert!(!retry.should_log("surface lost"));
+        assert!(retry.should_log("device lost"));
+        retry.record_success();
+        assert!(retry.should_log("surface lost"));
+    }
+
+    #[test]
+    fn device_recovery_notifies_once_then_rebuilds_immediately() {
+        let start = Instant::now();
+        let mut recovery = DeviceRecovery::new(false);
+        assert!(!recovery.in_episode());
+        assert_eq!(recovery.step(start), RecoveryStep::Notify);
+        assert_eq!(recovery.step(start), RecoveryStep::Rebuild);
+        // A further question right after the attempt backs off instead of
+        // rebuilding in a tight loop (the attempt failed or the device was
+        // lost again before any presented frame).
+        assert_eq!(
+            recovery.step(start),
+            RecoveryStep::Wait(start + DeviceRecovery::INITIAL_DELAY)
+        );
+    }
+
+    #[test]
+    fn device_recovery_backs_off_and_stops_after_the_budget() {
+        let start = Instant::now();
+        let mut recovery = DeviceRecovery::new(false);
+        assert_eq!(recovery.step(start), RecoveryStep::Notify);
+        let mut now = start;
+        for attempt in 1..=DeviceRecovery::MAX_ATTEMPTS {
+            assert_eq!(
+                recovery.step(now),
+                RecoveryStep::Rebuild,
+                "attempt {attempt}"
+            );
+            // The attempt failed; the next one is scheduled with a doubling
+            // backoff capped at MAX_DELAY, except after the last attempt.
+            let step = recovery.step(now);
+            if attempt < DeviceRecovery::MAX_ATTEMPTS {
+                let RecoveryStep::Wait(deadline) = step else {
+                    panic!("attempt {attempt} must schedule a wait, got {step:?}");
+                };
+                assert!(deadline > now, "the wait lies in the future");
+                assert!(
+                    deadline - now <= DeviceRecovery::MAX_DELAY,
+                    "the backoff is capped"
+                );
+                now = deadline;
+            } else {
+                assert_eq!(
+                    step,
+                    RecoveryStep::Stop { report: true },
+                    "the last failure stops with a one-time report"
+                );
+            }
+        }
+        assert!(recovery.is_stopped());
+        assert_eq!(recovery.deadline(), None, "nothing is scheduled any more");
+        assert_eq!(
+            recovery.step(now),
+            RecoveryStep::Stop { report: false },
+            "later questions stay stopped without repeating the report"
+        );
+    }
+
+    #[test]
+    fn device_recovery_presented_frame_resets_budget_and_notification() {
+        let start = Instant::now();
+        let mut recovery = DeviceRecovery::new(false);
+        assert_eq!(recovery.step(start), RecoveryStep::Notify);
+        assert_eq!(recovery.step(start), RecoveryStep::Rebuild);
+        assert!(matches!(recovery.step(start), RecoveryStep::Wait(_)));
+
+        recovery.presented_frame();
+        assert!(!recovery.in_episode());
+        assert!(!recovery.blocking());
+
+        // A new loss after the presented frame notifies again and starts with
+        // a fresh budget: the first rebuild is immediate once more.
+        let later = start + Duration::from_secs(30);
+        assert_eq!(recovery.step(later), RecoveryStep::Notify);
+        assert_eq!(recovery.step(later), RecoveryStep::Rebuild);
+    }
+
+    #[test]
+    fn device_recovery_shared_notifies_once_and_never_rebuilds() {
+        let start = Instant::now();
+        let mut recovery = DeviceRecovery::new(true);
+        assert_eq!(recovery.step(start), RecoveryStep::Notify);
+        assert_eq!(
+            recovery.step(start),
+            RecoveryStep::Stop { report: false },
+            "a shared device is never rebuilt"
+        );
+        assert!(recovery.is_stopped());
+        assert_eq!(recovery.deadline(), None);
+        // Repeated questions about the same lost device do nothing.
+        assert_eq!(recovery.step(start), RecoveryStep::Stop { report: false });
+        assert_eq!(
+            recovery.step(start + Duration::from_secs(60)),
+            RecoveryStep::Stop { report: false }
+        );
+    }
+
+    #[test]
+    fn device_recovery_wait_rearms_until_the_deadline_is_due() {
+        let start = Instant::now();
+        let mut recovery = DeviceRecovery::new(false);
+        assert_eq!(recovery.step(start), RecoveryStep::Notify);
+        assert_eq!(recovery.step(start), RecoveryStep::Rebuild);
+        let RecoveryStep::Wait(deadline) = recovery.step(start) else {
+            panic!("a failed attempt schedules a wait");
+        };
+        assert_eq!(recovery.deadline(), Some(deadline));
+        assert!(recovery.blocking());
+        // Before the deadline the wait is re-armed, not rebuilt.
+        assert_eq!(
+            recovery.step(deadline - Duration::from_millis(1)),
+            RecoveryStep::Wait(deadline)
+        );
+        // At the deadline the next attempt starts.
+        assert_eq!(recovery.step(deadline), RecoveryStep::Rebuild);
+        assert_eq!(recovery.deadline(), None);
+    }
+
+    /// Builds a runner whose rebuild stub always fails and counts its calls,
+    /// with a device-lost handler that counts its runs.
+    fn recovery_runner(
+        shared: bool,
+        rebuilds: Rc<Cell<u32>>,
+        notifications: Rc<Cell<u32>>,
+    ) -> AppRunner {
+        let mut runner = test_runner(UiTree::new());
+        runner.recovery = DeviceRecovery::new(shared);
+        runner.rebuild_renderer = Box::new(move || {
+            rebuilds.set(rebuilds.get() + 1);
+            Err(RenderError::Other(String::from(
+                "adapter not available yet",
+            )))
+        });
+        runner.device_lost_handler = Some(Box::new(move || {
+            notifications.set(notifications.get() + 1);
+        }));
+        runner
+    }
+
+    #[test]
+    fn failed_rebuild_is_followed_by_another_attempt_after_the_backoff() {
+        let rebuilds = Rc::new(Cell::new(0));
+        let notifications = Rc::new(Cell::new(0));
+        let mut runner = recovery_runner(false, Rc::clone(&rebuilds), Rc::clone(&notifications));
+        let mut platform = DeadlinePlatform::default();
+        let start = Instant::now();
+
+        // The loss notifies once and attempts the first rebuild immediately.
+        runner.drive_device_recovery(&mut platform, start);
+        assert_eq!(rebuilds.get(), 1);
+        assert_eq!(notifications.get(), 1);
+        let first_deadline = start + DeviceRecovery::INITIAL_DELAY;
+        assert_eq!(platform.next_wakeup, Some(first_deadline));
+
+        // A redraw while no renderer is installed re-arms the pending wait
+        // instead of freezing or rebuilding early.
+        platform.next_wakeup = None;
+        runner.drive_device_recovery(&mut platform, start);
+        assert_eq!(rebuilds.get(), 1, "no early rebuild before the deadline");
+        assert_eq!(platform.next_wakeup, Some(first_deadline));
+
+        // The wakeup at the deadline really attempts the next rebuild.
+        platform.next_wakeup = None;
+        runner.poll_device_recovery(&mut platform, first_deadline);
+        assert_eq!(rebuilds.get(), 2, "the due wakeup retries the rebuild");
+        assert_eq!(notifications.get(), 1, "the handler still ran only once");
+        assert_eq!(
+            platform.next_wakeup,
+            Some(first_deadline + Duration::from_millis(100)),
+            "the backoff doubles"
+        );
+    }
+
+    #[test]
+    fn device_lost_handler_runs_once_over_several_failed_attempts() {
+        let rebuilds = Rc::new(Cell::new(0));
+        let notifications = Rc::new(Cell::new(0));
+        let mut runner = recovery_runner(false, Rc::clone(&rebuilds), Rc::clone(&notifications));
+        let mut platform = DeadlinePlatform::default();
+        let start = Instant::now();
+
+        runner.drive_device_recovery(&mut platform, start);
+        for _ in 0..5 {
+            let deadline = platform.next_wakeup.expect("a retry is scheduled");
+            platform.next_wakeup = None;
+            runner.poll_device_recovery(&mut platform, deadline);
+        }
+        assert_eq!(rebuilds.get(), 6, "first attempt plus five retries");
+        assert_eq!(notifications.get(), 1, "one notification per loss episode");
+    }
+
+    #[test]
+    fn shared_context_never_rebuilds_and_notifies_once() {
+        let rebuilds = Rc::new(Cell::new(0));
+        let notifications = Rc::new(Cell::new(0));
+        let mut runner = recovery_runner(true, Rc::clone(&rebuilds), Rc::clone(&notifications));
+        let mut platform = DeadlinePlatform::default();
+        let start = Instant::now();
+
+        runner.drive_device_recovery(&mut platform, start);
+        assert_eq!(notifications.get(), 1);
+        assert_eq!(rebuilds.get(), 0, "a shared device is never rebuilt");
+        assert_eq!(
+            platform.next_wakeup, None,
+            "no retry loop on the lost device"
+        );
+
+        // Further losses on the same device neither notify nor schedule.
+        runner.drive_device_recovery(&mut platform, start + Duration::from_secs(5));
+        runner.poll_device_recovery(&mut platform, start + Duration::from_secs(10));
+        assert_eq!(notifications.get(), 1);
+        assert_eq!(rebuilds.get(), 0);
+        assert_eq!(platform.next_wakeup, None);
+    }
+
+    #[test]
+    fn after_the_budget_nothing_is_scheduled_any_more() {
+        let rebuilds = Rc::new(Cell::new(0));
+        let notifications = Rc::new(Cell::new(0));
+        let mut runner = recovery_runner(false, Rc::clone(&rebuilds), Rc::clone(&notifications));
+        let mut platform = DeadlinePlatform::default();
+        let start = Instant::now();
+
+        runner.drive_device_recovery(&mut platform, start);
+        let mut now = start;
+        for _ in 0..DeviceRecovery::MAX_ATTEMPTS {
+            let Some(deadline) = platform.next_wakeup else {
+                break;
+            };
+            platform.next_wakeup = None;
+            now = deadline;
+            runner.poll_device_recovery(&mut platform, now);
+        }
+        assert_eq!(rebuilds.get(), DeviceRecovery::MAX_ATTEMPTS);
+        assert_eq!(notifications.get(), 1);
+        assert!(runner.recovery.is_stopped());
+        assert_eq!(
+            platform.next_wakeup, None,
+            "no wakeup after the last attempt"
+        );
+
+        // Later redraws and wakeups schedule nothing and do not rebuild.
+        runner.drive_device_recovery(&mut platform, now + Duration::from_secs(5));
+        runner.poll_device_recovery(&mut platform, now + Duration::from_secs(10));
+        assert_eq!(rebuilds.get(), DeviceRecovery::MAX_ATTEMPTS);
+        assert_eq!(notifications.get(), 1);
+        assert_eq!(platform.next_wakeup, None);
+        assert!(runner.window.is_some(), "the window stays open");
+    }
+
+    #[test]
+    fn presented_frame_resets_budget_and_notification_in_the_runner() {
+        let rebuilds = Rc::new(Cell::new(0));
+        let notifications = Rc::new(Cell::new(0));
+        let mut runner = recovery_runner(false, Rc::clone(&rebuilds), Rc::clone(&notifications));
+        let mut platform = DeadlinePlatform::default();
+        let start = Instant::now();
+
+        runner.drive_device_recovery(&mut platform, start);
+        assert_eq!(notifications.get(), 1);
+        assert_eq!(rebuilds.get(), 1);
+
+        // A presented frame ends the episode.
+        runner.recovery.presented_frame();
+        platform.next_wakeup = None;
+
+        // The next loss notifies again and rebuilds immediately.
+        let later = start + Duration::from_secs(30);
+        runner.drive_device_recovery(&mut platform, later);
+        assert_eq!(notifications.get(), 2, "a new loss notifies again");
+        assert_eq!(rebuilds.get(), 2, "the fresh budget rebuilds immediately");
+        assert_eq!(
+            platform.next_wakeup,
+            Some(later + DeviceRecovery::INITIAL_DELAY),
+            "the backoff starts over"
+        );
     }
 
     #[test]
@@ -1375,7 +2195,11 @@ mod tests {
             menu_handler: None,
             frame_handler: None,
             frame_stats_handler: None,
+            device_lost_handler: None,
+            recovery: DeviceRecovery::new(false),
+            rebuild_renderer: Box::new(|| Err(RenderError::Other(String::from("no GPU in tests")))),
             frame_meter: FrameMeter::default(),
+            render_retry: RenderRetry::new(),
             wakeups: 0,
             hot_reload: DevHook::from_env(),
             started: Instant::now(),
@@ -1506,6 +2330,115 @@ mod tests {
             "a due deadline must not be re-armed into a busy loop"
         );
         assert!(!platform.fire_due(second));
+    }
+
+    #[test]
+    fn a_hidden_window_runs_timers_but_requests_no_animation_frames() {
+        let window = WindowId(1);
+        let mut tree = UiTree::new();
+        tree.mount_view(
+            div().class(parse_class("size-4 animate-spin", &Theme::default()).unwrap()),
+        );
+        let mut runner = test_runner(tree);
+        let mut platform = DeadlinePlatform::default();
+        let start = Instant::now();
+        runner.update_tree(&mut platform, window, start);
+        runner.update_tree(&mut platform, window, Instant::now());
+        assert!(runner.tree.needs_frame());
+        runner.wakeup(&mut platform);
+        assert_eq!(platform.redraws, vec![window], "a visible window animates");
+
+        // Hidden, the running animation is no reason for a frame.
+        platform.redraws.clear();
+        platform.occluded = true;
+        runner.wakeup(&mut platform);
+        assert!(platform.redraws.is_empty());
+
+        // A due timer runs at once instead of waiting for a redraw.
+        let ran = Rc::new(Cell::new(0));
+        let count = Rc::clone(&ran);
+        runner
+            .tree
+            .handle()
+            .schedule_at(start, move || count.set(count.get() + 1));
+        runner.next_wakeup = Some(start);
+        runner.wakeup(&mut platform);
+        assert_eq!(ran.get(), 1);
+        platform.redraws.clear();
+        runner.wakeup(&mut platform);
+        assert!(platform.redraws.is_empty());
+
+        // Shown again, the animation goes on by itself.
+        platform.occluded = false;
+        runner.wakeup(&mut platform);
+        assert_eq!(platform.redraws, vec![window]);
+    }
+
+    #[test]
+    fn an_occluded_window_counts_no_animation_frames() {
+        let window = WindowId(1);
+        let state = rui_core::reactive::signal(0_u32);
+        let pressed = rui_core::reactive::signal(0_u32);
+        let mut tree = UiTree::new();
+        let label = NodeRef::new();
+        tree.mount_view(
+            div()
+                .class(parse_class("size-40", &Theme::default()).unwrap())
+                .on(rui_core::events::Event::Press, move |_| {
+                    pressed.update(|count| *count += 1);
+                })
+                .child(div().class(parse_class("size-4 animate-spin", &Theme::default()).unwrap()))
+                .child(
+                    div()
+                        .node_ref(label.clone())
+                        .label(move || state.get().to_string()),
+                ),
+        );
+        let mut runner = test_runner(tree);
+        let mut platform = DeadlinePlatform::default();
+        let mut now = Instant::now();
+        // Runs the loop for 120 display refreshes and counts the frames.
+        let run = |runner: &mut AppRunner, platform: &mut DeadlinePlatform, now: &mut Instant| {
+            let mut frames = 0;
+            for _ in 0..120 {
+                *now += Duration::from_micros(8_333);
+                runner.wakeup(platform);
+                if !platform.redraws.is_empty() {
+                    platform.redraws.clear();
+                    runner.update_tree(platform, window, *now);
+                    frames += 1;
+                }
+            }
+            frames
+        };
+        for _ in 0..3 {
+            runner.update_tree(&mut platform, window, now);
+        }
+        assert_eq!(run(&mut runner, &mut platform, &mut now), 120);
+
+        platform.occluded = true;
+        assert_eq!(run(&mut runner, &mut platform, &mut now), 0);
+
+        // A state change updates the tree once, input is handled at once, and
+        // the animation still asks for nothing.
+        state.set(7);
+        assert_eq!(run(&mut runner, &mut platform, &mut now), 1);
+        let id = label.id().expect("bound label");
+        let node = runner.tree.node(id).expect("mounted label");
+        assert_eq!(node.label().as_deref(), Some("7"));
+        runner
+            .tree
+            .handle_event(InputEvent::Pointer(PointerEvent::new(
+                PointerPhase::Down,
+                Point::new(100.0, 100.0),
+            )));
+        assert_eq!(pressed.get_untracked(), 1);
+        run(&mut runner, &mut platform, &mut now);
+        assert_eq!(run(&mut runner, &mut platform, &mut now), 0);
+
+        // Shown again, every refresh has its frame.
+        platform.occluded = false;
+        assert_eq!(run(&mut runner, &mut platform, &mut now), 120);
     }
 
     fn frame_focus(

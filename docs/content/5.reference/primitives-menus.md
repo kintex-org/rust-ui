@@ -110,7 +110,11 @@ remains on the trigger.
 Keyboard model: if the list is open, arrows, Home/End, and typeahead only
 move the highlight; Enter or space accept it. If the list is closed,
 arrows and typeahead change the value directly. A held arrow key only runs
-through the open list. Escape closes and leaves focus on the trigger.
+through the open list. Escape closes and leaves focus on the trigger. A
+disabled entry is never committed: Enter and space ignore a highlight whose
+entry became disabled while the list was open, and opening does not
+highlight a disabled selection — the highlight falls back to the first
+enabled entry, as with an empty selection.
 
 Alignment: `ContentProps::position` defaults to
 `ListPosition::ItemAligned` — the list shifts so that the selected entry
@@ -152,14 +156,20 @@ therefore shows all options again and highlights the selected one.
 
 Keyboard model: arrows move the active option, Home/End jump to the edges
 without `editor`, Enter accepts the active option (text becomes the label,
-`on_select` fires with the value), Escape closes the list. Non-matching
-options are hidden via `display: none` and skipped by navigation — the
-registration maps the filter via the entry's `disabled` prop.
+`on_select` fires with the value), Escape closes the list. Tab moves the
+focus on, and Escape with a closed list bubbles so a surrounding dialog can
+close; named keys other than Space never insert text, and text with control
+characters is rejected. Non-matching options are hidden via
+`display: none` and skipped by navigation — the registration maps the
+filter via the entry's `disabled` prop.
 
 The application controls asynchronous results from the outside: it swaps
 the `Item` children (e.g. behind a `Show`) and sets the `loading` prop
 while waiting, which the list mirrors as `aria-busy`; without a matching
-entry the list reports `data-empty`.
+entry the list reports `data-empty`. When the swap removes the highlighted
+option, the highlight moves to the first matching option, so
+`aria-activedescendant` always names a mounted option, and Enter ignores a
+value that no registered option names.
 
 ## Tests
 

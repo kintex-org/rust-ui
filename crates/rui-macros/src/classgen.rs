@@ -523,6 +523,14 @@ fn prop_tokens(prop: &rui_style::Prop) -> TokenStream {
             let v = line_height_tokens(v);
             quote!(::rui::__rt::style::Prop::LineHeight(#v))
         }
+        Prop::ExplicitLineHeight(v) => {
+            let v = line_height_tokens(v);
+            quote!(::rui::__rt::style::Prop::ExplicitLineHeight(#v))
+        }
+        Prop::ImpliedLineHeight(v) => {
+            let v = line_height_tokens(v);
+            quote!(::rui::__rt::style::Prop::ImpliedLineHeight(#v))
+        }
         Prop::LetterSpacing(v) => {
             let v = f32_lit(*v);
             quote!(::rui::__rt::style::Prop::LetterSpacing(#v))

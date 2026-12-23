@@ -1028,6 +1028,32 @@ pub trait TextLayout {
         &[]
     }
 
+    /// Returns the selection rectangles of every input span.
+    ///
+    /// Entry `n` equals [`selection_rects`](Self::selection_rects) of entry `n`
+    /// of [`span_ranges`](Self::span_ranges). The default asks for each span on
+    /// its own; text backends override it with one pass over the lines.
+    ///
+    /// ```rust
+    /// use rui_core::traits::TextLayout;
+    ///
+    /// fn fragments(layout: &dyn TextLayout) -> usize {
+    ///     layout.span_rects().iter().map(Vec::len).sum()
+    /// }
+    /// ```
+    fn span_rects(&self) -> Vec<Vec<Rect>> {
+        self.span_ranges()
+            .iter()
+            .map(|range| {
+                if range.start < range.end {
+                    self.selection_rects(range.clone())
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect()
+    }
+
     /// Returns the byte range of the word at a layout-local point.
     ///
     /// The range indexes [`text`](Self::text). A point on whitespace yields the
@@ -1512,6 +1538,35 @@ pub trait TextEditor {
     /// ```
     fn layout(&self) -> Option<Rc<dyn TextLayout>>;
 
+    /// Measures the size the editor's content would occupy when shaped at
+    /// `width`, without changing the editor's own width, style, selection, or
+    /// shaped layout.
+    ///
+    /// `width` follows the [`AvailableSpace::resolve`] convention: `None`
+    /// shapes unwrapped (max-content), `Some(0.0)` is the min-content
+    /// convention (the longest unbreakable word, without splitting words),
+    /// and `Some(value)` shapes at that definite width. The measurement
+    /// reflects the editor's current buffer (including an active preedit and
+    /// password obscuring) and style.
+    ///
+    /// Returns `None` when the editor cannot measure without mutating itself,
+    /// so the caller falls back to shaping the live editor at `width`.
+    /// Editors that override this method must leave every observable state
+    /// unchanged and should cache repeated measurements of the same width.
+    ///
+    /// ```rust
+    /// use rui_core::geom::Size;
+    /// use rui_core::traits::TextEditor;
+    ///
+    /// fn min_content(editor: &dyn TextEditor) -> Option<Size> {
+    ///     editor.measure(Some(0.0))
+    /// }
+    /// ```
+    fn measure(&self, width: Option<f32>) -> Option<Size> {
+        let _ = width;
+        None
+    }
+
     /// Returns the currently selected text as an owned string.
     ///
     /// ```rust
@@ -1824,6 +1879,9 @@ impl WindowTarget {
 pub enum RenderError {
     /// The window surface was lost or could not be created.
     SurfaceLost,
+    /// The GPU device was lost (driver reset, TDR, eGPU removal). The renderer
+    /// must be rebuilt before rendering can continue.
+    DeviceLost,
     /// GPU allocation failed.
     OutOfMemory,
     /// The requested feature is not supported by this backend.
@@ -1836,6 +1894,7 @@ impl fmt::Display for RenderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::SurfaceLost => f.write_str("window surface lost"),
+            Self::DeviceLost => f.write_str("GPU device lost"),
             Self::OutOfMemory => f.write_str("renderer out of memory"),
             Self::Unsupported => f.write_str("rendering operation unsupported"),
             Self::Other(message) => write!(f, "renderer error: {message}"),
@@ -2719,6 +2778,12 @@ pub trait Platform {
 
     /// Installs or removes the application menu.
     ///
+    /// On macOS the platform's own application menu (About, Services, Hide,
+    /// Hide Others, Show All, Quit) is always installed in front of the given
+    /// entries, also for `None`; its Quit item asks every window to close
+    /// through [`crate::events::WindowEvent::CloseRequested`] instead of
+    /// terminating the process.
+    ///
     /// ```rust
     /// use rui_core::traits::{MenuSpec, Platform};
     ///
@@ -2830,6 +2895,25 @@ pub trait Platform {
     /// }
     /// ```
     fn window_maximized(&self, id: WindowId) -> bool {
+        let _ = id;
+        false
+    }
+
+    /// Returns whether nothing of the window can be seen, because it is
+    /// hidden, minimized, or completely covered.
+    ///
+    /// The app does not draw such a window and asks for no animation frames.
+    /// The backend requests a redraw as soon as the window shows again.
+    /// Backends that cannot tell report `false`.
+    ///
+    /// ```rust
+    /// use rui_core::traits::{Platform, WindowId};
+    ///
+    /// fn occluded(platform: &dyn Platform, window: WindowId) -> bool {
+    ///     platform.window_occluded(window)
+    /// }
+    /// ```
+    fn window_occluded(&self, id: WindowId) -> bool {
         let _ = id;
         false
     }

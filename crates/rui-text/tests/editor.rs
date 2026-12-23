@@ -1179,3 +1179,197 @@ fn width_changes_do_not_relayout_unwrapped_left_aligned_text() {
     let right_max = glyph_x_bounds(editor.layout().expect("layout").as_ref()).1;
     assert_close(right_max, 400.0, 0.5, "right alignment uses the width");
 }
+
+#[test]
+fn cursor_movement_keeps_the_shaped_layout() {
+    use std::rc::Rc;
+
+    let mut editor = editor();
+    editor.insert_text("hello world");
+    editor.set_width(Some(200.0));
+    let first = editor.layout().expect("layout");
+    let caret_end = first
+        .caret_rect(editor.selection().focus, Affinity::Downstream)
+        .expect("caret at the text end");
+    for movement in [
+        CursorMovement::CharacterLeft,
+        CursorMovement::CharacterRight,
+        CursorMovement::WordLeft,
+        CursorMovement::WordRight,
+        CursorMovement::LineStart,
+        CursorMovement::LineEnd,
+        CursorMovement::Up,
+        CursorMovement::Down,
+        CursorMovement::DocumentStart,
+        CursorMovement::DocumentEnd,
+    ] {
+        editor.move_cursor(movement, false);
+        let layout = editor.layout().expect("layout");
+        assert!(
+            Rc::ptr_eq(&first, &layout),
+            "movement {movement:?} re-shaped the text"
+        );
+    }
+    // Caret geometry still follows the cursor immediately.
+    editor.move_cursor(CursorMovement::DocumentStart, false);
+    let layout = editor.layout().expect("layout");
+    let caret_start = layout
+        .caret_rect(0, Affinity::Downstream)
+        .expect("caret at the text start");
+    assert!(caret_start.left() < caret_end.left());
+}
+
+#[test]
+fn shift_selection_keeps_the_shaped_layout_and_updates_geometry() {
+    use std::rc::Rc;
+
+    let mut editor = editor();
+    editor.insert_text("hello world");
+    let first = editor.layout().expect("layout");
+    editor.move_cursor(CursorMovement::DocumentStart, false);
+    editor.move_cursor(CursorMovement::WordRight, true);
+    let layout = editor.layout().expect("layout");
+    assert!(Rc::ptr_eq(&first, &layout));
+    let selection = editor.selection();
+    assert!(!selection.is_collapsed());
+    // Selection geometry is computed from the cached layout on demand.
+    assert!(!layout.selection_rects(selection.normalized()).is_empty());
+}
+
+#[test]
+fn double_click_word_selection_keeps_the_shaped_layout() {
+    use std::rc::Rc;
+
+    let mut editor = editor();
+    editor.insert_text("hello world");
+    let first = editor.layout().expect("layout");
+    let caret = first
+        .caret_rect(6, Affinity::Downstream)
+        .expect("caret rect for byte 6");
+    let point = Point::new(caret.left() + 1.0, caret.top() + 1.0);
+    editor.select_at(point, SelectionMode::Word);
+    let layout = editor.layout().expect("layout");
+    assert!(Rc::ptr_eq(&first, &layout));
+    assert_eq!(editor.selected_text(), "world");
+}
+
+#[test]
+fn edits_preedit_and_obscuring_invalidate_the_shaped_layout() {
+    use std::rc::Rc;
+
+    let mut editor = editor();
+    editor.insert_text("hello");
+    let first = editor.layout().expect("layout");
+
+    // Undo changes the text and must re-shape.
+    editor.undo();
+    let undone = editor.layout().expect("layout");
+    assert!(!Rc::ptr_eq(&first, &undone));
+    assert_eq!(editor.text(), "");
+
+    // An IME preedit changes the buffer and must re-shape; clearing it again
+    // must re-shape once more.
+    editor.insert_text("ab");
+    let committed = editor.layout().expect("layout");
+    editor.set_preedit(preedit("xy", Some(2..2)));
+    let composing = editor.layout().expect("layout");
+    assert!(!Rc::ptr_eq(&committed, &composing));
+    assert_eq!(composing.text(), "abxy");
+    editor.set_preedit(None);
+    let cleared = editor.layout().expect("layout");
+    assert!(!Rc::ptr_eq(&composing, &cleared));
+    assert_eq!(cleared.text(), "ab");
+
+    // Password mode re-shapes the replacement characters; moving the caret
+    // afterwards keeps that layout.
+    editor.set_obscured(true);
+    let obscured = editor.layout().expect("layout");
+    assert!(!Rc::ptr_eq(&cleared, &obscured));
+    editor.move_cursor(CursorMovement::CharacterLeft, false);
+    let moved = editor.layout().expect("layout");
+    assert!(Rc::ptr_eq(&obscured, &moved));
+}
+
+#[test]
+fn measure_leaves_the_live_editor_untouched() {
+    use std::rc::Rc;
+
+    let mut editor = editor();
+    editor.insert_text("hello brave new world");
+    editor.set_wrap(true);
+    editor.set_width(Some(400.0));
+    let first = editor.layout().expect("layout");
+    assert!(editor.measure(Some(0.0)).is_some());
+    assert!(editor.measure(None).is_some());
+    assert!(editor.measure(Some(120.0)).is_some());
+    // The live editor keeps its own width and shaped layout.
+    assert_eq!(editor.width(), Some(400.0));
+    let second = editor.layout().expect("layout");
+    assert!(Rc::ptr_eq(&first, &second));
+}
+
+#[test]
+fn measure_min_content_is_the_longest_unbreakable_word() {
+    let mut multi = editor();
+    multi.insert_text("aa bbbb cc");
+    multi.set_wrap(true);
+    let min = multi.measure(Some(0.0)).expect("min-content size");
+    let max = multi.measure(None).expect("max-content size");
+    assert!(min.width < max.width, "min-content must not be max-content");
+
+    // The min-content width is the width of the longest word alone.
+    let mut word = editor();
+    word.insert_text("bbbb");
+    let word_width = word.measure(None).expect("word size").width;
+    assert_close(
+        min.width,
+        word_width,
+        0.5,
+        "min-content is the longest word",
+    );
+}
+
+#[test]
+fn measure_matches_the_live_layout_size() {
+    let mut editor = editor();
+    editor.insert_text("hello brave new world");
+    editor.set_wrap(true);
+    for width in [Some(120.0), Some(400.0), None] {
+        editor.set_width(width);
+        let live = editor.layout().expect("layout").size();
+        let measured = editor.measure(width).expect("measured size");
+        assert_close(measured.width, live.width, 0.5, "measured width");
+        assert_close(measured.height, live.height, 0.5, "measured height");
+    }
+}
+
+#[test]
+fn measure_reflects_preedit_obscuring_and_edits() {
+    // An active preedit is part of the measured buffer.
+    let mut composing_editor = editor();
+    composing_editor.insert_text("ab");
+    composing_editor.set_preedit(preedit("xyz", Some(3..3)));
+    let composing = composing_editor.measure(None).expect("composing size");
+    let mut plain = editor();
+    plain.insert_text("abxyz");
+    let committed = plain.measure(None).expect("committed size");
+    assert_close(composing.width, committed.width, 0.5, "preedit width");
+
+    // Password mode measures the replacement characters, not the real text.
+    let mut obscured = editor();
+    obscured.insert_text("hello");
+    obscured.set_obscured(true);
+    let hidden = obscured.measure(None).expect("obscured size");
+    let mut bullets = editor();
+    bullets.insert_text("\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}");
+    let bullet_width = bullets.measure(None).expect("bullet size").width;
+    assert_close(hidden.width, bullet_width, 0.5, "obscured width");
+
+    // An edit invalidates the cached measurements.
+    let mut edited = editor();
+    edited.insert_text("aa");
+    let before = edited.measure(None).expect("before size");
+    edited.insert_text("bbbbbbbbbb");
+    let after = edited.measure(None).expect("after size");
+    assert!(after.width > before.width);
+}

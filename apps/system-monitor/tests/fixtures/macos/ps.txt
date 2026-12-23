@@ -1,0 +1,8 @@
+    1     0 root             Ss    19760   1:49.47 Wed Dec 23 07:10:58 2026     /sbin/launchd
+  340     1 root             Ss    34592   0:57.88 Wed Dec 23 07:12:11 2026     /usr/libexec/logd
+  348     1 _accessoryupdater Ss     2288   0:00.77 Wed Dec 23 07:12:11 2026     /usr/libexec/uarpd
+  414     1 _windowserver    Ss    68832  41:22.82 Wed Dec 23 07:12:11 2026     /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+  740     1 alex           S     40688   0:59.73 Wed Dec 23 07:12:18 2026     /System/Library/CoreServices/Finder.app/Contents/MacOS/Finder
+  770     1 alex           S     33008   0:18.90 Wed Dec 23 07:12:18 2026     /System/Applications/Siri AI.app/Contents/MacOS/Siri AI
+ 1078 74064 alex           Ss     3344   0:00.01 Wed Dec 23 11:00:45 2026     /bin/zsh
+  144 90914 alex           R      5824   0:00.02 Wed Dec 23 11:00:42 2026     (git)
