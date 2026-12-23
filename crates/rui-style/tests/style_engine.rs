@@ -244,6 +244,31 @@ fn flex_grid_group_table() {
 }
 
 #[test]
+fn negative_grid_line_at_i16_min_yields_diagnostic() {
+    // `-col-start-[-32768]` would overflow on negation of i16::MIN.
+    // All four grid line props must return RUI1004 instead of panicking.
+    for util in [
+        "-col-start-[-32768]",
+        "-col-end-[-32768]",
+        "-row-start-[-32768]",
+        "-row-end-[-32768]",
+    ] {
+        let result = parse_class(util, &Theme::default());
+        assert!(result.is_err(), "expected error for `{util}`");
+        let diagnostics = result.unwrap_err();
+        assert!(
+            diagnostics.iter().any(|d| d.code == RUI1004_INVALID_VALUE),
+            "expected RUI1004 for `{util}`, got {diagnostics:?}"
+        );
+    }
+    // The positive form still parses.
+    assert!(parse_class("col-start-[-32768]", &Theme::default()).is_ok());
+    // Negation of a non-min value still works.
+    let negated = style("-col-start-3");
+    assert_eq!(negated.grid_column_start, Some(-3));
+}
+
+#[test]
 fn spacing_group_table() {
     let p = style("p-4");
     assert_eq!(p.padding_top, Length::Px(16.0));

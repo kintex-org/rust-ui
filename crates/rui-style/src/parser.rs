@@ -302,10 +302,10 @@ fn negate_prop(prop: Prop) -> Option<Prop> {
         Prop::Rotate(v) => Some(Prop::Rotate(-v)),
         Prop::ZIndex(v) => Some(Prop::ZIndex(v.saturating_neg())),
         Prop::Order(v) => Some(Prop::Order(v.saturating_neg())),
-        Prop::GridColumnStart(v) => Some(Prop::GridColumnStart(-v)),
-        Prop::GridColumnEnd(v) => Some(Prop::GridColumnEnd(-v)),
-        Prop::GridRowStart(v) => Some(Prop::GridRowStart(-v)),
-        Prop::GridRowEnd(v) => Some(Prop::GridRowEnd(-v)),
+        Prop::GridColumnStart(v) => v.checked_neg().map(Prop::GridColumnStart),
+        Prop::GridColumnEnd(v) => v.checked_neg().map(Prop::GridColumnEnd),
+        Prop::GridRowStart(v) => v.checked_neg().map(Prop::GridRowStart),
+        Prop::GridRowEnd(v) => v.checked_neg().map(Prop::GridRowEnd),
         _ => None,
     }
 }
