@@ -229,6 +229,40 @@ fn wheel_to_end_shows_last_rows() {
 }
 
 #[test]
+fn rows_announce_their_position_in_the_full_set() {
+    let Some(mut app) = make_app(fixed_list(10_000, 24.0)) else {
+        return;
+    };
+    pump(&mut app);
+
+    let assert_positions = |app: &HeadlessApp| {
+        let rows = row_nodes(app);
+        assert!(!rows.is_empty(), "rows must be mounted");
+        for row in rows {
+            let index = row_index(app, row);
+            assert_eq!(
+                attr_of(app, row, "aria-setsize").as_deref(),
+                Some("10000"),
+                "row {index} announces the full set size"
+            );
+            assert_eq!(
+                attr_of(app, row, "aria-posinset"),
+                Some((index + 1).to_string()),
+                "row {index} announces its 1-based position"
+            );
+        }
+    };
+    assert_positions(&app);
+
+    let container = container_node(&app);
+    app.tree()
+        .handle()
+        .scroll_to(container, Point::new(0.0, 5_000.0 * 24.0));
+    pump(&mut app);
+    assert_positions(&app);
+}
+
+#[test]
 fn row_node_ids_stay_same_when_scrolling_by_one_row() {
     let Some(mut app) = make_app(fixed_list(1000, 24.0)) else {
         return;
@@ -928,6 +962,56 @@ fn inserting_and_removing_above_keeps_fixed_content_anchored() {
     assert!(
         (offset - (55.0 * 24.0 + 8.0)).abs() <= 1.0,
         "offset must follow removal, got {offset}"
+    );
+    assert!(!app.needs_frame());
+}
+
+#[test]
+fn keep_offset_holds_the_viewport_when_rows_reorder() {
+    let items = signal((0_usize..100).collect::<Vec<_>>());
+    let Some(mut app) = make_app({
+        let container_class = style_class(|s| {
+            s.prop(StyleProp::Width(Length::Px(400.0)))
+                .prop(StyleProp::Height(Length::Px(300.0)))
+        });
+        VirtualList::new(
+            items,
+            |item| *item,
+            |item, _index| {
+                div()
+                    .class(style_class(|s| s.prop(StyleProp::Height(Length::Px(24.0)))))
+                    .child(text(format!("Row {item}")))
+            },
+        )
+        .row_height(24.0)
+        .keep_offset(true)
+        .class(container_class)
+    }) else {
+        return;
+    };
+    settle(&mut app);
+
+    let container = container_node(&app);
+    let target = 50.0 * 24.0 + 8.0;
+    app.tree()
+        .handle()
+        .scroll_to(container, Point::new(0.0, target));
+    settle(&mut app);
+
+    items.set((0_usize..100).rev().collect());
+    settle(&mut app);
+    let offset = app.tree().scroll_offset(container).y;
+    assert!((offset - target).abs() <= 1.0, "offset moved to {offset}");
+    let row = row_with_index(&app, 50).expect("row at the old position mounted");
+    assert!((row_viewport_top(&app, container, row) + 8.0).abs() < 1.0);
+
+    // A shorter list still clamps the offset to its end.
+    items.set((0_usize..20).collect());
+    settle(&mut app);
+    let offset = app.tree().scroll_offset(container).y;
+    assert!(
+        (offset - (20.0 * 24.0 - 300.0)).abs() <= 1.0,
+        "offset must be clamped, got {offset}"
     );
     assert!(!app.needs_frame());
 }

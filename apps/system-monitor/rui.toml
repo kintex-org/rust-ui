@@ -1,0 +1,15 @@
+[project]
+name = "system-monitor"
+
+[ui]
+dir = "src/ui"
+
+[bundle]
+name = "System Monitor"
+identifier = "dev.rustui.system-monitor"
+binary = "system-monitor"
+icon = ["assets/icon.png"]
+category = "Utility"
+publisher = "rust-ui"
+description = "CPU, memory, load and processes of this machine"
+license = "MIT OR Apache-2.0"

@@ -142,35 +142,33 @@ JSON-RPC standard codes (`-32700`, `-32600`, `-32601`, `-32602`, `-32603`).
 
 The script [scripts/inspect_live_flow.py](https://github.com/kintex-org/rust-ui/blob/main/scripts/inspect_live_flow.py)
 (only Python stdlib) drives a running app exactly like this — against
-`apps/agent-desktop` with `RUI_INSPECT=1`:
+`bench/chat` with the feature `inspect` and `RUI_INSPECT=1`:
 
 ```bash
-RUI_INSPECT=1 RUI_INSPECT_FILE=/tmp/rui-inspect.txt cargo run -p agent-desktop
+RUI_INSPECT=1 RUI_INSPECT_FILE=/tmp/rui-inspect.txt cargo run -p chat --features rui/inspect
 python3 scripts/inspect_live_flow.py /tmp/rui-inspect.txt /tmp/rui-live.png
 ```
 
-The flow that script and gate test
+The script runs these steps; the gate test
 ([crates/rui/tests/gate_m3_m4.rs](https://github.com/kintex-org/rust-ui/blob/main/crates/rui/tests/gate_m3_m4.rs),
-test `agent_completes_a_ui_task_via_mcp_only`) drive together:
+test `agent_completes_a_ui_task_via_mcp_only`) runs the same kind of flow
+against its own view:
 
 1. `initialize` with `protocolVersion: "2025-06-18"` — yields
    `serverInfo` and the negotiated version.
-2. `tools/call` `tree` — the tree lists the app; the script counts the
-   thread rows of the sidebar (`test_id` from `thread-row-`).
-3. `tools/call` `query` with `{"test_id":"thread-row-2"}` — exactly one hit.
-4. `tools/call` `click` with target query on the same row — the thread title
-   changes; the script checks before/after via a repeated `tree`.
-5. `tools/call` `click` on the composer, then `type` with
+2. `tools/call` `tree` — the tree lists the app, including the composer.
+3. `tools/call` `query` with `{"test_id":"send"}` — finds the send button.
+4. `tools/call` `click` on the composer, then `type` with
    `{"text":"Hello from the gate test"}` — `query` on the composer shows
    the typed text as `value`.
-6. `tools/call` `click` on send — `query` with `{"text":"Hello from the
+5. `tools/call` `click` on send — `query` with `{"text":"Hello from the
    gate test"}` finds the sent message in the chat.
-7. `tools/call` `screenshot` — PNG block, the script decodes it and checks
+6. `tools/call` `screenshot` — PNG block, the script decodes it and checks
    the dimensions.
-8. `tools/call` `logs` — entries page of the ring buffer.
+7. `tools/call` `logs` — entries page of the ring buffer.
 
-The gate test drives the same flow as a real HTTP client against a
-`HeadlessInspectServer` and additionally checks that a request **without**
+The gate test is a real HTTP client of a `HeadlessInspectServer` and
+additionally checks that a request **without**
 token is rejected with HTTP 401.
 
 ## Inspect in tests with `HeadlessApp`

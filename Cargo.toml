@@ -18,6 +18,10 @@ members = [
     "crates/rui-markdown",
     "cli/cargo-rui",
     "apps/*",
+    "bench/perf",
+    "bench/bench-rui",
+    "bench/chat",
+    "fixtures/*",
 ]
 exclude = ["registry"]
 

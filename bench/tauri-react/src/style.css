@@ -80,7 +80,7 @@ body {
   color: #fafafa;
 }
 
-/* App shell (mirrors apps/bench-rui/src/lib.rs app_view) */
+/* App shell (mirrors bench/bench-rui/src/lib.rs app_view) */
 .shell {
   display: flex;
   flex-direction: column;

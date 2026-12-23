@@ -176,8 +176,8 @@ fn main() -> Result<(), rui::PlatformError> {
 }
 ```
 
-A complete, runnable example is [apps/cube](https://github.com/kintex-org/rust-ui/blob/main/apps/cube/src/lib.rs)
-with the entry point [apps/cube/src/main.rs](https://github.com/kintex-org/rust-ui/blob/main/apps/cube/src/main.rs):
+A complete, runnable example is [fixtures/cube](https://github.com/kintex-org/rust-ui/blob/main/fixtures/cube/src/lib.rs)
+with the entry point [fixtures/cube/src/main.rs](https://github.com/kintex-org/rust-ui/blob/main/fixtures/cube/src/main.rs):
 `main` opens a `GpuContext`, passes it to `App` with `with_gpu_context`
 and calls `Cube::render_frame` in `on_frame`, which uses
 `renderer.device()`/`renderer.queue()` to render a cube with depth test

@@ -7,8 +7,8 @@ order: 19
 
 This guide covers the engine pieces behind custom window chrome: registering
 fonts from the app builder, macOS hidden-title windows, declarative drag
-regions, window commands with a readable maximized state, and opening external
-URLs.
+regions, window commands with a readable maximized state, the window focus, and
+opening external URLs.
 
 ## Custom fonts
 
@@ -134,6 +134,46 @@ into `UiTree::window_maximized()` / `TreeHandle::window_maximized()`, a reactive
 redraws). Components can bind maximize/restore icons and labels to it.
 `Platform::window_maximized(id)` reads the current state directly from a
 platform backend.
+
+## Window focus
+
+`TreeHandle::window_focused()` and `UiTree::window_focused()` return a
+`Signal<bool>` that says whether the window has the keyboard focus. It starts as
+`true` and follows the window's focus events. Read it to reload data that may
+have changed while the user was elsewhere, or to save before they leave.
+
+An effect runs once when it is created, so compare with the previous value to
+act only when the focus comes back:
+
+```rust
+use std::cell::Cell;
+use std::rc::Rc;
+
+use rui::events::{InputEvent, WindowEvent};
+use rui::prelude::*;
+
+fn main() {
+    let mut tree = UiTree::new();
+    let focused = tree.handle().window_focused();
+    let reloads = Rc::new(Cell::new(0));
+    let counted = Rc::clone(&reloads);
+    let had_focus = Cell::new(true);
+    effect(move || {
+        let has_focus = focused.get();
+        if !had_focus.replace(has_focus) && has_focus {
+            // Reload here.
+            counted.set(counted.get() + 1);
+        }
+    });
+    assert_eq!(reloads.get(), 0);
+
+    tree.handle_event(InputEvent::Window(WindowEvent::Focused(false)));
+    tree.handle_event(InputEvent::Window(WindowEvent::Focused(true)));
+    assert_eq!(reloads.get(), 1);
+}
+```
+
+In a `HeadlessApp` test, send the same events with `app.input(...)`.
 
 ## Opening external URLs
 
