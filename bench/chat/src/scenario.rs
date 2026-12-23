@@ -12,7 +12,7 @@
 //! # Example
 //!
 //! ```rust
-//! use agent_desktop::scenario::{Scenario, ScenarioSession};
+//! use chat::scenario::{Scenario, ScenarioSession};
 //!
 //! let session = ScenarioSession::new(Scenario::short());
 //! assert_eq!(session.append(), Some(0));
@@ -34,7 +34,7 @@ use crate::state::{AppState, Author, Block, Message, Typing};
 /// # Example
 ///
 /// ```rust
-/// assert_eq!(agent_desktop::scenario::MESSAGE_COUNT, 1_000);
+/// assert_eq!(chat::scenario::MESSAGE_COUNT, 1_000);
 /// ```
 pub const MESSAGE_COUNT: usize = 1_000;
 /// Stable id of the streamed Markdown answer message.
@@ -42,9 +42,9 @@ pub const MESSAGE_COUNT: usize = 1_000;
 /// # Example
 ///
 /// ```rust
-/// use agent_desktop::scenario::MESSAGE_COUNT;
+/// use chat::scenario::MESSAGE_COUNT;
 ///
-/// assert_eq!(agent_desktop::scenario::ANSWER_MESSAGE_ID, MESSAGE_COUNT as u64);
+/// assert_eq!(chat::scenario::ANSWER_MESSAGE_ID, MESSAGE_COUNT as u64);
 /// ```
 pub const ANSWER_MESSAGE_ID: u64 = MESSAGE_COUNT as u64;
 /// Fixed seed used for every generated scenario.
@@ -52,10 +52,10 @@ pub const ANSWER_MESSAGE_ID: u64 = MESSAGE_COUNT as u64;
 /// # Example
 ///
 /// ```rust
-/// let first = agent_desktop::scenario::Scenario::short();
-/// let second = agent_desktop::scenario::Scenario::short();
+/// let first = chat::scenario::Scenario::short();
+/// let second = chat::scenario::Scenario::short();
 /// assert_eq!(first.answer(), second.answer());
-/// assert_ne!(agent_desktop::scenario::SCENARIO_SEED, 0);
+/// assert_ne!(chat::scenario::SCENARIO_SEED, 0);
 /// ```
 pub const SCENARIO_SEED: u64 = 0x5EED_C0DE_2026_1201;
 /// Target word count of the short answer variant.
@@ -80,7 +80,7 @@ const WORDS: &[&str] = &[
 /// # Example
 ///
 /// ```rust
-/// use agent_desktop::scenario::{AnswerLength, Scenario};
+/// use chat::scenario::{AnswerLength, Scenario};
 ///
 /// let short = Scenario::new(AnswerLength::Short);
 /// let long = Scenario::new(AnswerLength::Long);
@@ -103,7 +103,7 @@ pub enum AnswerLength {
 /// # Example
 ///
 /// ```rust
-/// use agent_desktop::scenario::{AnswerLength, MESSAGE_COUNT, Scenario};
+/// use chat::scenario::{AnswerLength, MESSAGE_COUNT, Scenario};
 ///
 /// let scenario = Scenario::new(AnswerLength::Short);
 /// assert_eq!(scenario.message_count(), MESSAGE_COUNT);
@@ -127,7 +127,7 @@ impl Scenario {
     /// # Example
     ///
     /// ```rust
-    /// use agent_desktop::scenario::{AnswerLength, Scenario};
+    /// use chat::scenario::{AnswerLength, Scenario};
     ///
     /// let short = Scenario::new(AnswerLength::Short);
     /// let long = Scenario::new(AnswerLength::Long);
@@ -150,7 +150,6 @@ impl Scenario {
         let mut messages = generate_history();
         messages.push(Message {
             id: ANSWER_MESSAGE_ID,
-            thread_id: 1,
             author: Author::Agent,
             blocks: vec![Block::Text(answer.clone())],
         });
@@ -170,7 +169,7 @@ impl Scenario {
     /// # Example
     ///
     /// ```rust
-    /// let scenario = agent_desktop::scenario::Scenario::short();
+    /// let scenario = chat::scenario::Scenario::short();
     /// assert!(scenario.answer_words() > 100);
     /// ```
     pub fn short() -> Self {
@@ -182,7 +181,7 @@ impl Scenario {
     /// # Example
     ///
     /// ```rust
-    /// let scenario = agent_desktop::scenario::Scenario::long();
+    /// let scenario = chat::scenario::Scenario::long();
     /// assert!(scenario.answer_words() >= 5_000);
     /// ```
     pub fn long() -> Self {
@@ -194,7 +193,7 @@ impl Scenario {
     /// # Example
     ///
     /// ```rust
-    /// use agent_desktop::scenario::{AnswerLength, Scenario};
+    /// use chat::scenario::{AnswerLength, Scenario};
     ///
     /// assert_eq!(Scenario::short().length(), AnswerLength::Short);
     /// ```
@@ -208,8 +207,8 @@ impl Scenario {
     ///
     /// ```rust
     /// assert_eq!(
-    ///     agent_desktop::scenario::Scenario::short().seed(),
-    ///     agent_desktop::scenario::SCENARIO_SEED
+    ///     chat::scenario::Scenario::short().seed(),
+    ///     chat::scenario::SCENARIO_SEED
     /// );
     /// ```
     pub fn seed(&self) -> u64 {
@@ -221,7 +220,7 @@ impl Scenario {
     /// # Example
     ///
     /// ```rust
-    /// use agent_desktop::scenario::Scenario;
+    /// use chat::scenario::Scenario;
     ///
     /// let scenario = Scenario::short();
     /// assert!(scenario.answer().contains("```"));
@@ -235,7 +234,7 @@ impl Scenario {
     /// # Example
     ///
     /// ```rust
-    /// use agent_desktop::scenario::Scenario;
+    /// use chat::scenario::Scenario;
     ///
     /// let scenario = Scenario::short();
     /// assert_eq!(scenario.chunks().concat(), scenario.answer());
@@ -249,7 +248,7 @@ impl Scenario {
     /// # Example
     ///
     /// ```rust
-    /// assert!(agent_desktop::scenario::Scenario::short().chunk_count() >= 2);
+    /// assert!(chat::scenario::Scenario::short().chunk_count() >= 2);
     /// ```
     pub fn chunk_count(&self) -> usize {
         self.chunks.len()
@@ -260,7 +259,7 @@ impl Scenario {
     /// # Example
     ///
     /// ```rust
-    /// assert!(agent_desktop::scenario::Scenario::long().answer_words() >= 5_000);
+    /// assert!(chat::scenario::Scenario::long().answer_words() >= 5_000);
     /// ```
     pub fn answer_words(&self) -> usize {
         self.answer_words
@@ -272,8 +271,8 @@ impl Scenario {
     ///
     /// ```rust
     /// assert_eq!(
-    ///     agent_desktop::scenario::Scenario::long().message_count(),
-    ///     agent_desktop::scenario::MESSAGE_COUNT
+    ///     chat::scenario::Scenario::long().message_count(),
+    ///     chat::scenario::MESSAGE_COUNT
     /// );
     /// ```
     pub fn message_count(&self) -> usize {
@@ -285,7 +284,7 @@ impl Scenario {
     /// # Example
     ///
     /// ```rust
-    /// use agent_desktop::scenario::{ANSWER_MESSAGE_ID, Scenario};
+    /// use chat::scenario::{ANSWER_MESSAGE_ID, Scenario};
     ///
     /// let scenario = Scenario::short();
     /// let messages = scenario.messages();
@@ -300,7 +299,7 @@ impl Scenario {
     /// # Example
     ///
     /// ```rust
-    /// use agent_desktop::scenario::Scenario;
+    /// use chat::scenario::Scenario;
     ///
     /// let scenario = Scenario::short();
     /// assert_eq!(scenario.answer_chars(), scenario.answer().chars().count());
@@ -328,7 +327,7 @@ impl Scenario {
 /// # Example
 ///
 /// ```rust
-/// use agent_desktop::scenario::{Scenario, ScenarioSession};
+/// use chat::scenario::{Scenario, ScenarioSession};
 ///
 /// let session = ScenarioSession::new(Scenario::short());
 /// assert_eq!(session.state.messages.get_untracked().len(), 1_000);
@@ -348,7 +347,7 @@ pub struct ScenarioSession {
     /// # Example
     ///
     /// ```rust
-    /// let session = agent_desktop::scenario::ScenarioSession::short();
+    /// let session = chat::scenario::ScenarioSession::short();
     /// assert_eq!(session.state.messages.get_untracked().len(), 1_000);
     /// ```
     pub state: AppState,
@@ -363,7 +362,7 @@ impl ScenarioSession {
     /// # Example
     ///
     /// ```rust
-    /// use agent_desktop::scenario::{Scenario, ScenarioSession};
+    /// use chat::scenario::{Scenario, ScenarioSession};
     ///
     /// let session = ScenarioSession::new(Scenario::long());
     /// assert_eq!(session.chunk_index(), 0);
@@ -386,7 +385,7 @@ impl ScenarioSession {
     /// # Example
     ///
     /// ```rust
-    /// let session = agent_desktop::scenario::ScenarioSession::long();
+    /// let session = chat::scenario::ScenarioSession::long();
     /// assert!(session.scenario().answer_words() >= 5_000);
     /// ```
     pub fn long() -> Self {
@@ -398,7 +397,7 @@ impl ScenarioSession {
     /// # Example
     ///
     /// ```rust
-    /// let session = agent_desktop::scenario::ScenarioSession::short();
+    /// let session = chat::scenario::ScenarioSession::short();
     /// assert!(!session.scenario().chunks().is_empty());
     /// ```
     pub fn short() -> Self {
@@ -410,7 +409,7 @@ impl ScenarioSession {
     /// # Example
     ///
     /// ```rust
-    /// let session = agent_desktop::scenario::ScenarioSession::short();
+    /// let session = chat::scenario::ScenarioSession::short();
     /// assert_eq!(session.scenario().message_count(), 1_000);
     /// ```
     pub fn scenario(&self) -> &Scenario {
@@ -422,7 +421,7 @@ impl ScenarioSession {
     /// # Example
     ///
     /// ```rust
-    /// let session = agent_desktop::scenario::ScenarioSession::short();
+    /// let session = chat::scenario::ScenarioSession::short();
     /// session.append();
     /// assert_eq!(session.chunk_index(), 1);
     /// ```
@@ -435,7 +434,7 @@ impl ScenarioSession {
     /// # Example
     ///
     /// ```rust
-    /// let session = agent_desktop::scenario::ScenarioSession::short();
+    /// let session = chat::scenario::ScenarioSession::short();
     /// assert_eq!(session.shown_words(), 0);
     /// session.append();
     /// assert!(session.shown_words() > 0);
@@ -449,7 +448,7 @@ impl ScenarioSession {
     /// # Example
     ///
     /// ```rust
-    /// let session = agent_desktop::scenario::ScenarioSession::short();
+    /// let session = chat::scenario::ScenarioSession::short();
     /// assert!(session.is_streaming());
     /// session.finish();
     /// assert!(!session.is_streaming());
@@ -463,7 +462,7 @@ impl ScenarioSession {
     /// # Example
     ///
     /// ```rust
-    /// let session = agent_desktop::scenario::ScenarioSession::short();
+    /// let session = chat::scenario::ScenarioSession::short();
     /// assert_eq!(session.append(), Some(0));
     /// assert_eq!(session.chunk_index(), 1);
     /// ```
@@ -489,7 +488,7 @@ impl ScenarioSession {
     /// # Example
     ///
     /// ```rust
-    /// let session = agent_desktop::scenario::ScenarioSession::short();
+    /// let session = chat::scenario::ScenarioSession::short();
     /// session.finish();
     /// assert_eq!(session.shown_words(), session.scenario().answer_words());
     /// assert!(!session.is_streaming());
@@ -508,7 +507,7 @@ impl ScenarioSession {
     /// # Example
     ///
     /// ```rust
-    /// let session = agent_desktop::scenario::ScenarioSession::short();
+    /// let session = chat::scenario::ScenarioSession::short();
     /// session.append();
     /// session.reset();
     /// assert_eq!(session.chunk_index(), 0);
@@ -516,8 +515,6 @@ impl ScenarioSession {
     /// ```
     pub fn reset(&self) {
         self.generation.set(self.generation.get().wrapping_add(1));
-        self.state.selected_project.set(1);
-        self.state.selected_thread.set(Some(1));
         self.state.draft.set(String::new());
         self.state.replace_messages(self.scenario.messages());
         let total = self.scenario.answer_chars();
@@ -675,12 +672,7 @@ fn generate_history() -> Vec<Message> {
                 pick_word(&mut rng)
             ))]
         };
-        messages.push(Message {
-            id,
-            thread_id: 1,
-            author,
-            blocks,
-        });
+        messages.push(Message { id, author, blocks });
     }
     messages
 }
@@ -690,7 +682,7 @@ fn generate_history() -> Vec<Message> {
 /// # Example
 ///
 /// ```rust
-/// use agent_desktop::scenario::{ScenarioSession, app_view};
+/// use chat::scenario::{ScenarioSession, app_view};
 /// use rui::UiTree;
 ///
 /// let session = ScenarioSession::short();
@@ -714,7 +706,7 @@ pub fn app_view(session: ScenarioSession) -> impl View + use<> {
 /// # Example
 ///
 /// ```rust
-/// use agent_desktop::scenario::{ScenarioSession, schedule_demo};
+/// use chat::scenario::{ScenarioSession, schedule_demo};
 /// use rui::tree::TreeHandle;
 ///
 /// fn start(session: &ScenarioSession, handle: &TreeHandle) {

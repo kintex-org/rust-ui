@@ -45,7 +45,7 @@
 
 - [fixtures/hello](fixtures/hello/src/main.rs): window app with a card, button, counter, hover, and dark mode; tests under [fixtures/hello/tests/interaction.rs](fixtures/hello/tests/interaction.rs).
 - [fixtures/cube](fixtures/cube/src/lib.rs): viewport example with custom wgpu rendering.
-- [apps/agent-desktop](apps/agent-desktop/src/main.rs): reference app with a sidebar, chat, command palette, and settings.
+- [bench/chat](bench/chat/src/main.rs): streaming Markdown chat behind the `bench_chat` benchmark and its contract tests.
 - [apps/editor-shell](apps/editor-shell/src/main.rs): editor prototype with a menu bar, panels, viewport, and inspector.
 - [apps/notes-api](apps/notes-api/src/lib.rs): example app for the asynchronous pattern, including a JSON REST API, worker threads, optimistic updates with a search filter, debounce, and automatic loading while scrolling.
 - [bench/perf](bench/perf/src/main.rs): measurement app for the performance budgets (scrolling, idle, cold start).

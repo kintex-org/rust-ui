@@ -20,6 +20,7 @@ members = [
     "apps/*",
     "bench/perf",
     "bench/bench-rui",
+    "bench/chat",
     "fixtures/*",
 ]
 exclude = ["registry"]
