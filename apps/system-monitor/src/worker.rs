@@ -79,6 +79,24 @@ pub enum Update {
     },
 }
 
+/// Drops command line requests that a later one replaces. Holding an arrow key
+/// selects rows faster than the lines can be read, and every read delays the
+/// next sample.
+fn coalesce(commands: &mut Vec<Command>) {
+    let Some(last) = commands
+        .iter()
+        .rposition(|command| matches!(command, Command::CommandLine(_)))
+    else {
+        return;
+    };
+    let mut index = 0;
+    commands.retain(|command| {
+        let keep = index == last || !matches!(command, Command::CommandLine(_));
+        index += 1;
+        keep
+    });
+}
+
 /// The schedule of the sampling thread, separate from the thread so it can be
 /// driven with chosen points in time.
 ///
@@ -288,15 +306,20 @@ impl Worker {
         let (commands, inbox) = mpsc::channel();
         let thread = thread::spawn(move || {
             let mut schedule = Schedule::new(sampler, interval, Instant::now());
-            loop {
+            'run: loop {
                 let command = match schedule.wait(Instant::now()) {
                     Some(wait) => inbox.recv_timeout(wait),
                     None => inbox.recv().map_err(|_| RecvTimeoutError::Disconnected),
                 };
                 match command {
                     Ok(command) => {
-                        if !schedule.command(command, Instant::now(), &mut deliver) {
-                            break;
+                        let mut queued = vec![command];
+                        queued.extend(inbox.try_iter());
+                        coalesce(&mut queued);
+                        for command in queued {
+                            if !schedule.command(command, Instant::now(), &mut deliver) {
+                                break 'run;
+                            }
                         }
                     }
                     Err(RecvTimeoutError::Timeout) => {
@@ -360,6 +383,23 @@ mod tests {
 
     use super::*;
     use crate::sample::{ProcessInfo, Snapshot};
+
+    #[test]
+    fn only_the_newest_command_line_request_is_read() {
+        let line = |pid| Command::CommandLine(ProcessKey { pid, start: 1 });
+        let mut queued = vec![
+            line(1),
+            Command::Refresh,
+            line(2),
+            Command::Pause(true),
+            line(3),
+        ];
+        coalesce(&mut queued);
+        assert_eq!(queued, [Command::Refresh, Command::Pause(true), line(3)]);
+        let mut queued = vec![Command::Refresh];
+        coalesce(&mut queued);
+        assert_eq!(queued, [Command::Refresh]);
+    }
 
     /// Counts samples and signals; every sample has one process.
     #[derive(Clone, Default)]

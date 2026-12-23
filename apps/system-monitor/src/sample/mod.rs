@@ -30,7 +30,7 @@ pub use rates::{Process, Reading, Tracker};
 /// let reused = ProcessKey { pid: 42, start: 900 };
 /// assert_ne!(first, reused);
 /// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ProcessKey {
     /// Process ID.
     pub pid: u32,
@@ -138,12 +138,6 @@ pub struct ProcessInfo {
     pub threads: Option<u32>,
     /// Start time in seconds since the Unix epoch.
     pub started: Option<u64>,
-}
-
-impl Default for ProcessKey {
-    fn default() -> Self {
-        Self { pid: 0, start: 0 }
-    }
 }
 
 /// Physical memory and swap, in bytes.
