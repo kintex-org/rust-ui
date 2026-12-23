@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 use accesskit_winit::WindowEvent as AccessKitWindowEvent;
 use rui_core::access::AccessUpdate;
 use rui_core::events::{InputEvent, WindowEvent as InputWindowEvent};
-use rui_core::geom::{Rect, Size};
+use rui_core::geom::{Point, Rect, Size};
 use rui_core::traits::{
     AppHandler, Cursor, MenuSpec, OpenDialogCallback, OpenDialogOptions, Platform, PlatformError,
     SaveDialogCallback, SaveDialogOptions, SystemSettings, TraySpec, WindowCommand, WindowHandle,
@@ -263,6 +263,16 @@ enum LoopDecision {
     Fail(PlatformError),
 }
 
+/// Chooses the pointer position for a file drop event: the OS-reported
+/// position when the platform provides one, otherwise the last tracked
+/// position.
+///
+/// During an OS file drag the window receives no cursor-move events, so the
+/// tracked position can be stale or (0,0) after CursorLeft.
+fn drop_position(os: Option<Point>, tracked: Point) -> Point {
+    os.unwrap_or(tracked)
+}
+
 /// Platform state shared by the pre-run facade and the running event loop.
 struct PlatformState {
     windows: BTreeMap<WindowId, WindowEntry>,
@@ -424,14 +434,20 @@ impl PlatformState {
                     entry.scale,
                 )))
             }
-            WinitWindowEvent::DroppedFile(path) => Some(file_dropped(
-                vec![path],
-                entry.translator.pointer_position(),
-            )),
-            WinitWindowEvent::HoveredFile(path) => Some(file_hovered(
-                vec![path],
-                entry.translator.pointer_position(),
-            )),
+            WinitWindowEvent::DroppedFile(path) => {
+                let position = drop_position(
+                    crate::native::pointer_position(&entry.window, entry.scale),
+                    entry.translator.pointer_position(),
+                );
+                Some(file_dropped(vec![path], position))
+            }
+            WinitWindowEvent::HoveredFile(path) => {
+                let position = drop_position(
+                    crate::native::pointer_position(&entry.window, entry.scale),
+                    entry.translator.pointer_position(),
+                );
+                Some(file_hovered(vec![path], position))
+            }
             WinitWindowEvent::HoveredFileCancelled => Some(file_left()),
             WinitWindowEvent::Occluded(occluded) => {
                 // Occlusion is tracked per window to hold back redraw
@@ -1687,6 +1703,16 @@ mod tests {
         let mut state = PlatformState::new();
         state.running = true;
         assert_eq!(state.loop_action(), LoopDecision::Continue);
+    }
+
+    #[test]
+    fn drop_position_prefers_the_os_position_and_keeps_the_tracked_fallback() {
+        let tracked = Point::new(3.0, 4.0);
+        assert_eq!(
+            drop_position(Some(Point::new(1.0, 2.0)), tracked),
+            Point::new(1.0, 2.0)
+        );
+        assert_eq!(drop_position(None, tracked), tracked);
     }
 
     #[test]

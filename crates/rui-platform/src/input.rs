@@ -40,6 +40,16 @@ pub(crate) fn logical_point(position: PhysicalPosition<f64>, scale: f32) -> Poin
     Point::new((position.x / scale) as f32, (position.y / scale) as f32)
 }
 
+/// Converts a bottom-left-origin point in logical pixels (AppKit window
+/// coordinates) into rust-ui's top-left-origin window coordinates.
+///
+/// AppKit window coordinates are already logical pixels on macOS, so only
+/// the y axis flips.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn top_left_point(x: f64, y: f64, height: f64) -> Point {
+    Point::new(x as f32, (height - y) as f32)
+}
+
 /// Converts a physical window size into logical pixels.
 pub(crate) fn logical_size(size: PhysicalSize<u32>, scale: f32) -> Size {
     let scale = sanitize_scale(scale);
@@ -910,6 +920,13 @@ mod tests {
             PhysicalPosition::new(0.0, 0.0),
         ));
         assert_eq!(cancel.phase, PointerPhase::Cancel);
+    }
+
+    #[test]
+    fn top_left_point_flips_the_y_axis() {
+        assert_eq!(top_left_point(10.0, 20.0, 100.0), Point::new(10.0, 80.0));
+        assert_eq!(top_left_point(0.0, 100.0, 100.0), Point::new(0.0, 0.0));
+        assert_eq!(top_left_point(5.0, 0.0, 100.0), Point::new(5.0, 100.0));
     }
 
     #[test]
