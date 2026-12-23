@@ -8350,6 +8350,17 @@ impl<'a> BuildCx<'a> {
             }
             if old.attributes != snapshot.attributes {
                 flags = flags | DirtyFlags::STYLE | DirtyFlags::ACCESS;
+                // The placeholder is painted into empty editors, so a change
+                // must repaint even though it never affects the layout size.
+                let placeholder = |attributes: &[(Cow<'static, str>, Cow<'static, str>)]| {
+                    attributes
+                        .iter()
+                        .find(|(name, _)| name.as_ref() == "placeholder")
+                        .map(|(_, value)| value.clone())
+                };
+                if placeholder(&old.attributes) != placeholder(&snapshot.attributes) {
+                    flags = flags | DirtyFlags::PAINT;
+                }
             }
             if old.label != snapshot.label {
                 flags = flags | DirtyFlags::ACCESS;

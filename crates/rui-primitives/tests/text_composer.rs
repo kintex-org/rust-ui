@@ -741,3 +741,30 @@ fn access_set_value_notifies_and_follows_the_controlled_value() {
     );
 }
 
+#[test]
+fn reactive_placeholder_repaints_the_field() {
+    let placeholder = signal(String::from("Type a long placeholder text"));
+    let target = placeholder;
+    let Some(mut app) = app(div().child(TextInput(
+        TextInputProps::builder()
+            .test_id("field")
+            .placeholder(target)
+            .build(),
+    ))) else {
+        return;
+    };
+    settle(&mut app);
+    let before = app.screenshot().unwrap();
+
+    // A shorter placeholder changes the painted pixels.
+    placeholder.set(String::from("X"));
+    settle(&mut app);
+    let after = app.screenshot().unwrap();
+
+    assert_eq!(before.width, after.width);
+    assert_eq!(before.height, after.height);
+    assert_ne!(
+        before.data, after.data,
+        "a reactive placeholder change must repaint the field"
+    );
+}
