@@ -15,3 +15,4 @@ mod ui;
 pub mod worker;
 
 pub use state::AppState;
+pub use ui::app_view;
