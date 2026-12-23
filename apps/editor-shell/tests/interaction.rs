@@ -367,3 +367,34 @@ fn console_shows_new_lines_beyond_the_limit() {
         "the newest line shows"
     );
 }
+
+/// A renamed object shows its new name in the search results while the row
+/// keeps its node: the row reads the name reactively from the scene.
+#[test]
+fn search_results_follow_a_rename() {
+    let Some(mut fx) = support::app() else {
+        return;
+    };
+    let id = fx.state.scene.get().objects()[0].id;
+    fx.state.set_active_by_id(Dock::Left, "search");
+    fx.app.advance_time(Duration::ZERO).expect("frame");
+    let row = fx
+        .app
+        .query_one(&Query::by_test_id(format!("search-result-{id}")))
+        .expect("search row");
+    let node = row.node_id();
+    assert_eq!(row.name.as_deref(), Some("Cube"));
+
+    fx.state.finish_rename(id, "Renamed");
+    fx.app.advance_time(Duration::ZERO).expect("frame");
+    let row = fx
+        .app
+        .query_one(&Query::by_test_id(format!("search-result-{id}")))
+        .expect("search row after rename");
+    assert_eq!(row.node_id(), node, "the row keeps its node");
+    assert_eq!(
+        row.name.as_deref(),
+        Some("Renamed"),
+        "the row shows the new name"
+    );
+}

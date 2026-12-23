@@ -639,8 +639,8 @@ fn search_panel(state: Rc<EditorState>) -> impl View {
                 .objects()
                 .iter()
                 .filter(|object| object.name.to_lowercase().contains(&needle))
-                .map(|object| (object.id, object.name.clone()))
-                .collect::<Vec<(ObjectId, String)>>()
+                .map(|object| object.id)
+                .collect::<Vec<ObjectId>>()
         })
     };
     let on_query = move |text: String| query.set(text);
@@ -661,8 +661,8 @@ fn search_panel(state: Rc<EditorState>) -> impl View {
                 label="Search results"
                 test_id="search-results"
             >
-                <For each={results} key=|entry| entry.0>
-                    {search_row(Rc::clone(&rows_state), item.0, item.1.clone())}
+                <For each={results} key=|id| *id>
+                    {search_row(Rc::clone(&rows_state), *item)}
                 </For>
             </div>
         </div>
@@ -670,13 +670,26 @@ fn search_panel(state: Rc<EditorState>) -> impl View {
 }
 
 /// A search result that selects the object on click.
-fn search_row(state: Rc<EditorState>, id: ObjectId, name: String) -> impl View {
+///
+/// The row reads the name reactively from the scene, so a renamed object
+/// shows its new name in place while the row keeps its node.
+fn search_row(state: Rc<EditorState>, id: ObjectId) -> impl View {
+    let name = {
+        let state = Rc::clone(&state);
+        memo(move || {
+            state
+                .scene
+                .get()
+                .object(id)
+                .map(|object| object.name.clone())
+                .unwrap_or_default()
+        })
+    };
     let on_click = move |_cx: &mut EventCtx<'_>| state.select(Some(id));
-    let label = name.clone();
     view! {
         <button
             role="listitem"
-            label={label}
+            label={name}
             test_id={format!("search-result-{id}")}
             class="cursor-pointer rounded-lg px-2.5 py-1.5 text-left text-sm outline-none hover:bg-zinc-100 focus:bg-zinc-100 dark:hover:bg-zinc-800 dark:focus:bg-zinc-800"
             on:click={on_click}
