@@ -1294,6 +1294,11 @@ impl HeadlessApp {
             for node in &output.a11y.nodes {
                 self.access.insert(node.id, node.clone());
             }
+            for (id, bounds) in &output.a11y.moved {
+                if let Some(node) = self.access.get_mut(id) {
+                    node.bounds = *bounds;
+                }
+            }
             for id in &output.a11y.removed {
                 self.access.remove(id);
             }

@@ -3897,3 +3897,47 @@ fn backdrop_blur_cached_under_clip_matches_uncached_scene() {
     );
     assert_eq!(count_scene_blurs(&cached_scene, true), 1);
 }
+
+#[test]
+fn scroll_moves_publish_bare_moves_instead_of_full_access_nodes() {
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(
+        div()
+            .class(cls("w-[200px] h-[100px] overflow-y-auto"))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("a")))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("b")))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("c")))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("d"))),
+    );
+    let mut layout = TestLayout::new();
+    let mut frame = |tree: &mut UiTree| {
+        let mut text = NoText;
+        let mut services = FrameServices::new(&mut layout, &mut text);
+        tree.frame(&mut services, Size::new(800.0, 600.0), 1.0, Instant::now())
+    };
+    let first = frame(&mut tree);
+    assert!(!first.a11y.nodes.is_empty());
+    assert!(first.a11y.moved.is_empty());
+
+    tree.handle_event(scroll_event(40.0));
+    let second = frame(&mut tree);
+    // A pure scroll moves the published nodes below the container; none of
+    // them is cloned into the update.
+    assert!(
+        second.a11y.nodes.is_empty(),
+        "a pure scroll clones no access nodes"
+    );
+    assert!(
+        !second.a11y.moved.is_empty(),
+        "the scrolled nodes are reported as moves"
+    );
+    for (id, bounds) in &second.a11y.moved {
+        assert_eq!(
+            tree.visual_bounds(*id),
+            Some(*bounds),
+            "the move carries the node's new window bounds"
+        );
+    }
+    // The scrolled container itself did not move.
+    assert!(!second.a11y.moved.iter().any(|(id, _)| *id == root));
+}

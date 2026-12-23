@@ -634,6 +634,7 @@ fn merge_frame_outputs(main: FrameOutput, overlay: FrameOutput) -> FrameOutput {
         scene.push_layer(layer.clone());
     }
     a11y.nodes.extend(overlay_a11y.nodes);
+    a11y.moved.extend(overlay_a11y.moved);
     a11y.removed.extend(overlay_a11y.removed);
     // One place decides the merged focus: a newly focused node beats a
     // cleared focus, and a clear in either root only wins when neither root
@@ -1816,10 +1817,12 @@ fn update_access(
             && let Some(cached) = state.access_nodes.get_mut(id)
         {
             // Nothing the node publishes changed except possibly its
-            // position, for example inside a scrolled container.
+            // position, for example inside a scrolled container. Send a bare
+            // move instead of a full copy; consumers apply it to their
+            // stored node.
             if cached.bounds != bounds {
                 cached.bounds = bounds;
-                update.upsert(cached.clone());
+                update.moved.push((*id, bounds));
             }
             continue;
         }

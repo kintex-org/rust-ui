@@ -570,6 +570,7 @@ fn merge_a11y(target: &mut AccessUpdate, source: &AccessUpdate) {
         return;
     }
     target.nodes.extend(source.nodes.iter().cloned());
+    target.moved.extend(source.moved.iter().copied());
     target.removed.extend(source.removed.iter().copied());
     if source.focus.is_some() {
         target.focus = source.focus;
@@ -1175,6 +1176,11 @@ impl WindowInspect {
         for node in &update.nodes {
             self.access.insert(node.id, node.clone());
         }
+        for (id, bounds) in &update.moved {
+            if let Some(node) = self.access.get_mut(id) {
+                node.bounds = *bounds;
+            }
+        }
         for id in &update.removed {
             self.access.remove(id);
         }
@@ -1267,6 +1273,11 @@ impl WindowBackend<'_> {
         };
         for node in &output.a11y.nodes {
             self.access.insert(node.id, node.clone());
+        }
+        for (id, bounds) in &output.a11y.moved {
+            if let Some(node) = self.access.get_mut(id) {
+                node.bounds = *bounds;
+            }
         }
         for id in &output.a11y.removed {
             self.access.remove(id);
