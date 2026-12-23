@@ -3096,12 +3096,12 @@ pub struct ExternalTarget<'a> {
 impl WgpuRenderer {
     /// Renders a scene into a caller-provided target texture through the same
     /// target path as [`Renderer::render`]: pipelines are selected for
-    /// `target.format`, and when the scene contains backdrop blurs while the
-    /// target cannot be copied (its format differs from [`OFFSCREEN_FORMAT`]
-    /// or `copy_src` is false), the scene renders into an intermediate
-    /// texture that is transferred to the target at the end. Nothing is
-    /// presented; the caller reads the target back through its own copy
-    /// usage.
+    /// `target.format`, and when the scene contains a backdrop blur that copies
+    /// out of the target while the target cannot be copied (its format differs
+    /// from [`OFFSCREEN_FORMAT`] or `copy_src` is false), the scene renders
+    /// into an intermediate texture that is transferred to the target at the
+    /// end. Nothing is presented; the caller reads the target back through its
+    /// own copy usage.
     ///
     /// # Example
     ///
@@ -3171,11 +3171,14 @@ impl WgpuRenderer {
 
     /// Decides whether the scene renders into an intermediate texture first.
     ///
-    /// Backdrop blurs copy out of the current target. When the target cannot
-    /// be copied (format mismatch with [`OFFSCREEN_FORMAT`] or no `COPY_SRC`),
-    /// the whole scene renders into an intermediate texture that is
-    /// transferred to the target at the end. Returns the intermediate slot
-    /// and the encoded transfer composite instance when a transfer is needed.
+    /// Only backdrop blurs that copy out of the target pass itself need a
+    /// copyable target; own-layer blurs and blurs inside offscreen layers read
+    /// pool textures, which always allow copies. When such a copy exists and
+    /// the target cannot be copied (format mismatch with [`OFFSCREEN_FORMAT`]
+    /// or no `COPY_SRC`), the whole scene renders into an intermediate texture
+    /// that is transferred to the target at the end. Returns the intermediate
+    /// slot and the encoded transfer composite instance when a transfer is
+    /// needed.
     fn plan_transfer(
         &mut self,
         plan: &mut FramePlan,
@@ -3185,13 +3188,12 @@ impl WgpuRenderer {
         height_px: u32,
         scale: f32,
     ) -> Result<Option<(usize, u32)>, RenderError> {
-        let has_blur = !plan.target_blurs.is_empty()
-            || plan
-                .offscreen
-                .iter()
-                .any(|offscreen| !offscreen.blurs.is_empty() || !offscreen.post.is_empty());
+        let copies_from_target = plan
+            .target_blurs
+            .iter()
+            .any(|attachment| attachment.cmd.copy.is_some());
         let copyable = format == OFFSCREEN_FORMAT && copy_src;
-        if !has_blur || copyable {
+        if !copies_from_target || copyable {
             return Ok(None);
         }
         // The intermediate target must match the frame viewport exactly: an

@@ -75,10 +75,6 @@ fn render_no_readback(
 
 /// Renders `scene` into a fresh target texture of `format` through the window
 /// path and reads it back as RGBA8 (swizzling BGRA formats).
-///
-/// The texture always carries `COPY_SRC` for the readback; `copy_src` controls
-/// what the window path believes about the target, which is what selects the
-/// intermediate-texture fallback.
 fn render_via(
     renderer: &mut WgpuRenderer,
     scene: &Scene,
@@ -86,13 +82,26 @@ fn render_via(
     copy_src: bool,
     text: &mut DummyText,
 ) -> Image {
+    render_via_sized(renderer, scene, format, copy_src, WIDTH, HEIGHT, text)
+}
+
+/// Like [`render_via`], with an explicit target size.
+fn render_via_sized(
+    renderer: &mut WgpuRenderer,
+    scene: &Scene,
+    format: TextureFormat,
+    copy_src: bool,
+    width: u32,
+    height: u32,
+    text: &mut DummyText,
+) -> Image {
     let device = renderer.device().clone();
     let queue = renderer.context().queue().clone();
     let texture = device.create_texture(&rui_render::wgpu::TextureDescriptor {
         label: Some("rui-render test target"),
         size: Extent3d {
-            width: WIDTH,
-            height: HEIGHT,
+            width,
+            height,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -113,15 +122,15 @@ fn render_via(
     expect_ok(renderer.render_to_texture(
         scene,
         &target,
-        Size::new(WIDTH as f32, HEIGHT as f32),
+        Size::new(width as f32, height as f32),
         1.0,
         text,
     ));
 
-    let bytes_per_row = 256u32;
+    let bytes_per_row = (width * 4).div_ceil(256) * 256;
     let readback = device.create_buffer(&rui_render::wgpu::BufferDescriptor {
         label: Some("rui-render test readback"),
-        size: u64::from(bytes_per_row) * u64::from(HEIGHT),
+        size: u64::from(bytes_per_row) * u64::from(height),
         usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
@@ -140,12 +149,12 @@ fn render_via(
             layout: TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(bytes_per_row),
-                rows_per_image: Some(HEIGHT),
+                rows_per_image: Some(height),
             },
         },
         Extent3d {
-            width: WIDTH,
-            height: HEIGHT,
+            width,
+            height,
             depth_or_array_layers: 1,
         },
     );
@@ -171,11 +180,11 @@ fn render_via(
         .slice(..)
         .get_mapped_range()
         .expect("mapped readback range");
-    let mut data = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
-    for y in 0..HEIGHT as usize {
-        for x in 0..WIDTH as usize {
+    let mut data = vec![0u8; (width * height * 4) as usize];
+    for y in 0..height as usize {
+        for x in 0..width as usize {
             let src = y * bytes_per_row as usize + x * 4;
-            let dst = (y * WIDTH as usize + x) * 4;
+            let dst = (y * width as usize + x) * 4;
             if bgra {
                 data[dst] = mapped[src + 2];
                 data[dst + 1] = mapped[src + 1];
@@ -189,8 +198,8 @@ fn render_via(
     drop(mapped);
     readback.unmap();
     Image {
-        width: WIDTH,
-        height: HEIGHT,
+        width,
+        height,
         data,
     }
 }
@@ -296,6 +305,89 @@ fn external_target_matches_capture_without_blur() {
             assert_eq!(pixel(&nocopy, x, y), expected, "nocopy pixel ({x}, {y})");
         }
     }
+}
+
+/// One own-layer (`backdrop: false`) 20x20 blur: the layer renders offscreen
+/// and is blurred before it is composited; nothing copies from the target.
+fn own_blur_scene() -> Scene {
+    scene(vec![
+        SceneItem::Quad(quad(0.0, 0.0, 20.0, 20.0, RED)),
+        SceneItem::Blur(Blur {
+            rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+            radii: Corners::ZERO,
+            radius: 4.0,
+            backdrop: false,
+        }),
+    ])
+}
+
+#[test]
+fn own_layer_blur_on_a_bgra_target_needs_no_intermediate() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let mut text = DummyText::new();
+    let blurred_scene = own_blur_scene();
+    // Direct path on a copyable target never plans a transfer.
+    let direct = render_via_sized(
+        &mut renderer,
+        &blurred_scene,
+        OFFSCREEN_FORMAT,
+        true,
+        40,
+        40,
+        &mut text,
+    );
+    let (direct_passes, direct_textures) = renderer.frame_diagnostics();
+    // A Bgra8 target cannot be copied, but an own-layer blur never copies
+    // from the target, so it must render directly as well: same passes, same
+    // pooled textures, and no window-sized exact intermediate (40 is no
+    // multiple of the 64 pixel pool alignment).
+    let bgra = render_via_sized(
+        &mut renderer,
+        &blurred_scene,
+        TextureFormat::Bgra8Unorm,
+        true,
+        40,
+        40,
+        &mut text,
+    );
+    let (bgra_passes, bgra_textures) = renderer.frame_diagnostics();
+    assert_eq!(bgra_passes, direct_passes, "render pass count");
+    assert_eq!(bgra_textures, direct_textures, "pooled texture count");
+    let sizes = renderer.offscreen_texture_sizes();
+    assert!(
+        sizes.iter().all(|&(w, h)| w != 40 || h != 40),
+        "window-sized intermediate was pooled: {sizes:?}"
+    );
+    for y in 0..40 {
+        for x in 0..40 {
+            let expected = pixel(&direct, x, y);
+            let actual = pixel(&bgra, x, y);
+            assert!(
+                max_delta(actual, expected) <= 1,
+                "bgra pixel ({x}, {y}): {actual:?} differs from direct {expected:?}"
+            );
+        }
+    }
+    // The scene actually blurred: a sharp render keeps full alpha at the quad
+    // edge, the blurred one fades it out.
+    let sharp_scene = scene(vec![SceneItem::Quad(quad(0.0, 0.0, 20.0, 20.0, RED))]);
+    let sharp = render_via_sized(
+        &mut renderer,
+        &sharp_scene,
+        OFFSCREEN_FORMAT,
+        true,
+        40,
+        40,
+        &mut text,
+    );
+    assert_eq!(pixel(&sharp, 19, 10), [255, 0, 0, 255]);
+    let blurred_edge = pixel(&direct, 19, 10);
+    assert!(
+        blurred_edge[3] < 200,
+        "own-layer blur should fade the quad edge, got {blurred_edge:?}"
+    );
 }
 
 #[test]

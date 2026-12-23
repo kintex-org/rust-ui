@@ -799,9 +799,11 @@ is inserted, and draws the blurred result at the bottom into the layer: it lies 
 that group, is masked with its transform and inserted with its opacity.
 To do this, such layers are taken inline into the enclosing pass (after its
 previous draws, before the composite). Translation and scaling are exact; for
-rotation, the axis-aligned bounding box counts as the copied region. If `COPY_SRC` is missing on the
-window target, a scene with blur renders into an
-intermediate target and transfers at the end (premultiplied alpha is preserved).
+rotation, the axis-aligned bounding box counts as the copied region. If `COPY_SRC` is
+missing on the window target, a scene whose backdrop blur copies out of the
+target renders into an intermediate target and transfers at the end
+(premultiplied alpha is preserved); an own-layer blur alone does not force the
+intermediate.
 With
 `backdrop: false`, the layer itself is blurred before it is inserted, and it may
 bleed past the element boundary. The radius is the CSS standard deviation times the
