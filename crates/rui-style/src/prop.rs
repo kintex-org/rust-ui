@@ -1394,8 +1394,40 @@ pub enum Prop {
     FontWeight(u16),
     /// Sets the font style.
     FontStyle(FontStyle),
-    /// Sets the line height.
+    /// Sets the line height directly, as produced by the
+    /// `text-<size>/<line-height>` slash form. Does not affect other
+    /// line height declarations.
     LineHeight(LineHeight),
+    /// Sets the line height from a `leading-*` utility.
+    ///
+    /// The last matching `ExplicitLineHeight` also supplies the value that
+    /// `ImpliedLineHeight` declarations resolve to, so an explicit `leading-*`
+    /// wins over the line height implied by `text-*` size tokens regardless
+    /// of order or breakpoint variants.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_style::{LineHeight, Prop};
+    ///
+    /// const LEADING_NONE: Prop = Prop::ExplicitLineHeight(LineHeight::Multiplier(1.0));
+    /// assert!(matches!(LEADING_NONE, Prop::ExplicitLineHeight(_)));
+    /// ```
+    ExplicitLineHeight(LineHeight),
+    /// Sets the line height implied by a `text-*` size token.
+    ///
+    /// Resolves to the last matching `ExplicitLineHeight` value when a
+    /// `leading-*` utility matches, and to its own value otherwise.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_style::{LineHeight, Prop};
+    ///
+    /// const TEXT_SM: Prop = Prop::ImpliedLineHeight(LineHeight::Rem(1.25));
+    /// assert!(matches!(TEXT_SM, Prop::ImpliedLineHeight(_)));
+    /// ```
+    ImpliedLineHeight(LineHeight),
     /// Sets extra letter spacing in logical pixels.
     LetterSpacing(f32),
     /// Sets extra letter spacing in em, resolved against the final font size.

@@ -10,7 +10,8 @@ use rui_core::FrameServices;
 use rui_core::access::AccessRole;
 use rui_core::canvas::{CanvasContext, CanvasDraw};
 use rui_core::events::{
-    InputEvent, Key, KeyEvent, KeyState, NamedKey, PointerEvent, PointerPhase, ScrollEvent,
+    Event, InputEvent, Key, KeyEvent, KeyState, NamedKey, PointerEvent, PointerKind, PointerPhase,
+    ScrollEvent,
 };
 use rui_core::geom::{Insets, Point, Rect, Size};
 use rui_core::reactive::signal;
@@ -21,7 +22,7 @@ use rui_core::traits::{
     NodeLayout, ParagraphStyle, Preedit, SelectionMode, TextDecorationLine, TextEditor, TextError,
     TextHit, TextLayout, TextSelection, TextSpan, TextStyle, TextSystem,
 };
-use rui_core::tree::UiTree;
+use rui_core::tree::{NodeId, UiTree};
 use rui_core::view::{AnyView, Children, For, Show, canvas, div, surface, svg, text};
 use rui_style::{Class, ComputedStyle, Position, Rgba, TextAlign, Theme, parse_class};
 
@@ -3898,6 +3899,32 @@ fn backdrop_blur_cached_under_clip_matches_uncached_scene() {
     assert_eq!(count_scene_blurs(&cached_scene, true), 1);
 }
 
+fn touch(phase: PointerPhase, x: f32, y: f32, delta: Point) -> InputEvent {
+    let mut event = PointerEvent::new(phase, Point::new(x, y));
+    event.kind = PointerKind::Touch;
+    event.delta = delta;
+    InputEvent::Pointer(event)
+}
+
+/// Mounts a scroll container with 200px of content in a 100px viewport and
+/// frames it once so the scroll metrics are computed.
+fn touch_scroll_container(
+    configure: impl FnOnce(rui_core::view::Element) -> rui_core::view::Element,
+) -> (UiTree, NodeId, TestLayout) {
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(configure(
+        div()
+            .class(cls("w-[200px] h-[100px] overflow-y-auto"))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("a")))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("b")))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("c")))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("d"))),
+    ));
+    let mut layout = TestLayout::new();
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    (tree, root, layout)
+}
+
 #[test]
 fn scroll_moves_publish_bare_moves_instead_of_full_access_nodes() {
     let mut tree = UiTree::new();
@@ -3987,4 +4014,118 @@ fn scroll_reuses_cached_paint_bounds_of_unchanged_rows() {
     tree.handle_event(scroll_event(-40.0));
     let third = frame(&mut tree);
     assert_eq!(third.scene, first.scene);
+}
+
+#[test]
+fn touch_drag_scrolls_an_unclaimed_container_without_click() {
+    let clicks = Rc::new(Cell::new(0_u32));
+    let clicks_clone = clicks.clone();
+    let (mut tree, root, _layout) = touch_scroll_container(|div| {
+        div.on(Event::Click, move |_cx| {
+            clicks_clone.set(clicks_clone.get() + 1)
+        })
+    });
+
+    // Finger down inside the container, then a drag upward beyond the slop.
+    tree.handle_event(touch(PointerPhase::Down, 100.0, 80.0, Point::ZERO));
+    tree.handle_event(touch(
+        PointerPhase::Move,
+        100.0,
+        70.0,
+        Point::new(0.0, -10.0),
+    ));
+    tree.handle_event(touch(
+        PointerPhase::Move,
+        100.0,
+        50.0,
+        Point::new(0.0, -20.0),
+    ));
+    assert_eq!(
+        tree.scroll_offset(root).y,
+        30.0,
+        "the content follows the finger: dragging up scrolls toward the end"
+    );
+
+    // The release ends the scroll gesture without a click.
+    tree.handle_event(touch(PointerPhase::Up, 100.0, 50.0, Point::ZERO));
+    assert_eq!(clicks.get(), 0, "a touch scroll must not end in a click");
+}
+
+#[test]
+fn touch_tap_and_small_move_still_click() {
+    let clicks = Rc::new(Cell::new(0_u32));
+    let clicks_clone = clicks.clone();
+    let (mut tree, root, _layout) = touch_scroll_container(|div| {
+        div.on(Event::Click, move |_cx| {
+            clicks_clone.set(clicks_clone.get() + 1)
+        })
+    });
+
+    // A tap without movement clicks.
+    tree.handle_event(touch(PointerPhase::Down, 100.0, 25.0, Point::ZERO));
+    tree.handle_event(touch(PointerPhase::Up, 100.0, 25.0, Point::ZERO));
+    assert_eq!(clicks.get(), 1, "a tap still clicks");
+
+    // A move below the touch slop still counts as a tap and does not scroll.
+    tree.handle_event(touch(PointerPhase::Down, 100.0, 25.0, Point::ZERO));
+    tree.handle_event(touch(
+        PointerPhase::Move,
+        100.0,
+        20.0,
+        Point::new(0.0, -5.0),
+    ));
+    tree.handle_event(touch(PointerPhase::Up, 100.0, 20.0, Point::ZERO));
+    assert_eq!(clicks.get(), 2, "a move below the touch slop still clicks");
+    assert_eq!(tree.scroll_offset(root).y, 0.0);
+}
+
+#[test]
+fn touch_drag_on_a_claimed_press_does_not_scroll() {
+    // A default-prevented press claims the touch.
+    let (mut tree, root, _layout) =
+        touch_scroll_container(|div| div.on(Event::Press, |cx| cx.prevent_default()));
+    tree.handle_event(touch(PointerPhase::Down, 100.0, 80.0, Point::ZERO));
+    tree.handle_event(touch(
+        PointerPhase::Move,
+        100.0,
+        40.0,
+        Point::new(0.0, -40.0),
+    ));
+    assert_eq!(
+        tree.scroll_offset(root),
+        Point::ZERO,
+        "a default-prevented press claims the touch"
+    );
+
+    // A press that captures the pointer claims the touch.
+    let (mut tree, root, _layout) =
+        touch_scroll_container(|div| div.on(Event::Press, |cx| cx.capture_pointer()));
+    tree.handle_event(touch(PointerPhase::Down, 100.0, 80.0, Point::ZERO));
+    tree.handle_event(touch(
+        PointerPhase::Move,
+        100.0,
+        40.0,
+        Point::new(0.0, -40.0),
+    ));
+    assert_eq!(
+        tree.scroll_offset(root),
+        Point::ZERO,
+        "a captured press claims the touch"
+    );
+
+    // A drag handler claims the touch.
+    let (mut tree, root, _layout) =
+        touch_scroll_container(|div| div.on(Event::DragStart, |_cx| {}));
+    tree.handle_event(touch(PointerPhase::Down, 100.0, 80.0, Point::ZERO));
+    tree.handle_event(touch(
+        PointerPhase::Move,
+        100.0,
+        40.0,
+        Point::new(0.0, -40.0),
+    ));
+    assert_eq!(
+        tree.scroll_offset(root),
+        Point::ZERO,
+        "a running drag handler claims the touch"
+    );
 }

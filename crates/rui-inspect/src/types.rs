@@ -146,6 +146,7 @@ pub(crate) fn is_known_role(role: &str) -> bool {
 /// assert_eq!(query.test_id.as_deref(), Some("increment"));
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Query {
     /// Required accessibility role in snake_case, for example `"button"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -270,6 +271,7 @@ impl fmt::Display for Query {
 /// ```
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum Target {
     /// Resolves to the bounds center of the single matching element.
     Query {
@@ -297,6 +299,7 @@ pub enum Target {
 /// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[serde(deny_unknown_fields)]
 pub struct ModifierState {
     /// Shift key is held.
     pub shift: bool,
@@ -440,6 +443,7 @@ pub struct TreeNode {
 /// assert_eq!(TreeRequest::default().max_depth, None);
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TreeRequest {
     /// Maximum nesting depth to include; `None` means the whole tree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -460,6 +464,7 @@ pub struct TreeRequest {
 /// assert!(request.element.is_some());
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScreenshotRequest {
     /// Optional query selecting one element to capture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -497,6 +502,7 @@ pub struct Screenshot {
 /// assert!(request.path.is_some());
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StateRequest {
     /// Optional component or signal path filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -584,6 +590,7 @@ pub struct StateSnapshot {
 /// assert_eq!(request.class, "flex bg-zinc-100");
 /// ```
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SetClassRequest {
     /// Query selecting exactly one element whose class list changes.
     pub target: Query,

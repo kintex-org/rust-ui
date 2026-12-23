@@ -149,6 +149,11 @@ impl TextSelectionState {
     pub(crate) fn cancel_drag(&mut self) {
         self.drag = None;
     }
+
+    /// Returns whether a selection drag is running.
+    pub(crate) fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
 }
 
 struct StaticSelection {

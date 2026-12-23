@@ -171,6 +171,14 @@ Further fields and rules:
   multiplied by the element's final `font_size` after all props;
   `Prop::LetterSpacing(f32)` remains logical pixels. Percentage font sizes refer to
   the inherited parent size.
+- Line height declarations use three `Prop` variants: `Prop::LineHeight` sets
+  the line height directly (the `text-<size>/<line-height>` slash form),
+  `Prop::ExplicitLineHeight` carries a `leading-*` utility, and
+  `Prop::ImpliedLineHeight` carries the line height implied by a `text-*` size
+  token. An `ImpliedLineHeight` resolves to the last matching
+  `ExplicitLineHeight` value when a `leading-*` matches, and to its own value
+  otherwise, so `leading-none md:text-sm` keeps `leading-none` at the
+  breakpoint while `text-sm/6 md:text-lg` resolves to the `lg` line height.
 - The window root is resolved in `frame_root_inner` with
   `line_height = LineHeight::Multiplier(1.5)` as the inherited starting value
   (Tailwind preflight): text without its own `text-*` or `leading-*` class inherits the
@@ -220,7 +228,10 @@ Further fields and rules:
 - Additional `Prop` variants for resetting optional fields:
   `ClearAspectRatio`, `ClearLineClamp`, `ClearAnimation`, `ClearGradient`,
   `ClearGridColumnStart/End`, `ClearGridRowStart/End`; also added are
-  `Prop::LetterSpacingEm`, `Prop::AnimationWithKeyframes` (carries theme keyframes
+  `Prop::LetterSpacingEm`, `Prop::ExplicitLineHeight` (`leading-*`) and
+  `Prop::ImpliedLineHeight` (`text-*` token line height, yields to the last
+  matching `ExplicitLineHeight`),
+  `Prop::AnimationWithKeyframes` (carries theme keyframes
   for macro and runtime classes) and the `Length` payloads of the width, offset
   and blur props. `ComputedStyle::animation_keyframes` holds the theme keyframes
   belonging to the animation descriptor. `ComputedStyle` keeps all
@@ -1210,6 +1221,10 @@ other modules use safe wrappers.
   sibling list contains a sticky node, stable child order), transform inverse,
   overflow clips including radii,
   `display: none` and `pointer-events-none` (children are checked before the self test;
+  sibling lists without fragment children or a z-order effect between the
+  siblings iterate the stored child order directly instead of allocating and
+  sorting a copy — the results are identical, and a point outside a clipped
+  node's clip skips its whole subtree;
   multiple roots in reverse mount order). Inline descendants of a rich text node
   are hit-tested against their stored line fragments instead of their union
   `bounds`: a link wrapped over two lines is hittable on both line fragments and
@@ -1233,7 +1248,11 @@ other modules use safe wrappers.
   remains hittable on the border even with `overflow-hidden`; children are clipped to the
   padding box (minus border, radii reduced by the border).
   Pointer capture
-  redirects move/release to the capture node and is implicitly released after `Up` and `Cancel`;
+  redirects move/release to the capture node and is implicitly released after a
+  primary `Up` and after `Cancel`; the release of another button still delivers
+  its `Release` event but tears down neither the primary press, drag, text
+  selection, nor capture (a capture started by that button's own press is
+  released again by its release, so no stale capture remains).
   `PointerPhase::Leave` only clears hover and ends neither press
   nor drag. Window focus loss does not end a press or drag because the platform keeps
   delivering moves and the release while the button is held; instead, a mouse `Move`
@@ -1241,18 +1260,31 @@ other modules use safe wrappers.
   dispatched: `Release` goes to the captured or pressed target without a `Click`,
   pressed/active state is cleared, and the engine's drag, text-selection drag, and
   window-drag-press states are reset. Touch and pen moves carry no mouse buttons and
-  never trigger this rule. Click sequences yield `Click`, `DoubleClick` and `TripleClick` with a
+  never trigger this rule. An unclaimed touch drag — no drag handler ran, no pointer
+  capture, no default-prevented press, no running text-selection drag — scrolls once
+  the finger moves beyond an 8px slop: each move scrolls the press target's scroll
+  chain by the negated finger delta so the content follows the finger, and the
+  gesture does not end in a `Click`. Taps (also with sub-slop movement) and claimed
+  gestures such as sliders, resizable handles, and text fields keep their existing
+  behavior. Click sequences yield `Click`, `DoubleClick` and `TripleClick` with a
   window of 500 ms (after that the count starts over; after the third click the
   next begins at 1). `Click` goes to the nearest common ancestor of press
   and release target (fragments are skipped where possible); on press, the
   ancestor chain is stored, and removed targets fall back to the next still
-  living ancestor for click, pressed state (`active:`) and drag.
+  living ancestor for click, pressed state (`active:`), drag, and hover (the
+  hovered node falls back to its nearest surviving ancestor, so surviving
+  ancestors keep their hover chain without a second `PointerEnter` or a
+  missing `PointerLeave`).
   Hover chains yield `PointerEnter`/`PointerLeave`; drag starts after 3 px of movement
   (`DragStart`, `Drag`, `DragEnd`); the subsequent click is only suppressed if
   a `DragStart` handler actually ran or another node captured the pointer.
   File drop yields `DragStart`/`Drag`/`DragEnd` and `Drop`.
 - Focus: tab order sorts positive `tabindex` ascending before `0` in
   document order; negative, `disabled` and `display: none` are skipped.
+  Tab from a focused node that is no tab candidate (for example
+  `tabindex=-1`) continues from that node's position in document order in
+  both directions, also inside focus traps, instead of jumping to the
+  start or end.
   `focus_visible` follows `:focus-visible` in the browser: set after keyboard focus
   (`Tab`), not after pointer focus. Programmatic focus (`NodeRef::focus`,
   `EventCtx::focus`, initial focus of scopes and overlays) sets it as long as the
@@ -1537,10 +1569,14 @@ shared state; timers are thus testable without window and GPU.
   event); before the first frame/event, the fallback `Instant::now()`.
 
 At the beginning of every frame, `run_due_timers(now)` runs (pipeline.rs, before
-`apply_requests`): due timers (`deadline <= now`) are removed from the queue,
-sorted by `(deadline, TimerId)` and their callbacks executed in one
-`batch`; afterwards `force_frame` is set so that the effects become visible in the
-same frame. Pending timers report via
+`apply_requests`): the due timers (`deadline <= now`) are snapshotted in
+`(deadline, TimerId)` order, but each callback is taken out of the queue only
+just before it runs, so a callback can still cancel another due timer; the
+callbacks execute in one `batch`. Timers scheduled during the run are not part
+of the snapshot and wait for the next frame, so a callback that reschedules
+itself with an already due deadline cannot loop within one frame. Afterwards
+`force_frame` is set when a callback ran, so that the effects become visible in
+the same frame. Pending timers report via
 `next_timer_wakeup()` (earliest deadline) and do not mark the tree as needing a frame
 before their due time. The pipeline mixes this wakeup into
 `FrameOutput::next_wakeup` (earliest wakeup wins) — in the single-root path
@@ -2733,7 +2769,10 @@ running process.
   programmatic focus whose `focus-visible` follows the last input.
   `TreeHandle::request_focus(node, visible)` explicitly determines it; it and
   `TreeHandle::blur()` run via `set_focus` and dispatch `Focus`/`Blur` events
-  like pointer or tab focus.
+  like pointer or tab focus. A focus change dispatches `Blur` to the old node
+  first; `Focus` reaches the new target only when it is still the focused node
+  afterwards, because a `Blur` handler can move the focus again through
+  `EventCtx::focus` (applied at the end of the `Blur` dispatch).
 - `Node::classes()`, `attributes()` and `label()` return evaluated, own values
   (`Vec<Class>`, `Vec<(Cow, Cow)>`, `Option<String>`) because the bindings
   are evaluated reactively. `NodeKind::Text` continues to store `Prop<String>`.
@@ -2955,6 +2994,9 @@ HTTP worker thread repeats the check via the channel (default interval 10 ms) an
 ends the call at `timeout_ms` with `RUI9010`. `InspectLimits::max_wait_timeout_ms`
 (default 60,000 ms) limits the argument: the tool schema names it as `maximum`;
 larger values are rejected with JSON-RPC error `-32602` (Invalid Params).
+The `steps` argument of `drag` is limited to 1000 (`MAX_DRAG_STEPS`) so a
+hostile value cannot freeze the UI thread: the tool schema names `minimum` 0
+and `maximum` 1000, and larger values are rejected with `-32602`.
 If the client closes the connection, the worker ends the wait loop instead of further
 waking the UI thread.
 
@@ -2991,7 +3033,10 @@ JSON schemas for all twelve tools (`tree`, `query`, `click`, `type`, `key`,
 use the standard codes `-32700` (Parse Error), `-32600` (Invalid Request), `-32601`
 (Method Not Found), `-32602` (Invalid Params) and `-32603` (Internal Error).
 Invalid JSON yields HTTP 400 with `-32700`; unknown methods/arguments yield
-HTTP 200 with JSON-RPC error. Backend errors are reported as MCP tool result with
+HTTP 200 with JSON-RPC error. Tool arguments are decoded strictly
+(`deny_unknown_fields`): an unknown field, also nested inside `query`,
+`target` or `modifiers`, is rejected with `-32602` instead of being ignored.
+Backend errors are reported as MCP tool result with
 `isError: true` and `{code, message}` in the text content; `wait_for` timeout with
 `RUI9010`.
 
