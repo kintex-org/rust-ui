@@ -49,10 +49,22 @@ pub(crate) struct ProjectInfo {
     pub(crate) bins: Vec<String>,
 }
 
+/// The state of an app process after polling it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChildExit {
+    /// The process is still running.
+    Running,
+    /// The process exited with this code.
+    Exited(i32),
+    /// The process ended without a code, for example after a signal.
+    Signaled,
+}
+
 /// A running app process.
 pub(crate) trait DevChild {
-    /// Returns the exit code when the process has exited.
-    fn try_wait(&mut self) -> std::io::Result<Option<i32>>;
+    /// Polls the process: still running, exited with a code, or ended
+    /// without one.
+    fn try_wait(&mut self) -> std::io::Result<ChildExit>;
     /// Terminates the process and reaps it.
     fn kill(&mut self) -> std::io::Result<()>;
 }
@@ -498,7 +510,8 @@ fn run_session(
         let rebuild = loop {
             std::thread::sleep(config.poll);
             match child.try_wait() {
-                Ok(Some(status)) => {
+                Ok(ChildExit::Running) => {}
+                Ok(ChildExit::Exited(status)) => {
                     emit(
                         events,
                         config,
@@ -508,7 +521,10 @@ fn run_session(
                     );
                     return Ok(SessionEnd::AppExited(Some(status)));
                 }
-                Ok(None) => {}
+                Ok(ChildExit::Signaled) => {
+                    emit(events, config, Event::AppExited { status: None });
+                    return Ok(SessionEnd::AppExited(None));
+                }
                 Err(error) => {
                     emit(
                         events,
@@ -656,6 +672,7 @@ mod tests {
         exit_after_updates: Option<usize>,
         exit_after_waits: Option<usize>,
         exit_code: i32,
+        exit_signaled: bool,
         main_rs: PathBuf,
     }
 
@@ -712,7 +729,7 @@ mod tests {
     }
 
     impl DevChild for FakeChild {
-        fn try_wait(&mut self) -> std::io::Result<Option<i32>> {
+        fn try_wait(&mut self) -> std::io::Result<ChildExit> {
             let mut state = FakeState::lock(&self.state);
             state.wait_count += 1;
             if let Some(content) = state.writes.get(state.wait_count - 1).cloned() {
@@ -726,9 +743,13 @@ mod tests {
                     .exit_after_waits
                     .is_some_and(|limit| state.wait_count >= limit);
             if due {
-                Ok(Some(state.exit_code))
+                if state.exit_signaled {
+                    Ok(ChildExit::Signaled)
+                } else {
+                    Ok(ChildExit::Exited(state.exit_code))
+                }
             } else {
-                Ok(None)
+                Ok(ChildExit::Running)
             }
         }
 
@@ -788,6 +809,7 @@ mod tests {
                 exit_after_updates: None,
                 exit_after_waits: None,
                 exit_code: 0,
+                exit_signaled: false,
                 main_rs,
             }));
             let host = FakeHost {
@@ -1121,6 +1143,22 @@ mod tests {
             .expect("session runs");
         assert!(matches!(end, SessionEnd::AppExited(Some(101))));
         assert!(events.contains(&Event::AppExited { status: Some(101) }));
+    }
+
+    #[test]
+    fn a_signaled_app_exit_is_reported() {
+        let mut fixture = Fixture::new("signaled");
+        {
+            let mut state = FakeState::lock(&fixture.state);
+            state.exit_after_waits = Some(2);
+            state.exit_signaled = true;
+        }
+        let mut events = Vec::new();
+        let config = fixture.config();
+        let end = run_session(&mut fixture.host, &fixture.dir, None, &config, &mut events)
+            .expect("session runs");
+        assert!(matches!(end, SessionEnd::AppExited(None)));
+        assert!(events.contains(&Event::AppExited { status: None }));
     }
 
     #[test]

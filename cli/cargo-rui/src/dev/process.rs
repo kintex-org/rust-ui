@@ -15,7 +15,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use crate::dev::wire::{self, Connection};
-use crate::dev::{DevChild, DevConnection, DevHost, ProjectInfo};
+use crate::dev::{ChildExit, DevChild, DevConnection, DevHost, ProjectInfo};
 use crate::error::{Error, codes};
 use crate::json::Json;
 
@@ -245,8 +245,14 @@ struct RealChild {
 }
 
 impl DevChild for RealChild {
-    fn try_wait(&mut self) -> std::io::Result<Option<i32>> {
-        Ok(self.child.try_wait()?.and_then(|status| status.code()))
+    fn try_wait(&mut self) -> std::io::Result<ChildExit> {
+        Ok(match self.child.try_wait()? {
+            None => ChildExit::Running,
+            Some(status) => match status.code() {
+                Some(code) => ChildExit::Exited(code),
+                None => ChildExit::Signaled,
+            },
+        })
     }
 
     fn kill(&mut self) -> std::io::Result<()> {
