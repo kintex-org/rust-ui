@@ -90,6 +90,8 @@ keyboard focus:
 - **Keyboard:** Focus on the trigger opens immediately, Escape closes.
   The trigger refers to the content via `aria-describedby`.
 - **Pointer:** Hover opens after the delay, leaving closes immediately.
+  Pressing the trigger closes an open tooltip and cancels a pending open;
+  the tooltip stays closed until the pointer leaves and returns.
 - The content never takes focus and positions itself at the trigger via
   `Popper`.
 

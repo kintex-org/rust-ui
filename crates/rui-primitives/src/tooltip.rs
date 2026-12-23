@@ -8,7 +8,8 @@
 //!   Escape closes, and the trigger points at the content through
 //!   `aria-describedby`
 //! - Pointer: opens after the configured delay on hover; leaving closes
-//!   immediately
+//!   immediately, and pressing the trigger closes it and keeps it closed
+//!   until the pointer leaves and returns
 //! - Shared delay: after one tooltip closes, another tooltip in the same
 //!   provider opens without delay for the length of the skip window
 //! - Placement: anchored at the trigger through [`Popper`](crate::popper::Popper)
@@ -750,7 +751,9 @@ impl TriggerPropsBuilder {
 }
 
 /// Renders the trigger; hover opens after the delay, keyboard focus
-/// immediately, and `aria-describedby` points at the open content.
+/// immediately, a pointer press closes the tooltip and suppresses reopening
+/// until the pointer leaves and returns, and `aria-describedby` points at the
+/// open content.
 ///
 /// # Example
 ///
@@ -803,6 +806,9 @@ pub fn Trigger(props: TriggerProps) -> impl View {
                 move || if open.get() { Some(id.clone()) } else { None }
             };
             let node_ref = context.trigger.clone();
+            // A pointer press on the trigger closes the tooltip and suppresses
+            // reopening until the pointer leaves and returns.
+            let suppressed = Rc::new(Cell::new(false));
             PartRoot::new(as_child)
                 .class(class)
                 .role(Some(AccessRole::Button))
@@ -813,11 +819,12 @@ pub fn Trigger(props: TriggerProps) -> impl View {
                 .node_ref(node_ref)
                 .on(Event::PointerEnter, {
                     let context = context.clone();
+                    let suppressed = Rc::clone(&suppressed);
                     move |cx| {
                         // The tree re-runs the hover hit test after a frame and
                         // dispatches a synthetic enter; only a real pointer
                         // moving in counts as hover.
-                        if !matches!(cx.input(), InputEvent::Pointer(_)) {
+                        if !matches!(cx.input(), InputEvent::Pointer(_)) || suppressed.get() {
                             return;
                         }
                         request_open(
@@ -832,10 +839,29 @@ pub fn Trigger(props: TriggerProps) -> impl View {
                 })
                 .on(Event::PointerLeave, {
                     let context = context.clone();
+                    let suppressed = Rc::clone(&suppressed);
                     move |cx| {
                         if !matches!(cx.input(), InputEvent::Pointer(_)) {
                             return;
                         }
+                        suppressed.set(false);
+                        close_now(
+                            &context.set_open,
+                            &context.provider,
+                            &context.pending,
+                            &context.open,
+                            cx,
+                        );
+                    }
+                })
+                .on(Event::Press, {
+                    let context = context.clone();
+                    let suppressed = Rc::clone(&suppressed);
+                    move |cx| {
+                        if !matches!(cx.input(), InputEvent::Pointer(_)) {
+                            return;
+                        }
+                        suppressed.set(true);
                         close_now(
                             &context.set_open,
                             &context.provider,
@@ -847,10 +873,16 @@ pub fn Trigger(props: TriggerProps) -> impl View {
                 })
                 .on(Event::Focus, {
                     let context = context.clone();
+                    let suppressed = Rc::clone(&suppressed);
                     move |cx| {
                         // Tab focus arrives with a synthetic window event, a
-                        // pointer press with a pointer event.
+                        // pointer press with a pointer event. Keyboard focus
+                        // always opens; a pointer press focuses without
+                        // reopening what the press just closed.
                         let keyboard = !matches!(cx.input(), InputEvent::Pointer(_));
+                        if !keyboard && suppressed.get() {
+                            return;
+                        }
                         request_open(
                             &context.open,
                             &context.set_open,

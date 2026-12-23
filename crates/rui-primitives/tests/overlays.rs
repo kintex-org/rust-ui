@@ -823,25 +823,29 @@ fn provider_delay_applies_again_after_the_window() {
 }
 
 /// Builds one uncontrolled tooltip whose open changes are logged.
-fn logged_tooltip(log: &Rc<RefCell<Vec<bool>>>) -> impl View {
+fn logged_tooltip(prefix: &str, log: &Rc<RefCell<Vec<bool>>>) -> impl View {
     use rui_primitives::tooltip::{Content, ContentProps, Root, RootProps, Trigger, TriggerProps};
     let changes = Rc::clone(log);
+    let root_id = format!("{prefix}-root");
+    let trigger_id = format!("{prefix}-trigger");
+    let content_id = format!("{prefix}-content");
     Root(
         RootProps::builder()
-            .test_id("tip-root")
+            .test_id(root_id)
+            .class(class("w-[200px] h-[40px]"))
             .on_open_change(move |open| log_state(&changes, open))
             .children(
                 Children::new()
                     .child(Trigger(
                         TriggerProps::builder()
                             .label("Help")
-                            .test_id("tip-trigger")
+                            .test_id(trigger_id)
                             .class(class("w-[80px] h-[30px]"))
                             .build(),
                     ))
                     .child(Content(
                         ContentProps::builder()
-                            .test_id("tip-content")
+                            .test_id(content_id)
                             .content(|| Children::new().child(text("Hint")))
                             .build(),
                     )),
@@ -855,7 +859,7 @@ fn removing_a_tooltip_with_a_pending_open_timer_does_not_panic() {
     use rui_core::events::PointerPhase;
 
     let log = Rc::new(RefCell::new(Vec::new()));
-    let mut harness = TreeHarness::new(logged_tooltip(&log));
+    let mut harness = TreeHarness::new(logged_tooltip("tip", &log));
     let trigger = harness.find("tip-trigger").expect("trigger");
     pointer_at(&mut harness, trigger, PointerPhase::Enter);
     assert!(
@@ -878,7 +882,7 @@ fn removing_the_tooltip_trigger_cancels_the_pending_open() {
     use rui_core::events::PointerPhase;
 
     let log = Rc::new(RefCell::new(Vec::new()));
-    let mut harness = TreeHarness::new(logged_tooltip(&log));
+    let mut harness = TreeHarness::new(logged_tooltip("tip", &log));
     let trigger = harness.find("tip-trigger").expect("trigger");
     pointer_at(&mut harness, trigger, PointerPhase::Enter);
     assert!(
@@ -894,6 +898,120 @@ fn removing_the_tooltip_trigger_cancels_the_pending_open() {
         "the pending open never fires after the trigger unmounted"
     );
     assert!(log.borrow().is_empty(), "no app callback runs");
+}
+
+#[test]
+fn pressing_the_trigger_closes_the_tooltip_until_the_pointer_returns() {
+    use rui_core::events::PointerPhase;
+
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut harness = TreeHarness::new(logged_tooltip("tip", &log));
+    let trigger = harness.find("tip-trigger").expect("trigger");
+    let center = harness.tree.node(trigger).unwrap().bounds().center();
+
+    pointer_at(&mut harness, trigger, PointerPhase::Enter);
+    harness.advance(std::time::Duration::from_millis(800));
+    harness.frame();
+    assert!(
+        harness.find("tip-content").is_some(),
+        "hover opened the tooltip"
+    );
+    assert_eq!(log.borrow().as_slice(), [true]);
+
+    harness.pointer(PointerPhase::Down, center, true);
+    harness.pointer(PointerPhase::Up, center, false);
+    assert!(
+        harness.find("tip-content").is_none(),
+        "the press closed the tooltip"
+    );
+    assert_eq!(log.borrow().as_slice(), [true, false]);
+
+    harness.advance(std::time::Duration::from_millis(800));
+    harness.frame();
+    assert!(
+        harness.find("tip-content").is_none(),
+        "the press suppresses reopening while the pointer rests"
+    );
+    assert_eq!(log.borrow().as_slice(), [true, false]);
+
+    pointer_at(&mut harness, trigger, PointerPhase::Leave);
+    pointer_at(&mut harness, trigger, PointerPhase::Enter);
+    harness.advance(std::time::Duration::from_millis(800));
+    harness.frame();
+    assert!(
+        harness.find("tip-content").is_some(),
+        "the tooltip reopens after the pointer leaves and returns"
+    );
+}
+
+#[test]
+fn pressing_the_trigger_cancels_a_pending_open() {
+    use rui_core::events::PointerPhase;
+
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut harness = TreeHarness::new(logged_tooltip("tip", &log));
+    let trigger = harness.find("tip-trigger").expect("trigger");
+    let center = harness.tree.node(trigger).unwrap().bounds().center();
+
+    pointer_at(&mut harness, trigger, PointerPhase::Enter);
+    assert!(
+        harness.find("tip-content").is_none(),
+        "the open timer is pending"
+    );
+
+    harness.pointer(PointerPhase::Down, center, true);
+    harness.pointer(PointerPhase::Up, center, false);
+    harness.advance(std::time::Duration::from_millis(800));
+    harness.frame();
+    assert!(
+        harness.find("tip-content").is_none(),
+        "the press canceled the pending open"
+    );
+    assert!(log.borrow().is_empty(), "no open callback runs");
+}
+
+#[test]
+fn keyboard_focus_still_opens_the_tooltip_after_a_press() {
+    use rui_core::events::{Modifiers, PointerPhase};
+
+    let first_log = Rc::new(RefCell::new(Vec::new()));
+    let second_log = Rc::new(RefCell::new(Vec::new()));
+    let mut harness = TreeHarness::new(
+        Children::new()
+            .child(logged_tooltip("first", &first_log))
+            .child(logged_tooltip("second", &second_log)),
+    );
+    let trigger = harness.find("first-trigger").expect("trigger");
+    let center = harness.tree.node(trigger).unwrap().bounds().center();
+
+    harness.pointer(PointerPhase::Down, center, true);
+    harness.pointer(PointerPhase::Up, center, false);
+    assert_eq!(
+        harness.focused(),
+        Some(trigger),
+        "the press focused the trigger"
+    );
+    assert!(
+        harness.find("first-content").is_none(),
+        "the press did not open the tooltip"
+    );
+
+    // Tab to the second trigger and back: keyboard focus opens immediately,
+    // even though the pointer never left the first trigger.
+    let mut shift = Modifiers::NONE;
+    shift.shift = true;
+    harness.key(NamedKey::Tab);
+    harness.key_with(NamedKey::Tab, shift);
+    assert_eq!(
+        harness.focused(),
+        Some(trigger),
+        "keyboard focus returned to the trigger"
+    );
+    assert!(
+        harness.find("first-content").is_some(),
+        "keyboard focus opens the tooltip immediately"
+    );
+    assert_eq!(first_log.borrow().as_slice(), [true]);
 }
 
 /// Returns a toast provider with a viewport and a short duration.
