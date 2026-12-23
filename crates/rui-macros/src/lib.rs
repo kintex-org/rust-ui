@@ -396,6 +396,45 @@ mod tests {
     }
 
     #[test]
+    fn view_rejects_unknown_role_literal_with_code() {
+        let error = view::expand(quote! {
+            <button role="bogus">"x"</button>
+        })
+        .expect_err("unknown role");
+        let message = error.to_string();
+        assert!(message.contains("RUI3007"), "{message}");
+        assert!(message.contains("bogus"), "{message}");
+    }
+
+    #[test]
+    fn view_role_attribute_replaces_the_tag_role_with_a_fallback() {
+        let dynamic = view::expand(quote! {
+            <button role={dynamic}>"x"</button>
+        })
+        .expect("dynamic role");
+        let rendered = dynamic.to_string();
+        assert!(rendered.contains("role_fallback"), "{rendered}");
+        assert!(rendered.contains("AccessRole :: Button"), "{rendered}");
+        assert!(rendered.contains(". attr (\"role\""), "{rendered}");
+
+        let literal = view::expand(quote! {
+            <button role="link">"x"</button>
+        })
+        .expect("known role literal");
+        let rendered = literal.to_string();
+        assert!(rendered.contains("AccessRole :: Link"), "{rendered}");
+        assert!(rendered.contains("role_fallback"), "{rendered}");
+
+        let plain = view::expand(quote! {
+            <button>"x"</button>
+        })
+        .expect("no role attribute");
+        let rendered = plain.to_string();
+        assert!(rendered.contains(". role ("), "{rendered}");
+        assert!(!rendered.contains("role_fallback"), "{rendered}");
+    }
+
+    #[test]
     fn view_source_errors_have_codes() {
         let error = view::expand(quote!(<div>)).expect_err("unclosed");
         assert!(error.to_string().contains("RUI3001"));

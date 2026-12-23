@@ -324,6 +324,10 @@ pub struct Node {
     pub(crate) handlers: Vec<(Event, EventHandler)>,
     pub(crate) capture_handlers: Vec<(Event, EventHandler)>,
     pub(crate) role: Option<AccessRole>,
+    /// Implicit role used when neither an explicit role nor a `role`
+    /// attribute resolves; `view!` sets the tag role here when the element
+    /// carries a `role` attribute.
+    pub(crate) role_fallback: Option<AccessRole>,
     pub(crate) label: Option<Prop<String>>,
     pub(crate) test_id: Option<String>,
     pub(crate) source_location: Option<SourceLocation>,
@@ -716,6 +720,7 @@ impl Node {
     pub(crate) fn resolved_role(&self) -> AccessRole {
         self.role
             .or_else(|| self.attribute("role").and_then(|v| role_from_name(&v)))
+            .or(self.role_fallback)
             .unwrap_or(match &self.kind {
                 NodeKind::Text { .. } => AccessRole::StaticText,
                 NodeKind::RichText => AccessRole::Paragraph,
@@ -6911,6 +6916,7 @@ impl UiTree {
             handlers: Vec::new(),
             capture_handlers: Vec::new(),
             role: None,
+            role_fallback: None,
             label: None,
             test_id: None,
             source_location: None,
@@ -8440,6 +8446,46 @@ fn rounded_rect_contains(size: Size, radii: Corners, point: Point) -> bool {
 mod tests {
     use super::*;
     use crate::view::div;
+
+    #[test]
+    fn dynamic_role_attribute_wins_and_falls_back_to_the_tag_role() {
+        // The shape view! emits for <button role={dynamic}>: the tag role as
+        // fallback plus the role attribute.
+        let mut tree = UiTree::new();
+        let known = tree.mount_view(div().role_fallback(AccessRole::Button).attr("role", "link"));
+        assert_eq!(
+            tree.node(known).unwrap().resolved_role(),
+            AccessRole::Link,
+            "a known dynamic value wins over the tag role"
+        );
+        let unknown = tree.mount_view(
+            div()
+                .role_fallback(AccessRole::Button)
+                .attr("role", "bogus"),
+        );
+        assert_eq!(
+            tree.node(unknown).unwrap().resolved_role(),
+            AccessRole::Button,
+            "an unknown dynamic value falls back to the tag role"
+        );
+        let explicit = tree.mount_view(
+            div()
+                .role(AccessRole::Dialog)
+                .role_fallback(AccessRole::Button)
+                .attr("role", "link"),
+        );
+        assert_eq!(
+            tree.node(explicit).unwrap().resolved_role(),
+            AccessRole::Dialog,
+            "an explicit role wins over the attribute and the fallback"
+        );
+        let plain = tree.mount_view(div().attr("role", "bogus"));
+        assert_eq!(
+            tree.node(plain).unwrap().resolved_role(),
+            AccessRole::Generic,
+            "without a tag role an unknown value resolves to the kind default"
+        );
+    }
 
     fn set_test_node(tree: &mut UiTree, id: NodeId, bounds: Rect, style: ComputedStyle) {
         let was_sticky = tree

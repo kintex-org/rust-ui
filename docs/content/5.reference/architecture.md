@@ -2024,7 +2024,12 @@ Syntax:
 - Intrinsic tags (`div`, `text`, `rich_text`, `img`, `svg`) become builders from
   `::rui::__rt::view::…`. Further HTML-like tags map to `div` with
   matching attributes/roles for now (`<a>` gets role `Link`, `<span>` is a plain
-  `div`, and inside `<rich_text>` both act as inline elements).
+  `div`, and inside `<rich_text>` both act as inline elements). The implicit
+  tag roles come from `rui_template::TAG_ROLES`. An explicit `role` attribute
+  replaces the tag role: a known string literal becomes the explicit role, an
+  unknown string literal is a compile error (`RUI3007`), and a dynamic value
+  resolves at runtime — a known role name wins, any other value falls back to
+  the tag role (emitted as `.role_fallback(…)`).
 - `class="…"` is parsed at compile time, checked against utility table and theme
   and becomes `Class::from_static(source, &[…])` with static `StyleDecl`s. Unknown
   classes, missing tokens and wrong variants are compile errors with suggestion.

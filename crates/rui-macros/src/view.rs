@@ -11,7 +11,9 @@ use rui_template::{Attribute, ElementNode, Node, TagPath, expr_is_lit_str, parse
 
 use crate::Diagnostics;
 use crate::classgen::checked_class_source;
-use crate::theme::{RUI3001_VIEW_SYNTAX, RUI3002_UNKNOWN_EVENT, theme_dependency_tokens};
+use crate::theme::{
+    RUI3001_VIEW_SYNTAX, RUI3002_UNKNOWN_EVENT, RUI3007_UNKNOWN_ROLE, theme_dependency_tokens,
+};
 
 fn error(span: Span, code: &str, message: impl AsRef<str>) -> syn::Error {
     syn::Error::new(span, format!("{code}: {}", message.as_ref()))
@@ -222,12 +224,22 @@ fn class_attr_value(expr: &Expr, span: Span, diagnostics: &mut Diagnostics) -> T
     }
 }
 
-fn role_attr_value(attr: &Attribute, expr: &Expr) -> TokenStream {
-    if let Some(lit) = expr_is_lit_str(expr)
-        && let Some(variant) = role_variant(&lit.value())
-    {
-        let variant = Ident::new(variant, attr.name_span);
-        return quote!(.role(::rui::__rt::AccessRole::#variant));
+fn role_attr_value(attr: &Attribute, expr: &Expr, diagnostics: &mut Diagnostics) -> TokenStream {
+    if let Some(lit) = expr_is_lit_str(expr) {
+        match role_variant(&lit.value()) {
+            Some(variant) => {
+                let variant = Ident::new(variant, attr.name_span);
+                return quote!(.role(::rui::__rt::AccessRole::#variant));
+            }
+            None => {
+                diagnostics.push(error(
+                    lit.span(),
+                    RUI3007_UNKNOWN_ROLE,
+                    format!("unknown accessibility role `{}`", lit.value()),
+                ));
+                return TokenStream::new();
+            }
+        }
     }
     let name = LitStr::new("role", attr.name_span);
     let value = attr_value_string(expr);
@@ -301,7 +313,7 @@ fn patch_or_element_methods(
             }
         } else if name == "role" {
             if let Some(value) = &attr.value {
-                methods.extend(role_attr_value(attr, value));
+                methods.extend(role_attr_value(attr, value, diagnostics));
             }
         } else if name == "label" {
             let Some(value) = &attr.value else {
@@ -568,9 +580,16 @@ fn element_tokens(element: &ElementNode, diagnostics: &mut Diagnostics) -> Token
                         false,
                         diagnostics,
                     );
+                    let has_role_attr = element.attributes.iter().any(|attr| attr.name == "role");
                     let role = tag_role(name).map(|variant| {
                         let variant = Ident::new(variant, element.span);
-                        quote!(.role(::rui::__rt::AccessRole::#variant))
+                        if has_role_attr {
+                            // The explicit role attribute wins; the tag role only
+                            // applies when a dynamic value names no known role.
+                            quote!(.role_fallback(::rui::__rt::AccessRole::#variant))
+                        } else {
+                            quote!(.role(::rui::__rt::AccessRole::#variant))
+                        }
                     });
                     if name == "rich_text" {
                         quote!(
