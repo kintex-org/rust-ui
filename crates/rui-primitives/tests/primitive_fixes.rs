@@ -461,3 +461,108 @@ fn m7_reselecting_the_same_value_does_not_notify_on_change() {
     );
 }
 
+/// A popover with a close button and a focusable background button before it.
+fn popover_with_background(open: Signal<bool>, log: &Rc<RefCell<Vec<bool>>>) -> impl View {
+    let changes = Rc::clone(log);
+    let target = open;
+    div()
+        .class(class("w-[320px] h-[240px]"))
+        .child(
+            div()
+                .role(AccessRole::Button)
+                .test_id("background")
+                .class(class("w-[80px] h-[30px]")),
+        )
+        .child(popover::Root(
+            popover::RootProps::builder()
+                .open(open)
+                .on_open_change(move |value| {
+                    changes.borrow_mut().push(value);
+                    target.set(value);
+                })
+                .children(
+                    Children::new()
+                        .child(popover::Trigger(
+                            popover::TriggerProps::builder()
+                                .label("Details")
+                                .test_id("trigger")
+                                .class(class("w-[80px] h-[30px]"))
+                                .build(),
+                        ))
+                        .child(popover::Content(
+                            popover::ContentProps::builder()
+                                .test_id("content")
+                                .class(class("w-[60px] h-[80px]"))
+                                .content(|| {
+                                    Children::new().child(popover::Close(
+                                        popover::CloseProps::builder()
+                                            .label("Close")
+                                            .test_id("close")
+                                            .class(class("w-[60px] h-[24px]"))
+                                            .build(),
+                                    ))
+                                })
+                                .build(),
+                        )),
+                )
+                .build(),
+        ))
+}
+
+#[test]
+fn m4_outside_press_keeps_the_focus_on_the_clicked_control() {
+    let open = signal(false);
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut harness = TreeHarness::new(popover_with_background(open, &log));
+    let trigger = harness.find("trigger").expect("trigger");
+    harness.click(trigger);
+    harness.frame();
+    let close = harness.find("close").expect("close");
+    assert_eq!(
+        harness.focused(),
+        Some(close),
+        "focus moves into the popover"
+    );
+
+    let background = harness.find("background").expect("background");
+    harness.click(background);
+    for _ in 0..3 {
+        harness.frame();
+    }
+
+    assert!(
+        harness.find("content").is_none(),
+        "the outside press closes the popover"
+    );
+    assert_eq!(
+        harness.focused(),
+        Some(background),
+        "the clicked control keeps the focus instead of the trigger"
+    );
+}
+
+#[test]
+fn m4_tab_out_keeps_the_focus_on_the_tab_target() {
+    let open = signal(false);
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut harness = TreeHarness::new(popover_with_background(open, &log));
+    let trigger = harness.find("trigger").expect("trigger");
+    harness.click(trigger);
+    harness.frame();
+    assert_eq!(harness.focused(), harness.find("close"));
+
+    harness.key(NamedKey::Tab);
+    for _ in 0..3 {
+        harness.frame();
+    }
+
+    assert!(
+        harness.find("content").is_none(),
+        "the focus-outside dismiss closes the popover"
+    );
+    assert_eq!(
+        harness.focused(),
+        harness.find("background"),
+        "Tab keeps the focus on the element it moved to"
+    );
+}

@@ -7,7 +7,7 @@
 //! type-ahead buffer with its timer-driven reset, and the index arithmetic the
 //! list-based primitives share with the roving navigation.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -593,13 +593,23 @@ pub(crate) fn part_button(root: PartRoot, children: Children, activate: Rc<dyn F
 }
 
 /// Mounts a marker that requests focus for `target` when its owner is
-/// disposed.
-pub(crate) fn focus_on_cleanup(target: NodeRef) -> impl View {
+/// disposed, unless `skip` flags that the focus already moved on.
+///
+/// Overlays that dismiss on an outside pointer press or on focus leaving the
+/// content set `skip`: the focus then sits on the element the user interacted
+/// with, and pulling it back to the trigger would steal it from a clicked
+/// text field or a Tab target. Escape, a close button, and a toggle by the
+/// trigger leave `skip` clear, so the focus returns to the trigger.
+pub(crate) fn focus_on_cleanup(target: NodeRef, skip: Rc<Cell<bool>>) -> impl View {
     component(
         "overlay.FocusOnCleanup",
         SourceLocation::new(file!(), line!(), column!()),
         move || {
-            on_cleanup(move || target.focus());
+            on_cleanup(move || {
+                if !skip.get() {
+                    target.focus();
+                }
+            });
         },
     )
 }
