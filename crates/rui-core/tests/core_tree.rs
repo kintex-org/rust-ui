@@ -28,7 +28,7 @@ use rui_core::traits::{
     TextDecorationLine, TextEditor, TextError, TextHit, TextLayout, TextSpan, TextSystem,
     WindowCommand,
 };
-use rui_core::tree::{BuildCx, ColorScheme, DirtyFlags, NodeId, NodeKind, UiTree};
+use rui_core::tree::{BuildCx, ColorScheme, DirtyFlags, NodeId, NodeKind, TreeHandle, UiTree};
 use rui_core::view::{
     AnyView, Children, ElementPatch, For, NodeRef, Show, SourceLocation, Switch, View, component,
     div, rich_text, text,
@@ -2469,6 +2469,217 @@ fn click_double_triple_hover_and_drag_events() {
 }
 
 #[test]
+fn removing_the_hovered_node_keeps_the_hover_on_the_surviving_ancestor() {
+    let log = Rc::new(RefCell::new(Vec::<String>::new()));
+    let push = |log: &Rc<RefCell<Vec<String>>>, name: &'static str| {
+        let log = log.clone();
+        move |_cx: &mut rui_core::events::EventCtx<'_>| {
+            log.borrow_mut().push(String::from(name));
+        }
+    };
+    let inner_ref = NodeRef::new();
+    let mut tree = UiTree::new();
+    tree.mount_view(
+        div().class(cls("w-[200px] h-[200px]")).child(
+            div()
+                .class(cls("w-[200px] h-[200px]"))
+                .on(Event::PointerEnter, push(&log, "enter:outer"))
+                .on(Event::PointerLeave, push(&log, "leave:outer"))
+                .child(
+                    abs_box(0.0, 0.0, 100.0, 100.0, "")
+                        .node_ref(inner_ref.clone())
+                        .on(Event::PointerEnter, push(&log, "enter:inner"))
+                        .on(Event::PointerLeave, push(&log, "leave:inner")),
+                ),
+        ),
+    );
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    frame_size(&mut tree, &mut layout, &mut text, Size::new(300.0, 300.0));
+    let inner = inner_ref.id().unwrap();
+    let hover = |x: f32, y: f32| {
+        InputEvent::Pointer(PointerEvent::new(PointerPhase::Move, Point::new(x, y)))
+    };
+
+    tree.handle_event(hover(50.0, 50.0));
+    assert_eq!(
+        *log.borrow(),
+        vec![String::from("enter:outer"), String::from("enter:inner")]
+    );
+    log.borrow_mut().clear();
+
+    // Removing the hovered node falls back to the nearest surviving
+    // ancestor instead of clearing the hover.
+    tree.remove_subtree(inner);
+    tree.handle_event(hover(150.0, 150.0));
+    assert_eq!(
+        *log.borrow(),
+        Vec::<String>::new(),
+        "the surviving ancestor must not receive a second PointerEnter"
+    );
+
+    tree.handle_event(hover(250.0, 250.0));
+    assert_eq!(
+        *log.borrow(),
+        vec![String::from("leave:outer")],
+        "the surviving ancestor still receives its PointerLeave"
+    );
+}
+
+#[test]
+fn releasing_another_button_during_a_left_drag_keeps_the_primary_sequence() {
+    let log = Rc::new(RefCell::new(Vec::<String>::new()));
+    let push = |log: &Rc<RefCell<Vec<String>>>, name: &'static str| {
+        let log = log.clone();
+        move |_cx: &mut rui_core::events::EventCtx<'_>| {
+            log.borrow_mut().push(String::from(name));
+        }
+    };
+    let node_ref = NodeRef::new();
+    let press_log = log.clone();
+    let mut tree = UiTree::new();
+    tree.mount_view(
+        div()
+            .class(cls("w-[200px] h-[200px]"))
+            .node_ref(node_ref.clone())
+            .on(Event::Press, move |cx| {
+                press_log.borrow_mut().push(String::from("press"));
+                cx.capture_pointer();
+            })
+            .on(Event::Release, push(&log, "release"))
+            .on(Event::DragStart, push(&log, "drag-start"))
+            .on(Event::Drag, push(&log, "drag"))
+            .on(Event::DragEnd, push(&log, "drag-end"))
+            .on(Event::Click, push(&log, "click")),
+    );
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    frame_size(&mut tree, &mut layout, &mut text, Size::new(300.0, 300.0));
+    let node = node_ref.id().unwrap();
+    let event = |phase: PointerPhase, x: f32, y: f32, button: Option<MouseButton>, left: bool| {
+        let mut event = PointerEvent::new(phase, Point::new(x, y));
+        event.button = button;
+        event.buttons.left = left;
+        InputEvent::Pointer(event)
+    };
+
+    tree.handle_event(event(
+        PointerPhase::Down,
+        50.0,
+        50.0,
+        Some(MouseButton::Left),
+        true,
+    ));
+    tree.handle_event(event(PointerPhase::Move, 80.0, 50.0, None, true));
+    assert_eq!(tree.pointer_capture(), Some(node));
+    log.borrow_mut().clear();
+
+    // The right button is released while the left drag is still running.
+    tree.handle_event(event(
+        PointerPhase::Up,
+        80.0,
+        50.0,
+        Some(MouseButton::Right),
+        true,
+    ));
+    assert_eq!(
+        *log.borrow(),
+        vec![String::from("release")],
+        "the other button still delivers its Release, but no DragEnd"
+    );
+    assert_eq!(
+        tree.pointer_capture(),
+        Some(node),
+        "the capture of the left press survives the right release"
+    );
+
+    // The left drag continues unaffected.
+    tree.handle_event(event(PointerPhase::Move, 100.0, 50.0, None, true));
+    assert_eq!(
+        *log.borrow(),
+        vec![String::from("release"), String::from("drag")]
+    );
+
+    tree.handle_event(event(
+        PointerPhase::Up,
+        100.0,
+        50.0,
+        Some(MouseButton::Left),
+        false,
+    ));
+    assert_eq!(
+        *log.borrow(),
+        vec![
+            String::from("release"),
+            String::from("drag"),
+            String::from("drag-end"),
+            String::from("release"),
+        ]
+    );
+    assert_eq!(tree.pointer_capture(), None);
+}
+
+#[test]
+fn releasing_the_button_that_started_a_capture_releases_it() {
+    let log = Rc::new(RefCell::new(Vec::<String>::new()));
+    let push = |log: &Rc<RefCell<Vec<String>>>, name: &'static str| {
+        let log = log.clone();
+        move |_cx: &mut rui_core::events::EventCtx<'_>| {
+            log.borrow_mut().push(String::from(name));
+        }
+    };
+    let node_ref = NodeRef::new();
+    let press_log = log.clone();
+    let mut tree = UiTree::new();
+    tree.mount_view(
+        div()
+            .class(cls("w-[200px] h-[200px]"))
+            .node_ref(node_ref.clone())
+            .on(Event::Press, move |cx| {
+                press_log.borrow_mut().push(String::from("press"));
+                cx.capture_pointer();
+            })
+            .on(Event::Release, push(&log, "release")),
+    );
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    frame_size(&mut tree, &mut layout, &mut text, Size::new(300.0, 300.0));
+    let node = node_ref.id().unwrap();
+    let event = |phase: PointerPhase, x: f32, y: f32, button: Option<MouseButton>, right: bool| {
+        let mut event = PointerEvent::new(phase, Point::new(x, y));
+        event.button = button;
+        event.buttons.right = right;
+        InputEvent::Pointer(event)
+    };
+
+    // A right press starts its own sequence through the capture.
+    tree.handle_event(event(
+        PointerPhase::Down,
+        50.0,
+        50.0,
+        Some(MouseButton::Right),
+        true,
+    ));
+    assert_eq!(tree.pointer_capture(), Some(node));
+    assert_eq!(*log.borrow(), vec![String::from("press")]);
+
+    // Its release delivers Release and clears the capture again, so no
+    // stale capture is left behind.
+    tree.handle_event(event(
+        PointerPhase::Up,
+        50.0,
+        50.0,
+        Some(MouseButton::Right),
+        false,
+    ));
+    assert_eq!(
+        *log.borrow(),
+        vec![String::from("press"), String::from("release")]
+    );
+    assert_eq!(tree.pointer_capture(), None);
+}
+
+#[test]
 fn file_drop_events_route_and_dispatch() {
     let log = Rc::new(RefCell::new(Vec::<String>::new()));
     let mut tree = UiTree::new();
@@ -2686,6 +2897,117 @@ fn tab_order_focus_visible_and_scope_restore() {
 }
 
 #[test]
+fn tab_from_a_non_candidate_continues_from_its_document_position() {
+    let first_ref = NodeRef::new();
+    let middle_ref = NodeRef::new();
+    let last_ref = NodeRef::new();
+    let mut tree = UiTree::new();
+    tree.mount_view(
+        div()
+            .class(cls("w-[200px] h-[100px]"))
+            .child(
+                abs_box(0.0, 0.0, 100.0, 20.0, "")
+                    .attr("tabindex", "0")
+                    .node_ref(first_ref.clone()),
+            )
+            .child(
+                abs_box(0.0, 20.0, 100.0, 20.0, "")
+                    .attr("tabindex", "-1")
+                    .node_ref(middle_ref.clone()),
+            )
+            .child(
+                abs_box(0.0, 40.0, 100.0, 20.0, "")
+                    .attr("tabindex", "0")
+                    .node_ref(last_ref.clone()),
+            ),
+    );
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    frame_size(&mut tree, &mut layout, &mut text, Size::new(200.0, 100.0));
+    let first = first_ref.id().unwrap();
+    let middle = middle_ref.id().unwrap();
+    let last = last_ref.id().unwrap();
+
+    // Tab from the tabindex=-1 node continues forward from its document
+    // position instead of jumping to the first candidate.
+    tree.focus_mut().focus(middle, false);
+    tree.handle_event(tab_event(false));
+    assert_eq!(tree.focus().focused(), Some(last));
+    tree.handle_event(tab_event(false));
+    assert_eq!(tree.focus().focused(), Some(first));
+
+    // Shift+Tab continues backward from its document position.
+    tree.focus_mut().focus(middle, false);
+    tree.handle_event(tab_event(true));
+    assert_eq!(tree.focus().focused(), Some(first));
+    tree.handle_event(tab_event(true));
+    assert_eq!(tree.focus().focused(), Some(last));
+}
+
+#[test]
+fn tab_from_a_non_candidate_continues_inside_a_focus_trap() {
+    let panel_ref = NodeRef::new();
+    let first_ref = NodeRef::new();
+    let middle_ref = NodeRef::new();
+    let last_ref = NodeRef::new();
+    let outside_ref = NodeRef::new();
+    let mut tree = UiTree::new();
+    tree.mount_view(
+        div()
+            .class(cls("w-[400px] h-[400px] relative"))
+            .child(
+                abs_box(0.0, 0.0, 200.0, 200.0, "")
+                    .node_ref(panel_ref.clone())
+                    .child(
+                        abs_box(0.0, 0.0, 100.0, 20.0, "")
+                            .attr("tabindex", "0")
+                            .node_ref(first_ref.clone()),
+                    )
+                    .child(
+                        abs_box(0.0, 20.0, 100.0, 20.0, "")
+                            .attr("tabindex", "-1")
+                            .node_ref(middle_ref.clone()),
+                    )
+                    .child(
+                        abs_box(0.0, 40.0, 100.0, 20.0, "")
+                            .attr("tabindex", "0")
+                            .node_ref(last_ref.clone()),
+                    ),
+            )
+            .child(
+                abs_box(250.0, 0.0, 100.0, 20.0, "")
+                    .attr("tabindex", "0")
+                    .node_ref(outside_ref.clone()),
+            ),
+    );
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    frame_size(&mut tree, &mut layout, &mut text, Size::new(400.0, 400.0));
+    let panel = panel_ref.id().unwrap();
+    let first = first_ref.id().unwrap();
+    let middle = middle_ref.id().unwrap();
+    let last = last_ref.id().unwrap();
+    let outside = outside_ref.id().unwrap();
+
+    tree.focus_mut().focus(outside, false);
+    tree.focus_mut()
+        .push_scope_for(FocusScope::new(7).trapping().restoring(), panel);
+    assert!(tree.focus().is_trapped());
+
+    // Within the trap, Tab from the tabindex=-1 node continues from its
+    // document position and wraps inside the trap.
+    tree.focus_mut().focus(middle, false);
+    tree.handle_event(tab_event(false));
+    assert_eq!(tree.focus().focused(), Some(last));
+    tree.handle_event(tab_event(false));
+    assert_eq!(tree.focus().focused(), Some(first));
+
+    tree.focus_mut().focus(middle, false);
+    tree.handle_event(tab_event(true));
+    assert_eq!(tree.focus().focused(), Some(first));
+}
+
+#[test]
 fn access_update_is_incremental_and_actions_translate_to_events() {
     let label = signal(String::from("Save"));
     let mut tree = UiTree::new();
@@ -2750,10 +3072,17 @@ fn access_update_is_incremental_and_actions_translate_to_events() {
                     .node_ref(input_ref.clone())
                     .on(Event::TextInput, {
                         let typed = typed.clone();
-                        move |cx| {
-                            if let InputEvent::Ime(ImeEvent::Commit(text)) = cx.input() {
+                        move |cx| match cx.input() {
+                            InputEvent::Ime(ImeEvent::Commit(text)) => {
                                 typed.borrow_mut().push(text.clone());
                             }
+                            InputEvent::Access(AccessEvent {
+                                action: AccessAction::SetValue(text),
+                                ..
+                            }) => {
+                                typed.borrow_mut().push(text.clone());
+                            }
+                            _ => {}
                         }
                     }),
             )
@@ -4616,6 +4945,79 @@ fn requested_focus_and_blur_dispatch_focus_events() {
 }
 
 #[test]
+fn blur_handler_moving_focus_suppresses_the_old_targets_focus_event() {
+    let log = Rc::new(RefCell::new(Vec::<String>::new()));
+    let first_ref = NodeRef::new();
+    let second_ref = NodeRef::new();
+    let third_ref = NodeRef::new();
+    let first_blur = log.clone();
+    let blur_third = third_ref.clone();
+    let second_focus = log.clone();
+    let second_blur = log.clone();
+    let third_focus = log.clone();
+    let mut tree = UiTree::new();
+    tree.mount_view(
+        div()
+            .class(cls("w-[200px] h-[100px] relative"))
+            .child(
+                abs_box(0.0, 0.0, 100.0, 20.0, "")
+                    .attr("tabindex", "0")
+                    .node_ref(first_ref.clone())
+                    .on(Event::Blur, move |cx| {
+                        first_blur.borrow_mut().push(String::from("blur:first"));
+                        if let Some(third) = blur_third.id() {
+                            cx.focus(third);
+                        }
+                    }),
+            )
+            .child(
+                abs_box(0.0, 20.0, 100.0, 20.0, "")
+                    .attr("tabindex", "0")
+                    .node_ref(second_ref.clone())
+                    .on(Event::Focus, move |_cx| {
+                        second_focus.borrow_mut().push(String::from("focus:second"));
+                    })
+                    .on(Event::Blur, move |_cx| {
+                        second_blur.borrow_mut().push(String::from("blur:second"));
+                    }),
+            )
+            .child(
+                abs_box(0.0, 40.0, 100.0, 20.0, "")
+                    .attr("tabindex", "0")
+                    .node_ref(third_ref.clone())
+                    .on(Event::Focus, move |_cx| {
+                        third_focus.borrow_mut().push(String::from("focus:third"));
+                    }),
+            ),
+    );
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    frame(&mut tree, &mut layout, &mut text);
+    let first = first_ref.id().unwrap();
+    let second = second_ref.id().unwrap();
+    let third = third_ref.id().unwrap();
+
+    tree.handle().request_focus(first, false);
+    flush_requests(&mut tree);
+    assert_eq!(tree.focus().focused(), Some(first));
+    log.borrow_mut().clear();
+
+    // Focusing the second node blurs the first; the Blur handler moves the
+    // focus to the third node, so the second node must not receive Focus.
+    tree.handle().request_focus(second, false);
+    flush_requests(&mut tree);
+    assert_eq!(tree.focus().focused(), Some(third));
+    assert_eq!(
+        *log.borrow(),
+        vec![
+            String::from("blur:first"),
+            String::from("blur:second"),
+            String::from("focus:third"),
+        ]
+    );
+}
+
+#[test]
 fn focused_node_blurs_when_it_becomes_hidden_or_disabled() {
     let hidden = signal(false);
     let disabled = signal(false);
@@ -4994,6 +5396,90 @@ fn timers_run_on_the_tree_clock_and_report_wakeups() {
     let after = frame_at(&mut tree, &mut layout, &mut text, deadline);
     assert_eq!(after.next_wakeup, None);
     assert_eq!(fired.get(), 1, "cancelled timer never fires");
+}
+
+#[test]
+fn due_timers_run_one_at_a_time_in_deadline_order() {
+    fn frame_at(
+        tree: &mut UiTree,
+        layout: &mut StubLayout,
+        text: &mut FakeText,
+        now: Instant,
+    ) -> FrameOutput {
+        let mut services = FrameServices::new(layout, text);
+        tree.frame(&mut services, Size::new(200.0, 100.0), 1.0, now)
+    }
+
+    fn schedule_tick(handle: TreeHandle, ticks: Rc<Cell<u32>>) {
+        let now = handle.now();
+        handle.clone().schedule_at(now, move || {
+            ticks.set(ticks.get() + 1);
+            schedule_tick(handle, ticks);
+        });
+    }
+
+    let mut tree = UiTree::new();
+    tree.mount_view(div().class(cls("w-[40px] h-[20px]")));
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    let start = Instant::now();
+    frame_at(&mut tree, &mut layout, &mut text, start);
+    let deadline = start + Duration::from_millis(50);
+
+    // A due callback cancels another due timer that would run right after
+    // it; taking all due callbacks up front would make this ineffective.
+    let runs = Rc::new(RefCell::new(Vec::new()));
+    let victim_id = Rc::new(Cell::new(None));
+    let canceller = tree.handle();
+    let slot = victim_id.clone();
+    let canceller_runs = runs.clone();
+    tree.handle().schedule_at(deadline, move || {
+        canceller_runs.borrow_mut().push("canceller");
+        if let Some(id) = slot.get() {
+            canceller.cancel_timer(id);
+        }
+    });
+    let victim_runs = runs.clone();
+    let victim = tree.handle().schedule_at(deadline, move || {
+        victim_runs.borrow_mut().push("victim");
+    });
+    victim_id.set(Some(victim));
+    frame_at(&mut tree, &mut layout, &mut text, deadline);
+    assert_eq!(
+        *runs.borrow(),
+        vec!["canceller"],
+        "a due timer cancelled by an earlier due callback must not run"
+    );
+
+    // Order: earlier deadline first, then TimerId order within a deadline.
+    let order = Rc::new(RefCell::new(Vec::new()));
+    let first = order.clone();
+    tree.handle().schedule_at(deadline, move || {
+        first.borrow_mut().push("first");
+    });
+    let second = order.clone();
+    tree.handle().schedule_at(deadline, move || {
+        second.borrow_mut().push("second");
+    });
+    let late = order.clone();
+    tree.handle()
+        .schedule_at(deadline + Duration::from_millis(10), move || {
+            late.borrow_mut().push("late");
+        });
+    let later = deadline + Duration::from_millis(10);
+    frame_at(&mut tree, &mut layout, &mut text, later);
+    assert_eq!(*order.borrow(), vec!["first", "second", "late"]);
+
+    // A callback that reschedules itself with an already due deadline runs
+    // exactly once per frame instead of looping within one frame.
+    let ticks = Rc::new(Cell::new(0_u32));
+    schedule_tick(tree.handle(), ticks.clone());
+    frame_at(&mut tree, &mut layout, &mut text, later);
+    assert_eq!(ticks.get(), 1, "one self-rescheduling run per frame");
+    frame_at(&mut tree, &mut layout, &mut text, later);
+    assert_eq!(ticks.get(), 2);
+    frame_at(&mut tree, &mut layout, &mut text, later);
+    assert_eq!(ticks.get(), 3);
 }
 
 #[test]

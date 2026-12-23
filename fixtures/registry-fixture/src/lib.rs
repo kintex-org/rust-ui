@@ -803,6 +803,88 @@ mod tests {
         assert!(thumb.size.width >= 7.0, "{thumb:?}");
     }
 
+    fn scroll_part(app: &HeadlessApp, attribute: &str) -> NodeId {
+        app.tree()
+            .nodes()
+            .find(|node| attr(app, node.id(), attribute).is_some())
+            .unwrap_or_else(|| panic!("no node with {attribute}"))
+            .id()
+    }
+
+    fn node_has_class(app: &HeadlessApp, id: NodeId, needle: &str) -> bool {
+        app.tree()
+            .node(id)
+            .expect("node")
+            .classes()
+            .iter()
+            .any(|class| class.source().contains(needle))
+    }
+
+    #[test]
+    fn registry_scroll_area_applies_reactive_classes() {
+        let root_class = signal(tw!("bg-red-500"));
+        let view_class = signal(tw!("bg-blue-500"));
+        let Some(mut app) = headless_app(view! {
+            <div class="bg-background p-4 text-foreground">
+                <scroll_area::ScrollArea class={root_class} viewport_class={view_class}>
+                    <div>"Content"</div>
+                </scroll_area::ScrollArea>
+            </div>
+        }) else {
+            return;
+        };
+        let root = scroll_part(&app, "data-scroll-area-root");
+        let viewport = scroll_part(&app, "data-scroll-area-viewport");
+        assert!(node_has_class(&app, root, "bg-red-500"));
+        assert!(node_has_class(&app, viewport, "bg-blue-500"));
+
+        root_class.set(tw!("bg-green-500"));
+        view_class.set(tw!("bg-yellow-500"));
+        app.advance_time(Duration::ZERO).expect("frame");
+        assert!(node_has_class(&app, root, "bg-green-500"));
+        assert!(!node_has_class(&app, root, "bg-red-500"));
+        assert!(node_has_class(&app, viewport, "bg-yellow-500"));
+        assert!(!node_has_class(&app, viewport, "bg-blue-500"));
+    }
+
+    #[test]
+    fn registry_scroll_area_label_makes_the_overflowing_viewport_a_tab_stop() {
+        let Some(mut app) = headless_app(view! {
+            <div class="bg-background p-4 text-foreground">
+                <scroll_area::ScrollArea class="h-40 w-56" label="Version tags">
+                    <div class="h-[1000px] shrink-0">"Tall content"</div>
+                </scroll_area::ScrollArea>
+            </div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("measured frame");
+        let viewport = scroll_part(&app, "data-scroll-area-viewport");
+        assert_eq!(attr(&app, viewport, "tabindex").as_deref(), Some("0"));
+        app.query_one(&Query::by_role(AccessRole::Group).name("Version tags"))
+            .expect("named viewport");
+        app.key("Tab").expect("tab into the scroll area");
+        let focused = focused(&mut app).expect("focused viewport");
+        assert_eq!(focused.role, AccessRole::Group);
+        assert_eq!(focused.name.as_deref(), Some("Version tags"));
+    }
+
+    #[test]
+    fn registry_scroll_area_label_adds_no_tab_stop_when_the_content_fits() {
+        let Some(mut app) = headless_app(view! {
+            <div class="bg-background p-4 text-foreground">
+                <scroll_area::ScrollArea class="h-40 w-56" label="Version tags">
+                    <div>"Short content"</div>
+                </scroll_area::ScrollArea>
+            </div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("measured frame");
+        let viewport = scroll_part(&app, "data-scroll-area-viewport");
+        assert_eq!(attr(&app, viewport, "tabindex"), None);
+    }
+
     #[test]
     fn registry_focus_ring_follows_the_input_like_in_a_browser() {
         let Some(mut app) = headless_app(view! {
@@ -2167,6 +2249,92 @@ mod tests {
     }
 
     #[test]
+    fn registry_app_shell_navigation_is_keyboard_operable() {
+        let Some(mut app) = headless_app(view! {
+            <div class="w-full">
+                <app_shell::AppShell />
+            </div>
+        }) else {
+            return;
+        };
+        let nav = |name: &str| Query::by_role(AccessRole::Button).name(name);
+        // The nav entries are buttons with accessible names, and the active
+        // entry exposes aria-current.
+        let overview = app
+            .query_one(&nav("Overview"))
+            .expect("overview button")
+            .node_id();
+        assert_eq!(
+            attr(&app, overview, "aria-current").as_deref(),
+            Some("page")
+        );
+        assert_eq!(attr(&app, overview, "data-active").as_deref(), Some("true"));
+        let projects = app
+            .query_one(&nav("Projects"))
+            .expect("projects button")
+            .node_id();
+        assert_eq!(attr(&app, projects, "aria-current"), None);
+        assert_eq!(attr(&app, projects, "data-active"), None);
+
+        // Tab reaches the nav entries.
+        let mut reached = false;
+        for _ in 0..16 {
+            app.key("Tab").expect("tab");
+            let Some(focused) = focused(&mut app) else {
+                continue;
+            };
+            if focused.role == AccessRole::Button && focused.name.as_deref() == Some("Projects") {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "Tab reaches the Projects nav entry");
+
+        // Enter activates the focused entry and moves aria-current.
+        app.key("Enter").expect("activate with Enter");
+        app.advance_time(Duration::ZERO).expect("frame");
+        app.query_one(&Query::by_role(AccessRole::Heading).name("Projects"))
+            .expect("section title follows the nav entry");
+        let projects = app
+            .query_one(&nav("Projects"))
+            .expect("projects button")
+            .node_id();
+        assert_eq!(
+            attr(&app, projects, "aria-current").as_deref(),
+            Some("page")
+        );
+        assert_eq!(attr(&app, projects, "data-active").as_deref(), Some("true"));
+        let overview = app
+            .query_one(&nav("Overview"))
+            .expect("overview button")
+            .node_id();
+        assert_eq!(attr(&app, overview, "aria-current"), None);
+        assert_eq!(attr(&app, overview, "data-active"), None);
+
+        // Space activates the next entry as well.
+        app.key("Tab").expect("tab to settings");
+        let focused = focused(&mut app).expect("focused nav entry");
+        assert_eq!(focused.name.as_deref(), Some("Settings"));
+        app.key("Space").expect("activate with Space");
+        app.advance_time(Duration::ZERO).expect("frame");
+        app.query_one(&Query::by_role(AccessRole::Heading).name("Settings"))
+            .expect("section title follows the nav entry");
+        let settings = app
+            .query_one(&nav("Settings"))
+            .expect("settings button")
+            .node_id();
+        assert_eq!(
+            attr(&app, settings, "aria-current").as_deref(),
+            Some("page")
+        );
+        let projects = app
+            .query_one(&nav("Projects"))
+            .expect("projects button")
+            .node_id();
+        assert_eq!(attr(&app, projects, "aria-current"), None);
+    }
+
+    #[test]
     fn registry_app_shell_toggles_the_sidebar() {
         let Some(mut app) = headless_app(view! {
             <div class="w-full">
@@ -2832,6 +3000,139 @@ mod tests {
             is_highlighted(&mut app, option, "Bremen"),
             "only a pointer move may move the highlight"
         );
+    }
+
+    /// Whether the option subtree shows the selection checkmark.
+    fn option_has_checkmark(app: &HeadlessApp, option: NodeId) -> bool {
+        let mut stack = vec![option];
+        while let Some(id) = stack.pop() {
+            let Some(node) = app.tree().node(id) else {
+                continue;
+            };
+            if let rui::tree::NodeKind::Svg { markup } = node.kind()
+                && markup.get().contains("M20 6 9 17l-5-5")
+            {
+                return true;
+            }
+            stack.extend(node.children());
+        }
+        false
+    }
+
+    /// `(aria-selected, checkmark)` of the named option.
+    fn option_selection(app: &mut HeadlessApp, name: &str) -> (bool, bool) {
+        let node = app
+            .query_one(&Query::by_role(AccessRole::Option).name(name))
+            .expect("option")
+            .node_id();
+        (
+            attr(app, node, "aria-selected").as_deref() == Some("true"),
+            option_has_checkmark(app, node),
+        )
+    }
+
+    #[test]
+    fn registry_combobox_checkmark_follows_a_controlled_value() {
+        let value = signal(String::from("Bremen"));
+        let forward = value;
+        let Some(mut app) = headless_app(view! {
+            <div class="bg-background p-4 text-foreground">
+                <combobox::Combobox
+                    value={value}
+                    on_value_change={move |next: String| forward.set(next)}
+                >
+                    <combobox::ComboboxInput label="City" placeholder="Select city..." />
+                    <combobox::ComboboxContent>
+                        <combobox::ComboboxItem value="berlin" label="Berlin" />
+                        <combobox::ComboboxItem value="bremen" label="Bremen" />
+                        <combobox::ComboboxItem value="hamburg" label="Hamburg" />
+                    </combobox::ComboboxContent>
+                </combobox::Combobox>
+            </div>
+        }) else {
+            return;
+        };
+        app.click(Query::by_role(AccessRole::ComboBox))
+            .expect("open combobox");
+        app.advance_time(Duration::from_secs(1))
+            .expect("open frame");
+        assert_eq!(
+            option_selection(&mut app, "Bremen"),
+            (true, true),
+            "the controlled value shows the checkmark like aria-selected"
+        );
+        assert_eq!(option_selection(&mut app, "Berlin"), (false, false));
+        assert_eq!(option_selection(&mut app, "Hamburg"), (false, false));
+
+        // Clearing the text clears the checkmark exactly when aria-selected
+        // clears; the options stay visible while the text matches them.
+        for _ in 0.."Bremen".len() {
+            app.key("Backspace").expect("clear the text");
+        }
+        app.advance_time(Duration::ZERO).expect("cleared frame");
+        for name in ["Bremen", "Berlin", "Hamburg"] {
+            assert_eq!(
+                option_selection(&mut app, name),
+                (false, false),
+                "{name} with an empty value"
+            );
+        }
+        app.type_text("B").expect("type a partial match");
+        app.advance_time(Duration::ZERO).expect("typed frame");
+        assert_eq!(option_selection(&mut app, "Berlin"), (false, false));
+        assert_eq!(option_selection(&mut app, "Bremen"), (false, false));
+    }
+
+    #[test]
+    fn registry_combobox_checkmark_tracks_default_value_and_selection() {
+        let Some(mut app) = headless_app(view! {
+            <div class="bg-background p-4 text-foreground">
+                <combobox::Combobox value="Bremen">
+                    <combobox::ComboboxInput label="City" placeholder="Select city..." />
+                    <combobox::ComboboxContent>
+                        <combobox::ComboboxItem value="berlin" label="Berlin" />
+                        <combobox::ComboboxItem value="bremen" label="Bremen" />
+                    </combobox::ComboboxContent>
+                </combobox::Combobox>
+            </div>
+        }) else {
+            return;
+        };
+        app.click(Query::by_role(AccessRole::ComboBox))
+            .expect("open combobox");
+        app.advance_time(Duration::from_secs(1))
+            .expect("open frame");
+        assert_eq!(
+            option_selection(&mut app, "Bremen"),
+            (true, true),
+            "the default value shows the checkmark like aria-selected"
+        );
+        assert_eq!(option_selection(&mut app, "Berlin"), (false, false));
+
+        // Committing another option moves the checkmark with aria-selected.
+        app.click(Query::by_role(AccessRole::Option).name("Berlin"))
+            .expect("choose Berlin");
+        app.advance_time(Duration::ZERO).expect("committed frame");
+        app.click(Query::by_role(AccessRole::ComboBox))
+            .expect("reopen combobox");
+        app.advance_time(Duration::from_secs(1))
+            .expect("reopen frame");
+        assert_eq!(option_selection(&mut app, "Berlin"), (true, true));
+        assert_eq!(option_selection(&mut app, "Bremen"), (false, false));
+
+        // Editing the text away from the committed label clears the
+        // checkmark together with aria-selected instead of leaving it on the
+        // last chosen option.
+        for _ in 0.."Berlin".len() {
+            app.key("Backspace").expect("clear the text");
+        }
+        app.advance_time(Duration::ZERO).expect("cleared frame");
+        assert_eq!(option_selection(&mut app, "Berlin"), (false, false));
+        assert_eq!(option_selection(&mut app, "Bremen"), (false, false));
+        app.type_text("B").expect("type a partial match");
+        app.advance_time(Duration::ZERO).expect("typed frame");
+        assert_eq!(option_selection(&mut app, "Berlin"), (false, false));
+        assert_eq!(option_selection(&mut app, "Bremen"), (false, false));
     }
 
     fn sized_app(height: f32, root: impl View) -> Option<HeadlessApp> {
@@ -8053,6 +8354,38 @@ mod tests {
         }
     }
 
+    /// Node id of the code block root, the element carrying `data-state`.
+    fn code_block_root(app: &HeadlessApp) -> NodeId {
+        let content = app
+            .tree()
+            .nodes()
+            .find(|node| attr(app, node.id(), "data-code-block-content").is_some())
+            .expect("code block content")
+            .id();
+        app.tree()
+            .node(content)
+            .and_then(|node| node.parent())
+            .expect("code block root")
+    }
+
+    /// Node ids of the rendered code lines inside the code block, in order.
+    fn code_line_ids(app: &HeadlessApp) -> Vec<NodeId> {
+        fn collect(app: &HeadlessApp, id: NodeId, out: &mut Vec<NodeId>) {
+            let Some(node) = app.tree().node(id) else {
+                return;
+            };
+            if matches!(node.kind(), rui::tree::NodeKind::RichText) {
+                out.push(id);
+            }
+            for child in node.children() {
+                collect(app, *child, out);
+            }
+        }
+        let mut ids = Vec::new();
+        collect(app, code_block_root(app), &mut ids);
+        ids
+    }
+
     fn text_contents(app: &HeadlessApp) -> Vec<String> {
         app.tree()
             .nodes()
@@ -8317,6 +8650,166 @@ mod tests {
         );
         drop(app);
         std::thread::yield_now();
+    }
+
+    #[test]
+    fn registry_code_block_growing_large_source_keeps_the_highlighted_prefix() {
+        let mut code = String::new();
+        for index in 0..2000 {
+            code.push_str(&format!("let value_{index} = {index};\n"));
+        }
+        assert!(code.len() > rui::code_view::LARGE_SOURCE_THRESHOLD);
+        let source = signal(code);
+        let Some(mut app) = headless_app(view! {
+            <div class="w-full bg-background p-4 text-foreground">
+                <code_block::CodeBlock source={source} language="rs" />
+            </div>
+        }) else {
+            return;
+        };
+        wait_for_code_class(&mut app, "text-code-keyword", Duration::from_secs(10));
+        let before = code_line_ids(&app);
+        assert_eq!(before.len(), 2000);
+
+        // Appending grows the block: the highlighted prefix keeps its styles
+        // and its nodes while the worker highlights the new source.
+        source.update(|text| text.push_str("let appended = 1;\n"));
+        app.advance_time(Duration::ZERO).expect("append frame");
+        assert!(
+            has_class_source(&app, "text-code-keyword"),
+            "the unchanged prefix keeps its highlight while the worker runs"
+        );
+        let after = code_line_ids(&app);
+        assert_eq!(after.len(), 2001);
+        assert_eq!(&after[..2000], &before[..]);
+
+        // Further chunks arrive while the worker runs; the latest source is
+        // highlighted once the worker finishes, still keeping the prefix.
+        source.update(|text| text.push_str("let second = 2;\n"));
+        source.update(|text| text.push_str("let marker = \"final-marker\";\n"));
+        app.advance_time(Duration::ZERO).expect("chunk frames");
+        assert!(has_class_source(&app, "text-code-keyword"));
+        wait_for_code_class(&mut app, "text-code-string", Duration::from_secs(10));
+        assert_eq!(
+            attr(&app, code_block_root(&app), "data-state").as_deref(),
+            Some("ready")
+        );
+        let final_lines = code_line_ids(&app);
+        assert_eq!(&final_lines[..2000], &before[..]);
+
+        // The copy button copies the exact current source.
+        app.click(Query::by_test_id("code-block-copy"))
+            .expect("copy");
+        assert_eq!(
+            app.tree().clipboard().read().as_deref(),
+            Some(source.get_untracked().as_str())
+        );
+    }
+
+    /// A small highlighted source just below the threshold.
+    fn small_highlighted_source() -> String {
+        let mut source = String::new();
+        while source.len() < rui::code_view::LARGE_SOURCE_THRESHOLD - 512 {
+            let n = source.len();
+            source.push_str(&format!("let value_{n} = {n};\n"));
+        }
+        assert!(source.len() <= rui::code_view::LARGE_SOURCE_THRESHOLD);
+        assert!(source.ends_with('\n'));
+        source
+    }
+
+    #[test]
+    fn registry_code_block_crossing_the_threshold_keeps_the_highlight() {
+        let small = small_highlighted_source();
+        let source = signal(small.clone());
+        let Some(mut app) = headless_app(view! {
+            <div class="w-full bg-background p-4 text-foreground">
+                <code_block::CodeBlock source={source} language="rs" />
+            </div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("small frame");
+        assert!(
+            has_class_source(&app, "text-code-keyword"),
+            "the small source is highlighted synchronously"
+        );
+        assert_eq!(
+            attr(&app, code_block_root(&app), "data-state").as_deref(),
+            Some("ready")
+        );
+
+        // Growing across the threshold: the complete lines keep their styles
+        // in the very next frame, also when the worker for the crossed source
+        // is not done yet.
+        source.update(|text| {
+            text.push_str(&"let pad = 0;\n".repeat(64));
+            text.push_str("let crossed = 1;\n");
+        });
+        assert!(source.get_untracked().len() > rui::code_view::LARGE_SOURCE_THRESHOLD);
+        app.advance_time(Duration::ZERO).expect("crossing frame");
+        assert!(
+            has_class_source(&app, "text-code-keyword"),
+            "the complete lines keep their highlight at the crossing"
+        );
+    }
+
+    /// Lets the result for one source arrive after the source grew. Returns
+    /// whether a frame showed that result while the block was not ready, or
+    /// `None` without a GPU adapter.
+    fn outdated_result_shows_its_prefix() -> Option<bool> {
+        let small = small_highlighted_source();
+        let mut large = small.clone();
+        large.push_str(&"let pad = 0;\n".repeat(64));
+        large.push_str("let marker_a = \"aaa\";\n");
+        assert!(large.len() > rui::code_view::LARGE_SOURCE_THRESHOLD);
+        let source = signal(small);
+        let mut app = headless_app(view! {
+            <div class="w-full bg-background p-4 text-foreground">
+                <code_block::CodeBlock source={source} language="rs" />
+            </div>
+        })?;
+        app.advance_time(Duration::ZERO).expect("small frame");
+        assert!(has_class_source(&app, "text-code-keyword"));
+
+        // The worker for `large` starts in this frame; then the source grows.
+        source.set(large.clone());
+        app.advance_time(Duration::ZERO).expect("crossing frame");
+        let mut larger = large;
+        larger.push_str("let marker_b = \"bbb\";\n");
+        source.set(larger);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            app.advance_time(Duration::ZERO).expect("frame");
+            let ready = attr(&app, code_block_root(&app), "data-state").as_deref() == Some("ready");
+            // Only the highlight of `large` or `larger` has string tokens.
+            if has_class_source(&app, "text-code-string") {
+                return Some(!ready);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for the highlight"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn registry_code_block_outdated_result_highlights_its_prefix() {
+        // The workers race with the frames: on a slow machine both results can
+        // arrive within one frame, which hides the state in between. A dropped
+        // result never shows that state, so one round that shows it is enough.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            match outdated_result_shows_its_prefix() {
+                None | Some(true) => return,
+                Some(false) => assert!(
+                    std::time::Instant::now() < deadline,
+                    "the outdated result highlights its prefix while the block is not ready"
+                ),
+            }
+        }
     }
 
     #[test]
@@ -8715,6 +9208,168 @@ mod tests {
     }
 
     #[test]
+    fn registry_markdown_task_toggle_keeps_the_keyboard_focus() {
+        // The application owns the task state and applies toggles to the
+        // source, which remounts the changed list block.
+        let states = Rc::new(RefCell::new(vec![false, false]));
+        let source = signal(String::from("- [ ] First\n- [ ] Second"));
+        let on_task = {
+            let states = Rc::clone(&states);
+            move |(index, checked): (usize, bool)| {
+                states.borrow_mut()[index] = checked;
+                let names = ["First", "Second"];
+                let text = states
+                    .borrow()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, done)| {
+                        format!("- [{}] {}\n", if *done { "x" } else { " " }, names[i])
+                    })
+                    .collect::<String>();
+                source.set(text);
+            }
+        };
+        let Some(mut app) = headless_app(view! {
+            <div class="w-full max-w-xl bg-background p-6 text-foreground">
+                <markdown::Markdown source={source} on_task_toggle={on_task} />
+            </div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("settle");
+        app.key("Tab").expect("tab to the first task");
+        let focused_el = focused(&mut app).expect("focused task");
+        assert_eq!(focused_el.role, AccessRole::Checkbox);
+        assert_eq!(focused_el.name.as_deref(), Some("First"));
+
+        // Toggling with Space remounts the list block; the remounted checkbox
+        // of the same task takes the focus back.
+        app.key("Space").expect("toggle the first task");
+        let mut refocused = false;
+        for _ in 0..8 {
+            app.advance_time(Duration::ZERO).expect("frame");
+            if let Some(focused) = focused(&mut app)
+                && focused.role == AccessRole::Checkbox
+                && focused.name.as_deref() == Some("First")
+            {
+                refocused = true;
+                break;
+            }
+        }
+        assert!(refocused, "the toggled task keeps the keyboard focus");
+        let first = app
+            .query_one(&Query::by_role(AccessRole::Checkbox).name("First"))
+            .expect("first checkbox");
+        assert_eq!(
+            attr(&app, first.node_id(), "aria-checked").as_deref(),
+            Some("true"),
+            "the application applied the toggle"
+        );
+
+        // The next task behaves the same.
+        app.key("Tab").expect("tab to the second task");
+        let focused_el = focused(&mut app).expect("focused task");
+        assert_eq!(focused_el.name.as_deref(), Some("Second"));
+        app.key("Space").expect("toggle the second task");
+        let mut refocused = false;
+        for _ in 0..8 {
+            app.advance_time(Duration::ZERO).expect("frame");
+            if let Some(focused) = focused(&mut app)
+                && focused.role == AccessRole::Checkbox
+                && focused.name.as_deref() == Some("Second")
+            {
+                refocused = true;
+                break;
+            }
+        }
+        assert!(refocused, "the second toggled task keeps the focus");
+    }
+
+    #[test]
+    fn registry_markdown_ignored_toggle_does_not_steal_the_focus_later() {
+        // A read-only streamed document: on_task_toggle defaults to a no-op,
+        // so the toggle is ignored and the source only changes when the
+        // stream appends.
+        let text = signal(String::new());
+        let source = signal(String::from("- [ ] First\n- [ ] Second"));
+        let Some(mut app) = headless_app(view! {
+            <div class="flex w-full max-w-xl flex-col gap-4 bg-background p-6 text-foreground">
+                <markdown::Markdown source={source} />
+                <input::Input
+                    label="Notes"
+                    value={text}
+                    on:change={move |next: String| text.set(next)}
+                />
+            </div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("settle");
+        app.key("Tab").expect("tab to the first task");
+        let focused_el = focused(&mut app).expect("focused task");
+        assert_eq!(focused_el.role, AccessRole::Checkbox);
+        assert_eq!(focused_el.name.as_deref(), Some("First"));
+        app.key("Space").expect("toggle the task");
+
+        // Move on to the text field and type.
+        app.click(Query::by_role(AccessRole::TextInput).name("Notes"))
+            .expect("focus the text field");
+        app.type_text("abc").expect("type");
+
+        // The stream changes the list block, which remounts it. The focus
+        // must stay in the text field: the blur when the focus moved there
+        // cleared the pending restore.
+        source.update(|text| text.push_str("- [ ] Third\n"));
+        for _ in 0..4 {
+            app.advance_time(Duration::ZERO).expect("stream frame");
+        }
+        let focused_el = focused(&mut app).expect("focused element");
+        assert_eq!(focused_el.role, AccessRole::TextInput);
+        assert_eq!(focused_el.name.as_deref(), Some("Notes"));
+        assert_eq!(text.get_untracked(), "abc");
+    }
+
+    #[test]
+    fn registry_markdown_ignored_toggle_leaves_no_pending_restore() {
+        let source = signal(String::from("- [ ] First\n- [ ] Second"));
+        let Some(mut app) = headless_app(view! {
+            <div class="w-full max-w-xl bg-background p-6 text-foreground">
+                <markdown::Markdown source={source} />
+            </div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("settle");
+        app.key("Tab").expect("tab to the first task");
+        app.key("Space").expect("toggle the task");
+
+        // Move the focus away and come back.
+        app.key("Tab").expect("tab away");
+        let focused_el = focused(&mut app).expect("focused task");
+        assert_eq!(focused_el.name.as_deref(), Some("Second"));
+        app.key_with(
+            "Tab",
+            rui::events::Modifiers {
+                shift: true,
+                ..rui::events::Modifiers::NONE
+            },
+        )
+        .expect("tab back");
+        let focused_el = focused(&mut app).expect("focused task");
+        assert_eq!(focused_el.name.as_deref(), Some("First"));
+
+        // A stream update remounts the list. The blur when the focus moved
+        // away cleared the pending restore, so the remounted checkbox must
+        // not pull the focus back.
+        source.update(|text| text.push_str("- [ ] Third\n"));
+        for _ in 0..4 {
+            app.advance_time(Duration::ZERO).expect("stream frame");
+        }
+        let stolen = focused(&mut app).is_some_and(|element| element.role == AccessRole::Checkbox);
+        assert!(!stolen, "no pending restore pulls the focus back");
+    }
+
+    #[test]
     fn registry_markdown_supplied_images_render_and_remote_alts_do_not_fetch() {
         let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 20 10\"><rect width=\"20\" height=\"10\" fill=\"#2255aa\"/></svg>";
         let mut images = std::collections::HashMap::new();
@@ -8872,6 +9527,43 @@ mod tests {
         let joined: String = text_contents(&app).concat();
         assert!(joined.contains("let value = 1;"), "{joined:?}");
         assert!(has_class_source(&app, "text-code-keyword"));
+    }
+
+    #[test]
+    fn registry_markdown_update_after_a_large_code_block_keeps_its_highlight() {
+        let mut code = String::new();
+        for index in 0..2000 {
+            code.push_str(&format!("let value_{index} = {index};\n"));
+        }
+        assert!(code.len() > rui::code_view::LARGE_SOURCE_THRESHOLD);
+        let source = signal(format!("```rust\n{code}```\n"));
+        let Some(mut app) = headless_app(view! {
+            <div class="w-full max-w-2xl bg-background p-6 text-foreground">
+                <markdown::Markdown source={source} />
+            </div>
+        }) else {
+            return;
+        };
+        wait_for_code_class(&mut app, "text-code-keyword", Duration::from_secs(10));
+        let root = code_block_root(&app);
+        assert_eq!(attr(&app, root, "data-state").as_deref(), Some("ready"));
+        let before = code_line_ids(&app);
+        assert_eq!(before.len(), 2000);
+
+        // Appending a paragraph after the fence leaves the block source
+        // unchanged: no new highlight starts, the block stays ready, and the
+        // highlighted lines keep their nodes and styles.
+        source.update(|text| text.push_str("\nAfter the block.\n"));
+        app.advance_time(Duration::ZERO).expect("frame");
+        app.query_one(&Query::by_text("After the block."))
+            .expect("appended paragraph renders");
+        assert_eq!(code_block_root(&app), root, "code block node stays mounted");
+        assert_eq!(attr(&app, root, "data-state").as_deref(), Some("ready"));
+        assert!(
+            has_class_source(&app, "text-code-keyword"),
+            "the block keeps its highlight styles"
+        );
+        assert_eq!(code_line_ids(&app), before, "line nodes are kept");
     }
 
     #[test]

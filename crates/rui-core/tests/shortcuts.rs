@@ -12,7 +12,7 @@ use rui_core::shortcut::{
 };
 use rui_core::traits::{MenuEntry, WindowCommand};
 use rui_core::tree::UiTree;
-use rui_core::view::{NodeRef, Show, SourceLocation, component, div, text};
+use rui_core::view::{For, NodeRef, Show, SourceLocation, component, div, text};
 
 fn modifiers(platform: TextPlatform, shift: bool) -> Modifiers {
     Modifiers {
@@ -1548,4 +1548,42 @@ fn option_uses_key_without_modifiers_on_mac() {
         vec!["Z"],
         "QWERTZ Option+Z matches without modifiers, not physical Y"
     );
+}
+
+#[test]
+fn for_row_shortcut_stops_firing_after_row_removal() {
+    let items = signal(vec![1_u32, 2]);
+    let fired = Rc::new(RefCell::new(Vec::<u32>::new()));
+    let fired_for_row = fired.clone();
+    let mut tree = UiTree::new();
+    tree.mount_view(For::new(
+        items,
+        |item| *item,
+        move |item| {
+            let key = *item;
+            let fired = fired_for_row.clone();
+            let _registration = use_shortcut(
+                Shortcut::parse_for("Ctrl+K", TextPlatform::Linux).unwrap(),
+                move |_cx| {
+                    fired.borrow_mut().push(key);
+                    true
+                },
+            );
+            text(format!("#{key}"))
+        },
+    ));
+    let event = key_event(
+        Key::Character(String::from("k")),
+        modifiers(TextPlatform::Linux, false),
+    );
+    // Both rows registered Ctrl+K; the later registration (row 2) wins.
+    assert!(tree.handle_event(event.clone()));
+    assert_eq!(fired.borrow().as_slice(), &[2]);
+
+    // Remove row 2: its registration is gone, row 1's fires now.
+    items.set(vec![1]);
+    flush(&mut tree);
+    fired.borrow_mut().clear();
+    assert!(tree.handle_event(event));
+    assert_eq!(fired.borrow().as_slice(), &[1]);
 }

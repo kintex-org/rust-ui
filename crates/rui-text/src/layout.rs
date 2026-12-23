@@ -2,8 +2,9 @@
 //!
 //! Spans are shaped with parley and broken into visual lines, then exposed
 //! through [`rui_core::traits::TextLayout`]. Layouts are cached in an LRU
-//! keyed by content, paragraph settings, and width; the scale factor does not
-//! change the logical layout and is not part of the key.
+//! keyed by content, paragraph settings, and width, bounded by 4096 entries
+//! and a 64 MiB byte budget; the scale factor does not change the logical
+//! layout and is not part of the key.
 //!
 //! # Example
 //!
@@ -52,6 +53,10 @@ use crate::fonts::FontStore;
 /// Maximum number of cached layouts kept before evicting the least recent entry.
 const MAX_CACHE_ENTRIES: usize = 4096;
 
+/// Byte budget for the estimated heap size of cached layouts. The least
+/// recently used entries are evicted once an insert would exceed it.
+const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
 /// Default root font size in logical pixels for unresolved `rem` line heights.
 const DEFAULT_REM_PX: f32 = 16.0;
 
@@ -70,6 +75,8 @@ struct CacheNode {
     key: Rc<LayoutKey>,
     /// Cached shaped layout.
     layout: Rc<ShapedLayout>,
+    /// Estimated heap bytes of the entry, charged against the byte budget.
+    bytes: usize,
     /// More recent neighbour.
     prev: Option<usize>,
     /// Less recent neighbour.
@@ -90,11 +97,20 @@ pub(crate) struct LayoutCache {
     head: Option<usize>,
     /// Least recently used node.
     tail: Option<usize>,
+    /// Estimated heap bytes of all cached entries.
+    bytes: usize,
+    /// Byte budget the estimated heap size is kept within.
+    budget: usize,
 }
 
 impl LayoutCache {
     /// Creates an empty cache for the given font generation.
     pub(crate) fn new(generation: u64) -> Self {
+        Self::with_budget(generation, MAX_CACHE_BYTES)
+    }
+
+    /// Creates an empty cache with a custom byte budget.
+    pub(crate) fn with_budget(generation: u64, budget: usize) -> Self {
         Self {
             generation,
             index: HashMap::new(),
@@ -102,6 +118,8 @@ impl LayoutCache {
             free: Vec::new(),
             head: None,
             tail: None,
+            bytes: 0,
+            budget,
         }
     }
 
@@ -112,6 +130,7 @@ impl LayoutCache {
         self.free.clear();
         self.head = None;
         self.tail = None;
+        self.bytes = 0;
     }
 
     /// Returns a cached layout and marks it as most recently used.
@@ -123,14 +142,21 @@ impl LayoutCache {
             .map(|node| Rc::clone(&node.layout))
     }
 
-    /// Inserts a layout, evicting the least recently used entry when full.
+    /// Inserts a layout, evicting the least recently used entries until the
+    /// new one fits the entry limit and the byte budget. An entry larger than
+    /// the budget still fits into an emptied cache, so the loop terminates
+    /// and the entry stays usable.
     fn insert(&mut self, key: Rc<LayoutKey>, layout: Rc<ShapedLayout>) {
-        if self.index.len() >= MAX_CACHE_ENTRIES {
+        let bytes = entry_bytes(&key, &layout);
+        while !self.index.is_empty()
+            && (self.index.len() >= MAX_CACHE_ENTRIES || self.bytes + bytes > self.budget)
+        {
             self.evict();
         }
         let node = CacheNode {
             key: Rc::clone(&key),
             layout,
+            bytes,
             prev: None,
             next: None,
         };
@@ -145,6 +171,7 @@ impl LayoutCache {
             }
         };
         self.index.insert(key, index);
+        self.bytes += bytes;
         self.push_front(index);
     }
 
@@ -209,9 +236,51 @@ impl LayoutCache {
         self.unlink(tail);
         if let Some(node) = self.nodes[tail].take() {
             self.index.remove(&*node.key);
+            self.bytes -= node.bytes;
         }
         self.free.push(tail);
     }
+}
+
+/// Estimated heap bytes of one parley line and one parley cluster. Parley
+/// does not expose the size of its internal buffers, so the estimate charges
+/// fixed per-item costs for them on top of the exact sizes of the stored
+/// views.
+const LINE_BYTES: usize = 128;
+const CLUSTER_BYTES: usize = 48;
+
+/// Estimates the heap bytes of one cached entry: the key text, the built
+/// text and offset mappings, and the glyphs, clusters and lines of the shaped
+/// layout.
+fn entry_bytes(key: &LayoutKey, layout: &ShapedLayout) -> usize {
+    let key_bytes = std::mem::size_of::<LayoutKey>()
+        + key
+            .spans
+            .iter()
+            .map(|span| {
+                std::mem::size_of::<SpanKey>()
+                    + span.text.len()
+                    + span.font_family.as_deref().map_or(0, str::len)
+            })
+            .sum::<usize>();
+    let mut clusters = 0usize;
+    for line in layout.layout.lines() {
+        for run in line.runs() {
+            clusters += run.clusters().count();
+        }
+    }
+    let glyphs: usize = layout.glyph_runs.iter().map(|run| run.glyphs.len()).sum();
+    key_bytes
+        + layout.text.len()
+        + layout.layout.len() * LINE_BYTES
+        + clusters * CLUSTER_BYTES
+        + glyphs * std::mem::size_of::<PositionedGlyph>()
+        + layout.glyph_runs.len() * std::mem::size_of::<GlyphRun>()
+        + layout.lines.len() * std::mem::size_of::<LineMetrics>()
+        + layout.decorations.len() * std::mem::size_of::<TextDecorationLine>()
+        + layout.raw_to_clean.len() * std::mem::size_of::<usize>()
+        + layout.span_ranges.len() * std::mem::size_of::<Range<usize>>()
+        + layout.padding_clean_positions.len() * std::mem::size_of::<(usize, usize)>()
 }
 
 /// Key identifying a cached shaped layout.
@@ -1222,7 +1291,194 @@ fn span_ranges_for(
 }
 
 /// Truncates a layout with an ellipsis to fit the line and width limits.
+///
+/// With preserved whitespace each hard line that overflows the width is
+/// truncated on its own and the other lines are kept; otherwise one ellipsis
+/// ends the largest fitting prefix of the whole text.
 fn ellipsize(
+    fonts: &mut FontStore,
+    spans: &[LayoutSpan],
+    full: &BuiltText,
+    paragraph: &ParagraphStyle,
+    break_width: Option<f32>,
+    align_width: Option<f32>,
+) -> Result<(BuiltText, Vec<LayoutSpan>), TextError> {
+    if matches!(
+        paragraph.white_space,
+        WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine
+    ) && let Some(result) =
+        ellipsize_hard_lines(fonts, spans, paragraph, break_width, align_width)?
+    {
+        return Ok(result);
+    }
+    ellipsize_whole_text(fonts, spans, full, paragraph, break_width, align_width)
+}
+
+/// Truncates each hard line that overflows the width on its own and keeps
+/// the other lines, instead of dropping everything after the first
+/// overflowing hard line.
+///
+/// Returns `None` when there are no hard lines or none of them overflows, so
+/// the caller keeps the whole-text search, which preserves `max_lines`
+/// clamping and the wrapping modes exactly as before.
+fn ellipsize_hard_lines(
+    fonts: &mut FontStore,
+    spans: &[LayoutSpan],
+    paragraph: &ParagraphStyle,
+    break_width: Option<f32>,
+    align_width: Option<f32>,
+) -> Result<Option<(BuiltText, Vec<LayoutSpan>)>, TextError> {
+    let Some(break_width) = break_width else {
+        return Ok(None);
+    };
+    let lines = split_spans_at_hard_breaks(spans);
+    if lines.len() <= 1 {
+        return Ok(None);
+    }
+    let candidate_paragraph = clipped_paragraph(paragraph);
+    let mut shaped = Vec::with_capacity(lines.len());
+    let mut any_overflow = false;
+    for line_spans in &lines {
+        let built = shape_raw(
+            fonts,
+            line_spans,
+            &candidate_paragraph,
+            Some(break_width),
+            align_width,
+        )?;
+        // The same threshold as the whole-text overflow decision: a hard
+        // line that fits only through the wrap tolerance is not truncated.
+        any_overflow |= built.layout.width() > break_width + WIDTH_EPSILON;
+        shaped.push(built);
+    }
+    if !any_overflow {
+        return Ok(None);
+    }
+    let mut final_spans = Vec::new();
+    for (line_spans, built) in lines.iter().zip(&shaped) {
+        if built.layout.width() > break_width + WIDTH_EPSILON {
+            let (_, mut truncated) = ellipsize_whole_text(
+                fonts,
+                line_spans,
+                built,
+                &candidate_paragraph,
+                Some(break_width),
+                align_width,
+            )?;
+            // The cut lies before the hard break that ends the line and the
+            // ellipsis takes its place, so put the break back after the
+            // ellipsis to keep the next hard line separate.
+            if let Some((break_text, style, origin)) = trailing_break(line_spans) {
+                truncated.push(LayoutSpan {
+                    text: break_text,
+                    style,
+                    padding_left: 0.0,
+                    padding_right: 0.0,
+                    origin,
+                });
+            }
+            final_spans.extend(truncated);
+        } else {
+            final_spans.extend(line_spans.iter().cloned());
+        }
+    }
+    let final_built = shape_raw(
+        fonts,
+        &final_spans,
+        &candidate_paragraph,
+        Some(break_width),
+        align_width,
+    )?;
+    let target_lines = paragraph.max_lines.unwrap_or(usize::MAX);
+    if final_built.layout.len() > target_lines {
+        // Line clamping keeps its whole-text behavior on the truncated text.
+        let (built, clamped) = ellipsize_whole_text(
+            fonts,
+            &final_spans,
+            &final_built,
+            paragraph,
+            Some(break_width),
+            align_width,
+        )?;
+        return Ok(Some((built, clamped)));
+    }
+    Ok(Some((final_built, final_spans)))
+}
+
+/// Splits spans into one span list per hard line, keeping each break with the
+/// line it ends. Inline padding stays on the first and last fragment of a
+/// span, so a span crossing a break keeps its padding exactly once.
+fn split_spans_at_hard_breaks(spans: &[LayoutSpan]) -> Vec<Vec<LayoutSpan>> {
+    let mut lines: Vec<Vec<LayoutSpan>> = vec![Vec::new()];
+    for span in spans {
+        let bytes = span.text.as_bytes();
+        let mut fragments: Vec<(Range<usize>, bool)> = Vec::new();
+        let mut start = 0usize;
+        for (index, &byte) in bytes.iter().enumerate() {
+            let break_here =
+                byte == b'\n' || (byte == b'\r' && bytes.get(index + 1) != Some(&b'\n'));
+            if break_here {
+                fragments.push((start..index + 1, true));
+                start = index + 1;
+            }
+        }
+        fragments.push((start..bytes.len(), false));
+        let first = fragments.iter().position(|(range, _)| !range.is_empty());
+        let last = fragments.iter().rposition(|(range, _)| !range.is_empty());
+        let (Some(first), Some(last)) = (first, last) else {
+            // An empty span keeps its padding boxes on the current line.
+            lines.last_mut().expect("one line list").push(span.clone());
+            continue;
+        };
+        for (position, (range, breaks)) in fragments.into_iter().enumerate() {
+            if range.is_empty() {
+                continue;
+            }
+            let fragment = LayoutSpan {
+                text: span.text[range].to_owned(),
+                style: span.style.clone(),
+                padding_left: if position == first {
+                    span.padding_left
+                } else {
+                    0.0
+                },
+                padding_right: if position == last {
+                    span.padding_right
+                } else {
+                    0.0
+                },
+                origin: span.origin,
+            };
+            lines.last_mut().expect("one line list").push(fragment);
+            if breaks {
+                lines.push(Vec::new());
+            }
+        }
+    }
+    lines
+}
+
+/// Returns the hard break that ends a line's last fragment, with the style
+/// and origin of the fragment containing it, or `None` for the last line.
+fn trailing_break(line_spans: &[LayoutSpan]) -> Option<(String, TextStyle, usize)> {
+    let last = line_spans.last()?;
+    let text = last.text.as_str();
+    let break_len = if text.ends_with("\r\n") {
+        2
+    } else if text.ends_with(['\n', '\r']) {
+        1
+    } else {
+        return None;
+    };
+    Some((
+        text[text.len() - break_len..].to_owned(),
+        last.style.clone(),
+        last.origin,
+    ))
+}
+
+/// Truncates the whole text with one ellipsis at the largest fitting prefix.
+fn ellipsize_whole_text(
     fonts: &mut FontStore,
     spans: &[LayoutSpan],
     full: &BuiltText,
@@ -1234,33 +1490,10 @@ fn ellipsize(
     let style_map = build_layout_style_map(spans, built_text, paragraph.white_space);
     let cluster_ranges = collect_cluster_ranges(&full.layout, &full.raw_to_clean);
     let collapse_spaces = !matches!(paragraph.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap);
-    let mut cuts = Vec::new();
-    cuts.push(0);
-    for (index, _) in built_text.char_indices().skip(1) {
-        cuts.push(index);
-    }
-    if !built_text.is_empty() {
-        cuts.push(built_text.len());
-    }
-    cuts.retain(|&cut| !splits_crlf(built_text, cut) && is_cluster_boundary(&cluster_ranges, cut));
-    let mut trimmed: Vec<usize> = cuts
-        .into_iter()
-        .map(|cut| trim_cut(built_text, cut, collapse_spaces))
-        .filter(|&cut| is_cluster_boundary(&cluster_ranges, cut))
-        .collect();
-    trimmed.sort_unstable();
-    trimmed.dedup();
-    if trimmed.is_empty() || *trimmed.first().unwrap_or(&1) != 0 {
-        trimmed.insert(0, 0);
-    }
-    let candidate_paragraph = clipped_paragraph(paragraph);
     let target_lines = paragraph.max_lines.unwrap_or(usize::MAX);
-    let mut low = 0usize;
-    let mut high = trimmed.len();
-    let mut best = 0usize;
-    while low < high {
-        let mid = low + (high - low) / 2;
-        let cut = trimmed[mid];
+    let candidates = ellipsis_candidates(built_text, &cluster_ranges, collapse_spaces);
+    let candidate_paragraph = clipped_paragraph(paragraph);
+    let best = find_ellipsis_cut(&candidates, |cut| {
         let candidate_spans = spans_from_prefix(built_text, &style_map, spans, cut);
         let candidate = shape_raw(
             fonts,
@@ -1271,22 +1504,70 @@ fn ellipsize(
         )?;
         // The ellipsis fit uses the real width so the truncated line never
         // exceeds the box.
-        if candidate_fits(&candidate.layout, target_lines, align_width) {
+        Ok(candidate_fits(&candidate.layout, target_lines, align_width))
+    })?;
+    let final_spans = spans_from_prefix(built_text, &style_map, spans, best);
+    let final_built = shape_raw(
+        fonts,
+        &final_spans,
+        &clipped_paragraph(paragraph),
+        break_width,
+        align_width,
+    )?;
+    Ok((final_built, final_spans))
+}
+
+/// Byte offsets whose prefix can carry the ellipsis: character boundaries
+/// that split neither a cluster nor a CRLF pair, trimmed of trailing
+/// collapsible spaces.
+fn ellipsis_candidates(
+    built_text: &str,
+    cluster_ranges: &[Range<usize>],
+    collapse_spaces: bool,
+) -> Vec<usize> {
+    let mut cuts = Vec::new();
+    cuts.push(0);
+    for (index, _) in built_text.char_indices().skip(1) {
+        cuts.push(index);
+    }
+    if !built_text.is_empty() {
+        cuts.push(built_text.len());
+    }
+    cuts.retain(|&cut| !splits_crlf(built_text, cut) && is_cluster_boundary(cluster_ranges, cut));
+    let mut trimmed: Vec<usize> = cuts
+        .into_iter()
+        .map(|cut| trim_cut(built_text, cut, collapse_spaces))
+        .filter(|&cut| is_cluster_boundary(cluster_ranges, cut))
+        .collect();
+    trimmed.sort_unstable();
+    trimmed.dedup();
+    if trimmed.is_empty() || *trimmed.first().unwrap_or(&1) != 0 {
+        trimmed.insert(0, 0);
+    }
+    trimmed
+}
+
+/// Binary-searches the largest candidate cut that `fits` accepts. The
+/// candidates are sorted and the fit predicate is expected to accept a prefix
+/// of them.
+fn find_ellipsis_cut(
+    candidates: &[usize],
+    mut fits: impl FnMut(usize) -> Result<bool, TextError>,
+) -> Result<usize, TextError> {
+    let mut low = 0usize;
+    let mut high = candidates.len();
+    let mut best = 0usize;
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let cut = candidates[mid];
+        if fits(cut)? {
             best = cut;
             low = mid + 1;
         } else {
             high = mid;
         }
     }
-    let final_spans = spans_from_prefix(built_text, &style_map, spans, best);
-    let final_built = shape_raw(
-        fonts,
-        &final_spans,
-        &candidate_paragraph,
-        break_width,
-        align_width,
-    )?;
-    Ok((final_built, final_spans))
+    Ok(best)
 }
 
 /// Returns a copy of a paragraph without truncation behavior.
@@ -1498,6 +1779,9 @@ fn is_collapsible_space(ch: char, collapse_breaks: bool) -> bool {
 }
 
 /// Collects cluster byte ranges of a layout for grapheme-safe truncation.
+///
+/// The ranges are disjoint and sorted by start, so a binary search finds the
+/// one range that could contain a cut.
 fn collect_cluster_ranges(layout: &Layout<Rgba>, raw_to_clean: &[usize]) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     for line in layout.lines() {
@@ -1515,14 +1799,32 @@ fn collect_cluster_ranges(layout: &Layout<Rgba>, raw_to_clean: &[usize]) -> Vec<
             }
         }
     }
+    ranges.sort_unstable_by_key(|range| range.start);
     ranges
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Number of cluster ranges examined by [`is_cluster_boundary`], counted
+    /// for the complexity regression test.
+    static CLUSTER_RANGE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Returns whether a byte offset lies on a cluster boundary.
+///
+/// The ranges are sorted by start and disjoint, so a binary search finds the
+/// only range that could contain `cut` instead of scanning all of them.
 fn is_cluster_boundary(ranges: &[Range<usize>], cut: usize) -> bool {
-    !ranges
-        .iter()
-        .any(|range| range.start < cut && cut < range.end)
+    let index = ranges.partition_point(|range| {
+        #[cfg(test)]
+        CLUSTER_RANGE_CHECKS.with(|checks| checks.set(checks.get() + 1));
+        range.start < cut
+    });
+    #[cfg(test)]
+    CLUSTER_RANGE_CHECKS.with(|checks| checks.set(checks.get() + 1));
+    !index
+        .checked_sub(1)
+        .is_some_and(|last| cut < ranges[last].end)
 }
 
 /// Returns whether a byte offset splits a CRLF sequence.
@@ -2048,5 +2350,330 @@ mod tests {
         cache.clear();
         assert!(cache.get(&make_key(0)).is_none());
         assert_eq!(cache.index.len(), 0);
+    }
+
+    #[test]
+    fn layout_cache_evicts_least_recently_used_entries_within_the_byte_budget() {
+        let paragraph = ParagraphStyle::default();
+        let make_key = |text: &str| {
+            Rc::new(LayoutKey::new(
+                &[TextSpan::new(text, test_style(16.0))],
+                &[],
+                &paragraph,
+                Some(100.0),
+            ))
+        };
+        let empty = Rc::new(ShapedLayout::empty());
+        let unit = entry_bytes(&make_key(&"x".repeat(1000)), &empty);
+        let mut cache = LayoutCache::with_budget(0, 3 * unit);
+
+        // Five entries of one unit each exceed the budget of three units, so
+        // the two oldest are evicted first.
+        for index in 0..5 {
+            cache.insert(
+                make_key(&format!("{index}{}", "x".repeat(999))),
+                Rc::clone(&empty),
+            );
+        }
+        assert_eq!(cache.index.len(), 3);
+        assert!(cache.bytes <= 3 * unit);
+        assert!(
+            cache
+                .get(&make_key(&format!("0{}", "x".repeat(999))))
+                .is_none()
+        );
+        assert!(
+            cache
+                .get(&make_key(&format!("1{}", "x".repeat(999))))
+                .is_none()
+        );
+        assert!(
+            cache
+                .get(&make_key(&format!("4{}", "x".repeat(999))))
+                .is_some()
+        );
+
+        // One entry larger than the budget still works: it evicts the others,
+        // stays cached and does not evict in a loop.
+        let huge_text = "y".repeat(10 * unit);
+        cache.insert(make_key(&huge_text), Rc::clone(&empty));
+        assert_eq!(cache.index.len(), 1);
+        assert!(cache.bytes > 3 * unit);
+        assert!(cache.get(&make_key(&huge_text)).is_some());
+
+        // The next insert evicts the oversized entry as the least recently
+        // used one and fits within the budget again.
+        cache.insert(
+            make_key(&format!("5{}", "x".repeat(999))),
+            Rc::clone(&empty),
+        );
+        assert_eq!(cache.index.len(), 1);
+        assert!(cache.bytes <= 3 * unit);
+        assert!(cache.get(&make_key(&huge_text)).is_none());
+        assert!(
+            cache
+                .get(&make_key(&format!("5{}", "x".repeat(999))))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn layout_cache_byte_budget_evicts_real_layouts() {
+        // The production cache uses the default budget.
+        assert_eq!(LayoutCache::new(0).budget, MAX_CACHE_BYTES);
+
+        let mut fonts = FontStore::new(false);
+        let mut cache = LayoutCache::with_budget(fonts.generation(), 300 * 1024);
+        let paragraph = ParagraphStyle::default();
+        let cached_layout =
+            |fonts: &mut FontStore, cache: &mut LayoutCache, index: usize, words: usize| {
+                let spans = [TextSpan::new(
+                    format!("cached line {index} {}", "word ".repeat(words)),
+                    test_style(16.0),
+                )];
+                layout(fonts, cache, &spans, &paragraph, Some(400.0), 1.0).unwrap()
+            };
+
+        // Each layout of about a kilobyte estimates at roughly 90 KiB, so
+        // three of them fit the 300 KiB budget and older ones are evicted.
+        let first = cached_layout(&mut fonts, &mut cache, 0, 200);
+        for index in 1..10 {
+            cached_layout(&mut fonts, &mut cache, index, 200);
+        }
+        assert!(cache.bytes <= 300 * 1024);
+        let first_again = cached_layout(&mut fonts, &mut cache, 0, 200);
+        assert!(
+            !Rc::ptr_eq(&first, &first_again),
+            "the oldest layout must be evicted by the byte budget"
+        );
+        let newest = cached_layout(&mut fonts, &mut cache, 9, 200);
+        assert!(Rc::ptr_eq(
+            &newest,
+            &cached_layout(&mut fonts, &mut cache, 9, 200)
+        ));
+
+        // One entry larger than the budget still works: it evicts the others,
+        // stays cached and does not evict in a loop.
+        let huge = cached_layout(&mut fonts, &mut cache, 100, 20_000);
+        assert_eq!(cache.index.len(), 1);
+        assert!(cache.bytes > 300 * 1024);
+        assert!(Rc::ptr_eq(
+            &huge,
+            &cached_layout(&mut fonts, &mut cache, 100, 20_000)
+        ));
+
+        // A later small entry evicts the oversized one as the least recently
+        // used entry and fits within the budget again.
+        let small = cached_layout(&mut fonts, &mut cache, 101, 200);
+        assert_eq!(cache.index.len(), 1);
+        assert!(cache.bytes <= 300 * 1024);
+        assert!(Rc::ptr_eq(
+            &small,
+            &cached_layout(&mut fonts, &mut cache, 101, 200)
+        ));
+        assert!(!Rc::ptr_eq(
+            &huge,
+            &cached_layout(&mut fonts, &mut cache, 100, 20_000)
+        ));
+    }
+
+    /// Linear cluster-boundary check as it was before the binary search, kept
+    /// as the reference for the comparison test.
+    fn reference_is_cluster_boundary(ranges: &[Range<usize>], cut: usize) -> bool {
+        !ranges
+            .iter()
+            .any(|range| range.start < cut && cut < range.end)
+    }
+
+    /// Ellipsis truncation as it was before the cut search was bounded and
+    /// the boundary checks became a binary search: every character boundary
+    /// of the whole text is a candidate and each check scans all cluster
+    /// ranges linearly.
+    fn reference_ellipsize(
+        fonts: &mut FontStore,
+        spans: &[LayoutSpan],
+        full: &BuiltText,
+        paragraph: &ParagraphStyle,
+        break_width: Option<f32>,
+        align_width: Option<f32>,
+    ) -> Result<(BuiltText, Vec<LayoutSpan>), TextError> {
+        let built_text = full.text.as_str();
+        let style_map = build_layout_style_map(spans, built_text, paragraph.white_space);
+        let cluster_ranges = collect_cluster_ranges(&full.layout, &full.raw_to_clean);
+        let collapse_spaces =
+            !matches!(paragraph.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap);
+        let mut cuts = Vec::new();
+        cuts.push(0);
+        for (index, _) in built_text.char_indices().skip(1) {
+            cuts.push(index);
+        }
+        if !built_text.is_empty() {
+            cuts.push(built_text.len());
+        }
+        cuts.retain(|&cut| {
+            !splits_crlf(built_text, cut) && reference_is_cluster_boundary(&cluster_ranges, cut)
+        });
+        let mut trimmed: Vec<usize> = cuts
+            .into_iter()
+            .map(|cut| trim_cut(built_text, cut, collapse_spaces))
+            .filter(|&cut| reference_is_cluster_boundary(&cluster_ranges, cut))
+            .collect();
+        trimmed.sort_unstable();
+        trimmed.dedup();
+        if trimmed.is_empty() || *trimmed.first().unwrap_or(&1) != 0 {
+            trimmed.insert(0, 0);
+        }
+        let target_lines = paragraph.max_lines.unwrap_or(usize::MAX);
+        let candidate_paragraph = clipped_paragraph(paragraph);
+        let best = find_ellipsis_cut(&trimmed, |cut| {
+            let candidate_spans = spans_from_prefix(built_text, &style_map, spans, cut);
+            let candidate = shape_raw(
+                fonts,
+                &candidate_spans,
+                &candidate_paragraph,
+                break_width,
+                align_width,
+            )?;
+            Ok(candidate_fits(&candidate.layout, target_lines, align_width))
+        })?;
+        let final_spans = spans_from_prefix(built_text, &style_map, spans, best);
+        let final_built = shape_raw(
+            fonts,
+            &final_spans,
+            &clipped_paragraph(paragraph),
+            break_width,
+            align_width,
+        )?;
+        Ok((final_built, final_spans))
+    }
+
+    #[test]
+    fn ellipsis_cut_search_matches_the_linear_reference() {
+        let mut fonts = FontStore::new(false);
+        // Single-line strings keep the whole-text search in both
+        // implementations; flags, combining marks, skin tones, Devanagari and
+        // bidi text exercise the cluster boundaries.
+        let strings = [
+            "plain ascii text with spaces and words",
+            "flags 🇩🇪🇫🇷🇯🇵🇧🇷🇺🇸 and more text",
+            "combining marks: e\u{301}clair, a\u{30a}ngstro\u{308}m, x\u{301}\u{302}",
+            "skin tones 👍🏽👍🏿✋🏼 and families 👨‍👩‍👧‍👦👩‍❤‍💋‍👨",
+            "devanagari: हिन्दी क्ष त्र ज्ञ स्वादिष्ठ",
+            "bidi: abc שלום 123 (def) עברית end",
+            " mixed 🇫🇷 e\u{301} 👍🏽 हिन्दी שלום mixed ",
+        ];
+        for content in strings {
+            for white_space in [
+                WhiteSpace::Normal,
+                WhiteSpace::NoWrap,
+                WhiteSpace::Pre,
+                WhiteSpace::PreWrap,
+                WhiteSpace::PreLine,
+            ] {
+                for max_lines in [None, Some(1), Some(3)] {
+                    for max_width in [None, Some(40.0), Some(120.0), Some(400.0)] {
+                        let paragraph = ParagraphStyle {
+                            white_space,
+                            max_lines,
+                            text_overflow: TextOverflow::Ellipsis,
+                            ..ParagraphStyle::default()
+                        };
+                        let spans = [LayoutSpan::from_public(
+                            0,
+                            &TextSpan::new(content, TextStyle::new(16.0, Rgba::BLACK)),
+                            InlineSpanPadding::ZERO,
+                        )];
+                        let break_width = max_width.map(|width| {
+                            if width > 0.0 {
+                                width + 1.0 + WIDTH_EPSILON
+                            } else {
+                                width
+                            }
+                        });
+                        let Ok(full) =
+                            shape_raw(&mut fonts, &spans, &paragraph, break_width, max_width)
+                        else {
+                            continue;
+                        };
+                        if full.text.is_empty()
+                            || full.layout.is_empty()
+                            || break_width == Some(0.0)
+                        {
+                            continue;
+                        }
+                        // Only compare when truncation would run at all.
+                        let overflow_lines = full.layout.len() > max_lines.unwrap_or(usize::MAX);
+                        let overflow_width = break_width
+                            .is_some_and(|width| full.layout.width() > width + WIDTH_EPSILON);
+                        if !overflow_lines && !overflow_width {
+                            continue;
+                        }
+                        let new = ellipsize(
+                            &mut fonts,
+                            &spans,
+                            &full,
+                            &paragraph,
+                            break_width,
+                            max_width,
+                        )
+                        .expect("new ellipsize");
+                        let reference = reference_ellipsize(
+                            &mut fonts,
+                            &spans,
+                            &full,
+                            &paragraph,
+                            break_width,
+                            max_width,
+                        )
+                        .expect("reference ellipsize");
+                        assert_eq!(
+                            new.0.text, reference.0.text,
+                            "truncated text differs for {content:?} {white_space:?} {max_lines:?} {max_width:?}"
+                        );
+                        assert_eq!(
+                            new.0.layout.len(),
+                            reference.0.layout.len(),
+                            "line count differs for {content:?} {white_space:?} {max_lines:?} {max_width:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ellipsis_boundary_checks_examine_few_ranges_per_cut() {
+        let mut fonts = FontStore::new(false);
+        // One cluster per character: the linear reference examines about
+        // 2 * 32_000^2 ranges, the binary search about 32_000 * log2(32_000).
+        let content = "a".repeat(32_000);
+        let paragraph = ParagraphStyle {
+            white_space: WhiteSpace::NoWrap,
+            text_overflow: TextOverflow::Ellipsis,
+            ..ParagraphStyle::default()
+        };
+        let spans = [LayoutSpan::from_public(
+            0,
+            &TextSpan::new(&content, TextStyle::new(16.0, Rgba::BLACK)),
+            InlineSpanPadding::ZERO,
+        )];
+        let full =
+            shape_raw(&mut fonts, &spans, &paragraph, Some(101.0), Some(100.0)).expect("shape");
+        CLUSTER_RANGE_CHECKS.with(|checks| checks.set(0));
+        ellipsize(
+            &mut fonts,
+            &spans,
+            &full,
+            &paragraph,
+            Some(101.0),
+            Some(100.0),
+        )
+        .expect("ellipsize");
+        let checks = CLUSTER_RANGE_CHECKS.with(|checks| checks.get());
+        assert!(
+            checks <= 32_000 * 64,
+            "cluster boundary checks must stay near O(n log n) for {} chars, got {checks}",
+            content.len()
+        );
     }
 }

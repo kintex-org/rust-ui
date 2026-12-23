@@ -78,11 +78,14 @@ const DIALOG_ACTIONS_CLASS: Class = tw!("flex flex-col-reverse gap-2 sm:flex-row
 /// An app shell with sidebar, header, content, dialog, and toast.
 ///
 /// The block owns its state: the selected workspace and navigation section,
-/// the dialog open state, and the project name live in signals. "New project"
-/// opens the dialog; "Create" pushes an info toast with the entered name and
-/// closes the dialog. The header button and the app-wide Cmd+B (macOS) or
-/// Ctrl+B shortcut hide and show the sidebar; the modal new-project dialog
-/// blocks the shortcut. `class` is reactive and merges over the shell style.
+/// the dialog open state, and the project name live in signals. The navigation
+/// entries are buttons reachable by Tab and activated by Enter and Space; the
+/// active entry carries `aria-current="page"` next to the `data-active`
+/// highlight. "New project" opens the dialog; "Create" pushes an info toast
+/// with the entered name and closes the dialog. The header button and the
+/// app-wide Cmd+B (macOS) or Ctrl+B shortcut hide and show the sidebar; the
+/// modal new-project dialog blocks the shortcut. `class` is reactive and
+/// merges over the shell style.
 #[component]
 pub fn AppShell(class: Prop<Class>) -> impl View {
     let merged = {
@@ -184,36 +187,57 @@ pub fn AppShell(class: Prop<Class>) -> impl View {
                                 </select::SelectContent>
                             </select::Select>
                             <nav class={NAV_CLASS}>
-                                <span
+                                <Pressable
                                     class={NAV_ITEM_CLASS}
-                                    data-active={move || section.get() == "Overview"}
-                                    on:click={move |_cx: &mut EventCtx<'_>| {
-                                        section.set(String::from("Overview"));
-                                    }}
+                                    label="Overview"
+                                    as_child=true
+                                    on:press={move || section.set(String::from("Overview"))}
                                 >
-                                    <svg src={OVERVIEW_SVG} class="h-4 w-4 shrink-0" />
-                                    <span>"Overview"</span>
-                                </span>
-                                <span
+                                    <div
+                                        data-active={move || section.get() == "Overview"}
+                                        aria-current={move || {
+                                            (section.get() == "Overview")
+                                                .then(|| String::from("page"))
+                                        }}
+                                    >
+                                        <svg src={OVERVIEW_SVG} class="h-4 w-4 shrink-0" />
+                                        <span>"Overview"</span>
+                                    </div>
+                                </Pressable>
+                                <Pressable
                                     class={NAV_ITEM_CLASS}
-                                    data-active={move || section.get() == "Projects"}
-                                    on:click={move |_cx: &mut EventCtx<'_>| {
-                                        section.set(String::from("Projects"));
-                                    }}
+                                    label="Projects"
+                                    as_child=true
+                                    on:press={move || section.set(String::from("Projects"))}
                                 >
-                                    <svg src={PROJECTS_SVG} class="h-4 w-4 shrink-0" />
-                                    <span>"Projects"</span>
-                                </span>
-                                <span
+                                    <div
+                                        data-active={move || section.get() == "Projects"}
+                                        aria-current={move || {
+                                            (section.get() == "Projects")
+                                                .then(|| String::from("page"))
+                                        }}
+                                    >
+                                        <svg src={PROJECTS_SVG} class="h-4 w-4 shrink-0" />
+                                        <span>"Projects"</span>
+                                    </div>
+                                </Pressable>
+                                <Pressable
                                     class={NAV_ITEM_CLASS}
-                                    data-active={move || section.get() == "Settings"}
-                                    on:click={move |_cx: &mut EventCtx<'_>| {
-                                        section.set(String::from("Settings"));
-                                    }}
+                                    label="Settings"
+                                    as_child=true
+                                    on:press={move || section.set(String::from("Settings"))}
                                 >
-                                    <svg src={SETTINGS_SVG} class="h-4 w-4 shrink-0" />
-                                    <span>"Settings"</span>
-                                </span>
+                                    <div
+                                        data-active={move || section.get() == "Settings"}
+                                        aria-current={move || {
+                                            (section.get() == "Settings")
+                                                .then(|| String::from("page"))
+                                        }}
+                                    >
+                                        <svg src={SETTINGS_SVG} class="h-4 w-4 shrink-0" />
+                                        <span>"Settings"</span>
+                                    </div>
+                                </Pressable>
                             </nav>
                         </aside>
                     </Show>

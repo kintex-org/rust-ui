@@ -951,7 +951,7 @@ fn relative_project_root_is_made_absolute_before_planning() {
         "root {root:?} is not absolute"
     );
     assert_eq!(
-        Path::new(root),
+        std::fs::canonicalize(root).expect("canonical root"),
         std::fs::canonicalize(&child).expect("canonical child")
     );
     if cfg!(target_os = "macos") {

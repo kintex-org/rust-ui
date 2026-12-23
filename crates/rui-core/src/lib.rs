@@ -99,8 +99,8 @@ pub use traits::{
     WindowHandle, WindowId, WindowOptions, WindowTarget, validate_open_url,
 };
 pub use tree::{
-    AttributeBinding, BuildCx, ClassBinding, ColorScheme, DirtyFlags, Node, NodeId, NodeKind,
-    TreeHandle, UiTree,
+    AttributeBinding, BoundsVersion, BuildCx, ClassBinding, ColorScheme, DirtyFlags, Node, NodeId,
+    NodeKind, TreeHandle, UiTree,
 };
 pub use view::{
     AnyView, Children, ComponentView, Element, ElementPatch, ExitVisibility, For, Fragment,

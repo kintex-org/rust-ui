@@ -238,7 +238,7 @@ fn resolve_rui_dependency(
         } else {
             base_dir.join(raw_path)
         };
-        let resolved = std::fs::canonicalize(&resolved).map_err(|error| {
+        let resolved = crate::paths::canonicalize(&resolved).map_err(|error| {
             build_error(format!(
                 "rui path dependency {} cannot be resolved: {error}; check the path in Cargo.toml",
                 resolved.display()
@@ -296,7 +296,7 @@ fn workspace_patches(
                 } else {
                     workspace_root.join(raw_path)
                 };
-                let resolved = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+                let resolved = crate::paths::canonicalize(&resolved).unwrap_or(resolved);
                 dep_table.insert(
                     "path".to_string(),
                     toml::Value::String(path_string(&resolved)),
@@ -682,31 +682,50 @@ fn write_if_changed(path: &Path, content: &str) -> Result<(), Error> {
     })
 }
 
+/// The name of the file next to the runner that stores the hash of the
+/// workspace lockfile last copied into the runner.
+const LOCK_HASH_FILE: &str = "Cargo.lock.workspace-sha256";
+
 fn copy_lockfile(workspace_root: &Path, runner_dir: &Path) -> Result<(), Error> {
     let source = workspace_root.join("Cargo.lock");
     let target = runner_dir.join("Cargo.lock");
-    // Only seed the runner lockfile from the workspace when it does not
-    // exist yet. Once cargo has resolved the runner package, its own
-    // Cargo.lock is authoritative and must not be overwritten, otherwise
-    // --locked would always fail because the workspace lockfile does not
-    // contain the runner package.
-    if target.exists() {
+    let hash_path = runner_dir.join(LOCK_HASH_FILE);
+    let bytes = match std::fs::read(&source) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(build_error(format!(
+                "cannot read workspace lockfile {}: {error}",
+                source.display()
+            )));
+        }
+    };
+    let digest = crate::hash::sha256_hex(&bytes);
+    // Copy only when the workspace lockfile changed since the last copy
+    // (or the runner lockfile is missing), so a `cargo update` in the
+    // workspace reaches the runner. An unchanged workspace lockfile leaves
+    // the runner's own resolved lockfile untouched: once cargo has resolved
+    // the runner package, that lockfile is authoritative and must not be
+    // overwritten, otherwise --locked would always fail because the
+    // workspace lockfile does not contain the runner package.
+    let copied = std::fs::read_to_string(&hash_path).ok();
+    if target.exists() && copied.as_deref() == Some(digest.as_str()) {
         return Ok(());
     }
-    match std::fs::read(&source) {
-        Ok(bytes) => std::fs::write(&target, &bytes).map_err(|error| {
-            build_error(format!(
-                "cannot copy workspace lockfile {} to {}: {error}",
-                source.display(),
-                target.display()
-            ))
-        }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(build_error(format!(
-            "cannot read workspace lockfile {}: {error}",
-            source.display()
-        ))),
-    }
+    std::fs::write(&target, &bytes).map_err(|error| {
+        build_error(format!(
+            "cannot copy workspace lockfile {} to {}: {error}",
+            source.display(),
+            target.display()
+        ))
+    })?;
+    std::fs::write(&hash_path, &digest).map_err(|error| {
+        build_error(format!(
+            "cannot write the workspace lockfile hash {}: {error}",
+            hash_path.display()
+        ))
+    })?;
+    Ok(())
 }
 
 fn runner_manifest(setup: &RunnerSetup) -> Result<String, Error> {
@@ -733,7 +752,7 @@ fn runner_manifest(setup: &RunnerSetup) -> Result<String, Error> {
     let mut bin = toml::Table::new();
     bin.insert(
         "name".to_string(),
-        toml::Value::String(RUNNER_NAME.to_string()),
+        toml::Value::String(runner_binary_name(&setup.root)),
     );
     bin.insert(
         "path".to_string(),
@@ -838,8 +857,22 @@ fn runner_folder_name(package_name: &str, project_root: &Path) -> String {
     } else {
         sanitized
     };
-    let digest = crate::hash::sha256_hex(path_string(project_root).as_bytes());
-    format!("{base}-{}", &digest[..12])
+    format!("{base}-{}", project_digest(project_root))
+}
+
+/// Returns the name of the runner binary of a project.
+///
+/// Cargo puts the binaries of all projects that share a target directory into
+/// one folder. With one name for all, a second run could replace the binary
+/// between the build and the start of the first and answer with its stories.
+fn runner_binary_name(project_root: &Path) -> String {
+    format!("{RUNNER_NAME}-{}", project_digest(project_root))
+}
+
+fn project_digest(project_root: &Path) -> String {
+    let mut digest = crate::hash::sha256_hex(path_string(project_root).as_bytes());
+    digest.truncate(12);
+    digest
 }
 
 fn rendered_diagnostics(stdout: &str) -> String {
@@ -868,6 +901,7 @@ fn rendered_diagnostics(stdout: &str) -> String {
 fn run_cargo_build(
     manifest_path: &Path,
     project_root: &Path,
+    binary_name: &str,
     locked: bool,
     offline: bool,
 ) -> Result<String, Error> {
@@ -877,7 +911,7 @@ fn run_cargo_build(
         .arg("--manifest-path")
         .arg(manifest_path)
         .arg("--bin")
-        .arg(RUNNER_NAME)
+        .arg(binary_name)
         .arg("--message-format=json-render-diagnostics");
     if locked {
         command.arg("--locked");
@@ -991,7 +1025,7 @@ pub(super) fn build_runner(
     locked: bool,
     offline: bool,
 ) -> Result<BuiltRunner, Error> {
-    let project_root = std::fs::canonicalize(project_root).map_err(|error| {
+    let project_root = crate::paths::canonicalize(project_root).map_err(|error| {
         build_error(format!(
             "cannot resolve project root {}: {error}",
             project_root.display()
@@ -1012,8 +1046,8 @@ pub(super) fn build_runner(
         )));
     }
     let metadata = load_metadata(&project_root)?;
-    let workspace_root =
-        std::fs::canonicalize(&metadata.workspace_root).unwrap_or(metadata.workspace_root.clone());
+    let workspace_root = crate::paths::canonicalize(&metadata.workspace_root)
+        .unwrap_or(metadata.workspace_root.clone());
     let workspace_manifest = if workspace_root.join("Cargo.toml").is_file() {
         Some(parse_toml_value(
             &workspace_root.join("Cargo.toml"),
@@ -1040,7 +1074,8 @@ pub(super) fn build_runner(
     write_if_changed(&source_path, &source)?;
     copy_lockfile(&setup.workspace_root, &runner_dir)?;
 
-    let stdout = run_cargo_build(&manifest_path, &project_root, locked, offline)?;
+    let binary_name = runner_binary_name(&project_root);
+    let stdout = run_cargo_build(&manifest_path, &project_root, &binary_name, locked, offline)?;
     let mut binary = None;
     for line in stdout.lines() {
         let Ok(value) = Json::parse(line) else {
@@ -1056,7 +1091,7 @@ pub(super) fn build_runner(
             .get("target")
             .and_then(|target| target.get("name"))
             .and_then(Json::as_str)
-            == Some(RUNNER_NAME);
+            == Some(binary_name.as_str());
         if is_target {
             binary = Some(PathBuf::from(executable));
         }
@@ -1733,7 +1768,7 @@ mod tests {
         assert!(Path::new(path).is_absolute(), "{path}");
         assert_eq!(
             Path::new(path),
-            std::fs::canonicalize(&rui_dir).expect("canonical rui dir")
+            crate::paths::canonicalize(&rui_dir).expect("canonical rui dir")
         );
         assert_eq!(
             table.get("version").and_then(toml::Value::as_str),
@@ -1782,7 +1817,7 @@ mod tests {
             .expect("path");
         assert_eq!(
             Path::new(path),
-            std::fs::canonicalize(&rui_dir).expect("canonical rui dir")
+            crate::paths::canonicalize(&rui_dir).expect("canonical rui dir")
         );
     }
 
@@ -1805,7 +1840,7 @@ mod tests {
             .expect("patch path");
         assert_eq!(
             Path::new(patch_path),
-            std::fs::canonicalize(&vendor).expect("canonical vendor")
+            crate::paths::canonicalize(&vendor).expect("canonical vendor")
         );
         root.write("Cargo.lock", "version = 4\n");
         let runner_dir = root.path.join("runner");
@@ -1843,12 +1878,62 @@ mod tests {
     }
 
     #[test]
+    fn lockfile_is_copied_again_when_the_workspace_lock_changes() {
+        let root = TestDir::new("lockrefresh");
+        root.write("Cargo.lock", "version = 4\n");
+        let runner_dir = root.path.join("runner");
+        std::fs::create_dir_all(&runner_dir).expect("create runner dir");
+
+        copy_lockfile(&root.path, &runner_dir).expect("first copy");
+        assert_eq!(
+            std::fs::read_to_string(runner_dir.join("Cargo.lock")).expect("runner lockfile"),
+            "version = 4\n"
+        );
+
+        // Cargo resolved the runner package into its own lockfile; an
+        // unchanged workspace lockfile must not overwrite it.
+        root.write("runner/Cargo.lock", "version = 4\nrunner\n");
+        copy_lockfile(&root.path, &runner_dir).expect("second copy");
+        assert_eq!(
+            std::fs::read_to_string(runner_dir.join("Cargo.lock")).expect("runner lockfile"),
+            "version = 4\nrunner\n",
+            "an unchanged workspace lockfile leaves the resolved runner lockfile alone"
+        );
+
+        // After `cargo update` in the workspace the new lockfile is copied
+        // again, so screenshots pick up the new dependency versions.
+        root.write("Cargo.lock", "version = 4\nupdated = true\n");
+        copy_lockfile(&root.path, &runner_dir).expect("third copy");
+        assert_eq!(
+            std::fs::read_to_string(runner_dir.join("Cargo.lock")).expect("runner lockfile"),
+            "version = 4\nupdated = true\n"
+        );
+
+        // And once copied, the new state is stable again.
+        root.write("runner/Cargo.lock", "version = 4\nupdated = true\nrunner\n");
+        copy_lockfile(&root.path, &runner_dir).expect("fourth copy");
+        assert_eq!(
+            std::fs::read_to_string(runner_dir.join("Cargo.lock")).expect("runner lockfile"),
+            "version = 4\nupdated = true\nrunner\n"
+        );
+    }
+
+    #[test]
     fn runner_folders_are_unique_per_project() {
         let left = runner_folder_name("app", Path::new("/tmp/project-a"));
         let right = runner_folder_name("app", Path::new("/tmp/project-b"));
         assert_ne!(left, right);
         assert!(left.starts_with("app-"));
         assert!(!left.contains('/'));
+    }
+
+    #[test]
+    fn runner_binaries_are_unique_per_project() {
+        // They share one folder of the target directory.
+        let left = runner_binary_name(Path::new("/tmp/project-a"));
+        let right = runner_binary_name(Path::new("/tmp/project-b"));
+        assert_ne!(left, right);
+        assert!(left.starts_with("rui-screenshot-runner-"));
     }
 
     #[test]

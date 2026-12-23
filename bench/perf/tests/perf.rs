@@ -21,10 +21,12 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use perf::{ROW_HEIGHT, app_view, app_view_with_rows};
+use perf::{ROW_HEIGHT, app_view, app_view_with_rows, spinner_view};
+use rui::backend::{ParleyTextSystem, TaffyLayoutEngine};
 use rui::geom::{Point, Size};
+use rui::pipeline::FrameServices;
 use rui::test::HeadlessApp;
-use rui::tree::NodeId;
+use rui::tree::{NodeId, UiTree};
 use rui::view::{View, div, text};
 
 /// Creates a headless app, or returns `None` to skip when no GPU adapter is
@@ -305,4 +307,33 @@ fn scroll_frame_time_rough_check() {
         mean < Duration::from_millis(100),
         "rough budget: mean scroll frame under 100 ms, got {mean:?}"
     );
+}
+
+/// Time of `UiTree::frame` while one small ring turns beside static cards.
+#[test]
+#[ignore = "wall-clock measurement; run with `cargo test --release -p perf --test perf -- --ignored --nocapture`"]
+fn animation_frame_time_rough_check() {
+    for cards in [64, 256, 1024] {
+        let mut text = ParleyTextSystem::without_system_fonts();
+        let mut layout = TaffyLayoutEngine::new();
+        let mut tree = UiTree::new();
+        tree.mount_view(spinner_view(cards));
+        let mut now = Instant::now();
+        let mut times = Vec::new();
+        for _ in 0..600 {
+            now += Duration::from_micros(8_333);
+            let start = Instant::now();
+            let mut services = FrameServices::new(&mut layout, &mut text);
+            let output = tree.frame(&mut services, Size::new(1200.0, 800.0), 2.0, now);
+            times.push(start.elapsed());
+            drop(output);
+        }
+        times.sort();
+        let median = times[times.len() / 2];
+        eprintln!("animation frame beside {cards} cards: median {median:?}");
+        assert!(
+            median < Duration::from_millis(100),
+            "rough budget: median animation frame under 100 ms, got {median:?}"
+        );
+    }
 }

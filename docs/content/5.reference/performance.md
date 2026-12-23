@@ -58,6 +58,14 @@ outputs one JSON line on stdout.
   below).
 - `startup`: time from process start to the first rendered frame, then
   exit.
+- `spinner [frames]` (default 600): turns one small ring beside a static
+  grid of cards (`PERF_CARDS`, default 64) and outputs the frame interval,
+  the phases of the frame (tree, plan, upload, acquire, submit), the CPU time
+  of the process, and on macOS the GPU time of the process and of the window
+  server.
+- `watch [seconds]` (default 20): shows the same view and prints per second
+  the drawn frames, the CPU time and the GPU time, so that hiding,
+  minimizing or covering the window by hand shows its effect.
 
 ## Measurement results
 
@@ -462,3 +470,81 @@ append and follow-settle frames is 10.3 ms with render including the GPU
 wait). The late long append frame exceeds one 8.33 ms 120 Hz frame on this
 host. No 120 Hz visible-window claim is made; fixing this would require
 block-local layout/paint invalidation in the shared engine.
+
+## Small animation in a large static window 2026-12-23
+
+One ring turns beside 64 static cards at 1200 × 800 and scale 2 on the 120 Hz
+display of the machine above. Commands: `./target/release/perf spinner 480`
+with the window visible, and `perf watch` for hidden windows. The builds before
+and after a step ran alternately; the load average was 11 to 17 on 12 cores
+because of builds in other worktrees, so only values of the same series are
+comparable. GPU time comes from the counters of the graphics driver in `ioreg`,
+CPU time from `ps`.
+
+### Where the time goes
+
+Before the changes a frame took 8.30 ms, of which 7.4 to 7.5 ms were spent
+waiting in `get_current_texture`. With `PERF_CARDS=0`, where nearly nothing is
+submitted, the wait was longer (8.0 ms), not shorter. So the wait is the
+backpressure of the display: winit delivers a requested redraw at once, and the
+UI thread runs ahead until no drawable is free. Submitting the whole window
+costs GPU and CPU time but does not cause the wait.
+
+### Steps
+
+Mean of three runs each, 64 cards; before and after are from the same series.
+
+| Step | Value | Before | After |
+| --- | --- | --- | --- |
+| Hidden window draws nothing | frames per second | 120 | 0 |
+| | CPU time per second | 140–200 ms | 0–30 ms |
+| | GPU time per second | 110–370 ms | 0 ms |
+| Redraw only the damage | GPU of the process | 32.2 % | 6.9 % |
+| | GPU of the window server | 34.7 % | 23.6 % |
+| | submit | 0.38 ms | 0.28 ms |
+| | CPU of the process | 14.9 % | 14.0 % |
+| Upload only the changed range | upload | 0.087 ms | 0.032 ms |
+| | CPU of the process | 13.3 % | 10.9 % |
+| Pace redraws by the display link | wait for a drawable | 7.94 ms | 0.009 ms |
+| | frames per second | 120.5 | 119.9 |
+| | CPU of the process | 9.0 % | 8.4 % |
+
+A frame in which nothing but an animation runs also skips the work that an
+idle frame skips: style resolution, the accessibility update, and the resize
+check. `UiTree::frame` alone, headless, median of two alternating runs
+(`animation_frame_time_rough_check` in `bench/perf/tests/perf.rs` repeats it):
+
+| Cards | Nodes, about | Before | After |
+| --- | --- | --- | --- |
+| 64 | 850 | 43 µs | 23 µs |
+| 256 | 3,300 | 176 µs | 91 µs |
+| 1,024 | 13,300 | 817 µs | 367 µs |
+
+Pacing does not lower the frame rate: the interval is 8.333 ms with a p95 of
+8.345 ms. The rate before was slightly above the cadence because the UI thread
+filled the queue of drawables.
+
+### Covered window against 0.3.0
+
+A 400 × 300 window with one `animate-spin` element, release builds, CPU time
+from `ps` over 5 s, one run each, load average 8. An opaque window of another
+process covered it:
+
+| State | 0.3.0 | After |
+| --- | --- | --- |
+| Visible | 5.3 % | 5.9 % |
+| Covered | 156.8 % | 0.0 % |
+| Visible again | 5.9 % | 6.9 % |
+
+In 0.3.0 nothing slowed the loop of a covered window down, not even the wait for
+a drawable.
+
+### Limits
+
+- The tree still rebuilds the display lists of the ancestors of the animated
+  node. Together with the walks that remain, this grows with the number of
+  mounted nodes.
+- The kept picture costs width × height × 4 bytes in physical pixels, about
+  15 MB in this window, and stays until a large change replaces it.
+- Not measured: a 60 Hz display, input latency, Windows and Linux. The display
+  link exists on macOS 14 and later only.

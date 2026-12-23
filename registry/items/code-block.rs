@@ -238,12 +238,63 @@ fn copy_button(
     }
 }
 
+/// Highlight worker state for sources above [`LARGE_SOURCE_THRESHOLD`].
+///
+/// One worker runs at a time; a source that arrives while it runs waits in
+/// `pending` and is highlighted once the worker finishes.
+#[derive(Default)]
+struct HighlightState {
+    /// Source, language, and lines of the last applied highlight.
+    highlighted: Option<(String, Option<Language>, Vec<CodeLine>)>,
+    /// Source and language the running worker is highlighting.
+    in_flight: Option<(String, Option<Language>)>,
+    /// Newest source and language to highlight once the worker finishes.
+    pending: Option<(String, Option<Language>)>,
+}
+
+/// Builds the display lines for a large source: the highlighted lines of the
+/// unchanged prefix plus the plain lines for the rest. The last line of the
+/// highlighted source stays plain when it is partial (no trailing newline),
+/// because an append may have grown it. Shared by the source effect and the
+/// worker result effect.
+fn highlighted_prefix_lines(
+    highlighted: Option<&(String, Option<Language>, Vec<CodeLine>)>,
+    language: Option<Language>,
+    source: &str,
+    plain_lines: &[CodeLine],
+) -> Vec<CodeLine> {
+    let mut display = Vec::with_capacity(plain_lines.len());
+    if let Some((highlighted_source, highlighted_language, highlighted_lines)) = highlighted
+        && *highlighted_language == language
+        && source.starts_with(highlighted_source.as_str())
+    {
+        let keep = if highlighted_source.ends_with('\n') {
+            highlighted_lines.len()
+        } else {
+            highlighted_lines.len().saturating_sub(1)
+        }
+        .min(plain_lines.len());
+        display.extend_from_slice(&highlighted_lines[..keep]);
+    }
+    display.extend_from_slice(&plain_lines[display.len()..]);
+    display
+}
+
 /// A syntax-highlighted code block with a header, language label and copy
 /// button.
 ///
 /// `source` is reactive; appending text updates only the changed lines and
 /// large sources are highlighted on a worker thread while the plain text is
-/// shown at once. `language` is the name written after a Markdown fence (for
+/// shown at once. Unchanged `source` and `language` values do nothing, so a
+/// parent update that leaves the block alone neither rebuilds the lines nor
+/// starts a new highlight. While a large source grows, the highlighted lines
+/// of the unchanged prefix keep their styles and one worker runs at a time: a
+/// source that arrives during a highlight is highlighted once the worker
+/// finishes, and a worker result that is already outdated but still covers an
+/// unchanged prefix is shown as that prefix instead of being dropped.
+/// Crossing the large-source threshold seeds the highlight from the last
+/// small source, so the complete lines keep their styles in the next frame.
+/// `language` is the name written after a Markdown fence (for
 /// example `"rs"`, `"tsx"` or `"diff"`); unknown or disabled names fall back
 /// to plain text and keep the raw name in the header. `title` adds a file name
 /// or title to the header. `line_numbers` shows a selectable-excluded gutter,
@@ -266,43 +317,88 @@ pub fn CodeBlock(
     class: Prop<Class>,
 ) -> impl View {
     let lines = signal(Vec::<CodeLine>::new());
-    let result = signal(None::<(u64, Vec<CodeLine>)>);
-    let generation = Rc::new(Cell::new(0_u64));
+    let result = signal(None::<(String, Option<Language>, Vec<CodeLine>)>);
     let ready = signal(true);
     let copied = signal(false);
     let pending_copy = Rc::new(Cell::new(None::<TimerId>));
     let sync_model = Rc::new(RefCell::new(CodeModel::new(None)));
     let plain_model = Rc::new(RefCell::new(CodeModel::new(None)));
+    let last = Rc::new(RefCell::new(None::<(String, String)>));
+    let highlight = Rc::new(RefCell::new(HighlightState::default()));
 
     {
         let source_prop = source.clone();
         let language_prop = language.clone();
-        let generation_for_effect = Rc::clone(&generation);
         let sync_model_for_effect = Rc::clone(&sync_model);
         let plain_model_for_effect = Rc::clone(&plain_model);
+        let last_for_effect = Rc::clone(&last);
+        let highlight_for_effect = Rc::clone(&highlight);
+        let result_for_effect = result;
         effect(move || {
             let source_text = source_prop.get();
             let language_name = language_prop.get();
+            // Unchanged source and language do nothing: no line rebuild, no
+            // new highlight worker.
+            let crossing = {
+                let last = last_for_effect.borrow();
+                if let Some((last_source, last_language)) = last.as_ref()
+                    && *last_source == source_text
+                    && *last_language == language_name
+                {
+                    return;
+                }
+                // Growing across the threshold seeds the highlight from the
+                // sync model below, so the copy happens only at the crossing.
+                last.as_ref().is_some_and(|(last_source, _)| {
+                    last_source.len() <= LARGE_SOURCE_THRESHOLD
+                        && source_text.len() > LARGE_SOURCE_THRESHOLD
+                })
+            };
+            *last_for_effect.borrow_mut() = Some((source_text.clone(), language_name.clone()));
             let language = Language::from_name(&language_name);
-            let next_generation = generation_for_effect.get().wrapping_add(1);
-            generation_for_effect.set(next_generation);
             if source_text.len() > LARGE_SOURCE_THRESHOLD {
-                let mut plain = plain_model_for_effect.borrow_mut();
-                plain.set_source(&source_text);
-                lines.set(plain.lines().to_vec());
-                drop(plain);
+                if crossing {
+                    // The sync model still holds the last small source with
+                    // its highlighted lines; seed the highlight from it so the
+                    // complete lines keep their styles in the next frame.
+                    let sync = sync_model_for_effect.borrow();
+                    highlight_for_effect.borrow_mut().highlighted = Some((
+                        sync.source().to_string(),
+                        sync.language(),
+                        sync.lines().to_vec(),
+                    ));
+                }
+                // The plain model appends incrementally; the highlighted
+                // lines of an unchanged prefix keep their styles while the
+                // worker runs.
+                let display = {
+                    let mut plain = plain_model_for_effect.borrow_mut();
+                    plain.set_source(&source_text);
+                    let state = highlight_for_effect.borrow();
+                    highlighted_prefix_lines(
+                        state.highlighted.as_ref(),
+                        language,
+                        &source_text,
+                        plain.lines(),
+                    )
+                };
+                lines.set(display);
                 ready.set(false);
-                let sender = result.sender();
-                spawn_highlight(source_text, language, move |highlighted| {
-                    sender.update(move |slot| {
-                        let accept = slot
-                            .as_ref()
-                            .is_none_or(|(old_generation, _)| *old_generation < next_generation);
-                        if accept {
-                            *slot = Some((next_generation, highlighted));
-                        }
+                // Single flight: one worker at a time. A source that arrives
+                // while the worker runs is highlighted once it finishes.
+                let mut state = highlight_for_effect.borrow_mut();
+                if state.in_flight.is_some() {
+                    state.pending = Some((source_text, language));
+                } else {
+                    state.in_flight = Some((source_text.clone(), language));
+                    let sender = result_for_effect.sender();
+                    let worker_source = source_text.clone();
+                    spawn_highlight(source_text, language, move |highlighted| {
+                        sender.update(move |slot| {
+                            *slot = Some((worker_source, language, highlighted));
+                        });
                     });
-                });
+                }
             } else {
                 let mut model = sync_model_for_effect.borrow_mut();
                 if model.language() != language {
@@ -312,20 +408,103 @@ pub fn CodeBlock(
                 lines.set(model.lines().to_vec());
                 drop(model);
                 ready.set(true);
+                let mut state = highlight_for_effect.borrow_mut();
+                state.highlighted = None;
+                state.pending = None;
             }
         });
     }
     {
-        let generation_for_result = Rc::clone(&generation);
+        let last_for_result = Rc::clone(&last);
+        let highlight_for_result = Rc::clone(&highlight);
+        let plain_model_for_result = Rc::clone(&plain_model);
+        let result_for_result = result;
         effect(move || {
-            let Some((result_generation, highlighted)) = result.get() else {
+            let Some((source_text, language, highlighted)) = result_for_result.get() else {
                 return;
             };
-            if result_generation != generation_for_result.get() {
-                return;
+            enum Action {
+                Apply(Vec<CodeLine>),
+                ShowPrefix(Vec<CodeLine>),
+                Drop,
             }
-            lines.set(highlighted);
-            ready.set(true);
+            let (action, spawn) = {
+                let mut state = highlight_for_result.borrow_mut();
+                if state
+                    .in_flight
+                    .as_ref()
+                    .is_some_and(|(flying_source, flying_language)| {
+                        *flying_source == source_text && *flying_language == language
+                    })
+                {
+                    state.in_flight = None;
+                }
+                let current = last_for_result.borrow().clone();
+                let Some((current_source, current_language_name)) = current else {
+                    return;
+                };
+                let current_language = Language::from_name(&current_language_name);
+                if current_source == source_text && current_language == language {
+                    state.pending = None;
+                    state.highlighted =
+                        Some((source_text.clone(), language, highlighted.clone()));
+                    (Action::Apply(highlighted), None)
+                } else {
+                    // The worker finished on an outdated source. When it has
+                    // the current language and the current source starts with
+                    // its source, its lines still describe an unchanged
+                    // prefix: store them (unless a longer highlight is
+                    // already stored) and show them with the plain rest while
+                    // the block stays not ready. Otherwise the result is
+                    // dropped. Either way the pending source is highlighted
+                    // now that the worker is free.
+                    let spawn = state.pending.take();
+                    if language == current_language
+                        && current_source.starts_with(source_text.as_str())
+                    {
+                        let replace = state.highlighted.as_ref().is_none_or(
+                            |(stored_source, _, _)| stored_source.len() < source_text.len(),
+                        );
+                        if replace {
+                            state.highlighted =
+                                Some((source_text.clone(), language, highlighted));
+                        }
+                        let mut plain = plain_model_for_result.borrow_mut();
+                        plain.set_source(&current_source);
+                        let display = highlighted_prefix_lines(
+                            state.highlighted.as_ref(),
+                            current_language,
+                            &current_source,
+                            plain.lines(),
+                        );
+                        (Action::ShowPrefix(display), spawn)
+                    } else {
+                        (Action::Drop, spawn)
+                    }
+                }
+            };
+            match action {
+                Action::Apply(highlighted) => {
+                    lines.set(highlighted);
+                    ready.set(true);
+                }
+                Action::ShowPrefix(display) => {
+                    lines.set(display);
+                    ready.set(false);
+                }
+                Action::Drop => {}
+            }
+            if let Some((next_source, next_language)) = spawn {
+                highlight_for_result.borrow_mut().in_flight =
+                    Some((next_source.clone(), next_language));
+                let sender = result_for_result.sender();
+                let worker_source = next_source.clone();
+                spawn_highlight(next_source, next_language, move |highlighted| {
+                    sender.update(move |slot| {
+                        *slot = Some((worker_source, next_language, highlighted));
+                    });
+                });
+            }
         });
     }
 

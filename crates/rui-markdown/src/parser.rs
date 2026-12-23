@@ -1733,6 +1733,8 @@ mod tests {
         "a\r\nb\r\n\r\n- x\r\n- y\r\n\r\n> q\r\n\r\n    indented\r\n",
         "Here are the steps:\n- first\n  - nested\n\n1. one\n\n   ```\n   code\n   ```\n\n2. two\n",
         "text with a \\* literal and `a * b` code\n\n> lazy\nquote\n\n<!-- comment -->\n",
+        "[x]: http://e.co\n    indented\n",
+        "[x]: /u\n*",
     ];
 
     struct Lcg(u64);
@@ -1807,6 +1809,45 @@ mod tests {
                 "{name}: scanned {scanned} bytes for {} input bytes",
                 input.len()
             );
+        }
+    }
+
+    #[test]
+    fn link_definition_directly_before_block_matches_oracle() {
+        let cases = [
+            "[x]: http://e.co\n    indented\n",
+            "[x]: /u\n*",
+            "[x]: /u\n*\n",
+            "[x]: /u\n\n*",
+            "[a]: /1\n[b]: /2\n    indented\n",
+            "[x]: /u\n    see [y]\n\nmid\n\n[y]: /vw",
+        ];
+        for source in cases {
+            let expected = parse_document(source);
+            assert_eq!(streamed(source), expected, "source {source:?}");
+            for split in 1..source.len() {
+                let mut stream = MarkdownStream::new();
+                stream.append(&source[..split]);
+                stream.append(&source[split..]);
+                stream.finish();
+                let actual: Vec<(Block, Range<usize>)> = stream
+                    .blocks()
+                    .iter()
+                    .map(|block| (block.block.clone(), block.source_range.clone()))
+                    .collect();
+                assert_eq!(actual, expected, "source {source:?} split at byte {split}");
+            }
+            let mut stream = MarkdownStream::new();
+            for index in 0..source.len() {
+                stream.append(&source[index..index + 1]);
+            }
+            stream.finish();
+            let actual: Vec<(Block, Range<usize>)> = stream
+                .blocks()
+                .iter()
+                .map(|block| (block.block.clone(), block.source_range.clone()))
+                .collect();
+            assert_eq!(actual, expected, "source {source:?} bytewise");
         }
     }
 }

@@ -1229,15 +1229,18 @@ mod tests {
         // Review round 3, point 3: equivalent spellings yield the same
         // project-relative value, and the project root never leaks.
         let registries = BTreeMap::new();
-        let root = Path::new("/project");
+        // An absolute path starts with a drive on Windows.
+        let drive = if cfg!(windows) { "C:" } else { "" };
+        let root = PathBuf::from(format!("{drive}/project"));
+        let root = root.as_path();
         for raw in [
-            "./items/card.json",
-            "items/card.json",
-            "/project/items/card.json",
-            "/project/./items/card.json",
-            "/project/sub/../items/card.json",
+            "./items/card.json".to_string(),
+            "items/card.json".to_string(),
+            format!("{drive}/project/items/card.json"),
+            format!("{drive}/project/./items/card.json"),
+            format!("{drive}/project/sub/../items/card.json"),
         ] {
-            let reference = parse_reference(&registries, root, raw).expect("path reference");
+            let reference = parse_reference(&registries, root, &raw).expect("path reference");
             assert_eq!(reference.qualified(root), "./items/card.json", "raw {raw}");
         }
         // A relatively specified reference outside the root keeps a
@@ -1246,9 +1249,10 @@ mod tests {
         assert_eq!(outside.qualified(root), "../shared/card.json");
         // Only an absolutely specified reference outside the root stays
         // absolute.
+        let shared = format!("{drive}/shared/card.json");
         let absolute_outside =
-            parse_reference(&registries, root, "/shared/card.json").expect("absolute outside");
-        assert_eq!(absolute_outside.qualified(root), "/shared/card.json");
+            parse_reference(&registries, root, &shared).expect("absolute outside");
+        assert_eq!(absolute_outside.qualified(root).replace('\\', "/"), shared);
     }
 
     #[test]
