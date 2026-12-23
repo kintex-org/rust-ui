@@ -434,3 +434,30 @@ fn m8_open_does_not_highlight_a_disabled_selection() {
     assert_eq!(harness.attr(small, "id").as_deref(), Some(active.as_str()));
 }
 
+#[test]
+fn m7_reselecting_the_same_value_does_not_notify_on_change() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let value = signal(String::from("small"));
+    let disabled = signal(false);
+    let mut harness = TreeHarness::new(size_select(&log, value, disabled));
+    let trigger = harness.find("select-trigger").expect("trigger");
+    harness.click(trigger);
+    assert!(
+        highlighted(&harness, "opt-small"),
+        "the selected entry is highlighted"
+    );
+
+    harness.key(NamedKey::Enter);
+
+    assert_eq!(
+        log.borrow().as_slice(),
+        Vec::<String>::new(),
+        "committing the unchanged value does not notify on_change"
+    );
+    assert_eq!(
+        harness.attr(trigger, "aria-expanded").as_deref(),
+        Some("false"),
+        "the list still closes"
+    );
+}
+
