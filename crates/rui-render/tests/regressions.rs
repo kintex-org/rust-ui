@@ -1108,3 +1108,33 @@ fn stroked_horizontal_line_survives_group_opacity() {
     );
     assert_pixel(pixel(&image, 32, 20), OPAQUE_WHITE, 0, "above the line");
 }
+
+#[test]
+fn miter_join_tip_is_not_clipped() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let mut text = DummyText::new();
+    // The sharp corner's miter tip reaches ~8.9 px above the vertex with a
+    // width-8 stroke, beyond the old half-width plus one pixel pad of 5 px.
+    let mut items = vec![SceneItem::Quad(quad(0.0, 0.0, 64.0, 64.0, WHITE))];
+    items.push(stroked_path(
+        vec![
+            PathCommand::MoveTo(Point::new(-18.0, 110.0)),
+            PathCommand::LineTo(Point::new(32.0, 10.0)),
+            PathCommand::LineTo(Point::new(82.0, 110.0)),
+        ],
+        8.0,
+        Rgba::BLACK,
+        LineCap::Butt,
+        LineJoin::Miter,
+    ));
+    let image = capture(&mut renderer, &mut text, &scene(items), 64.0, 64.0);
+    assert_pixel(
+        pixel(&image, 32, 3),
+        [0, 0, 0, 255],
+        10,
+        "miter tip above vertex",
+    );
+    assert_pixel(pixel(&image, 32, 30), OPAQUE_WHITE, 0, "inside the open V");
+}

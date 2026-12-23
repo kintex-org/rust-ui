@@ -30,6 +30,9 @@ use crate::frame_cache::FrameCache;
 /// Maximum dimension of a rasterized path bitmap.
 const MAX_PATH_DIMENSION: u32 = 4096;
 
+/// Miter limit of stroked paths, matching the tiny-skia stroke.
+const PATH_MITER_LIMIT: f32 = 4.0;
+
 /// Memory for bitmaps of paths that are not on screen.
 const PATH_CACHE_BYTES: usize = 32 << 20;
 
@@ -127,6 +130,25 @@ pub(crate) fn pad_bounds(bounds: [f32; 4], pad: f32) -> Option<[f32; 4]> {
     } else {
         None
     }
+}
+
+/// Padding a stroke adds around the path bounds, in the units of the stroke
+/// width.
+///
+/// Covers the worst case of every cap and join: a miter join reaches half the
+/// width times the miter limit past the vertex, and a square cap reaches half
+/// the width times sqrt(2) diagonally past the endpoint.
+pub(crate) fn stroke_pad(stroke: &Stroke) -> f32 {
+    let half = stroke.width.max(0.0) * 0.5;
+    let join = match stroke.line_join {
+        LineJoin::Miter => half * PATH_MITER_LIMIT,
+        LineJoin::Round | LineJoin::Bevel => half,
+    };
+    let cap = match stroke.line_cap {
+        LineCap::Square => half * std::f32::consts::SQRT_2,
+        LineCap::Butt | LineCap::Round => half,
+    };
+    join.max(cap)
 }
 
 /// Computes the cache key for a path primitive at a given scale.
@@ -315,18 +337,29 @@ pub(crate) fn rasterize_path(primitive: &PathPrimitive, scale: f32) -> Option<Pa
         return None;
     }
 
-    let path = build_tiny_skia_path(&primitive.commands, scale)?;
-    let bounds = path.bounds();
+    let raw = command_bounds(&primitive.commands)?;
+    // One physical pixel of margin for antialiasing on every side.
     let pad = primitive
         .stroke
         .as_ref()
-        .map(|stroke| stroke.width.max(0.0) * scale * 0.5 + 1.0)
-        .unwrap_or(1.0);
+        .map(|stroke| stroke_pad(stroke) * scale)
+        .unwrap_or(0.0)
+        + 1.0;
+    let [left, top, right, bottom] = pad_bounds(
+        [
+            raw[0] * scale,
+            raw[1] * scale,
+            raw[2] * scale,
+            raw[3] * scale,
+        ],
+        pad,
+    )?;
 
-    let min_x = (bounds.left() - pad).floor();
-    let min_y = (bounds.top() - pad).floor();
-    let max_x = (bounds.right() + pad).ceil();
-    let max_y = (bounds.bottom() + pad).ceil();
+    let path = build_tiny_skia_path(&primitive.commands, scale)?;
+    let min_x = left.floor();
+    let min_y = top.floor();
+    let max_x = right.ceil();
+    let max_y = bottom.ceil();
 
     let width = (max_x - min_x).max(1.0) as u32;
     let height = (max_y - min_y).max(1.0) as u32;
@@ -352,7 +385,7 @@ pub(crate) fn rasterize_path(primitive: &PathPrimitive, scale: f32) -> Option<Pa
         paint.anti_alias = true;
         let skia_stroke = SkiaStroke {
             width: stroke.width * scale,
-            miter_limit: 4.0,
+            miter_limit: PATH_MITER_LIMIT,
             line_cap: to_skia_cap(stroke.line_cap),
             line_join: to_skia_join(stroke.line_join),
             dash: None,
@@ -483,14 +516,89 @@ mod tests {
             }),
         };
         let stroke = primitive.stroke.expect("stroke");
-        let bounds =
-            command_bounds(&primitive.commands).and_then(|raw| pad_bounds(raw, stroke.width * 0.5));
+        let bounds = command_bounds(&primitive.commands)
+            .and_then(|raw| pad_bounds(raw, stroke_pad(&stroke)));
         assert_eq!(bounds, Some([-1.0, 4.0, 21.0, 6.0]));
         // Without a stroke the line has no area and no bounds.
         assert!(
             command_bounds(&primitive.commands)
                 .and_then(|raw| pad_bounds(raw, 0.0))
                 .is_none()
+        );
+    }
+
+    fn alpha(image: &Image, x: u32, y: u32) -> u8 {
+        image.data[((y * image.width + x) * 4 + 3) as usize]
+    }
+
+    #[test]
+    fn miter_join_reaches_past_the_half_width_pad() {
+        // The sharp corner's miter tip reaches ~8.9 px above the vertex with
+        // a width-8 stroke, beyond the old half-width plus one pixel pad.
+        let primitive = PathPrimitive {
+            commands: vec![
+                PathCommand::MoveTo(Point::new(0.0, 100.0)),
+                PathCommand::LineTo(Point::new(50.0, 0.0)),
+                PathCommand::LineTo(Point::new(100.0, 100.0)),
+            ],
+            fill: None,
+            stroke: Some(Stroke {
+                width: 8.0,
+                color: Rgba::BLACK,
+                line_cap: LineCap::Butt,
+                line_join: LineJoin::Miter,
+            }),
+        };
+        let entry = rasterize_path(&primitive, 1.0).expect("raster");
+        // Ink more than 6 px above the vertex row is impossible when the
+        // bitmap is padded by only half the width plus one pixel.
+        let vertex_row = (0.0 - entry.origin_y) as i32;
+        let mut topmost_ink = i32::MAX;
+        for y in 0..entry.image.height as i32 {
+            for x in 0..entry.image.width as i32 {
+                if alpha(&entry.image, x as u32, y as u32) > 0 {
+                    topmost_ink = topmost_ink.min(y);
+                }
+            }
+        }
+        let ink_above_vertex = vertex_row - topmost_ink;
+        assert!(
+            ink_above_vertex >= 7,
+            "miter tip clipped: ink reaches only {ink_above_vertex} px above the vertex"
+        );
+    }
+
+    #[test]
+    fn square_cap_reaches_past_the_half_width_pad() {
+        // On a diagonal line the square cap corner reaches half the width
+        // times sqrt(2) ~ 5.66 px past the endpoint, beyond the old pad.
+        let primitive = PathPrimitive {
+            commands: vec![
+                PathCommand::MoveTo(Point::new(20.0, 20.0)),
+                PathCommand::LineTo(Point::new(100.0, 100.0)),
+            ],
+            fill: None,
+            stroke: Some(Stroke {
+                width: 8.0,
+                color: Rgba::BLACK,
+                line_cap: LineCap::Square,
+                line_join: LineJoin::Round,
+            }),
+        };
+        let entry = rasterize_path(&primitive, 1.0).expect("raster");
+        let mut rightmost_ink = 0i32;
+        for y in 0..entry.image.height as i32 {
+            for x in 0..entry.image.width as i32 {
+                if alpha(&entry.image, x as u32, y as u32) > 0 {
+                    rightmost_ink = rightmost_ink.max(x);
+                }
+            }
+        }
+        // The right edge of the rightmost ink column in path coordinates.
+        let ink_right = (rightmost_ink + 1) as f32 + entry.origin_x;
+        assert!(
+            ink_right > 105.5,
+            "square cap clipped: ink ends at x {ink_right}, endpoint is at x 100"
         );
     }
 }

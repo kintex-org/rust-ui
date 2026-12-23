@@ -125,7 +125,9 @@ use crate::layers::{
     BlurAttachment, FramePlan, Kind, OffscreenPlan, OffscreenPool, Run, SceneBindGroups,
     TextureRef, clamp_radii, clip_limit, push_run_barrier, rounded_offscreen_size,
 };
-use crate::path::{PathCache, command_bounds, pad_bounds, path_cache_key, rasterize_path};
+use crate::path::{
+    PathCache, command_bounds, pad_bounds, path_cache_key, rasterize_path, stroke_pad,
+};
 use crate::pipelines::{
     ClipBlock, ClipShape, CompositeInstance, GlyphInstance, GpuLayouts, ImageInstance, MAX_STOPS,
     PersistentBuffer, Pipelines, QuadInstance, ShadowInstance, encode_frame_uniform,
@@ -2379,7 +2381,7 @@ impl WgpuRenderer {
                     // added before the emptiness check so a lone horizontal
                     // or vertical line with a stroke still has bounds.
                     command_bounds(&path.commands).and_then(|raw| {
-                        let pad = path.stroke.as_ref().map(|s| s.width * 0.5).unwrap_or(0.0);
+                        let pad = path.stroke.as_ref().map(stroke_pad).unwrap_or(0.0);
                         pad_bounds(raw, pad)
                     })
                 }
