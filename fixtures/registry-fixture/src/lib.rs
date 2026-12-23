@@ -8798,10 +8798,13 @@ mod tests {
         // still not ready: the worker for `larger` is running. A dropped
         // result would leave everything plain until the final result arrives
         // with ready=true, so this combination never occurs then.
+        // The worker for `larger` starts when that result is applied, so a frame
+        // with the prefix always exists, however long the worker takes.
         let mut shown = false;
-        for _ in 0..64 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
             app.advance_time(Duration::ZERO).expect("frame");
-            std::thread::yield_now();
+            std::thread::sleep(Duration::from_millis(1));
             if has_class_source(&app, "text-code-string")
                 && attr(&app, code_block_root(&app), "data-state").as_deref() == Some("pending")
             {
