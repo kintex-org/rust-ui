@@ -2934,6 +2934,9 @@ HTTP worker thread repeats the check via the channel (default interval 10 ms) an
 ends the call at `timeout_ms` with `RUI9010`. `InspectLimits::max_wait_timeout_ms`
 (default 60,000 ms) limits the argument: the tool schema names it as `maximum`;
 larger values are rejected with JSON-RPC error `-32602` (Invalid Params).
+The `steps` argument of `drag` is limited to 1000 (`MAX_DRAG_STEPS`) so a
+hostile value cannot freeze the UI thread: the tool schema names `minimum` 0
+and `maximum` 1000, and larger values are rejected with `-32602`.
 If the client closes the connection, the worker ends the wait loop instead of further
 waking the UI thread.
 

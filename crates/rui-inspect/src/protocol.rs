@@ -25,6 +25,9 @@ pub(crate) const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-11
 /// Server name reported in `initialize`.
 pub(crate) const SERVER_NAME: &str = "rui-inspect";
 
+/// Maximum accepted `steps` argument of the `drag` tool.
+pub(crate) const MAX_DRAG_STEPS: u32 = 1000;
+
 /// Standard JSON-RPC error codes.
 pub(crate) mod codes {
     pub(crate) const PARSE_ERROR: i64 = -32700;
@@ -274,7 +277,12 @@ pub(crate) fn tools_list_result(limits: &InspectLimits) -> Value {
                     "properties": {
                         "from": target_schema(),
                         "to": target_schema(),
-                        "steps": { "type": "integer", "minimum": 0, "default": 4 }
+                        "steps": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": MAX_DRAG_STEPS,
+                            "default": 4
+                        }
                     },
                     "required": ["from", "to"],
                     "additionalProperties": false
@@ -539,6 +547,12 @@ pub(crate) fn parse_tool_call(
             let args: Args = decode(&arguments, "drag")?;
             validate_target(&args.from)?;
             validate_target(&args.to)?;
+            if args.steps > MAX_DRAG_STEPS {
+                return Err(JsonRpcError::invalid_params(format!(
+                    "drag steps {} exceeds maximum {MAX_DRAG_STEPS}",
+                    args.steps
+                )));
+            }
             Ok(ToolCall::Drag {
                 from: args.from,
                 to: args.to,

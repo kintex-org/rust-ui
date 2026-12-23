@@ -1029,6 +1029,44 @@ fn unknown_tool_arguments_are_rejected() {
 }
 
 #[test]
+fn drag_steps_above_maximum_are_rejected() {
+    let harness = Harness::start(InspectLimits::default());
+    let list = harness.rpc("tools/list", None).json();
+    let tools = list["result"]["tools"].as_array().expect("tools array");
+    let drag = tools
+        .iter()
+        .find(|tool| tool["name"] == "drag")
+        .expect("drag tool");
+    let steps = &drag["inputSchema"]["properties"]["steps"];
+    assert_eq!(steps["minimum"], 0);
+    assert_eq!(steps["maximum"], 1000);
+
+    let point = json!({ "kind": "point", "x": 1.0, "y": 2.0 });
+    for steps in [1001u64, 4294967295] {
+        let rejected = harness.rpc(
+            "tools/call",
+            Some(json!({
+                "name": "drag",
+                "arguments": { "from": point.clone(), "to": point.clone(), "steps": steps }
+            })),
+        );
+        assert_eq!(rejected.status, 200);
+        let body = rejected.json();
+        assert_eq!(body["error"]["code"], -32602, "steps {steps}: {body}");
+        let message = body["error"]["message"].as_str().expect("error message");
+        assert!(message.contains("maximum"), "message was {message}");
+        assert!(message.contains("1000"), "message was {message}");
+    }
+    assert!(harness.shared.lock().last_drag.is_none());
+
+    harness.call_tool(
+        "drag",
+        json!({ "from": point.clone(), "to": point.clone(), "steps": 1000 }),
+    );
+    assert_eq!(harness.shared.lock().last_drag.as_ref().unwrap().2, 1000);
+}
+
+#[test]
 fn wait_for_retries_without_blocking_ui_thread_and_times_out() {
     let harness = Harness::start(InspectLimits::default());
     let addr = harness.addr;
