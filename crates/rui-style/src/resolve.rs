@@ -62,6 +62,7 @@ pub fn resolve(classes: &[&Class], cx: &ResolveCx<'_>, inherited: &ComputedStyle
 
     let mut explicit_duration = false;
     let mut explicit_easing = false;
+    let mut explicit_delay = false;
     let mut has_border_color = false;
     let mut has_ring_color = false;
     let mut has_outline_color = false;
@@ -69,6 +70,7 @@ pub fn resolve(classes: &[&Class], cx: &ResolveCx<'_>, inherited: &ComputedStyle
         match **prop {
             Prop::TransitionDuration(_) => explicit_duration = true,
             Prop::TransitionEasing(_) => explicit_easing = true,
+            Prop::TransitionDelay(_) => explicit_delay = true,
             Prop::BorderColor(_) => has_border_color = true,
             Prop::RingColor(_) => has_ring_color = true,
             Prop::OutlineColor(_) => has_outline_color = true,
@@ -118,6 +120,9 @@ pub fn resolve(classes: &[&Class], cx: &ResolveCx<'_>, inherited: &ComputedStyle
         }
         if explicit_easing {
             animation.easing = style.transition.easing;
+        }
+        if explicit_delay {
+            animation.delay_ms = style.transition.delay_ms;
         }
         style.animation_keyframes = Some(ThemeKeyframes::new(intern_keyframe_stops(&[stop])));
     }

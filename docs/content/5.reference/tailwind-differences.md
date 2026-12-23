@@ -226,7 +226,8 @@ transition fields are not inherited.
   `out`, `in-out`, own) or arbitrary `ease-[cubic-bezier(...)]`/
   `ease-[linear]` values.
 - `animate-in`/`animate-out` (tailwindcss-animate) start an animation of
-  150 ms with `ease`; `duration-*` and `ease-*` change it. Start and end
+  150 ms with `ease`; `duration-*`, `delay-*`, and `ease-*` change it.
+  Start and end
   set `fade-in-*`/`fade-out-*`, `zoom-in-*`/`zoom-out-*`,
   `slide-in-from-{top,bottom,left,right}-*` and `slide-out-to-…-*`. While
   it runs, its transform replaces a static one (`translate-*`, `scale-*`,

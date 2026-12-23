@@ -1417,6 +1417,28 @@ fn enter_and_exit_utilities_build_the_animation_from_their_values() {
 }
 
 #[test]
+fn enter_and_exit_copy_explicit_delay() {
+    let enter = style("animate-in fade-in-0 delay-300");
+    let animation = enter.animation.expect("animation");
+    assert_close(animation.delay_ms, 300.0);
+
+    let exit = style("animate-out fade-out-0 delay-150 duration-200");
+    let animation = exit.animation.expect("animation");
+    assert_close(animation.delay_ms, 150.0);
+    assert_close(animation.duration_ms, 200.0);
+
+    // Without an explicit delay, the animation keeps its own delay of 0.
+    let no_delay = style("animate-in fade-in-0");
+    let animation = no_delay.animation.expect("animation");
+    assert_close(animation.delay_ms, 0.0);
+
+    // Other animations are not affected by delay-*.
+    let spin = style("animate-spin delay-300");
+    let animation = spin.animation.expect("animation");
+    assert_close(animation.delay_ms, 0.0);
+}
+
+#[test]
 fn enter_and_exit_values_need_the_animation_utility() {
     let idle = style("fade-in-0 zoom-in-95");
     assert_eq!(idle.animation, None);
