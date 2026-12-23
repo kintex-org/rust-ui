@@ -1303,33 +1303,10 @@ fn ellipsize(
     let style_map = build_layout_style_map(spans, built_text, paragraph.white_space);
     let cluster_ranges = collect_cluster_ranges(&full.layout, &full.raw_to_clean);
     let collapse_spaces = !matches!(paragraph.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap);
-    let mut cuts = Vec::new();
-    cuts.push(0);
-    for (index, _) in built_text.char_indices().skip(1) {
-        cuts.push(index);
-    }
-    if !built_text.is_empty() {
-        cuts.push(built_text.len());
-    }
-    cuts.retain(|&cut| !splits_crlf(built_text, cut) && is_cluster_boundary(&cluster_ranges, cut));
-    let mut trimmed: Vec<usize> = cuts
-        .into_iter()
-        .map(|cut| trim_cut(built_text, cut, collapse_spaces))
-        .filter(|&cut| is_cluster_boundary(&cluster_ranges, cut))
-        .collect();
-    trimmed.sort_unstable();
-    trimmed.dedup();
-    if trimmed.is_empty() || *trimmed.first().unwrap_or(&1) != 0 {
-        trimmed.insert(0, 0);
-    }
-    let candidate_paragraph = clipped_paragraph(paragraph);
     let target_lines = paragraph.max_lines.unwrap_or(usize::MAX);
-    let mut low = 0usize;
-    let mut high = trimmed.len();
-    let mut best = 0usize;
-    while low < high {
-        let mid = low + (high - low) / 2;
-        let cut = trimmed[mid];
+    let candidates = ellipsis_candidates(built_text, &cluster_ranges, collapse_spaces);
+    let candidate_paragraph = clipped_paragraph(paragraph);
+    let best = find_ellipsis_cut(&candidates, |cut| {
         let candidate_spans = spans_from_prefix(built_text, &style_map, spans, cut);
         let candidate = shape_raw(
             fonts,
@@ -1340,22 +1317,70 @@ fn ellipsize(
         )?;
         // The ellipsis fit uses the real width so the truncated line never
         // exceeds the box.
-        if candidate_fits(&candidate.layout, target_lines, align_width) {
+        Ok(candidate_fits(&candidate.layout, target_lines, align_width))
+    })?;
+    let final_spans = spans_from_prefix(built_text, &style_map, spans, best);
+    let final_built = shape_raw(
+        fonts,
+        &final_spans,
+        &clipped_paragraph(paragraph),
+        break_width,
+        align_width,
+    )?;
+    Ok((final_built, final_spans))
+}
+
+/// Byte offsets whose prefix can carry the ellipsis: character boundaries
+/// that split neither a cluster nor a CRLF pair, trimmed of trailing
+/// collapsible spaces.
+fn ellipsis_candidates(
+    built_text: &str,
+    cluster_ranges: &[Range<usize>],
+    collapse_spaces: bool,
+) -> Vec<usize> {
+    let mut cuts = Vec::new();
+    cuts.push(0);
+    for (index, _) in built_text.char_indices().skip(1) {
+        cuts.push(index);
+    }
+    if !built_text.is_empty() {
+        cuts.push(built_text.len());
+    }
+    cuts.retain(|&cut| !splits_crlf(built_text, cut) && is_cluster_boundary(cluster_ranges, cut));
+    let mut trimmed: Vec<usize> = cuts
+        .into_iter()
+        .map(|cut| trim_cut(built_text, cut, collapse_spaces))
+        .filter(|&cut| is_cluster_boundary(cluster_ranges, cut))
+        .collect();
+    trimmed.sort_unstable();
+    trimmed.dedup();
+    if trimmed.is_empty() || *trimmed.first().unwrap_or(&1) != 0 {
+        trimmed.insert(0, 0);
+    }
+    trimmed
+}
+
+/// Binary-searches the largest candidate cut that `fits` accepts. The
+/// candidates are sorted and the fit predicate is expected to accept a prefix
+/// of them.
+fn find_ellipsis_cut(
+    candidates: &[usize],
+    mut fits: impl FnMut(usize) -> Result<bool, TextError>,
+) -> Result<usize, TextError> {
+    let mut low = 0usize;
+    let mut high = candidates.len();
+    let mut best = 0usize;
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let cut = candidates[mid];
+        if fits(cut)? {
             best = cut;
             low = mid + 1;
         } else {
             high = mid;
         }
     }
-    let final_spans = spans_from_prefix(built_text, &style_map, spans, best);
-    let final_built = shape_raw(
-        fonts,
-        &final_spans,
-        &candidate_paragraph,
-        break_width,
-        align_width,
-    )?;
-    Ok((final_built, final_spans))
+    Ok(best)
 }
 
 /// Returns a copy of a paragraph without truncation behavior.
@@ -1567,6 +1592,9 @@ fn is_collapsible_space(ch: char, collapse_breaks: bool) -> bool {
 }
 
 /// Collects cluster byte ranges of a layout for grapheme-safe truncation.
+///
+/// The ranges are disjoint and sorted by start, so a binary search finds the
+/// one range that could contain a cut.
 fn collect_cluster_ranges(layout: &Layout<Rgba>, raw_to_clean: &[usize]) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     for line in layout.lines() {
@@ -1584,14 +1612,32 @@ fn collect_cluster_ranges(layout: &Layout<Rgba>, raw_to_clean: &[usize]) -> Vec<
             }
         }
     }
+    ranges.sort_unstable_by_key(|range| range.start);
     ranges
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Number of cluster ranges examined by [`is_cluster_boundary`], counted
+    /// for the complexity regression test.
+    static CLUSTER_RANGE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Returns whether a byte offset lies on a cluster boundary.
+///
+/// The ranges are sorted by start and disjoint, so a binary search finds the
+/// only range that could contain `cut` instead of scanning all of them.
 fn is_cluster_boundary(ranges: &[Range<usize>], cut: usize) -> bool {
-    !ranges
-        .iter()
-        .any(|range| range.start < cut && cut < range.end)
+    let index = ranges.partition_point(|range| {
+        #[cfg(test)]
+        CLUSTER_RANGE_CHECKS.with(|checks| checks.set(checks.get() + 1));
+        range.start < cut
+    });
+    #[cfg(test)]
+    CLUSTER_RANGE_CHECKS.with(|checks| checks.set(checks.get() + 1));
+    !index
+        .checked_sub(1)
+        .is_some_and(|last| cut < ranges[last].end)
 }
 
 /// Returns whether a byte offset splits a CRLF sequence.
@@ -2242,5 +2288,205 @@ mod tests {
             &huge,
             &cached_layout(&mut fonts, &mut cache, 100, 20_000)
         ));
+    }
+
+    /// Linear cluster-boundary check as it was before the binary search, kept
+    /// as the reference for the comparison test.
+    fn reference_is_cluster_boundary(ranges: &[Range<usize>], cut: usize) -> bool {
+        !ranges
+            .iter()
+            .any(|range| range.start < cut && cut < range.end)
+    }
+
+    /// Ellipsis truncation as it was before the cut search was bounded and
+    /// the boundary checks became a binary search: every character boundary
+    /// of the whole text is a candidate and each check scans all cluster
+    /// ranges linearly.
+    fn reference_ellipsize(
+        fonts: &mut FontStore,
+        spans: &[LayoutSpan],
+        full: &BuiltText,
+        paragraph: &ParagraphStyle,
+        break_width: Option<f32>,
+        align_width: Option<f32>,
+    ) -> Result<(BuiltText, Vec<LayoutSpan>), TextError> {
+        let built_text = full.text.as_str();
+        let style_map = build_layout_style_map(spans, built_text, paragraph.white_space);
+        let cluster_ranges = collect_cluster_ranges(&full.layout, &full.raw_to_clean);
+        let collapse_spaces =
+            !matches!(paragraph.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap);
+        let mut cuts = Vec::new();
+        cuts.push(0);
+        for (index, _) in built_text.char_indices().skip(1) {
+            cuts.push(index);
+        }
+        if !built_text.is_empty() {
+            cuts.push(built_text.len());
+        }
+        cuts.retain(|&cut| {
+            !splits_crlf(built_text, cut) && reference_is_cluster_boundary(&cluster_ranges, cut)
+        });
+        let mut trimmed: Vec<usize> = cuts
+            .into_iter()
+            .map(|cut| trim_cut(built_text, cut, collapse_spaces))
+            .filter(|&cut| reference_is_cluster_boundary(&cluster_ranges, cut))
+            .collect();
+        trimmed.sort_unstable();
+        trimmed.dedup();
+        if trimmed.is_empty() || *trimmed.first().unwrap_or(&1) != 0 {
+            trimmed.insert(0, 0);
+        }
+        let target_lines = paragraph.max_lines.unwrap_or(usize::MAX);
+        let candidate_paragraph = clipped_paragraph(paragraph);
+        let best = find_ellipsis_cut(&trimmed, |cut| {
+            let candidate_spans = spans_from_prefix(built_text, &style_map, spans, cut);
+            let candidate = shape_raw(
+                fonts,
+                &candidate_spans,
+                &candidate_paragraph,
+                break_width,
+                align_width,
+            )?;
+            Ok(candidate_fits(&candidate.layout, target_lines, align_width))
+        })?;
+        let final_spans = spans_from_prefix(built_text, &style_map, spans, best);
+        let final_built = shape_raw(
+            fonts,
+            &final_spans,
+            &clipped_paragraph(paragraph),
+            break_width,
+            align_width,
+        )?;
+        Ok((final_built, final_spans))
+    }
+
+    #[test]
+    fn ellipsis_cut_search_matches_the_linear_reference() {
+        let mut fonts = FontStore::new(false);
+        // Single-line strings keep the whole-text search in both
+        // implementations; flags, combining marks, skin tones, Devanagari and
+        // bidi text exercise the cluster boundaries.
+        let strings = [
+            "plain ascii text with spaces and words",
+            "flags 🇩🇪🇫🇷🇯🇵🇧🇷🇺🇸 and more text",
+            "combining marks: e\u{301}clair, a\u{30a}ngstro\u{308}m, x\u{301}\u{302}",
+            "skin tones 👍🏽👍🏿✋🏼 and families 👨‍👩‍👧‍👦👩‍❤‍💋‍👨",
+            "devanagari: हिन्दी क्ष त्र ज्ञ स्वादिष्ठ",
+            "bidi: abc שלום 123 (def) עברית end",
+            " mixed 🇫🇷 e\u{301} 👍🏽 हिन्दी שלום mixed ",
+        ];
+        for content in strings {
+            for white_space in [
+                WhiteSpace::Normal,
+                WhiteSpace::NoWrap,
+                WhiteSpace::Pre,
+                WhiteSpace::PreWrap,
+                WhiteSpace::PreLine,
+            ] {
+                for max_lines in [None, Some(1), Some(3)] {
+                    for max_width in [None, Some(40.0), Some(120.0), Some(400.0)] {
+                        let paragraph = ParagraphStyle {
+                            white_space,
+                            max_lines,
+                            text_overflow: TextOverflow::Ellipsis,
+                            ..ParagraphStyle::default()
+                        };
+                        let spans = [LayoutSpan::from_public(
+                            0,
+                            &TextSpan::new(content, TextStyle::new(16.0, Rgba::BLACK)),
+                            InlineSpanPadding::ZERO,
+                        )];
+                        let break_width = max_width.map(|width| {
+                            if width > 0.0 {
+                                width + 1.0 + WIDTH_EPSILON
+                            } else {
+                                width
+                            }
+                        });
+                        let Ok(full) =
+                            shape_raw(&mut fonts, &spans, &paragraph, break_width, max_width)
+                        else {
+                            continue;
+                        };
+                        if full.text.is_empty()
+                            || full.layout.is_empty()
+                            || break_width == Some(0.0)
+                        {
+                            continue;
+                        }
+                        // Only compare when truncation would run at all.
+                        let overflow_lines = full.layout.len() > max_lines.unwrap_or(usize::MAX);
+                        let overflow_width = break_width
+                            .is_some_and(|width| full.layout.width() > width + WIDTH_EPSILON);
+                        if !overflow_lines && !overflow_width {
+                            continue;
+                        }
+                        let new = ellipsize(
+                            &mut fonts,
+                            &spans,
+                            &full,
+                            &paragraph,
+                            break_width,
+                            max_width,
+                        )
+                        .expect("new ellipsize");
+                        let reference = reference_ellipsize(
+                            &mut fonts,
+                            &spans,
+                            &full,
+                            &paragraph,
+                            break_width,
+                            max_width,
+                        )
+                        .expect("reference ellipsize");
+                        assert_eq!(
+                            new.0.text, reference.0.text,
+                            "truncated text differs for {content:?} {white_space:?} {max_lines:?} {max_width:?}"
+                        );
+                        assert_eq!(
+                            new.0.layout.len(),
+                            reference.0.layout.len(),
+                            "line count differs for {content:?} {white_space:?} {max_lines:?} {max_width:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ellipsis_boundary_checks_examine_few_ranges_per_cut() {
+        let mut fonts = FontStore::new(false);
+        // One cluster per character: the linear reference examines about
+        // 2 * 32_000^2 ranges, the binary search about 32_000 * log2(32_000).
+        let content = "a".repeat(32_000);
+        let paragraph = ParagraphStyle {
+            white_space: WhiteSpace::NoWrap,
+            text_overflow: TextOverflow::Ellipsis,
+            ..ParagraphStyle::default()
+        };
+        let spans = [LayoutSpan::from_public(
+            0,
+            &TextSpan::new(&content, TextStyle::new(16.0, Rgba::BLACK)),
+            InlineSpanPadding::ZERO,
+        )];
+        let full =
+            shape_raw(&mut fonts, &spans, &paragraph, Some(101.0), Some(100.0)).expect("shape");
+        CLUSTER_RANGE_CHECKS.with(|checks| checks.set(0));
+        ellipsize(
+            &mut fonts,
+            &spans,
+            &full,
+            &paragraph,
+            Some(101.0),
+            Some(100.0),
+        )
+        .expect("ellipsize");
+        let checks = CLUSTER_RANGE_CHECKS.with(|checks| checks.get());
+        assert!(
+            checks <= 32_000 * 64,
+            "cluster boundary checks must stay near O(n log n) for {} chars, got {checks}",
+            content.len()
+        );
     }
 }
