@@ -1334,6 +1334,32 @@ impl TreeHandle {
         }
     }
 
+    /// Returns a reactive signal tracking whether the window has the input
+    /// focus of the operating system.
+    ///
+    /// Unlike [`TreeHandle::focused_node`] it also changes while no element is
+    /// focused. A new tree counts as focused until the platform reports
+    /// otherwise through [`WindowEvent::Focused`].
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::events::{InputEvent, WindowEvent};
+    /// use rui_core::tree::UiTree;
+    ///
+    /// let mut tree = UiTree::new();
+    /// let focused = tree.handle().window_focused();
+    /// assert!(focused.get());
+    /// tree.handle_event(InputEvent::Window(WindowEvent::Focused(false)));
+    /// assert!(!focused.get());
+    /// ```
+    pub fn window_focused(&self) -> crate::reactive::Signal<bool> {
+        match self.shared.upgrade() {
+            Some(shared) => window_focused_signal(&shared),
+            None => crate::reactive::signal(true),
+        }
+    }
+
     /// Returns a reactive signal tracking whether the window is maximized.
     ///
     /// The signal is created lazily in the tree owner and updated by the app
@@ -1717,6 +1743,11 @@ pub(crate) struct TreeShared {
     /// Reactive signal of the effective color scheme, created lazily in the
     /// tree owner like `focused_node_signal`.
     pub(crate) color_scheme_signal: Option<crate::reactive::Signal<ColorScheme>>,
+    /// Set while the platform reports the window as unfocused. Stored inverted
+    /// so a new tree counts as focused until told otherwise.
+    pub(crate) window_unfocused: bool,
+    /// Reactive signal of the window's focus, created lazily.
+    pub(crate) window_focused_signal: Option<crate::reactive::Signal<bool>>,
     /// Queued color scheme overrides from `TreeHandle::set_color_scheme`,
     /// applied by `apply_requests`.
     pub(crate) color_scheme_requests: Vec<Option<ColorScheme>>,
@@ -1883,6 +1914,22 @@ fn color_scheme_signal(shared: &Rc<RefCell<TreeShared>>) -> crate::reactive::Sig
         None => crate::reactive::signal(initial),
     };
     state.color_scheme_signal = Some(sig);
+    sig
+}
+
+/// Returns the lazy reactive signal of the window focus, creating it in the
+/// tree owner on first use so it outlives individual consumers.
+fn window_focused_signal(shared: &Rc<RefCell<TreeShared>>) -> crate::reactive::Signal<bool> {
+    let mut state = shared.borrow_mut();
+    if let Some(sig) = state.window_focused_signal {
+        return sig;
+    }
+    let initial = !state.window_unfocused;
+    let sig = match &state.owner {
+        Some(owner) => owner.with(|| crate::reactive::signal(initial)),
+        None => crate::reactive::signal(initial),
+    };
+    state.window_focused_signal = Some(sig);
     sig
 }
 
@@ -6055,6 +6102,9 @@ impl UiTree {
     }
 
     fn handle_window(&mut self, window: &WindowEvent, input: &InputEvent) -> bool {
+        if let WindowEvent::Focused(focused) = window {
+            self.publish_window_focus(*focused);
+        }
         match window {
             WindowEvent::Focused(false) => {
                 if let Some(focused) = self.focus.focused() {
@@ -6519,6 +6569,21 @@ impl UiTree {
             self.request_frame_internal();
         }
         changed
+    }
+
+    /// Publishes the window focus to the signal behind
+    /// [`TreeHandle::window_focused`].
+    fn publish_window_focus(&self, focused: bool) {
+        let signal = {
+            let mut shared = self.shared.borrow_mut();
+            shared.window_unfocused = !focused;
+            shared.window_focused_signal
+        };
+        if let Some(signal) = signal
+            && signal.get_untracked() != focused
+        {
+            signal.set(focused);
+        }
     }
 
     /// Publishes the focused node and its ancestor chain to the shared state

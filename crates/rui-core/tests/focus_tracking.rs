@@ -1,7 +1,7 @@
 //! Focus tracking signal tests for `TreeHandle::focused_node` and
 //! `TreeHandle::is_focused_within`.
 
-use rui_core::events::{InputEvent, Modifiers};
+use rui_core::events::{InputEvent, Modifiers, WindowEvent};
 use rui_core::geom::Rect;
 use rui_core::overlay::Portal;
 use rui_core::reactive::{effect, signal};
@@ -118,4 +118,30 @@ fn portal_content_counts_as_focused_within_its_logical_trigger_environment() {
     );
     assert!(tree.handle().is_focused_within(root));
     assert!(!tree.handle().is_focused_within(outside));
+}
+
+#[test]
+fn window_focus_is_reported_without_a_focused_node() {
+    let mut tree = UiTree::new();
+    tree.mount_view(div());
+    let focused = tree.handle().window_focused();
+    let seen = signal(Vec::new());
+    effect(move || {
+        let now = focused.get();
+        rui_core::reactive::untrack(|| seen.update(|values| values.push(now)));
+    });
+
+    for value in [false, false, true] {
+        tree.handle_event(InputEvent::Window(WindowEvent::Focused(value)));
+    }
+
+    assert_eq!(seen.get_untracked(), [true, false, true]);
+    assert_eq!(tree.handle().focused_node().get(), None);
+}
+
+#[test]
+fn window_focus_read_late_starts_with_the_last_report() {
+    let mut tree = UiTree::new();
+    tree.handle_event(InputEvent::Window(WindowEvent::Focused(false)));
+    assert!(!tree.handle().window_focused().get());
 }
