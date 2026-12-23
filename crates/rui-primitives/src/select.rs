@@ -7,7 +7,8 @@
 //! - Keyboard: Down/Up move through the enabled entries, Home/End jump to the
 //!   first/last, type-ahead jumps by label through a timer-reset buffer; while
 //!   the list is closed the arrows and type-ahead change the value directly,
-//!   while it is open they move the highlight and Enter or Space commits it
+//!   while it is open they move the highlight and Enter or Space commits it.
+//!   A disabled entry is neither highlighted on open nor committed
 //! - State: controlled via `value` or uncontrolled via `default_value`; entries
 //!   expose `aria-selected`, `data-highlighted`, and `data-state`
 //!
@@ -134,14 +135,20 @@ impl SelectContext {
         format!("{}-option-{}", self.id_prefix, id_slice(value))
     }
 
-    /// Opens the list and highlights the selected entry.
+    /// Opens the list and highlights the selected entry. A selection whose
+    /// entry is disabled or gone is not highlighted; the highlight falls back
+    /// to the first enabled entry, as with an empty selection.
     fn open(&self) {
         let items = self.group.items();
         let selected = self.value.get();
         let target = if selected.is_empty() {
             edge_enabled(&items, false)
         } else {
-            Some(selected)
+            items
+                .iter()
+                .find(|item| item.value == selected && !item.disabled.get())
+                .map(|item| item.value.clone())
+                .or_else(|| edge_enabled(&items, false))
         };
         (self.set_open)(true);
         self.highlight.set(target);
@@ -155,8 +162,17 @@ impl SelectContext {
         self.trigger.focus();
     }
 
-    /// Commits `value` and closes the list.
+    /// Commits `value` and closes the list. An entry that is disabled or no
+    /// longer registered (it became disabled while highlighted) is ignored.
     fn commit(&self, value: String) {
+        let committed = self
+            .group
+            .items()
+            .iter()
+            .any(|item| item.value == value && !item.disabled.get());
+        if !committed {
+            return;
+        }
         (self.set_value)(value);
         self.close();
     }
