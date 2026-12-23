@@ -3,6 +3,8 @@
 
 mod support;
 
+use std::time::Duration;
+
 use editor_shell::Dock;
 use rui::events::{MouseButton, PointerKind, PointerPhase};
 use rui::prelude::*;
@@ -310,5 +312,58 @@ fn tab_context_menu_moves_a_panel_to_another_dock() {
             .panels(Dock::Left)
             .contains(&editor_shell::PanelId::Assets),
         "assets panel should now live in the left dock"
+    );
+}
+
+/// The console keeps showing new lines after the 200-line limit: the rows
+/// are keyed by a running line number, so dropped lines free their keys
+/// instead of freezing the list.
+#[test]
+fn console_shows_new_lines_beyond_the_limit() {
+    let Some(mut fx) = support::app() else {
+        return;
+    };
+    // Fill the console exactly to its limit (the start message plus 199).
+    for index in 0..199 {
+        fx.state.log(&format!("line {index}"));
+    }
+    fx.app.advance_time(Duration::ZERO).expect("frame");
+    assert_eq!(
+        fx.app
+            .query(&Query::by_text("line 198"))
+            .expect("query console")
+            .len(),
+        1,
+        "the console is full"
+    );
+
+    // Five more lines push the oldest ones out; the new lines must show.
+    for index in 199..204 {
+        fx.state.log(&format!("line {index}"));
+    }
+    fx.app.advance_time(Duration::ZERO).expect("frame");
+    assert_eq!(
+        fx.app
+            .query(&Query::by_text("line 0"))
+            .expect("query console")
+            .len(),
+        0,
+        "the oldest line fell out of the window"
+    );
+    assert_eq!(
+        fx.app
+            .query(&Query::by_text("line 4"))
+            .expect("query console")
+            .len(),
+        1,
+        "the oldest kept line shows"
+    );
+    assert_eq!(
+        fx.app
+            .query(&Query::by_text("line 203"))
+            .expect("query console")
+            .len(),
+        1,
+        "the newest line shows"
     );
 }

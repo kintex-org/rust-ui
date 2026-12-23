@@ -32,5 +32,5 @@ mod state;
 mod ui;
 
 pub use scene::{Axis, Camera, Material, ObjectId, Scene, SceneObject};
-pub use state::{Dock, DockLayout, EDITOR_SURFACE, EditorState, PanelId};
+pub use state::{ConsoleLine, Dock, DockLayout, EDITOR_SURFACE, EditorState, PanelId};
 pub use ui::editor_view;
