@@ -26,7 +26,8 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use parley::layout::{
-    Affinity as ParleyAffinity, Alignment, AlignmentOptions, PositionedLayoutItem,
+    Affinity as ParleyAffinity, Alignment, AlignmentOptions, BreakReason, Cluster,
+    PositionedLayoutItem,
 };
 use parley::setting::Tag;
 use parley::style::{
@@ -35,8 +36,8 @@ use parley::style::{
     WhiteSpaceCollapse,
 };
 use parley::{
-    InlineBox, Layout, LineBreakContext, LineBreakOverrideFn, TextStyle as ParleyTextStyle,
-    VerticalAlign,
+    BoundingBox, InlineBox, Layout, LineBreakContext, LineBreakOverrideFn,
+    TextStyle as ParleyTextStyle, VerticalAlign,
 };
 use rui_core::geom::{Point, Rect, Size};
 use rui_core::scene::{GlyphRun, PositionedGlyph};
@@ -56,6 +57,9 @@ const DEFAULT_REM_PX: f32 = 16.0;
 
 /// Tolerance for comparing layout width with the requested maximum width.
 const WIDTH_EPSILON: f32 = 0.01;
+
+/// Distance of two tab stops in spaces, like `tab-size` of Tailwind's preflight.
+const TAB_SIZE: f32 = 4.0;
 
 /// Tabular-number feature for numeric columns.
 const TABULAR_FEATURES: [FontFeature; 1] = [FontFeature::new(Tag::new(b"tnum"), 1)];
@@ -306,6 +310,20 @@ pub(crate) struct ShapedLayout {
     identity_indices: bool,
 }
 
+/// Raw byte range of one non-empty input span, snapped to clusters.
+struct RawSpan {
+    start: usize,
+    end: usize,
+    /// Position of the span in the layout request.
+    index: usize,
+}
+
+impl RawSpan {
+    fn contains(&self, byte: usize) -> bool {
+        self.start <= byte && byte < self.end
+    }
+}
+
 impl ShapedLayout {
     /// Empty layout used for empty text, empty spans, or zero visible lines.
     fn empty() -> Self {
@@ -386,8 +404,14 @@ impl ShapedLayout {
         } else {
             max_width.max(0.0)
         };
-        let glyph_runs =
-            collect_glyph_runs(&layout, fonts, visible, &raw_to_clean, &marker_offsets);
+        let glyph_runs = collect_glyph_runs(
+            &layout,
+            fonts,
+            visible,
+            &text,
+            &raw_to_clean,
+            &marker_offsets,
+        );
         let decorations = collect_decorations(&layout, visible);
         Self {
             layout,
@@ -429,6 +453,144 @@ impl ShapedLayout {
             .get(raw)
             .copied()
             .unwrap_or(self.text.len())
+    }
+
+    /// Maps a clean byte range to the raw range to select, or `None` when it
+    /// selects nothing.
+    fn raw_range(&self, range: Range<usize>) -> Option<Range<usize>> {
+        let len = if self.identity_indices {
+            self.layout.text_len()
+        } else {
+            self.text.len()
+        };
+        let start = range.start.min(len);
+        let end = range.end.min(len);
+        if start >= end || self.visible_lines == 0 {
+            return None;
+        }
+        let raw_len = self.layout.text_len();
+        let raw_start = self.clean_to_raw(start, true).min(raw_len);
+        let raw_end = self.clean_to_raw(end, false).min(raw_len);
+        (raw_start < raw_end).then_some(raw_start..raw_end)
+    }
+
+    /// Returns the start of the cluster at a raw offset, or the text length
+    /// behind the last cluster.
+    fn cluster_start(&self, raw: usize) -> usize {
+        Cluster::from_byte_index(&self.layout, raw).map_or_else(
+            || self.layout.text_len(),
+            |cluster| cluster.text_range().start,
+        )
+    }
+
+    /// Converts a selection box unless it lies outside the visible lines.
+    fn visible_rect(&self, bbox: BoundingBox, line_index: usize) -> Option<Rect> {
+        if line_index >= self.visible_lines
+            || !bbox.x0.is_finite()
+            || !bbox.y0.is_finite()
+            || !bbox.x1.is_finite()
+            || !bbox.y1.is_finite()
+            || bbox.y0 >= f64::from(self.size.height) - 0.001
+        {
+            return None;
+        }
+        let rect = Rect::new(
+            bbox.x0 as f32,
+            bbox.y0 as f32,
+            (bbox.x1 - bbox.x0) as f32,
+            (bbox.y1 - bbox.y0) as f32,
+        );
+        (rect.size.width > 0.0 && rect.size.height > 0.0).then_some(rect)
+    }
+
+    /// Adds the rectangles of the `spans` on one line in a single walk over its
+    /// clusters. The boxes match those of parley's `Selection::geometry`.
+    fn line_span_rects(
+        &self,
+        line_index: usize,
+        line: &parley::Line<'_, Rgba>,
+        spans: &[RawSpan],
+        rects: &mut [Vec<Rect>],
+    ) {
+        let metrics = line.metrics();
+        let top = f64::from(metrics.block_min_coord.min(metrics.content_block_min_coord));
+        let bottom = f64::from(metrics.block_max_coord.max(metrics.content_block_max_coord));
+        let left = f64::from(metrics.offset) + f64::from(metrics.inline_min_coord);
+        let line_range = line.text_range();
+        let hard_break = (line.break_reason() == BreakReason::Explicit)
+            .then(|| line_range.end.checked_sub(1))
+            .flatten()
+            .and_then(|index| Cluster::from_byte_index(&self.layout, index));
+        // Width of the small box that shows a selected line break.
+        let newline = hard_break.as_ref().map_or(0.0, |cluster| {
+            const RATIO: f64 = 0.25;
+            let run = cluster.run();
+            let metrics = run.font_metrics();
+            (f64::from(metrics.ascent) + f64::from(metrics.descent)) * RATIO
+        });
+        // From right to left the box is detached from a span that ends with the
+        // break, so it only shows when the span goes on in the next line.
+        let breaks = |span: &RawSpan| {
+            hard_break.as_ref().is_some_and(|cluster| {
+                span.end > line_range.end || (span.end == line_range.end && !cluster.is_rtl())
+            })
+        };
+        let mut push = |index: usize, start: f64, end: f64| {
+            if start != end {
+                let bbox = BoundingBox::new(start, top, end, bottom);
+                rects[index].extend(self.visible_rect(bbox, line_index));
+            }
+        };
+        // A span that starts before and ends after the line covers all of it.
+        if let [span] = spans
+            && span.start < line_range.start
+            && (span.end > line_range.end || breaks(span))
+        {
+            push(
+                span.index,
+                left,
+                left + f64::from(metrics.advance) + newline,
+            );
+            return;
+        }
+        // Current stretch of clusters of one span.
+        let mut current: Option<usize> = None;
+        let mut start_x = left;
+        let mut x = left;
+        for run in line.runs() {
+            for cluster in run.visual_clusters() {
+                let byte = cluster.text_range().start;
+                let owner = match current {
+                    Some(index) if spans[index].contains(byte) => current,
+                    _ => {
+                        let next = spans.partition_point(|span| span.start <= byte);
+                        next.checked_sub(1)
+                            .filter(|index| spans[*index].contains(byte))
+                    }
+                };
+                if owner != current {
+                    if let Some(index) = current {
+                        push(spans[index].index, start_x, x);
+                    }
+                    current = owner;
+                    start_x = x;
+                }
+                x += f64::from(cluster.advance());
+            }
+        }
+        let breaking = spans
+            .len()
+            .checked_sub(1)
+            .filter(|last| breaks(&spans[*last]));
+        if let Some(index) = current {
+            let end = if breaking == current { x + newline } else { x };
+            push(spans[index].index, start_x, end);
+        }
+        if let Some(index) = breaking
+            && breaking != current
+        {
+            push(spans[index].index, x, x + newline);
+        }
     }
 
     /// Returns the line index containing the given block-axis coordinate.
@@ -524,58 +686,67 @@ impl TextLayout for ShapedLayout {
     }
 
     fn selection_rects(&self, range: Range<usize>) -> Vec<Rect> {
-        let len = if self.identity_indices {
-            self.layout.text_len()
-        } else {
-            self.text.len()
+        let Some(range) = self.raw_range(range) else {
+            return Vec::new();
         };
-        let start = range.start.min(len);
-        let end = range.end.min(len);
-        if start >= end || self.visible_lines == 0 {
-            return Vec::new();
-        }
-        let raw_start = self.clean_to_raw(start, true);
-        let raw_end = self.clean_to_raw(end, false);
-        let raw_len = self.layout.text_len();
-        let raw_start = raw_start.min(raw_len);
-        let raw_end = raw_end.min(raw_len);
-        if raw_start >= raw_end {
-            return Vec::new();
-        }
         let anchor = parley::editing::Cursor::from_byte_index(
             &self.layout,
-            raw_start,
+            range.start,
             ParleyAffinity::Downstream,
         );
         let focus = parley::editing::Cursor::from_byte_index(
             &self.layout,
-            raw_end,
+            range.end,
             ParleyAffinity::Upstream,
         );
-        let selection = parley::editing::Selection::new(anchor, focus);
-        let mut rects = Vec::new();
-        for (bbox, line_index) in selection.geometry(&self.layout) {
-            if line_index >= self.visible_lines {
+        parley::editing::Selection::new(anchor, focus)
+            .geometry(&self.layout)
+            .into_iter()
+            .filter_map(|(bbox, line_index)| self.visible_rect(bbox, line_index))
+            .collect()
+    }
+
+    fn span_rects(&self) -> Vec<Vec<Rect>> {
+        let mut rects = vec![Vec::new(); self.span_ranges.len()];
+        let mut spans = Vec::with_capacity(self.span_ranges.len());
+        for (index, range) in self.span_ranges.iter().enumerate() {
+            if range.is_empty() {
                 continue;
             }
-            if !bbox.x0.is_finite()
-                || !bbox.y0.is_finite()
-                || !bbox.x1.is_finite()
-                || !bbox.y1.is_finite()
+            let Some(raw) = self.raw_range(range.clone()) else {
+                continue;
+            };
+            let start = self.cluster_start(raw.start);
+            let end = self.cluster_start(raw.end);
+            if start < end {
+                spans.push(RawSpan { start, end, index });
+            }
+        }
+        if spans.windows(2).any(|pair| pair[0].end > pair[1].start) {
+            // One pass needs separate spans in text order.
+            for (index, range) in self.span_ranges.iter().enumerate() {
+                rects[index] = self.selection_rects(range.clone());
+            }
+            return rects;
+        }
+        let mut first = 0;
+        for line_index in 0..self.visible_lines {
+            let Some(line) = self.layout.get(line_index) else {
+                break;
+            };
+            let line_range = line.text_range();
+            while spans
+                .get(first)
+                .is_some_and(|span| span.end <= line_range.start)
             {
-                continue;
+                first += 1;
             }
-            if bbox.y0 >= f64::from(self.size.height) - 0.001 {
-                continue;
-            }
-            let rect = Rect::new(
-                bbox.x0 as f32,
-                bbox.y0 as f32,
-                (bbox.x1 - bbox.x0) as f32,
-                (bbox.y1 - bbox.y0) as f32,
-            );
-            if rect.size.width > 0.0 && rect.size.height > 0.0 {
-                rects.push(rect);
+            let count = spans[first.min(spans.len())..]
+                .iter()
+                .take_while(|span| span.start < line_range.end)
+                .count();
+            if count > 0 {
+                self.line_span_rects(line_index, &line, &spans[first..first + count], &mut rects);
             }
         }
         rects
@@ -674,16 +845,18 @@ fn inline_padding_break_override(cx: LineBreakContext) -> Option<bool> {
 static INLINE_PADDING_BREAK_OVERRIDE: &LineBreakOverrideFn =
     &(inline_padding_break_override as fn(LineBreakContext) -> Option<bool>);
 
-/// Shapes spans into a parley layout without applying ellipsis or clipping.
-fn shape_raw(
+/// Shapes spans without breaking lines and returns the layout, its raw text and
+/// the offsets of the internal markers.
+///
+/// `tabs` holds the extra letter spacing of each tab character in text order.
+fn shape_spans(
     fonts: &mut FontStore,
     spans: &[LayoutSpan],
     paragraph: &ParagraphStyle,
-    break_width: Option<f32>,
-    align_width: Option<f32>,
-) -> Result<BuiltText, TextError> {
-    let line_height = map_line_height(paragraph.line_height)?;
-    let min_content = break_width == Some(0.0);
+    line_height: ParleyLineHeight,
+    min_content: bool,
+    mut tabs: &[f32],
+) -> (Layout<Rgba>, String, Vec<usize>) {
     let root_style = match spans.first() {
         Some(span) => {
             let mut style = parley_style(&span.style, paragraph, line_height);
@@ -729,9 +902,27 @@ fn shape_raw(
             if min_content {
                 style.overflow_wrap = OverflowWrap::Normal;
             }
-            builder.push_style_span(style);
-            builder.push_text(&span.text);
-            builder.pop_style_span();
+            let mut rest = span.text.as_str();
+            while let Some(tab) = rest.find('\t').filter(|_| !tabs.is_empty()) {
+                let (spacing, later) = tabs.split_first().unwrap_or((&0.0, &[]));
+                let mut tab_style = style.clone();
+                tab_style.letter_spacing += spacing;
+                if tab > 0 {
+                    builder.push_style_span(style.clone());
+                    builder.push_text(&rest[..tab]);
+                    builder.pop_style_span();
+                }
+                builder.push_style_span(tab_style);
+                builder.push_text("\t");
+                builder.pop_style_span();
+                rest = &rest[tab + 1..];
+                tabs = later;
+            }
+            if !rest.is_empty() {
+                builder.push_style_span(style);
+                builder.push_text(rest);
+                builder.pop_style_span();
+            }
         }
         if span.padding_right > 0.0 {
             builder.push_text(WORD_JOINER);
@@ -749,7 +940,76 @@ fn shape_raw(
             record_last(&mut marker_offsets, fffc_len, end);
         }
     }
-    let (mut layout, raw_text) = builder.build();
+    let (layout, raw_text) = builder.build();
+    (layout, raw_text, marker_offsets)
+}
+
+/// Returns the extra letter spacing that ends every preserved tab at a tab stop.
+///
+/// Stops count from the last line break in the text, so they are exact unless
+/// the line wraps before the tab.
+fn tab_spacings(
+    fonts: &mut FontStore,
+    spans: &[LayoutSpan],
+    paragraph: &ParagraphStyle,
+    line_height: ParleyLineHeight,
+) -> Vec<f32> {
+    let preserved = matches!(paragraph.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap);
+    let Some(first) = spans.first() else {
+        return Vec::new();
+    };
+    if !preserved || !spans.iter().any(|span| span.text.contains('\t')) {
+        return Vec::new();
+    }
+    let mut space = first.clone();
+    space.text = String::from(" ");
+    space.padding_left = 0.0;
+    space.padding_right = 0.0;
+    let (mut layout, _, _) = shape_spans(fonts, &[space], paragraph, line_height, false, &[]);
+    layout.break_all_lines(None);
+    let space = layout.full_width();
+    let interval = space * TAB_SIZE;
+    if !interval.is_finite() || interval <= 0.0 {
+        return Vec::new();
+    }
+    let (mut layout, raw_text, _) = shape_spans(fonts, spans, paragraph, line_height, false, &[]);
+    layout.break_all_lines(None);
+    let mut spacings = Vec::new();
+    for line in layout.lines() {
+        let mut x = 0.0_f32;
+        for run in line.runs() {
+            for cluster in run.clusters() {
+                let advance = cluster.advance();
+                let byte = cluster.text_range().start;
+                if raw_text.as_bytes().get(byte) != Some(&b'\t') {
+                    x += advance;
+                    continue;
+                }
+                // A tab is at least half a space wide, as in CSS.
+                let stop = ((x + space * 0.5) / interval).ceil() * interval;
+                spacings.push((byte, stop - x - advance));
+                x = stop;
+            }
+        }
+    }
+    // Runs come in visual order, the spans in text order.
+    spacings.sort_unstable_by_key(|(byte, _)| *byte);
+    spacings.into_iter().map(|(_, spacing)| spacing).collect()
+}
+
+/// Shapes spans into a parley layout without applying ellipsis or clipping.
+fn shape_raw(
+    fonts: &mut FontStore,
+    spans: &[LayoutSpan],
+    paragraph: &ParagraphStyle,
+    break_width: Option<f32>,
+    align_width: Option<f32>,
+) -> Result<BuiltText, TextError> {
+    let line_height = map_line_height(paragraph.line_height)?;
+    let min_content = break_width == Some(0.0);
+    let tabs = tab_spacings(fonts, spans, paragraph, line_height);
+    let (mut layout, raw_text, marker_offsets) =
+        shape_spans(fonts, spans, paragraph, line_height, min_content, &tabs);
     let (text, raw_to_clean, padding_clean_positions) =
         clean_text_and_mapping(&raw_text, &marker_offsets);
     // When the break width is widened by the wrap tolerance, lines still
@@ -1286,6 +1546,7 @@ fn collect_glyph_runs(
     layout: &Layout<Rgba>,
     fonts: &mut FontStore,
     visible_lines: usize,
+    text: &str,
     raw_to_clean: &[usize],
     marker_offsets: &[usize],
 ) -> Vec<GlyphRun> {
@@ -1348,7 +1609,9 @@ fn collect_glyph_runs(
                 .enumerate()
                 .filter_map(|(index, glyph)| {
                     let raw = raw_offsets.get(index).copied().unwrap_or(fallback);
-                    if is_marker(raw) {
+                    let cluster = map_cluster(raw);
+                    // Fonts have no glyph for a tab and would draw a box.
+                    if is_marker(raw) || text.as_bytes().get(cluster) == Some(&b'\t') {
                         return None;
                     }
                     Some(PositionedGlyph {
@@ -1356,7 +1619,7 @@ fn collect_glyph_runs(
                         x: glyph.x,
                         y: glyph.y,
                         advance: glyph.advance,
-                        cluster: map_cluster(raw),
+                        cluster,
                     })
                 })
                 .collect();

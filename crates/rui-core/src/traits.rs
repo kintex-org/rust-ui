@@ -1028,6 +1028,32 @@ pub trait TextLayout {
         &[]
     }
 
+    /// Returns the selection rectangles of every input span.
+    ///
+    /// Entry `n` equals [`selection_rects`](Self::selection_rects) of entry `n`
+    /// of [`span_ranges`](Self::span_ranges). The default asks for each span on
+    /// its own; text backends override it with one pass over the lines.
+    ///
+    /// ```rust
+    /// use rui_core::traits::TextLayout;
+    ///
+    /// fn fragments(layout: &dyn TextLayout) -> usize {
+    ///     layout.span_rects().iter().map(Vec::len).sum()
+    /// }
+    /// ```
+    fn span_rects(&self) -> Vec<Vec<Rect>> {
+        self.span_ranges()
+            .iter()
+            .map(|range| {
+                if range.start < range.end {
+                    self.selection_rects(range.clone())
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect()
+    }
+
     /// Returns the byte range of the word at a layout-local point.
     ///
     /// The range indexes [`text`](Self::text). A point on whitespace yields the

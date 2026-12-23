@@ -3,7 +3,7 @@
 //! [`PathPrimitive`](rui_core::scene::PathPrimitive) commands are converted to a `tiny-skia` path, rasterized
 //! into an RGBA8 pixmap at the target scale, and cached by content hash. The
 //! resulting bitmap is uploaded as a regular image texture and drawn through
-//! the image pipeline, so paths share the image cache eviction policy.
+//! the image pipeline.
 //!
 //! # Cache key
 //!
@@ -25,11 +25,16 @@ use tiny_skia::{
     Pixmap, Point as SkiaPoint, SpreadMode, Stroke as SkiaStroke, Transform,
 };
 
+use crate::frame_cache::FrameCache;
+
 /// Maximum dimension of a rasterized path bitmap.
 const MAX_PATH_DIMENSION: u32 = 4096;
 
-/// Maximum number of cached path bitmaps.
-const MAX_PATH_CACHE: usize = 64;
+/// Memory for bitmaps of paths that are not on screen.
+const PATH_CACHE_BYTES: usize = 32 << 20;
+
+/// Bookkeeping of one cached bitmap, which bounds the number of tiny ones.
+const PATH_ENTRY_BYTES: usize = 512;
 
 /// Cache entry for a rasterized path.
 pub(crate) struct PathCacheEntry {
@@ -43,50 +48,36 @@ pub(crate) struct PathCacheEntry {
     pub origin_x: f32,
     /// Logical y offset of the bounds origin.
     pub origin_y: f32,
-    /// Frame index when this entry was last used.
-    pub last_used: u64,
 }
 
 /// CPU-side cache of rasterized path bitmaps.
-#[derive(Default)]
 pub(crate) struct PathCache {
-    entries: std::collections::HashMap<u64, PathCacheEntry>,
+    entries: FrameCache<u64, PathCacheEntry>,
+}
+
+impl Default for PathCache {
+    fn default() -> Self {
+        Self {
+            entries: FrameCache::new(PATH_CACHE_BYTES),
+        }
+    }
 }
 
 impl PathCache {
-    /// Returns the cached entry for `key`, updating its last-used frame.
+    /// Returns the entry for `key` and marks it as drawn in `frame`.
     pub(crate) fn get(&mut self, key: u64, frame: u64) -> Option<&PathCacheEntry> {
-        if let Some(entry) = self.entries.get_mut(&key) {
-            entry.last_used = frame;
-            return Some(entry);
-        }
-        None
+        self.entries.get(&key, frame)
     }
 
-    /// Inserts a rasterized path into the cache, evicting stale entries when full.
+    /// Stores a rasterized path drawn in `frame`.
     pub(crate) fn insert(&mut self, key: u64, entry: PathCacheEntry, frame: u64) {
-        if self.entries.len() >= MAX_PATH_CACHE {
-            let mut stale: Vec<(u64, u64)> = self
-                .entries
-                .iter()
-                .filter(|(_, entry)| entry.last_used < frame)
-                .map(|(key, entry)| (*key, entry.last_used))
-                .collect();
-            stale.sort_unstable_by_key(|(_, last_used)| *last_used);
-            for (stale_key, _) in stale {
-                if self.entries.len() < MAX_PATH_CACHE {
-                    break;
-                }
-                self.entries.remove(&stale_key);
-            }
-        }
-        self.entries.insert(key, entry);
+        let bytes = entry.image.data.len() + PATH_ENTRY_BYTES;
+        self.entries.insert(key, entry, bytes, frame);
     }
 
-    /// Number of cached path bitmaps.
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
+    /// Reduces the cache to its budget, keeping everything drawn since `frame`.
+    pub(crate) fn evict_before(&mut self, frame: u64) {
+        self.entries.evict_before(frame);
     }
 }
 
@@ -329,7 +320,6 @@ pub(crate) fn rasterize_path(primitive: &PathPrimitive, scale: f32) -> Option<Pa
         logical_height: height as f32 / scale,
         origin_x: min_x / scale,
         origin_y: min_y / scale,
-        last_used: 0,
     })
 }
 
@@ -425,20 +415,5 @@ mod tests {
         let mut blue = triangle();
         blue.fill = Some(Brush::Solid(Rgba::new(0.0, 0.0, 1.0, 1.0)));
         assert_ne!(path_cache_key(&red, 1.0), path_cache_key(&blue, 1.0));
-    }
-
-    #[test]
-    fn cache_evicts_stale_entries() {
-        let mut cache = PathCache::default();
-        for i in 0..MAX_PATH_CACHE + 8 {
-            let entry = rasterize_path(&triangle(), 1.0).unwrap();
-            cache.insert(i as u64, entry, 1);
-        }
-        // Insert with a newer frame to trigger eviction.
-        for i in 0..MAX_PATH_CACHE + 8 {
-            let entry = rasterize_path(&triangle(), 1.0).unwrap();
-            cache.insert(1000 + i as u64, entry, 100);
-        }
-        assert!(cache.len() <= MAX_PATH_CACHE);
     }
 }

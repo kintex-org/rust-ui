@@ -357,7 +357,9 @@ pub trait View: 'static {
 - `BuildCx`: `new(tree)`, `create_node(kind)`, `append_child`, `set_children`,
   `find_first_element`, `apply_patch`, `mount_as_child`, `bind_node_ref`, `handle()`.
 - `as_child`: a child is mounted and an `ElementPatch` is applied to the first real
-  element; fragments are skipped (`find_first_element`).
+  element; fragments are skipped (`find_first_element`). `mount_as_child` returns
+  the mounted root, so siblings of that element stay in the tree; the element
+  itself is reachable through the patch's `node_ref`.
 
 Reactive tree access without `&mut UiTree`:
 
@@ -585,7 +587,9 @@ min and max content differ and text can shrink in flex lines.
   input span (empty ranges for spans dropped by whitespace collapsing or
   truncation; the ellipsis extends the range of the span whose style it uses;
   the returned slice has the input span count). Both new methods have defaults
-  (`""` and `&[]`) so that stubs keep compiling. `word_range(Point) ->
+  (`""` and `&[]`) so that stubs keep compiling. `span_rects() -> Vec<Vec<Rect>>`
+  returns the selection rectangles of every span; the default calls
+  `selection_rects` per span, Parley walks the lines once. `word_range(Point) ->
   Option<Range<usize>>` returns the word at a point; the default splits by character
   class, Parley by Unicode words. `LineMetrics { range, baseline, height }`
   describes a visible line. `TextDecorationLine { rect, color }` describes
@@ -606,6 +610,11 @@ min and max content differ and text can shrink in flex lines.
   `PositionedGlyph.cluster`) refer to the processed text: for `Normal`,
   `NoWrap` and `PreLine` to the text after whitespace collapsing, for `Pre` and
   `PreWrap` to the input text including tabs and line breaks.
+- **Tabs:** in `Pre` and `PreWrap` a tab ends at the next stop, every four spaces
+  of the first span (Tailwind's `tab-size: 4`), counted from the last line break in
+  the text. It stays one character and yields no glyph. Editors draw no glyph
+  either, but keep the fixed advance of the font, because Parley's editor has one
+  style for the whole buffer.
 - `TextStyle` (family, size, weight, slant, color, `decoration`,
   letter spacing, `line_height`) and `ParagraphStyle` (alignment, `max_lines`,
   line height, `white_space`, `text_overflow`, `tabular_numbers`). The same
@@ -1256,7 +1265,9 @@ other modules use safe wrappers.
      root. Inline descendants are not layout nodes; layout changes in their
      subtree mark the rich text node dirty, and after layout the pipeline derives
      per-line fragment rectangles for every inline text/element node from
-     `TextLayout::span_ranges`/`selection_rects` plus element padding. Each
+     `TextLayout::span_rects` plus element padding. They are kept relative to the
+     content origin and computed again only when the shaped layout or the inline
+     nodes (structure, visibility, padding) change. Each
      inline node's `bounds` is the union of its fragments (for `bounds()`,
      `scroll_into_view()` and accessibility); fragments are stored relative to the
      bounds for hit testing. Images without size specifications measure their intrinsic size via the
@@ -1736,7 +1747,10 @@ snapshots.
 - **Metric and size signals:** `TreeHandle::scroll_metrics(node)` yields a
   `Signal<ScrollMetrics>` (`offset`, `viewport`, `content`); `TreeHandle::size_signal(node)`
   a `Signal<Size>` (border box size, like a ResizeObserver). The signals arise
-  lazily in the tree's owner so that they outlive individual consumers. After every
+  lazily in the tree's owner so that they outlive individual consumers. When their
+  node is removed they are released at the end of the frame, or as soon as no effect
+  or memo observes them any more; read a handle that may outlive the node with
+  `try_get`. The position signals of closed overlays are released the same way. After every
   layout/scroll/structure round, `publish_metrics` collects changed values under a short
   borrow, releases them and only then sets the signals; this way effects run outside
   the borrow and can request new child updates, invalidations or

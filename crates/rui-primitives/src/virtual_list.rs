@@ -501,6 +501,11 @@ pub struct VirtualListHandle {
 }
 
 impl VirtualListHandle {
+    /// Metrics of the container, or empty ones after the list was unmounted.
+    fn current_metrics(&self) -> ScrollMetrics {
+        self.metrics.try_get_untracked().unwrap_or_default()
+    }
+
     /// Returns whether the list currently follows its end.
     ///
     /// Always `false` without [`VirtualList::follow_end`]. The signal turns
@@ -609,7 +614,7 @@ impl VirtualListHandle {
             ScrollAlign::Center => row_start - (viewport - row_height) / 2.0,
             ScrollAlign::End => row_start + row_height - viewport,
             ScrollAlign::Nearest => {
-                let current = self.metrics.get_untracked().offset.y as f64;
+                let current = f64::from(self.current_metrics().offset.y);
                 if row_start < current {
                     row_start
                 } else if row_start + row_height > current + viewport {
@@ -659,8 +664,12 @@ impl FollowState {
 }
 
 /// Sets a signal only when the value differs, so dependents do not rerun.
+/// Does nothing once the list that owns the signal is unmounted.
 fn set_if_changed(signal: Signal<bool>, value: bool) {
-    if signal.get_untracked() != value {
+    if signal
+        .try_get_untracked()
+        .is_some_and(|current| current != value)
+    {
         signal.set(value);
     }
 }

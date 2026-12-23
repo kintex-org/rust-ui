@@ -24,3 +24,5 @@ raw-window-handle.workspace = true
 [dev-dependencies]
 # Parses every icon with the rasterizer of this crate.
 rui-icons = { workspace = true, features = ["lookup"] }
+# Counts live GPU buffers to test that uploads are released.
+wgpu = { workspace = true, features = ["counters"] }
