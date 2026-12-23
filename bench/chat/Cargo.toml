@@ -1,6 +1,6 @@
 [package]
-name = "agent-desktop"
-description = "Reference app: slim coding-agent desktop client (sidebar, chat, command palette, settings)"
+name = "chat"
+description = "Streaming chat benchmark: a virtualized Markdown chat with a composer"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

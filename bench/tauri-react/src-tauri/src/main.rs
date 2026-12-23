@@ -1,4 +1,4 @@
-//! Benchmark counterpart to `apps/perf` (legacy modes) and `apps/bench-rui`
+//! Benchmark counterpart to `bench/perf` (legacy modes) and `bench/bench-rui`
 //! (shell modes), built with Tauri 2 + React.
 //!
 //! The mode and its numeric parameters are parsed here in `main` from the

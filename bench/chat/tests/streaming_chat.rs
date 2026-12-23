@@ -4,10 +4,8 @@ mod support;
 
 use std::time::Duration;
 
-use agent_desktop::scenario::{
-    ANSWER_MESSAGE_ID, MESSAGE_COUNT, Scenario, ScenarioSession, schedule_demo,
-};
-use agent_desktop::state::AppState;
+use chat::scenario::{ANSWER_MESSAGE_ID, MESSAGE_COUNT, Scenario, ScenarioSession, schedule_demo};
+use chat::state::AppState;
 use rui::AccessRole;
 use rui::geom::Point;
 use rui::test::{HeadlessApp, Query};
@@ -549,7 +547,7 @@ fn scenario_composer_send_still_works() {
 }
 
 #[test]
-#[ignore = "rough wall-clock check; run with `cargo test --release -p agent-desktop --test streaming_chat -- --ignored --nocapture`"]
+#[ignore = "rough wall-clock check; run with `cargo test --release -p chat --test streaming_chat -- --ignored --nocapture`"]
 fn streaming_append_frame_time_rough_check() {
     use std::time::Instant;
     let session = ScenarioSession::long();

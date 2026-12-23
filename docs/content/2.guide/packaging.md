@@ -140,7 +140,7 @@ The decision in the bundler design records that all
 metadata is checked platform-independently via golden text tests and the
 file and command lists of AppImage, Flatpak and MSI via unit tests.
 Additionally there are slow, by default skipped integration tests for
-real macOS `.app` and DMG runs against `apps/hello` (with `plutil -lint`,
+real macOS `.app` and DMG runs against `fixtures/hello` (with `plutil -lint`,
 ad hoc `codesign --verify --strict` and `hdiutil attach`). These slow
 tests do not run in the normal test suite.
 

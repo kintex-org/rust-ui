@@ -204,8 +204,8 @@ counts as active provided it is not empty, `0`, `false`, `no` or `off`:
 RUI_UPDATE_SNAPSHOTS=1 cargo test -p hello
 ```
 
-The example `apps/hello` has snapshot and interaction tests; see
-[apps/hello/tests/snapshot.rs](https://github.com/kintex-org/rust-ui/blob/main/apps/hello/tests/snapshot.rs) and
-[apps/hello/tests/interaction.rs](https://github.com/kintex-org/rust-ui/blob/main/apps/hello/tests/interaction.rs).
+The example `fixtures/hello` has snapshot and interaction tests; see
+[fixtures/hello/tests/snapshot.rs](https://github.com/kintex-org/rust-ui/blob/main/fixtures/hello/tests/snapshot.rs) and
+[fixtures/hello/tests/interaction.rs](https://github.com/kintex-org/rust-ui/blob/main/fixtures/hello/tests/interaction.rs).
 For tests without GPU, `rui::test::Harness` encapsulates the tree with
 stub services for `UiTree::handle_event` and `UiTree::frame`.

@@ -54,7 +54,7 @@ These files embed drawings that match icons of that release:
 | `registry/items/select.rs` | `check`, `chevron-down` |
 | `registry/items/spinner.rs` | `loader-circle` |
 | `registry/items/toast.rs` | `circle-check`, `info`, `loader-circle`, `octagon-x`, `triangle-exclamation-point` |
-| `apps/agent-desktop/src/icons.rs` | `arrow-up`, `chevron-down` |
+| `bench/chat/src/icons.rs` | `arrow-up` |
 | `apps/notes-api/src/icons.rs` | `plus` |
 | `apps/showcase/src/items.rs` | `folder` |
 

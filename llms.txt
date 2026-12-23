@@ -16,7 +16,7 @@
 - [Overlays](docs/content/2.guide/overlays.md): dialog, alert dialog, popover, tooltip, and toast, including structure, focus, closing, animation, and accessibility.
 - [Menus](docs/content/2.guide/menus.md): menu, context menu, select, and combobox, including keyboard operation and typeahead.
 - [Animation](docs/content/2.guide/animation.md): transitions, keyframes, `Presence`, and reduced motion.
-- [Custom drawing](docs/content/2.guide/custom-drawing.md): `Canvas`, `Surface`, `Viewport`, `App::on_frame`, and `apps/cube`.
+- [Custom drawing](docs/content/2.guide/custom-drawing.md): `Canvas`, `Surface`, `Viewport`, `App::on_frame`, and `fixtures/cube`.
 - [Icons](docs/content/2.guide/icons.md): the Lucide icons in `rui::icons`, the `icon` component, own icons, and binary size.
 - [Tests](docs/content/2.guide/testing.md): `HeadlessApp`, queries, virtual clock, snapshots, and updating them.
 - [Inspect server](docs/content/2.guide/inspect.md): open an app for agents with `RUI_INSPECT`, MCP and JSON-RPC, tools, test flow, and limitations.
@@ -43,14 +43,14 @@
 
 ## Apps
 
-- [apps/hello](apps/hello/src/main.rs): window app with a card, button, counter, hover, and dark mode; tests under [apps/hello/tests/interaction.rs](apps/hello/tests/interaction.rs).
-- [apps/cube](apps/cube/src/lib.rs): viewport example with custom wgpu rendering.
-- [apps/agent-desktop](apps/agent-desktop/src/main.rs): reference app with a sidebar, chat, command palette, and settings.
+- [fixtures/hello](fixtures/hello/src/main.rs): window app with a card, button, counter, hover, and dark mode; tests under [fixtures/hello/tests/interaction.rs](fixtures/hello/tests/interaction.rs).
+- [fixtures/cube](fixtures/cube/src/lib.rs): viewport example with custom wgpu rendering.
+- [bench/chat](bench/chat/src/main.rs): streaming Markdown chat behind the `bench_chat` benchmark and its contract tests.
 - [apps/editor-shell](apps/editor-shell/src/main.rs): editor prototype with a menu bar, panels, viewport, and inspector.
 - [apps/notes-api](apps/notes-api/src/lib.rs): example app for the asynchronous pattern, including a JSON REST API, worker threads, optimistic updates with a search filter, debounce, and automatic loading while scrolling.
-- [apps/perf](apps/perf/src/main.rs): measurement app for the performance budgets (scrolling, idle, cold start).
-- [apps/bench-rui](apps/bench-rui/src/lib.rs): benchmark app with a 10,000-row list and interaction scenarios for the Tauri comparison ([measurement report](docs/content/5.reference/benchmark-tauri-react.md)).
-- Overview: [apps/README.md](apps/README.md).
+- [bench/perf](bench/perf/src/main.rs): measurement app for the performance budgets (scrolling, idle, cold start).
+- [bench/bench-rui](bench/bench-rui/src/lib.rs): benchmark app with a 10,000-row list and interaction scenarios for the Tauri comparison ([measurement report](docs/content/5.reference/benchmark-tauri-react.md)).
+- Overview: [apps/README.md](apps/README.md), [bench/README.md](bench/README.md), and [fixtures/README.md](fixtures/README.md).
 
 ## Registry
 
@@ -73,9 +73,9 @@ The reference registry under [registry/](registry/README.md) contains 35 shadcn/
 
 ## Examples
 
-- [apps/hello/src/main.rs](apps/hello/src/main.rs): window app with a card, button, counter, hover, and dark mode.
-- [apps/hello/tests/interaction.rs](apps/hello/tests/interaction.rs): interaction tests with the headless app.
-- [apps/hello/tests/snapshot.rs](apps/hello/tests/snapshot.rs): snapshot tests with golden images.
-- [apps/cube/src/lib.rs](apps/cube/src/lib.rs): viewport example with custom wgpu rendering.
+- [fixtures/hello/src/main.rs](fixtures/hello/src/main.rs): window app with a card, button, counter, hover, and dark mode.
+- [fixtures/hello/tests/interaction.rs](fixtures/hello/tests/interaction.rs): interaction tests with the headless app.
+- [fixtures/hello/tests/snapshot.rs](fixtures/hello/tests/snapshot.rs): snapshot tests with golden images.
+- [fixtures/cube/src/lib.rs](fixtures/cube/src/lib.rs): viewport example with custom wgpu rendering.
 - [scripts/inspect_live_flow.py](scripts/inspect_live_flow.py): drives a running app exclusively through the Inspect MCP API.
 - [crates/rui/tests/gate_m3_m4.rs](crates/rui/tests/gate_m3_m4.rs): gate tests for registry components, agent flow exclusively through MCP, and hot-reload patches in the inspect tree.

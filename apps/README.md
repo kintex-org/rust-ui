@@ -6,10 +6,7 @@ outside the workspace via `exclude`.
 
 ## Planned Apps
 
-1. **Agent-Desktop** — slim app with project list and threads in the sidebar,
-   chat view, input field, command palette and settings. Checks lists, text,
-   overlays and keyboard operation.
-2. **Editor-Shell** — prototype for the editor of engine with menu bar,
+1. **Editor-Shell** — prototype for the editor of engine with menu bar,
    dockable panels, `Viewport` with wgpu 3D scene and inspector with sliders
    and input fields. Checks viewport, context menus and performance.
 
@@ -30,65 +27,6 @@ reference images in `apps/showcase/tests/snapshots/`.
 Register new registry entries in `apps/showcase/src/items.rs` and add them in
 the catalog in `apps/showcase/src/main.rs` under the file name without
 extension.
-
-### agent-desktop
-
-The first reference app lives in `apps/agent-desktop` (package
-`agent-desktop`, start with `cargo run -p agent-desktop`). It uses exclusively
-the facade `rui` and own small components:
-
-- Sidebar with virtualized project list and virtualized thread list; the
-  project "Stress test" carries 10,000 deterministically generated threads for
-  the performance test. Threads have a context menu (Rename, Delete).
-- Chat view with Markdown messages rendered through the registry `markdown`
-  item (fenced code through its `code_block` dependency, tables through
-  `table`; included verbatim in `src/lib.rs`, with the code tokens in
-  `theme.toml`). Messages live in a `VirtualList::reactive` with stable
-  `Message.id` keys and `RowHeightMode::Measured`; `follow_end` keeps a growing
-  answer at the end, scrolling up releases following without a jump, the
-  accessible follow status and "Jump to latest" action expose and drive
-  `VirtualListHandle::scroll_to_end`.
-- Input field (`TextArea`), Ctrl+Enter (Cmd+Enter on macOS) sends; a simulated
-  agent answers character by character via timers on the tree clock (no
-  network, no LLM).
-- Command palette (Ctrl+K/Cmd+K) as modal dialog with filtering combobox.
-- Settings dialog with Switch, Select and Tabs, including theme light/dark;
-  the app's dark signal also syncs the tree color scheme so semantic tokens in
-  Markdown and code blocks follow the switch.
-- Toasts after actions, tooltips on the icon buttons, continuous keyboard
-  operation with roles and labels.
-- Deterministic streaming-chat scenario in `src/scenario.rs`: 1,000 messages
-  with stable ids and a streamed Markdown answer of at least 5,000 words with
-  fenced code blocks, fixed seed, explicit chunk boundaries and
-  `append`/`finish`/`reset` operations. Start the demo in scenario mode with
-  `cargo run -p agent-desktop -- --scenario` (or `RUI_SCENARIO=1`); the timer
-  advances chunks on the tree clock with the same `ScenarioSession` API tests
-  and the benchmark drive.
-
-State is held in signals (`AppState`), the pure logic is unit-tested without
-window and GPU. Tests under `apps/agent-desktop/tests/`: HeadlessApp
-interaction tests, snapshot tests (light and dark, goldens under
-`tests/snapshots/agent-desktop/`), virtual-list tests, and
-`streaming_chat.rs` contract tests for scenario determinism, bounded mounted
-rows, stable row/block node ids, append/finish/reset, follow/release/jump,
-Markdown/code rendering, text selection and composer flow. Update goldens with
-`RUI_UPDATE_SNAPSHOTS=1 cargo test -p agent-desktop`; a real window smoke runs
-with `RUI_SMOKE_FRAMES=5 cargo run -p agent-desktop`. The rough ignored timing
-check runs with
-`cargo test --release -p agent-desktop --test streaming_chat -- --ignored --nocapture`.
-
-The offscreen streaming benchmark drives the same scenario/view through Taffy,
-Parley and wgpu (1200×800 at scale 2) and prints JSON lines with scenario size,
-chunk index, word/message counts, mounted rows/nodes, frame/work timings and
-follow/offset observations, plus early/late summaries for short and long
-answers: `cargo run --release -p agent-desktop --bin bench_chat`
-(optionally filter with `short` or `long`).
-
-Note on the theme: the app controls its theme via its own dark signal and
-light/dark class pairs instead of `dark:` variants, and mirrors that signal
-into the tree color scheme so registry items using semantic tokens (Markdown,
-code blocks, tables) follow the settings switch too; the settings switch
-really toggles this way.
 
 ## Acceptance
 
@@ -162,25 +100,10 @@ Window smoke: `RUI_SMOKE_FRAMES=5 cargo run -p editor-shell`
 The scene logic (`src/scene.rs`) is separate from the UI and unit-tested; the
 app depends only on the facade `rui`.
 
-### window-story
-
-`cargo run -p window-story` opens the window foundations story: a custom title
-bar that is a drag region with a title and one normal button, text in the
-bundled JetBrains Mono font (`Story Mono`, license in
-`crates/rui-text/assets/JetBrainsMono-OFL.txt`) next to the default font, a
-link-like button that opens `https://example.com`, and a scroll area with a
-`sticky top-0` header. On macOS the window hides the title and positions the
-native traffic lights, keeping the title bar content clear of them; Linux and
-Windows disable decorations and render the registry `window-controls` item
-plus resize edges that issue `WindowCommand::Resize`. The optional
-`--traffic-light-y <px>` argument sets the macOS traffic light offset for
-manual checks (default 10). Tests under `apps/window-story/tests/` render the
-view headless and check the custom font, drag region, window commands, link,
-sticky header, and frameless resize edges; regenerate docs with `cargo test -p
-window-story`.
-
 ## Status
 
-Available are `showcase` as component catalog, `hello` and `cube` as gate
-apps, `agent-desktop` and `editor-shell` as reference apps and `perf` for the
-performance measurements (see above). The acceptance runs at the end of v0.1.
+Available are `showcase` as component catalog, and `editor-shell` and
+`notes-api` as reference apps. Benchmark packages are described in
+[bench/README.md](../bench/README.md), gate and test packages in
+[fixtures/README.md](../fixtures/README.md). The acceptance runs at the end of
+v0.1.

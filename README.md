@@ -89,12 +89,11 @@ its evidence.
 
 ## Reference apps
 
-| Agent desktop | Editor shell |
-| --- | --- |
-| ![Chat app with projects, threads and a code block](apps/agent-desktop/tests/snapshots/agent-desktop/dark.png) | ![Editor with a 3D viewport, hierarchy and inspector](apps/editor-shell/tests/snapshots/editor-shell/dark.png) |
+| Editor shell |
+| --- |
+| ![Editor with a 3D viewport, hierarchy and inspector](apps/editor-shell/tests/snapshots/editor-shell/dark.png) |
 
-Run one from a checkout with `cargo run -p showcase`, `agent-desktop` or
-`editor-shell`. [apps/README.md](apps/README.md) describes all of them, and
+Run one from a checkout with `cargo run -p showcase` or `editor-shell`. [apps/README.md](apps/README.md) describes all of them, and
 [registry/](registry/README.md) holds the copy-paste components and blocks.
 
 ## Crates

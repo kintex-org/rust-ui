@@ -1,4 +1,4 @@
-//! Offscreen streaming-chat benchmark for the agent-desktop scenario.
+//! Offscreen streaming-chat benchmark for the chat scenario.
 //!
 //! Drives the same `ScenarioSession`/`app_view` as the demo through the real
 //! Taffy layout, Parley text, and wgpu renderer into an offscreen texture,
@@ -8,12 +8,12 @@
 //! completion wait), mounted rows/nodes, follow state, and offset, plus
 //! per-scenario early/late summaries so answer growth is visible.
 //!
-//! Run with `cargo run --release -p agent-desktop --bin bench_chat -- [short|long]`.
+//! Run with `cargo run --release -p chat --bin bench_chat -- [short|long]`.
 
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use agent_desktop::scenario::{AnswerLength, Scenario, ScenarioSession};
+use chat::scenario::{AnswerLength, Scenario, ScenarioSession};
 use rui::backend::{ParleyTextSystem, TaffyLayoutEngine, WgpuRenderer};
 use rui::geom::Size;
 use rui::pipeline::FrameServices;
@@ -81,7 +81,7 @@ impl Bench {
         let text = ParleyTextSystem::without_system_fonts();
         let mut tree = UiTree::new();
         tree.set_editor_factory(text.editor_factory());
-        tree.mount_view(agent_desktop::scenario::app_view(session.clone()));
+        tree.mount_view(chat::scenario::app_view(session.clone()));
         let list = tree
             .nodes()
             .find(|node| {
