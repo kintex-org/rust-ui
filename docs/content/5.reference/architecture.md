@@ -1265,7 +1265,10 @@ other modules use safe wrappers.
      changed, layout-relevant style, `CHILDREN`/`LAYOUT` flag or pending
      removal); the output is built for the whole root tree. Text, rich text, image
      and SVG are `mark_measured`; text layouts are cached per node (color is not a
-     cache key). A rich text node feeds the flattened text of its inline
+     cache key), and static text content is compared against the cached key by
+     reference, so a node whose content, style, width, and scale are unchanged
+     skips the content clone and key rebuild. A rich text node feeds the
+     flattened text of its inline
      descendants as ordered `TextSpan`s (one per visible text node, with the
      inherited/computed style of that text node and the summed horizontal padding
      of the inline ancestors attached to the first/last span of each inline

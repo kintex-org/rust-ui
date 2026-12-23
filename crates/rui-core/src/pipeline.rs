@@ -22,7 +22,7 @@ use crate::canvas::{CanvasCommand, CanvasContext};
 use crate::events::Event;
 use crate::geom::{Affine, Corners, Insets, Point, Rect, Size};
 use crate::hash::{FastMap, FastSet};
-use crate::reactive::{replace_observer_deps, run_observed_versions, untrack};
+use crate::reactive::{Prop, replace_observer_deps, run_observed_versions, untrack};
 use crate::scene::{
     Blur, Border, Brush, Clip, GlyphRun, Gradient, GradientStop, ImagePrimitive, ImageSource,
     Layer, LayerId, PathCommand, PathPrimitive, Quad, Scene, SceneItem, Shadow, Surface,
@@ -2642,6 +2642,9 @@ fn rect_union_opt(rects: &[Rect]) -> Rect {
 #[cfg(test)]
 thread_local! {
     static RICH_GEOMETRY_COMPUTATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Key rebuilds for plain text nodes in `refresh_text_layouts`; the
+    /// static-content fast path must not take this path when nothing changed.
+    static TEXT_KEY_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Lists the inline nodes of a rich text in document order.
@@ -3063,9 +3066,32 @@ fn refresh_text_layouts(
             rich_texts.push(node_id);
             continue;
         }
-        let Some((content, text_style, paragraph)) = text_layout_request(node) else {
+        let NodeKind::Text { content } = &node.kind else {
             continue;
         };
+        let (text_style, paragraph) = text_style_request(node);
+        // Static content cannot change between frames, so it is compared
+        // against the cached key by reference: when style, width, and scale
+        // are unchanged too, the content clone and key rebuild are skipped.
+        // Signal, memo, and closure content has no safe cheap change check
+        // and keeps the evaluated path below.
+        if let Prop::Value(static_content) = content
+            && let Some(cached) = state.text_layouts.get(&node_id)
+            && cached.layout.is_some()
+            && let [span] = cached.key.spans.as_slice()
+            && span.text == static_content.as_str()
+            && span.style == text_style_key(&text_style)
+            && span.padding_left == 0.0
+            && span.padding_right == 0.0
+            && cached.key.paragraph == paragraph
+            && cached.key.max_width == max_width
+            && cached.key.scale == scale
+        {
+            continue;
+        }
+        #[cfg(test)]
+        TEXT_KEY_BUILDS.with(|count| count.set(count.get() + 1));
+        let content = untrack(|| content.get());
         let key = text_layout_key(&content, &text_style, &paragraph, max_width, scale);
         if state
             .text_layouts
@@ -6612,5 +6638,69 @@ mod tests {
             "measuring moved the live editor's width"
         );
         assert_eq!(log.layout_calls, 0, "measuring shaped the live editor");
+    }
+
+    #[test]
+    fn static_text_skips_key_rebuilds_but_relayouts_on_change() {
+        let mut tree = UiTree::new();
+        let id = tree.create_node(NodeKind::Text {
+            content: Prop::value(String::from("hello")),
+        });
+        let mut state = RootState::default();
+        state.layout_nodes.insert(LayoutId(1), id);
+        let mut boxes = FastMap::default();
+        boxes.insert(
+            LayoutId(1),
+            AbsoluteLayout {
+                rect: Rect::new(0.0, 0.0, 100.0, 20.0),
+                content_size: Size::new(100.0, 20.0),
+                padding: Insets::ZERO,
+                border: Insets::ZERO,
+            },
+        );
+        let mut text = MonoText::default();
+        let mut refresh = |tree: &mut UiTree,
+                           state: &mut RootState,
+                           boxes: &FastMap<LayoutId, AbsoluteLayout>,
+                           scale: f32| {
+            let before = TEXT_KEY_BUILDS.with(std::cell::Cell::get);
+            refresh_text_layouts(tree, state, &mut text, boxes, scale);
+            TEXT_KEY_BUILDS.with(std::cell::Cell::get) - before
+        };
+        assert_eq!(
+            refresh(&mut tree, &mut state, &boxes, 1.0),
+            1,
+            "the first refresh builds the key"
+        );
+        assert_eq!(
+            refresh(&mut tree, &mut state, &boxes, 1.0),
+            0,
+            "unchanged static text skips the content clone and key rebuild"
+        );
+        // A style change must rebuild the key and re-shape.
+        Rc::make_mut(&mut tree.node_mut(id).unwrap().computed_style).font_size = 20.0;
+        assert_eq!(
+            refresh(&mut tree, &mut state, &boxes, 1.0),
+            1,
+            "a style change rebuilds the key"
+        );
+        // A width change must rebuild the key and re-shape.
+        boxes.get_mut(&LayoutId(1)).unwrap().rect = Rect::new(0.0, 0.0, 50.0, 20.0);
+        assert_eq!(
+            refresh(&mut tree, &mut state, &boxes, 1.0),
+            1,
+            "a width change rebuilds the key"
+        );
+        // A scale change must rebuild the key and re-shape.
+        assert_eq!(
+            refresh(&mut tree, &mut state, &boxes, 2.0),
+            1,
+            "a scale change rebuilds the key"
+        );
+        assert_eq!(
+            refresh(&mut tree, &mut state, &boxes, 2.0),
+            0,
+            "unchanged static text skips the key rebuild again"
+        );
     }
 }
