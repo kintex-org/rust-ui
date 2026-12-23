@@ -14,7 +14,7 @@
 //!
 //! Image and color glyph textures hold **premultiplied** sRGB values: the
 //! renderer premultiplies straight-alpha pixels when uploading them
-//! ([`premultiply_rgba8`]), and external surface textures must already contain
+//! (`premultiply_rgba8`), and external surface textures must already contain
 //! premultiplied values. The image and color glyph shaders sample these
 //! textures directly without multiplying by alpha again, so bilinear filtering
 //! blends color and coverage together instead of producing dark fringes at
