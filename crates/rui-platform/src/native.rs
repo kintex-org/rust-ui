@@ -308,7 +308,7 @@ mod com {
     };
     use windows::core::{GUID, HRESULT, IUnknown, Interface, PCWSTR};
 
-    use crate::dialogs::windows_filter_specs;
+    use crate::dialogs::{open_dialog_filters, windows_filter_specs};
 
     pub(crate) struct DialogParent {
         hwnd: isize,
@@ -389,12 +389,16 @@ mod com {
                     .encode_wide()
                     .chain(std::iter::once(0))
                     .collect::<Vec<_>>();
-                let folder: IShellItem =
-                    SHCreateItemFromParsingName(PCWSTR(path.as_ptr()), None::<&IBindCtx>)
-                        .map_err(|error| com_error("open initial dialog folder", error))?;
-                dialog
-                    .SetDefaultFolder(&folder)
-                    .map_err(|error| com_error("set initial dialog folder", error))?;
+                // A start folder that cannot be resolved (for example a
+                // disconnected drive) is ignored instead of failing the
+                // whole dialog.
+                let folder: Result<IShellItem, windows::core::Error> =
+                    SHCreateItemFromParsingName(PCWSTR(path.as_ptr()), None::<&IBindCtx>);
+                if let Ok(folder) = folder {
+                    dialog
+                        .SetDefaultFolder(&folder)
+                        .map_err(|error| com_error("set initial dialog folder", error))?;
+                }
             }
             let filters = windows_filter_specs(filters)
                 .iter()
@@ -503,7 +507,7 @@ mod com {
             &options.title,
             options.directory.as_deref(),
             None,
-            &options.filters,
+            open_dialog_filters(options),
             flags,
         )?;
         if !show_dialog(&dialog, parent)? {
