@@ -762,6 +762,129 @@ fn add_refuses_overwrite_without_force() {
     assert!(dir.read("src/ui/button.rs").contains("variants!"));
 }
 
+/// Writes a registry where `top` depends on `base`.
+fn dependency_registry(dir: &TempDir, base_json: &str, base_rs: &str) {
+    dir.write(
+        "reg/index.json",
+        r#"{"schema":1,"items":[
+            {"name":"base","type":"component","description":"base item","version":"0.1.0","item":"items/base.json"},
+            {"name":"top","type":"component","description":"depends on base","version":"0.1.0","item":"items/top.json"}
+        ]}"#,
+    );
+    dir.write("reg/items/base.json", base_json);
+    dir.write("reg/items/base.rs", base_rs);
+    dir.write(
+        "reg/items/top.json",
+        r#"{"name":"top","type":"component","version":"0.1.0","registry_dependencies":["base"],"files":[{"path":"top.rs","target":"src/ui/top.rs"}]}"#,
+    );
+    dir.write("reg/items/top.rs", "// top v1\npub fn top() {}\n");
+    add_namespace(dir);
+}
+
+#[test]
+fn add_keeps_locked_dependency_with_local_changes() {
+    let dir = project("add-kept-dep");
+    dependency_registry(
+        &dir,
+        r#"{"name":"base","type":"component","version":"0.1.0","files":[{"path":"base.rs","target":"src/ui/base.rs"}]}"#,
+        "// base v1\npub fn base() {}\n",
+    );
+    let (code, _, _) = run(dir.path(), &["add", "@test/base"]);
+    assert_eq!(code, 0);
+    // Local edits to the dependency.
+    dir.write(
+        "src/ui/base.rs",
+        "// base v1\npub fn base() { /* local */ }\n",
+    );
+    let lock_before = dir.read(".rui/lock.json");
+    let original_before = dir.read(".rui/original/base/src/ui/base.rs");
+
+    // Adding the dependent item keeps the locked dependency untouched.
+    let (code, text, _) = run(dir.path(), &["add", "@test/top"]);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(
+        dir.read("src/ui/base.rs"),
+        "// base v1\npub fn base() { /* local */ }\n"
+    );
+    assert!(dir.join("src/ui/top.rs").is_file());
+    assert!(text.contains("kept base@0.1.0"), "{text}");
+    let (code, _, json) = run(dir.path(), &["add", "@test/top", "--json"]);
+    assert_eq!(code, 0);
+    let items = json.get("items").and_then(Json::as_array).expect("items");
+    let base = items
+        .iter()
+        .find(|item| item.get("name").and_then(Json::as_str) == Some("base"))
+        .expect("base item");
+    assert_eq!(base.get("status").and_then(Json::as_str), Some("kept"));
+    // The lock entry and the stored original are unchanged for base.
+    let lock_after = Json::parse(&dir.read(".rui/lock.json")).expect("lock json");
+    let lock_before = Json::parse(&lock_before).expect("lock json");
+    assert_eq!(
+        lock_after.get("items").and_then(|items| items.get("base")),
+        lock_before.get("items").and_then(|items| items.get("base")),
+        "base lock entry must be unchanged"
+    );
+    assert_eq!(
+        dir.read(".rui/original/base/src/ui/base.rs"),
+        original_before
+    );
+
+    // An explicitly named item still raises the conflict.
+    let (code, _, json) = run(dir.path(), &["add", "@test/base", "--json"]);
+    assert_eq!(code, 1);
+    assert_eq!(json.get("code").and_then(Json::as_str), Some("RUI0007"));
+
+    // A dependency that is not in the lock file still raises it.
+    let dir = project("add-kept-dep-unlocked");
+    dependency_registry(
+        &dir,
+        r#"{"name":"base","type":"component","version":"0.1.0","files":[{"path":"base.rs","target":"src/ui/base.rs"}]}"#,
+        "// base v1\npub fn base() {}\n",
+    );
+    dir.write("src/ui/base.rs", "// local file not from the registry\n");
+    let (code, _, json) = run(dir.path(), &["add", "@test/top", "--json"]);
+    assert_eq!(code, 1);
+    assert_eq!(json.get("code").and_then(Json::as_str), Some("RUI0007"));
+}
+
+#[test]
+fn add_ensures_tokens_and_features_of_kept_dependency() {
+    let dir = project("add-kept-dep-tokens");
+    dependency_registry(
+        &dir,
+        r##"{"name":"base","type":"component","version":"0.1.0","features":["icons"],"files":[{"path":"base.rs","target":"src/ui/base.rs"}],"tokens":{"light":{"brand":"#112233"}}}"##,
+        "// base v1\npub fn base() {}\n",
+    );
+    dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"test-app\"\nversion = \"0.1.0\"\n\n[dependencies]\nrui = \"0.1\"\n",
+    );
+    let (code, _, _) = run(dir.path(), &["add", "@test/base"]);
+    assert_eq!(code, 0);
+    dir.write("src/ui/base.rs", "// base v1 local edit\n");
+
+    // Upstream moves to 0.2.0 with a changed file, a new token, and a new
+    // feature; the kept dependency still gets tokens and features ensured.
+    dir.write(
+        "reg/items/base.json",
+        r##"{"name":"base","type":"component","version":"0.2.0","features":["icons","markdown"],"files":[{"path":"base.rs","target":"src/ui/base.rs"}],"tokens":{"light":{"brand":"#112233","highlight":"#445566"}}}"##,
+    );
+    dir.write("reg/items/base.rs", "// base v2\npub fn base() {}\n");
+    let (code, text, _) = run(dir.path(), &["add", "@test/top"]);
+    assert_eq!(code, 0, "{text}");
+    // Files and lock entry of base stay at 0.1.0.
+    assert_eq!(dir.read("src/ui/base.rs"), "// base v1 local edit\n");
+    let lock = Json::parse(&dir.read(".rui/lock.json")).expect("lock json");
+    let base = lock
+        .get("items")
+        .and_then(|items| items.get("base"))
+        .expect("base entry");
+    assert_eq!(base.get("version").and_then(Json::as_str), Some("0.1.0"));
+    // The new token and feature are ensured anyway.
+    assert!(dir.read("theme.toml").contains("highlight = \"#445566\""));
+    assert!(dir.read("Cargo.toml").contains("\"markdown\""));
+}
+
 #[test]
 fn add_rejects_path_escape() {
     let dir = project("add-escape");

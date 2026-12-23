@@ -71,6 +71,9 @@ struct ModWiring {
 struct Resolved {
     reference: Reference,
     item: Rc<RegistryItem>,
+    /// Whether the item was named on the command line, not only pulled in
+    /// as a dependency of another item.
+    explicit: bool,
 }
 
 /// Returns the module name of a copied target, or `None` when the target is
@@ -184,6 +187,7 @@ fn visit(
     loader: &mut Loader<'_>,
     project: &Project,
     reference: &Reference,
+    explicit: bool,
     order: &mut Vec<Resolved>,
     seen: &mut HashSet<String>,
     visiting: &mut Vec<String>,
@@ -209,6 +213,17 @@ fn visit(
     let item = loader.load_item(reference)?;
     let key = format!("{}::{}", reference.source.display(), item.name);
     if seen.contains(&key) {
+        // Named on the command line after being pulled in as a dependency:
+        // the item counts as explicit.
+        if explicit {
+            let qualified = reference.qualified(&project.root);
+            if let Some(existing) = order.iter_mut().find(|resolved| {
+                resolved.item.name == item.name
+                    && resolved.reference.qualified(&project.root) == qualified
+            }) {
+                existing.explicit = true;
+            }
+        }
         return Ok(());
     }
     if visiting.contains(&key) {
@@ -222,13 +237,22 @@ fn visit(
     visiting.push(key.clone());
     for dependency in &item.registry_dependencies {
         let dep_reference = resolve_dependency(project, &reference.source, dependency)?;
-        visit(loader, project, &dep_reference, order, seen, visiting)?;
+        visit(
+            loader,
+            project,
+            &dep_reference,
+            false,
+            order,
+            seen,
+            visiting,
+        )?;
     }
     visiting.retain(|entry| entry != &key);
     seen.insert(key);
     order.push(Resolved {
         reference: reference.clone(),
         item,
+        explicit,
     });
     Ok(())
 }
@@ -323,7 +347,12 @@ fn resolve_dependency(
 /// so the components compile without manual wiring. Existing files with
 /// different content are never overwritten without `ctx.is_force()`
 /// (RUI0007); all target paths are checked against symlink escapes
-/// (RUI0042). With `ctx.is_dry_run()` nothing is written.
+/// (RUI0042). A dependency that is only pulled in recursively and is
+/// already locked from the same source is reported as `kept`: its files,
+/// lock entry, and stored originals stay untouched so local edits do not
+/// block the add and a later `update` merges against the right base; its
+/// tokens, crates, and features are still ensured. With
+/// `ctx.is_dry_run()` nothing is written.
 ///
 /// # Example
 ///
@@ -358,6 +387,7 @@ pub fn add(ctx: &Context, names: &[String]) -> Result<CommandOutput, Error> {
             &mut loader,
             &project,
             &reference,
+            true,
             &mut order,
             &mut seen,
             &mut visiting,
@@ -395,11 +425,11 @@ pub fn add(ctx: &Context, names: &[String]) -> Result<CommandOutput, Error> {
         }
     }
 
-    let plan = Plan::prepare(ctx, &project, &order)?;
+    let plan = Plan::prepare(ctx, &project, &order, &lock)?;
     if !ctx.is_dry_run() {
         plan.apply(&project, &order, &mut lock)?;
     }
-    Ok(plan.report(ctx, &order))
+    Ok(plan.report(ctx, &order, &lock))
 }
 
 /// The fully validated add plan; prepared before anything is written.
@@ -411,10 +441,19 @@ struct Plan {
     features: FeaturePlan,
     theme_text: String,
     cargo_text: Option<String>,
+    /// Items pulled in only as dependencies that are already locked from
+    /// the same source; their files, lock entries, and stored originals
+    /// stay untouched.
+    kept: Vec<String>,
 }
 
 impl Plan {
-    fn prepare(ctx: &Context, project: &Project, order: &[Resolved]) -> Result<Self, Error> {
+    fn prepare(
+        ctx: &Context,
+        project: &Project,
+        order: &[Resolved],
+        lock: &Lock,
+    ) -> Result<Self, Error> {
         let theme_path = project.root.join("theme.toml");
         let mut theme_text = super::read_project_file(&theme_path, "run `cargo rui init` first")?;
         let needs_cargo = order
@@ -434,11 +473,28 @@ impl Plan {
         let mut crates = CratePlan::default();
         let mut files: Vec<PlannedFile> = Vec::new();
         let mut conflicts: Vec<(String, String)> = Vec::new();
+        let mut kept: Vec<String> = Vec::new();
         // Target files must be unique across all items (RUI0021).
         let mut targets: HashMap<String, String> = HashMap::new();
 
         for resolved in order {
             let item = &resolved.item;
+            // A dependency that is already locked from the same source
+            // keeps its files, lock entry, and stored originals untouched:
+            // local edits must not block adding the items that depend on
+            // it (RUI0007), and a later `update` still merges against the
+            // right base. Explicitly named items and dependencies that are
+            // not locked yet keep the conflict behavior; --force
+            // overwrites as before. Tokens, crates, and features are still
+            // ensured below.
+            let keep = !ctx.is_force()
+                && !resolved.explicit
+                && lock.items.get(&item.name).is_some_and(|entry| {
+                    entry.source == resolved.reference.qualified(&project.root)
+                });
+            if keep {
+                kept.push(item.name.clone());
+            }
             for file in &item.files {
                 let target = project::component_target(project, &file.target)?;
                 if let Some(owner) = targets.get(&target) {
@@ -451,6 +507,9 @@ impl Plan {
                     ));
                 }
                 targets.insert(target.clone(), item.name.clone());
+                if keep {
+                    continue;
+                }
                 let absolute = project.root.join(&target);
                 let sha256 = sha256_hex(file.content.as_bytes());
                 let status = if absolute.exists() {
@@ -555,6 +614,7 @@ impl Plan {
             features,
             theme_text,
             cargo_text,
+            kept,
         })
     }
 
@@ -598,6 +658,12 @@ impl Plan {
         }
         for resolved in order {
             let item = &resolved.item;
+            // Kept dependencies keep their existing lock entry (hash,
+            // version, stored original) so a later update merges against
+            // the right base.
+            if self.kept.iter().any(|name| name == &item.name) {
+                continue;
+            }
             let files: Vec<LockedFile> = self
                 .files
                 .iter()
@@ -633,11 +699,35 @@ impl Plan {
         project::write_all(&writes)
     }
 
-    fn report(&self, ctx: &Context, order: &[Resolved]) -> CommandOutput {
+    fn report(&self, ctx: &Context, order: &[Resolved], lock: &Lock) -> CommandOutput {
         let mut text = String::new();
         let mut items_json = Vec::new();
         for resolved in order {
             let item = &resolved.item;
+            if self.kept.iter().any(|name| name == &item.name) {
+                let version = lock
+                    .items
+                    .get(&item.name)
+                    .map(|entry| entry.version.as_str())
+                    .unwrap_or(item.version.as_str());
+                text.push_str(&format!(
+                    "kept {}@{} ({}) — already locked; files and lock entry left untouched (run `cargo rui update {}` to merge upstream changes)\n",
+                    item.name,
+                    version,
+                    resolved.reference.source.display(),
+                    item.name
+                ));
+                items_json.push(Json::object(vec![
+                    ("name".to_string(), Json::string(&item.name)),
+                    ("version".to_string(), Json::string(version)),
+                    (
+                        "source".to_string(),
+                        Json::string(resolved.reference.source.display()),
+                    ),
+                    ("status".to_string(), Json::string("kept")),
+                ]));
+                continue;
+            }
             let item_files: Vec<&PlannedFile> = self
                 .files
                 .iter()
