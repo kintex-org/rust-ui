@@ -1998,7 +1998,15 @@ impl WgpuRenderer {
                     );
                 }
                 SceneItem::Path(path) => {
-                    let Some(raster) = plan_path_raster(path, scale) else {
+                    // Visible region in path pixel space (commands times
+                    // `scale`): the pass scissor minus the snapped offset.
+                    let visible = [
+                        clip.scissor[0] as f32 - snapped.0,
+                        clip.scissor[1] as f32 - snapped.1,
+                        (clip.scissor[0] + clip.scissor[2]) as f32 - snapped.0,
+                        (clip.scissor[1] + clip.scissor[3]) as f32 - snapped.1,
+                    ];
+                    let Some(raster) = plan_path_raster(path, scale, visible) else {
                         continue;
                     };
                     let image = match self.path_cache.get(raster.key, frame) {

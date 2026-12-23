@@ -1110,6 +1110,40 @@ fn stroked_horizontal_line_survives_group_opacity() {
 }
 
 #[test]
+fn path_wider_than_the_max_dimension_is_cropped_to_the_target() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let mut text = DummyText::new();
+    // A 5220 px wide line exceeds the 4096 px bitmap limit; the visible part
+    // in the 200x100 target must still be drawn instead of skipped.
+    let mut items = vec![SceneItem::Quad(quad(0.0, 0.0, 200.0, 100.0, WHITE))];
+    items.push(stroked_path(
+        vec![
+            PathCommand::MoveTo(Point::new(-100.0, 50.0)),
+            PathCommand::LineTo(Point::new(5120.0, 50.0)),
+        ],
+        4.0,
+        RED,
+        LineCap::Round,
+        LineJoin::Round,
+    ));
+    let image = capture(&mut renderer, &mut text, &scene(items), 200.0, 100.0);
+    assert_pixel(
+        pixel(&image, 100, 50),
+        OPAQUE_RED,
+        3,
+        "visible part of huge line",
+    );
+    assert_pixel(
+        pixel(&image, 100, 20),
+        OPAQUE_WHITE,
+        0,
+        "above the huge line",
+    );
+}
+
+#[test]
 fn miter_join_tip_is_not_clipped() {
     let Some(mut renderer) = renderer() else {
         return;

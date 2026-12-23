@@ -12,6 +12,10 @@
 //! brush, stroke, scale, and bitmap size. The absolute position contributes
 //! nothing, so translating a path by whole pixels reuses the cached bitmap and
 //! subpixel drift below the quantization step does not rasterize anew.
+//! Bitmaps whose padded bounds exceed `MAX_PATH_DIMENSION` are cropped to the
+//! visible region plus one pixel of margin and clamped to the maximum
+//! dimension, so memory stays bounded; the crop window is part of the key, so
+//! such a path rasterizes anew when the visible region moves relative to it.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -186,10 +190,19 @@ fn anchor_span(min: f32, max: f32) -> (f32, u32) {
 ///
 /// The bitmap is anchored at the floored padded bounds origin, so translating
 /// the path by whole pixels leaves the content and the cache key unchanged.
+/// A path whose padded bounds exceed `MAX_PATH_DIMENSION` is cropped to
+/// `visible` (in path pixel space, that is commands times `scale`) plus one
+/// pixel of margin and clamped to the maximum dimension, so memory stays
+/// bounded; the crop window is part of the key.
 ///
 /// Returns `None` when the path is empty, has no fill and no stroke, has a
-/// non-finite coordinate, or exceeds the maximum bitmap dimension.
-pub(crate) fn plan_path_raster(primitive: &PathPrimitive, scale: f32) -> Option<PathRasterPlan> {
+/// non-finite coordinate, or lies completely outside `visible` when cropping
+/// applies.
+pub(crate) fn plan_path_raster(
+    primitive: &PathPrimitive,
+    scale: f32,
+    visible: [f32; 4],
+) -> Option<PathRasterPlan> {
     if !scale.is_finite() || scale <= 0.0 {
         return None;
     }
@@ -221,14 +234,36 @@ pub(crate) fn plan_path_raster(primitive: &PathPrimitive, scale: f32) -> Option<
         return None;
     }
 
-    let (origin_px, width, height) = {
-        let (full_x, full_width) = anchor_span(left, right);
-        let (full_y, full_height) = anchor_span(top, bottom);
-        if full_width > MAX_PATH_DIMENSION || full_height > MAX_PATH_DIMENSION {
-            return None;
-        }
-        ((full_x, full_y), full_width, full_height)
-    };
+    let (full_x, full_width) = anchor_span(left, right);
+    let (full_y, full_height) = anchor_span(top, bottom);
+    let (origin_px, width, height) =
+        if full_width <= MAX_PATH_DIMENSION && full_height <= MAX_PATH_DIMENSION {
+            ((full_x, full_y), full_width, full_height)
+        } else {
+            // Crop to the visible region plus one pixel of margin so the ink at
+            // the crop edge keeps its antialiasing, and clamp to the maximum
+            // dimension so memory stays bounded. Content past the clamp is not
+            // rasterized; this only matters when the visible region itself
+            // exceeds the maximum dimension.
+            let crop_left = left.max(visible[0] - 1.0);
+            let crop_top = top.max(visible[1] - 1.0);
+            let crop_right = right
+                .min(visible[2] + 1.0)
+                .min(crop_left + MAX_PATH_DIMENSION as f32);
+            let crop_bottom = bottom
+                .min(visible[3] + 1.0)
+                .min(crop_top + MAX_PATH_DIMENSION as f32);
+            if crop_right <= crop_left || crop_bottom <= crop_top {
+                return None;
+            }
+            let (origin_x, width) = anchor_span(crop_left, crop_right);
+            let (origin_y, height) = anchor_span(crop_top, crop_bottom);
+            (
+                (origin_x, origin_y),
+                width.min(MAX_PATH_DIMENSION),
+                height.min(MAX_PATH_DIMENSION),
+            )
+        };
 
     let mut hasher = DefaultHasher::new();
     scale.to_bits().hash(&mut hasher);
@@ -486,6 +521,9 @@ mod tests {
     use rui_core::scene::{Brush, LineCap, LineJoin, Stroke};
     use rui_style::Rgba;
 
+    /// Visible region far larger than any test path, so no cropping applies.
+    const WIDE_OPEN: [f32; 4] = [-100_000.0, -100_000.0, 100_000.0, 100_000.0];
+
     fn triangle() -> PathPrimitive {
         PathPrimitive {
             commands: vec![
@@ -557,7 +595,7 @@ mod tests {
 
     #[test]
     fn rasterize_filled_triangle() {
-        let plan = plan_path_raster(&triangle(), 1.0).expect("triangle plans");
+        let plan = plan_path_raster(&triangle(), 1.0, WIDE_OPEN).expect("triangle plans");
         let entry = rasterize_path(&triangle(), &plan).expect("triangle rasterizes");
         assert!(entry.image.width >= 10);
         assert!(entry.image.height >= 10);
@@ -574,7 +612,7 @@ mod tests {
 
     #[test]
     fn rasterize_stroked_line() {
-        let plan = plan_path_raster(&stroked_line(), 1.0).expect("line plans");
+        let plan = plan_path_raster(&stroked_line(), 1.0, WIDE_OPEN).expect("line plans");
         let entry = rasterize_path(&stroked_line(), &plan).expect("line rasterizes");
         assert!(entry.image.width >= 20);
         // Middle of the line should have dark pixels.
@@ -590,7 +628,7 @@ mod tests {
             fill: Some(Brush::Solid(Rgba::BLACK)),
             stroke: None,
         };
-        assert!(plan_path_raster(&primitive, 1.0).is_none());
+        assert!(plan_path_raster(&primitive, 1.0, WIDE_OPEN).is_none());
     }
 
     #[test]
@@ -600,13 +638,13 @@ mod tests {
             fill: None,
             stroke: None,
         };
-        assert!(plan_path_raster(&primitive, 1.0).is_none());
+        assert!(plan_path_raster(&primitive, 1.0, WIDE_OPEN).is_none());
     }
 
     #[test]
     fn cache_key_distinguishes_scale() {
-        let key1 = plan_path_raster(&triangle(), 1.0).expect("plan");
-        let key2 = plan_path_raster(&triangle(), 2.0).expect("plan");
+        let key1 = plan_path_raster(&triangle(), 1.0, WIDE_OPEN).expect("plan");
+        let key2 = plan_path_raster(&triangle(), 2.0, WIDE_OPEN).expect("plan");
         assert_ne!(key1.key, key2.key);
     }
 
@@ -615,8 +653,8 @@ mod tests {
         let red = triangle();
         let mut blue = triangle();
         blue.fill = Some(Brush::Solid(Rgba::new(0.0, 0.0, 1.0, 1.0)));
-        let key1 = plan_path_raster(&red, 1.0).expect("plan");
-        let key2 = plan_path_raster(&blue, 1.0).expect("plan");
+        let key1 = plan_path_raster(&red, 1.0, WIDE_OPEN).expect("plan");
+        let key2 = plan_path_raster(&blue, 1.0, WIDE_OPEN).expect("plan");
         assert_ne!(key1.key, key2.key);
     }
 
@@ -653,13 +691,13 @@ mod tests {
                 line_join: LineJoin::Round,
             }),
         };
-        let first = plan_path_raster(&base, 1.0).expect("plan");
+        let first = plan_path_raster(&base, 1.0, WIDE_OPEN).expect("plan");
         let first_entry = rasterize_path(&base, &first).expect("raster");
         for frame in 1..100 {
             let dx = (frame * 7) as f32;
             let dy = (frame * 3) as f32;
             let moved = translated(&base, dx, dy);
-            let plan = plan_path_raster(&moved, 1.0).expect("plan");
+            let plan = plan_path_raster(&moved, 1.0, WIDE_OPEN).expect("plan");
             assert_eq!(plan.key, first.key, "key changed at frame {frame}");
             assert_eq!(
                 (plan.width, plan.height),
@@ -679,15 +717,76 @@ mod tests {
     #[test]
     fn subpixel_drift_below_the_grid_step_keeps_the_key() {
         let base = translated(&stroked_line(), 10.25, 3.5);
-        let first = plan_path_raster(&base, 1.0).expect("plan");
+        let first = plan_path_raster(&base, 1.0, WIDE_OPEN).expect("plan");
         // 0.02 px stays within the same 1/16 px quantization bucket.
         let drifted = translated(&base, 0.02, -0.02);
-        let plan = plan_path_raster(&drifted, 1.0).expect("plan");
+        let plan = plan_path_raster(&drifted, 1.0, WIDE_OPEN).expect("plan");
         assert_eq!(plan.key, first.key);
         // A whole grid step moves the quantized content and changes the key.
         let stepped = translated(&base, 0.0625, 0.0);
-        let plan = plan_path_raster(&stepped, 1.0).expect("plan");
+        let plan = plan_path_raster(&stepped, 1.0, WIDE_OPEN).expect("plan");
         assert_ne!(plan.key, first.key);
+    }
+
+    #[test]
+    fn fitting_paths_ignore_the_visible_region() {
+        let first = plan_path_raster(&triangle(), 1.0, [0.0, 0.0, 100.0, 100.0]).expect("plan");
+        let second =
+            plan_path_raster(&triangle(), 1.0, [-5000.0, -5000.0, -4000.0, -4000.0]).expect("plan");
+        assert_eq!(first.key, second.key);
+        assert_eq!((first.width, first.height), (second.width, second.height));
+    }
+
+    #[test]
+    fn huge_path_is_cropped_to_the_visible_region() {
+        // A 5120 px wide line exceeds the maximum bitmap dimension; only the
+        // part visible in an 800x600 target is rasterized.
+        let line = PathPrimitive {
+            commands: vec![
+                PathCommand::MoveTo(Point::new(0.0, 100.0)),
+                PathCommand::LineTo(Point::new(5120.0, 100.0)),
+            ],
+            fill: None,
+            stroke: Some(Stroke {
+                width: 4.0,
+                color: Rgba::BLACK,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+            }),
+        };
+        let visible = [0.0, 0.0, 800.0, 600.0];
+        let plan = plan_path_raster(&line, 1.0, visible).expect("huge path still plans");
+        assert!(plan.width <= 810, "width {} not cropped", plan.width);
+        assert!(plan.height <= 12, "height {} not cropped", plan.height);
+        assert!(plan.width <= MAX_PATH_DIMENSION);
+        assert!(plan.height <= MAX_PATH_DIMENSION);
+        let entry = rasterize_path(&line, &plan).expect("huge path rasterizes");
+        // The visible middle of the line carries ink.
+        let column = (400.0 - plan.origin_x) as u32;
+        let row = (100.0 - plan.origin_y) as u32;
+        assert!(
+            alpha(&entry.image, column, row) > 200,
+            "expected opaque stroke"
+        );
+    }
+
+    #[test]
+    fn huge_path_outside_the_visible_region_returns_none() {
+        let line = PathPrimitive {
+            commands: vec![
+                PathCommand::MoveTo(Point::new(0.0, -1000.0)),
+                PathCommand::LineTo(Point::new(5120.0, -1000.0)),
+            ],
+            fill: None,
+            stroke: Some(Stroke {
+                width: 4.0,
+                color: Rgba::BLACK,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+            }),
+        };
+        let visible = [0.0, 0.0, 800.0, 600.0];
+        assert!(plan_path_raster(&line, 1.0, visible).is_none());
     }
 
     #[test]
@@ -708,7 +807,7 @@ mod tests {
                 line_join: LineJoin::Miter,
             }),
         };
-        let plan = plan_path_raster(&primitive, 1.0).expect("plan");
+        let plan = plan_path_raster(&primitive, 1.0, WIDE_OPEN).expect("plan");
         let entry = rasterize_path(&primitive, &plan).expect("raster");
         // Ink more than 6 px above the vertex row is impossible when the
         // bitmap is padded by only half the width plus one pixel.
@@ -745,7 +844,7 @@ mod tests {
                 line_join: LineJoin::Round,
             }),
         };
-        let plan = plan_path_raster(&primitive, 1.0).expect("plan");
+        let plan = plan_path_raster(&primitive, 1.0, WIDE_OPEN).expect("plan");
         let entry = rasterize_path(&primitive, &plan).expect("raster");
         let mut rightmost_ink = 0i32;
         for y in 0..entry.image.height as i32 {
