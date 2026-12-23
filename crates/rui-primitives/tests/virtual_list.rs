@@ -932,6 +932,56 @@ fn inserting_and_removing_above_keeps_fixed_content_anchored() {
     assert!(!app.needs_frame());
 }
 
+#[test]
+fn keep_offset_holds_the_viewport_when_rows_reorder() {
+    let items = signal((0_usize..100).collect::<Vec<_>>());
+    let Some(mut app) = make_app({
+        let container_class = style_class(|s| {
+            s.prop(StyleProp::Width(Length::Px(400.0)))
+                .prop(StyleProp::Height(Length::Px(300.0)))
+        });
+        VirtualList::new(
+            items,
+            |item| *item,
+            |item, _index| {
+                div()
+                    .class(style_class(|s| s.prop(StyleProp::Height(Length::Px(24.0)))))
+                    .child(text(format!("Row {item}")))
+            },
+        )
+        .row_height(24.0)
+        .keep_offset(true)
+        .class(container_class)
+    }) else {
+        return;
+    };
+    settle(&mut app);
+
+    let container = container_node(&app);
+    let target = 50.0 * 24.0 + 8.0;
+    app.tree()
+        .handle()
+        .scroll_to(container, Point::new(0.0, target));
+    settle(&mut app);
+
+    items.set((0_usize..100).rev().collect());
+    settle(&mut app);
+    let offset = app.tree().scroll_offset(container).y;
+    assert!((offset - target).abs() <= 1.0, "offset moved to {offset}");
+    let row = row_with_index(&app, 50).expect("row at the old position mounted");
+    assert!((row_viewport_top(&app, container, row) + 8.0).abs() < 1.0);
+
+    // A shorter list still clamps the offset to its end.
+    items.set((0_usize..20).collect());
+    settle(&mut app);
+    let offset = app.tree().scroll_offset(container).y;
+    assert!(
+        (offset - (20.0 * 24.0 - 300.0)).abs() <= 1.0,
+        "offset must be clamped, got {offset}"
+    );
+    assert!(!app.needs_frame());
+}
+
 fn measured_height(item: usize) -> f32 {
     32.0 + (item % 5) as f32 * 13.0
 }
