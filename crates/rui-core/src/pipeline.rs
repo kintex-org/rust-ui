@@ -3252,6 +3252,11 @@ fn build_canvas_items(
                     .map(|line| line.baseline)
                     .unwrap_or(0.0);
                 for mut run in layout.glyph_runs() {
+                    // The layout cache keys ignore color, so a run can carry
+                    // the color of an earlier shape; paint the command's
+                    // color. Color emoji runs render from the color atlas,
+                    // whose shader ignores the run color.
+                    run.color = text_command.style.color;
                     for glyph in &mut run.glyphs {
                         glyph.x += text_command.origin.x;
                         glyph.y += text_command.origin.y - baseline;
@@ -6375,6 +6380,134 @@ mod tests {
             assert_eq!(lookup.find(byte), scan(&ranges, byte), "byte {byte}");
         }
         assert_eq!(SpanLookup::new(&[]).find(0), None);
+    }
+
+    /// Shaped run with the color of the first shape for a given text, like
+    /// the real layout cache whose keys ignore color.
+    struct ColorLayout {
+        text: String,
+        color: Rgba,
+    }
+
+    impl TextLayout for ColorLayout {
+        fn size(&self) -> Size {
+            Size::new(self.text.len() as f32 * 10.0, 20.0)
+        }
+
+        fn glyph_runs(&self) -> Vec<GlyphRun> {
+            vec![GlyphRun {
+                font: crate::traits::FontId(0),
+                font_size: 16.0,
+                color: self.color,
+                glyphs: vec![crate::scene::PositionedGlyph {
+                    glyph_id: 1,
+                    x: 0.0,
+                    y: 0.0,
+                    advance: 10.0,
+                    cluster: 0,
+                }],
+            }]
+        }
+
+        fn hit_test(&self, _point: Point) -> Option<crate::traits::TextHit> {
+            None
+        }
+
+        fn caret_rect(
+            &self,
+            _byte_index: usize,
+            _affinity: crate::traits::Affinity,
+        ) -> Option<Rect> {
+            None
+        }
+
+        fn selection_rects(&self, _range: std::ops::Range<usize>) -> Vec<Rect> {
+            Vec::new()
+        }
+
+        fn lines(&self) -> &[crate::traits::LineMetrics] {
+            &[]
+        }
+    }
+
+    /// Text system whose layout cache keys on the text only, ignoring color.
+    #[derive(Default)]
+    struct ColorCacheText {
+        layouts: Vec<Rc<ColorLayout>>,
+    }
+
+    impl TextSystem for ColorCacheText {
+        fn register_font(
+            &mut self,
+            _name: &str,
+            _data: Vec<u8>,
+        ) -> Result<crate::traits::FontId, crate::traits::TextError> {
+            Err(crate::traits::TextError::Layout(String::new()))
+        }
+
+        fn layout(
+            &mut self,
+            spans: &[TextSpan],
+            _paragraph: &ParagraphStyle,
+            _max_width: Option<f32>,
+            _scale: f32,
+        ) -> Result<Rc<dyn TextLayout>, crate::traits::TextError> {
+            let text = spans[0].text.clone();
+            if let Some(layout) = self.layouts.iter().find(|layout| layout.text == text) {
+                let layout: Rc<dyn TextLayout> = layout.clone();
+                return Ok(layout);
+            }
+            let layout = Rc::new(ColorLayout {
+                text,
+                color: spans[0].style.color,
+            });
+            self.layouts.push(Rc::clone(&layout));
+            Ok(layout)
+        }
+
+        fn rasterize_glyph(
+            &mut self,
+            _request: &crate::traits::GlyphRasterRequest<'_>,
+        ) -> Option<crate::traits::GlyphBitmap> {
+            None
+        }
+
+        fn create_editor(&mut self) -> Box<dyn crate::traits::TextEditor> {
+            unreachable!("these tests have no editors")
+        }
+    }
+
+    #[test]
+    fn canvas_text_paints_the_command_color() {
+        let red = Rgba::new(1.0, 0.0, 0.0, 1.0);
+        let blue = Rgba::new(0.0, 0.0, 1.0, 1.0);
+        let command = |color: Rgba| {
+            CanvasCommand::Text(crate::canvas::CanvasText {
+                text: String::from("hi"),
+                origin: Point::new(4.0, 12.0),
+                style: TextStyle::new(16.0, color),
+            })
+        };
+        let run_color = |items: &[SceneItem]| {
+            items
+                .iter()
+                .find_map(|item| match item {
+                    SceneItem::GlyphRun(run) => Some(run.color),
+                    _ => None,
+                })
+                .expect("glyph run")
+        };
+        let mut text = ColorCacheText::default();
+        // The second command differs only in color, so the color-ignoring
+        // cache returns the first shape; the items must still paint blue.
+        let first = build_canvas_items(&[command(red)], &mut text, 1.0);
+        let second = build_canvas_items(&[command(blue)], &mut text, 1.0);
+        assert_eq!(run_color(&first), red);
+        assert_eq!(
+            run_color(&second),
+            blue,
+            "canvas text kept the color of the first shape"
+        );
     }
 
     /// Editor that records how the pipeline measures it.
