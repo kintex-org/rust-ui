@@ -39,7 +39,10 @@
 //! ```
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::fmt;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use rui_style::{Class, Theme, parse_class};
 
@@ -1493,35 +1496,96 @@ impl UiTree {
     }
 
     /// Replaces a `tw!` or `variants!` literal inside the class bindings of one node.
+    ///
+    /// Static bindings are replaced by the parsed value. Reactive bindings keep
+    /// their binding: a wrapper substitutes the text each time the binding is
+    /// evaluated, and repeated patches update the substitution list of the
+    /// existing wrapper instead of growing a chain of wrappers.
     fn hot_class_text(&mut self, id: NodeId, old: &str, new: &str) -> Outcome {
         let Some(node) = self.node(id) else {
             return Outcome::Missing;
         };
-        let mut updates = Vec::new();
+        let mut matched = Vec::new();
         for (index, binding) in node.classes.iter().enumerate() {
+            let source = binding.class.get();
+            if replace_class_segment(source.source(), old, new).is_some() {
+                matched.push(index);
+            }
+        }
+        if matched.is_empty() {
+            return Outcome::Missing;
+        }
+        for index in matched {
+            let Some(node) = self.node(id) else {
+                return Outcome::Missing;
+            };
+            let binding = &node.classes[index];
             let source = binding.class.get();
             let Some(replaced) = replace_class_segment(source.source(), old, new) else {
                 continue;
             };
-            match parse_hot_class(&replaced) {
-                Ok(class) => updates.push((index, class)),
+            let class = match parse_hot_class(&replaced) {
+                Ok(class) => class,
                 Err(reason) => return Outcome::Unsupported(reason),
+            };
+            if binding.class.is_value() {
+                if let Some(node) = self.node_mut(id) {
+                    node.classes[index].class = Prop::value(class);
+                }
+            } else {
+                self.hot_wrap_class_text(id, index, old, new);
             }
-        }
-        if updates.is_empty() {
-            return Outcome::Missing;
-        }
-        let Some(node) = self.node_mut(id) else {
-            return Outcome::Missing;
-        };
-        for (index, class) in updates {
-            node.classes[index].class = Prop::value(class);
         }
         self.hot_mark(
             id,
             DirtyFlags::STYLE | DirtyFlags::PAINT | DirtyFlags::ACCESS,
         );
         Outcome::Applied
+    }
+
+    /// Installs or updates the class-text wrapper of one reactive binding.
+    fn hot_wrap_class_text(&mut self, id: NodeId, index: usize, old: &str, new: &str) {
+        if let Some(existing) = self.hot_class_text_wraps.get(&(id, index)) {
+            let still_wrapped = match (self.node(id), &existing.wrapper) {
+                (Some(node), Prop::Closure(wrapper)) => match &node.classes[index].class {
+                    Prop::Closure(current) => Arc::ptr_eq(current, wrapper),
+                    _ => false,
+                },
+                _ => false,
+            };
+            if still_wrapped {
+                existing
+                    .state
+                    .borrow_mut()
+                    .substitutions
+                    .push((String::from(old), String::from(new)));
+                return;
+            }
+        }
+        let Some(node) = self.node(id) else {
+            return;
+        };
+        let state = Rc::new(RefCell::new(ClassTextState {
+            inner: node.classes[index].class.clone(),
+            substitutions: vec![(String::from(old), String::from(new))],
+        }));
+        let wrapper_state = Rc::clone(&state);
+        let wrapper = Prop::closure(move || {
+            let state = wrapper_state.borrow();
+            let class = state.inner.get();
+            let mut source = String::from(class.source());
+            for (old, new) in &state.substitutions {
+                if let Some(replaced) = replace_class_segment(&source, old, new) {
+                    source = replaced;
+                }
+            }
+            parse_hot_class(&source).unwrap_or(class)
+        });
+        if let Some(node) = self.node_mut(id) {
+            node.classes[index].class = wrapper.clone();
+        }
+        self.hot_class_text_wraps
+            .insert((id, index), ClassTextWrap { state, wrapper });
     }
 
     fn hot_text(
@@ -1755,6 +1819,27 @@ fn replace_class_segment(source: &str, old: &str, new: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// One installed class-text wrapper of a reactive class binding.
+///
+/// The wrapper substitutes the recorded texts each time the binding is
+/// evaluated; repeated patches push onto the same substitution list instead
+/// of wrapping the wrapper again. The tree keeps one entry per node and
+/// binding index so the wrapper can be recognized by pointer.
+pub(crate) struct ClassTextWrap {
+    /// Shared substitution state, also captured by the wrapper closure.
+    state: Rc<RefCell<ClassTextState>>,
+    /// The installed property, compared by pointer to recognize the wrapper.
+    wrapper: Prop<Class>,
+}
+
+/// Substitution state captured by a class-text wrapper closure.
+struct ClassTextState {
+    /// The original binding before any patch.
+    inner: Prop<Class>,
+    /// Applied (old, new) text substitutions in application order.
+    substitutions: Vec<(String, String)>,
 }
 
 /// Builds a mountable view from a static subtree description.
@@ -2275,6 +2360,42 @@ mod tests {
         }]);
         assert!(report.is_complete(), "{report:?}");
         assert_eq!(tree.node(root).unwrap().classes()[0].source(), "flex p-8");
+    }
+
+    #[test]
+    fn class_text_patch_wraps_reactive_bindings_without_killing_reactivity() {
+        use crate::reactive::signal;
+
+        let location = SourceLocation::new("app.rs", 2, 5);
+        let classes = signal(class("flex p-4"));
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div().class(classes).source_location(location));
+        let patch = |old: &str, new: &str| HotPatch::ClassText {
+            kind: HotClassMacro::Tw,
+            invocation: HotLocation::new("app.rs", 2, 12),
+            literal_index: 0,
+            old: String::from(old),
+            new: String::from(new),
+        };
+        let report = tree.apply_hot_patches([patch("p-4", "p-8")]);
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(tree.node(root).unwrap().classes()[0].source(), "flex p-8");
+
+        // The binding stays reactive: a new signal value is substituted too.
+        classes.set(class("grid p-4"));
+        assert_eq!(tree.node(root).unwrap().classes()[0].source(), "grid p-8");
+
+        // A repeated patch updates the same wrapper instead of chaining one.
+        let report = tree.apply_hot_patches([patch("p-8", "p-2")]);
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(tree.node(root).unwrap().classes()[0].source(), "grid p-2");
+        assert_eq!(
+            tree.hot_class_text_wraps.len(),
+            1,
+            "repeated patches must not grow a chain of wrappers"
+        );
+        classes.set(class("flex p-4"));
+        assert_eq!(tree.node(root).unwrap().classes()[0].source(), "flex p-2");
     }
 
     #[test]

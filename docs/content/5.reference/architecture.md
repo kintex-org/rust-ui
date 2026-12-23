@@ -2504,7 +2504,10 @@ and holds an override table per `UiTree` (`HotOverrides`).
 - **`tw!`/`variants!`:** their result is a `Class` value without runtime position.
   `HotPatch::ClassText` therefore replaces the literal text as a whole token in the
   class bindings of the nodes (`p-4` does not hit `p-4x`); per binding, the first
-  occurrence is replaced.
+  occurrence is replaced. Static bindings are replaced by the parsed value;
+  reactive bindings keep their binding — a wrapper substitutes the text each
+  time the binding is evaluated, and repeated patches update the substitution
+  list of the existing wrapper instead of growing a chain of wrappers.
 - **Attributes:** `label`, `test_id`, `role` and free attributes are set,
   overwritten or removed (`Bool(false)` removes, like with the macro). `src`,
   `alt` and `markup` are routed to the node kind that consumes them (the `src`

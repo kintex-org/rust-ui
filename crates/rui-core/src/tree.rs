@@ -24,7 +24,7 @@ use crate::events::{
 use crate::focus::{FocusManager, FocusRestore, FocusScope};
 use crate::geom::{Affine, Corners, Insets, Point, Rect, Size};
 use crate::hash::{FastMap, FastSet};
-use crate::hot_patch::HotOverrides;
+use crate::hot_patch::{ClassTextWrap, HotOverrides};
 use crate::overlay::{
     Anchor, AnchorSource, DismissConfig, DismissReason, OverlayContext, OverlayId, OverlayPriority,
     PositionOptions, PositionResult, compute_position, layer_inline_style, portal_position_class,
@@ -2062,6 +2062,9 @@ pub struct UiTree {
     event_active: bool,
     /// Hot-reload overrides applied to this tree (see [`crate::hot_patch`]).
     pub(crate) hot_overrides: HotOverrides,
+    /// Class-text wrappers installed by hot reload, keyed by node and binding
+    /// index, so repeated patches update one wrapper instead of chaining them.
+    pub(crate) hot_class_text_wraps: FastMap<(NodeId, usize), ClassTextWrap>,
     pub(crate) text_selection: TextSelectionState,
 }
 
@@ -2135,6 +2138,7 @@ impl UiTree {
             event_dismissed: Vec::new(),
             event_active: false,
             hot_overrides: HotOverrides::new(),
+            hot_class_text_wraps: FastMap::default(),
             text_selection: TextSelectionState::default(),
         }
     }
