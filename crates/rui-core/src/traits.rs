@@ -1538,6 +1538,35 @@ pub trait TextEditor {
     /// ```
     fn layout(&self) -> Option<Rc<dyn TextLayout>>;
 
+    /// Measures the size the editor's content would occupy when shaped at
+    /// `width`, without changing the editor's own width, style, selection, or
+    /// shaped layout.
+    ///
+    /// `width` follows the [`AvailableSpace::resolve`] convention: `None`
+    /// shapes unwrapped (max-content), `Some(0.0)` is the min-content
+    /// convention (the longest unbreakable word, without splitting words),
+    /// and `Some(value)` shapes at that definite width. The measurement
+    /// reflects the editor's current buffer (including an active preedit and
+    /// password obscuring) and style.
+    ///
+    /// Returns `None` when the editor cannot measure without mutating itself,
+    /// so the caller falls back to shaping the live editor at `width`.
+    /// Editors that override this method must leave every observable state
+    /// unchanged and should cache repeated measurements of the same width.
+    ///
+    /// ```rust
+    /// use rui_core::geom::Size;
+    /// use rui_core::traits::TextEditor;
+    ///
+    /// fn min_content(editor: &dyn TextEditor) -> Option<Size> {
+    ///     editor.measure(Some(0.0))
+    /// }
+    /// ```
+    fn measure(&self, width: Option<f32>) -> Option<Size> {
+        let _ = width;
+        None
+    }
+
     /// Returns the currently selected text as an owned string.
     ///
     /// ```rust

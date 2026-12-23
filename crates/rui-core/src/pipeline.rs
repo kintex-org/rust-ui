@@ -22,7 +22,7 @@ use crate::canvas::{CanvasCommand, CanvasContext};
 use crate::events::Event;
 use crate::geom::{Affine, Corners, Insets, Point, Rect, Size};
 use crate::hash::{FastMap, FastSet};
-use crate::reactive::{replace_observer_deps, run_observed_versions, untrack};
+use crate::reactive::{Prop, replace_observer_deps, run_observed_versions, untrack};
 use crate::scene::{
     Blur, Border, Brush, Clip, GlyphRun, Gradient, GradientStop, ImagePrimitive, ImageSource,
     Layer, LayerId, PathCommand, PathPrimitive, Quad, Scene, SceneItem, Shadow, Surface,
@@ -2642,6 +2642,9 @@ fn rect_union_opt(rects: &[Rect]) -> Rect {
 #[cfg(test)]
 thread_local! {
     static RICH_GEOMETRY_COMPUTATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Key rebuilds for plain text nodes in `refresh_text_layouts`; the
+    /// static-content fast path must not take this path when nothing changed.
+    static TEXT_KEY_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Lists the inline nodes of a rich text in document order.
@@ -2968,7 +2971,10 @@ fn measure_node(
 ///
 /// Single-line editors (role `TextInput`) never wrap; multi-line editors wrap
 /// at the available width. `MinContent` shapes at width zero, which yields the
-/// longest unbreakable word, mirroring the text-node convention.
+/// longest unbreakable word, mirroring the text-node convention. The
+/// measurement leaves the live editor's own width untouched when the editor
+/// supports non-mutating measurement, so a flex row asking several widths does
+/// not reshape the whole buffer per width.
 fn measure_editor(editor: &EditorHandle, node: &Node, available: AvailableSpace) -> Size {
     let single_line = is_single_line(node);
     let width = match (single_line, available) {
@@ -2985,6 +2991,9 @@ fn measure_editor(editor: &EditorHandle, node: &Node, available: AvailableSpace)
     }
     editor.set_alignment(node.computed_style.text_align);
     editor.set_wrap(!single_line);
+    if let Some(size) = editor.measure(width) {
+        return size;
+    }
     editor.set_width(width);
     editor
         .layout()
@@ -3057,9 +3066,32 @@ fn refresh_text_layouts(
             rich_texts.push(node_id);
             continue;
         }
-        let Some((content, text_style, paragraph)) = text_layout_request(node) else {
+        let NodeKind::Text { content } = &node.kind else {
             continue;
         };
+        let (text_style, paragraph) = text_style_request(node);
+        // Static content cannot change between frames, so it is compared
+        // against the cached key by reference: when style, width, and scale
+        // are unchanged too, the content clone and key rebuild are skipped.
+        // Signal, memo, and closure content has no safe cheap change check
+        // and keeps the evaluated path below.
+        if let Prop::Value(static_content) = content
+            && let Some(cached) = state.text_layouts.get(&node_id)
+            && cached.layout.is_some()
+            && let [span] = cached.key.spans.as_slice()
+            && span.text == static_content.as_str()
+            && span.style == text_style_key(&text_style)
+            && span.padding_left == 0.0
+            && span.padding_right == 0.0
+            && cached.key.paragraph == paragraph
+            && cached.key.max_width == max_width
+            && cached.key.scale == scale
+        {
+            continue;
+        }
+        #[cfg(test)]
+        TEXT_KEY_BUILDS.with(|count| count.set(count.get() + 1));
+        let content = untrack(|| content.get());
         let key = text_layout_key(&content, &text_style, &paragraph, max_width, scale);
         if state
             .text_layouts
@@ -3246,6 +3278,11 @@ fn build_canvas_items(
                     .map(|line| line.baseline)
                     .unwrap_or(0.0);
                 for mut run in layout.glyph_runs() {
+                    // The layout cache keys ignore color, so a run can carry
+                    // the color of an earlier shape; paint the command's
+                    // color. Color emoji runs render from the color atlas,
+                    // whose shader ignores the run color.
+                    run.color = text_command.style.color;
                     for glyph in &mut run.glyphs {
                         glyph.x += text_command.origin.x;
                         glyph.y += text_command.origin.y - baseline;
@@ -6369,5 +6406,301 @@ mod tests {
             assert_eq!(lookup.find(byte), scan(&ranges, byte), "byte {byte}");
         }
         assert_eq!(SpanLookup::new(&[]).find(0), None);
+    }
+
+    /// Shaped run with the color of the first shape for a given text, like
+    /// the real layout cache whose keys ignore color.
+    struct ColorLayout {
+        text: String,
+        color: Rgba,
+    }
+
+    impl TextLayout for ColorLayout {
+        fn size(&self) -> Size {
+            Size::new(self.text.len() as f32 * 10.0, 20.0)
+        }
+
+        fn glyph_runs(&self) -> Vec<GlyphRun> {
+            vec![GlyphRun {
+                font: crate::traits::FontId(0),
+                font_size: 16.0,
+                color: self.color,
+                glyphs: vec![crate::scene::PositionedGlyph {
+                    glyph_id: 1,
+                    x: 0.0,
+                    y: 0.0,
+                    advance: 10.0,
+                    cluster: 0,
+                }],
+            }]
+        }
+
+        fn hit_test(&self, _point: Point) -> Option<crate::traits::TextHit> {
+            None
+        }
+
+        fn caret_rect(
+            &self,
+            _byte_index: usize,
+            _affinity: crate::traits::Affinity,
+        ) -> Option<Rect> {
+            None
+        }
+
+        fn selection_rects(&self, _range: std::ops::Range<usize>) -> Vec<Rect> {
+            Vec::new()
+        }
+
+        fn lines(&self) -> &[crate::traits::LineMetrics] {
+            &[]
+        }
+    }
+
+    /// Text system whose layout cache keys on the text only, ignoring color.
+    #[derive(Default)]
+    struct ColorCacheText {
+        layouts: Vec<Rc<ColorLayout>>,
+    }
+
+    impl TextSystem for ColorCacheText {
+        fn register_font(
+            &mut self,
+            _name: &str,
+            _data: Vec<u8>,
+        ) -> Result<crate::traits::FontId, crate::traits::TextError> {
+            Err(crate::traits::TextError::Layout(String::new()))
+        }
+
+        fn layout(
+            &mut self,
+            spans: &[TextSpan],
+            _paragraph: &ParagraphStyle,
+            _max_width: Option<f32>,
+            _scale: f32,
+        ) -> Result<Rc<dyn TextLayout>, crate::traits::TextError> {
+            let text = spans[0].text.clone();
+            if let Some(layout) = self.layouts.iter().find(|layout| layout.text == text) {
+                let layout: Rc<dyn TextLayout> = layout.clone();
+                return Ok(layout);
+            }
+            let layout = Rc::new(ColorLayout {
+                text,
+                color: spans[0].style.color,
+            });
+            self.layouts.push(Rc::clone(&layout));
+            Ok(layout)
+        }
+
+        fn rasterize_glyph(
+            &mut self,
+            _request: &crate::traits::GlyphRasterRequest<'_>,
+        ) -> Option<crate::traits::GlyphBitmap> {
+            None
+        }
+
+        fn create_editor(&mut self) -> Box<dyn crate::traits::TextEditor> {
+            unreachable!("these tests have no editors")
+        }
+    }
+
+    #[test]
+    fn canvas_text_paints_the_command_color() {
+        let red = Rgba::new(1.0, 0.0, 0.0, 1.0);
+        let blue = Rgba::new(0.0, 0.0, 1.0, 1.0);
+        let command = |color: Rgba| {
+            CanvasCommand::Text(crate::canvas::CanvasText {
+                text: String::from("hi"),
+                origin: Point::new(4.0, 12.0),
+                style: TextStyle::new(16.0, color),
+            })
+        };
+        let run_color = |items: &[SceneItem]| {
+            items
+                .iter()
+                .find_map(|item| match item {
+                    SceneItem::GlyphRun(run) => Some(run.color),
+                    _ => None,
+                })
+                .expect("glyph run")
+        };
+        let mut text = ColorCacheText::default();
+        // The second command differs only in color, so the color-ignoring
+        // cache returns the first shape; the items must still paint blue.
+        let first = build_canvas_items(&[command(red)], &mut text, 1.0);
+        let second = build_canvas_items(&[command(blue)], &mut text, 1.0);
+        assert_eq!(run_color(&first), red);
+        assert_eq!(
+            run_color(&second),
+            blue,
+            "canvas text kept the color of the first shape"
+        );
+    }
+
+    /// Editor that records how the pipeline measures it.
+    struct MeasureEditor {
+        log: Rc<std::cell::RefCell<MeasureLog>>,
+        style: TextStyle,
+    }
+
+    #[derive(Default)]
+    struct MeasureLog {
+        measured_widths: Vec<Option<f32>>,
+        set_width_calls: usize,
+        layout_calls: usize,
+    }
+
+    impl crate::traits::TextEditor for MeasureEditor {
+        fn text(&self) -> &str {
+            ""
+        }
+
+        fn set_text(&mut self, _text: &str) {}
+
+        fn selection(&self) -> TextSelection {
+            TextSelection::default()
+        }
+
+        fn set_selection(&mut self, _selection: TextSelection) {}
+
+        fn move_cursor(&mut self, _movement: crate::traits::CursorMovement, _extend: bool) {}
+
+        fn insert_text(&mut self, _text: &str) {}
+
+        fn delete_backward(&mut self, _granularity: crate::traits::DeleteGranularity) {}
+
+        fn delete_forward(&mut self, _granularity: crate::traits::DeleteGranularity) {}
+
+        fn set_preedit(&mut self, _preedit: Option<crate::traits::Preedit>) {}
+
+        fn preedit(&self) -> Option<&crate::traits::Preedit> {
+            None
+        }
+
+        fn undo(&mut self) {}
+
+        fn redo(&mut self) {}
+
+        fn select_all(&mut self) {}
+
+        fn set_style(&mut self, style: TextStyle) {
+            self.style = style;
+        }
+
+        fn style(&self) -> &TextStyle {
+            &self.style
+        }
+
+        fn set_width(&mut self, _width: Option<f32>) {
+            self.log.borrow_mut().set_width_calls += 1;
+        }
+
+        fn width(&self) -> Option<f32> {
+            None
+        }
+
+        fn layout(&self) -> Option<Rc<dyn TextLayout>> {
+            self.log.borrow_mut().layout_calls += 1;
+            None
+        }
+
+        fn selected_text(&self) -> String {
+            String::new()
+        }
+
+        fn select_at(&mut self, _point: Point, _mode: crate::traits::SelectionMode) {}
+
+        fn measure(&self, width: Option<f32>) -> Option<Size> {
+            self.log.borrow_mut().measured_widths.push(width);
+            Some(Size::new(42.0, 20.0))
+        }
+    }
+
+    #[test]
+    fn measure_editor_prefers_non_mutating_measurement() {
+        let log = Rc::new(std::cell::RefCell::new(MeasureLog::default()));
+        let handle: EditorHandle = Rc::new(std::cell::RefCell::new(Box::new(MeasureEditor {
+            log: Rc::clone(&log),
+            style: TextStyle::new(16.0, Rgba::BLACK),
+        })));
+        let mut tree = UiTree::new();
+        let id = tree.create_node(NodeKind::Element {
+            tag: Cow::Borrowed("div"),
+        });
+        tree.node_mut(id).unwrap().role = Some(AccessRole::TextInput);
+        tree.set_editor(id, Some(Rc::clone(&handle)));
+        let node = tree.node(id).unwrap();
+        let size = measure_editor(&handle, node, AvailableSpace::MinContent);
+        assert_eq!(size, Size::new(42.0, 20.0));
+        let log = log.borrow();
+        assert_eq!(log.measured_widths, vec![Some(0.0)]);
+        assert_eq!(
+            log.set_width_calls, 0,
+            "measuring moved the live editor's width"
+        );
+        assert_eq!(log.layout_calls, 0, "measuring shaped the live editor");
+    }
+
+    #[test]
+    fn static_text_skips_key_rebuilds_but_relayouts_on_change() {
+        let mut tree = UiTree::new();
+        let id = tree.create_node(NodeKind::Text {
+            content: Prop::value(String::from("hello")),
+        });
+        let mut state = RootState::default();
+        state.layout_nodes.insert(LayoutId(1), id);
+        let mut boxes = FastMap::default();
+        boxes.insert(
+            LayoutId(1),
+            AbsoluteLayout {
+                rect: Rect::new(0.0, 0.0, 100.0, 20.0),
+                content_size: Size::new(100.0, 20.0),
+                padding: Insets::ZERO,
+                border: Insets::ZERO,
+            },
+        );
+        let mut text = MonoText::default();
+        let mut refresh = |tree: &mut UiTree,
+                           state: &mut RootState,
+                           boxes: &FastMap<LayoutId, AbsoluteLayout>,
+                           scale: f32| {
+            let before = TEXT_KEY_BUILDS.with(std::cell::Cell::get);
+            refresh_text_layouts(tree, state, &mut text, boxes, scale);
+            TEXT_KEY_BUILDS.with(std::cell::Cell::get) - before
+        };
+        assert_eq!(
+            refresh(&mut tree, &mut state, &boxes, 1.0),
+            1,
+            "the first refresh builds the key"
+        );
+        assert_eq!(
+            refresh(&mut tree, &mut state, &boxes, 1.0),
+            0,
+            "unchanged static text skips the content clone and key rebuild"
+        );
+        // A style change must rebuild the key and re-shape.
+        Rc::make_mut(&mut tree.node_mut(id).unwrap().computed_style).font_size = 20.0;
+        assert_eq!(
+            refresh(&mut tree, &mut state, &boxes, 1.0),
+            1,
+            "a style change rebuilds the key"
+        );
+        // A width change must rebuild the key and re-shape.
+        boxes.get_mut(&LayoutId(1)).unwrap().rect = Rect::new(0.0, 0.0, 50.0, 20.0);
+        assert_eq!(
+            refresh(&mut tree, &mut state, &boxes, 1.0),
+            1,
+            "a width change rebuilds the key"
+        );
+        // A scale change must rebuild the key and re-shape.
+        assert_eq!(
+            refresh(&mut tree, &mut state, &boxes, 2.0),
+            1,
+            "a scale change rebuilds the key"
+        );
+        assert_eq!(
+            refresh(&mut tree, &mut state, &boxes, 2.0),
+            0,
+            "unchanged static text skips the key rebuild again"
+        );
     }
 }

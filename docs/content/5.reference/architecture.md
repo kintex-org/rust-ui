@@ -633,6 +633,14 @@ min and max content differ and text can shrink in flex lines.
   `undo`, `redo`, `select_all` as well as `set_style/style`, `set_width/width`,
   `layout() -> Option<Rc<dyn TextLayout>>`, `selected_text() -> String` and
   `select_at(Point, SelectionMode)` with `SelectionMode { Simple, Word, Line }`.
+  `measure(Option<f32>) -> Option<Size>` (default method) measures the size the
+  content would occupy at a width without changing the editor's own width,
+  style, selection, or shaped layout (`None` is max-content, `Some(0.0)` the
+  min-content longest word, `Some(v)` a definite width); the default returns
+  `None`, so the pipeline falls back to shaping the live editor. `ParleyEditor`
+  shapes a dedicated measurement editor that mirrors the live buffer (including
+  preedit and password obscuring) and styles, and caches the sizes per width,
+  invalidated wherever the shaped content changes.
   `character_lengths()` (default method) yields the UTF-8 byte lengths of the
   selectable characters of the committed text; the default counts Unicode
   scalar values, `ParleyEditor` overrides it with grapheme clusters so that
@@ -1257,7 +1265,10 @@ other modules use safe wrappers.
      changed, layout-relevant style, `CHILDREN`/`LAYOUT` flag or pending
      removal); the output is built for the whole root tree. Text, rich text, image
      and SVG are `mark_measured`; text layouts are cached per node (color is not a
-     cache key). A rich text node feeds the flattened text of its inline
+     cache key), and static text content is compared against the cached key by
+     reference, so a node whose content, style, width, and scale are unchanged
+     skips the content clone and key rebuild. A rich text node feeds the
+     flattened text of its inline
      descendants as ordered `TextSpan`s (one per visible text node, with the
      inherited/computed style of that text node and the summed horizontal padding
      of the inline ancestors attached to the first/last span of each inline
@@ -1351,7 +1362,13 @@ other modules use safe wrappers.
   (so that CSS classes take effect, including line height via `TextStyle.line_height`)
   and content width from the computed style and draws glyph runs,
   selection quads (semi-transparent in foreground color), decorations
-  (IME preedit underline) and the caret. With an empty editor, the
+  (IME preedit underline) and the caret. Measurement goes through
+  `TextEditor::measure` when the editor provides it, so a flex row asking for
+  min-content, max-content, and definite widths does not reshape the live
+  editor per width. The editor's shaped layout cache is invalidated only by
+  text, style, width, or preedit changes; cursor moves and selection changes
+  keep it, because caret and selection geometry is computed from the layout on
+  demand. With an empty editor, the
   `placeholder` attribute appears dimmed. The pipeline scrolls automatically to the caret;
   the scroll offset lies on the editor itself
   (`TextEditor::scroll_offset`/`set_scroll_offset`) so that it moves with the primitive
