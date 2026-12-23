@@ -143,18 +143,24 @@ impl PipelineState {
     /// below now: portal layers live in the overlay root, and a detached
     /// subtree has no framed root at all. Node ids are never reused, so asking
     /// every root is safe.
-    pub(crate) fn record_removed(&mut self, root_id: NodeId, subtree: &[NodeId], was_root: bool) {
+    pub(crate) fn record_removed_set(&mut self, subtree: &[NodeId]) {
         for id in subtree {
             self.paint.remove(id);
-        }
-        if was_root && let Some(state) = self.roots.remove(&root_id) {
-            self.orphan_state(state);
         }
         for state in self.roots.values_mut() {
             state.record_removed_nodes(subtree);
         }
         if self.framing {
             self.deferred_removals.extend_from_slice(subtree);
+        }
+    }
+
+    /// Orphans the pipeline state of a removed document root, if it had one.
+    /// Must run before [`PipelineState::record_removed_set`] so the orphaned
+    /// state does not receive the removal pass.
+    pub(crate) fn orphan_removed_root(&mut self, root_id: NodeId) {
+        if let Some(state) = self.roots.remove(&root_id) {
+            self.orphan_state(state);
         }
     }
 

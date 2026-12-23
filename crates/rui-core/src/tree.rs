@@ -2150,6 +2150,10 @@ pub struct UiTree {
     /// or a z-order effect among the siblings); plainer lists iterate the
     /// stored children directly.
     hit_test_slow_paths: Cell<u64>,
+    /// Child entries scanned while detaching removed subtrees from their
+    /// parents; a counter for tests that measure the removal cost, not part
+    /// of the behavior.
+    detach_child_scans: Cell<u64>,
     /// Whether the current touch gesture scrolls: an unclaimed touch drag
     /// beyond the touch slop scrolls the press target's scroll chain and must
     /// not end in a click.
@@ -2242,6 +2246,7 @@ impl UiTree {
             sticky_node_count: 0,
             hit_test_visits: Cell::new(0),
             hit_test_slow_paths: Cell::new(0),
+            detach_child_scans: Cell::new(0),
             touch_scroll: false,
             event_now: Instant::now(),
             overlay_root: None,
@@ -4453,13 +4458,35 @@ impl UiTree {
     /// assert!(tree.node(child).is_none());
     /// ```
     pub fn remove_subtree(&mut self, id: NodeId) {
-        if self.node(id).is_none() {
+        self.remove_subtrees(&[id]);
+    }
+
+    /// Removes several nodes and their whole subtrees in one batch.
+    ///
+    /// The ids are processed in the given order like consecutive
+    /// [`UiTree::remove_subtree`] calls — an id already removed through an
+    /// earlier id's subtree is skipped — but removed children that share a
+    /// parent are detached from that parent in one pass instead of one scan
+    /// per node.
+    pub(crate) fn remove_subtrees(&mut self, ids: &[NodeId]) {
+        // Collect the subtrees in order, skipping ids already covered by an
+        // earlier id's subtree (a consecutive remove_subtree call would find
+        // the node gone and return early).
+        let mut subtree: Vec<NodeId> = Vec::new();
+        let mut in_set: FastSet<NodeId> = FastSet::default();
+        let mut removed: Vec<(NodeId, bool, Option<NodeId>)> = Vec::with_capacity(ids.len());
+        for id in ids {
+            if in_set.contains(id) || self.node(*id).is_none() {
+                continue;
+            }
+            let was_root = self.roots.contains(id);
+            let parent = self.node(*id).and_then(|node| node.parent);
+            self.collect_subtree_unique(*id, &mut subtree, &mut in_set);
+            removed.push((*id, was_root, parent));
+        }
+        if removed.is_empty() {
             return;
         }
-        let root_id = self.root_ancestor(id);
-        let mut subtree = Vec::new();
-        self.collect_subtree(id, &mut subtree);
-        let mut in_set: FastSet<NodeId> = subtree.iter().copied().collect();
         let mut removed_overlay_ids: Vec<OverlayId> = Vec::new();
         let mut removed_layers: Vec<NodeId> = Vec::new();
         loop {
@@ -4496,25 +4523,44 @@ impl UiTree {
                 }
             }
         }
-        let in_set: FastSet<NodeId> = subtree.iter().copied().collect();
-        let was_root = self.roots.contains(&id);
-        let parent = self.node(id).and_then(|node| node.parent);
-        if let Some(parent) = parent
-            && self.node(parent).is_some()
-        {
-            if let Some(parent_node) = self.node_mut(parent) {
-                parent_node.children.retain(|child| *child != id);
+        // Detach the removed nodes from their parents in one pass per parent,
+        // in the order the parents first appear.
+        let removed_ids: FastSet<NodeId> = removed.iter().map(|(id, _, _)| *id).collect();
+        let mut seen_parents: FastSet<NodeId> = FastSet::default();
+        for (_, _, parent) in &removed {
+            let Some(parent) = parent else {
+                continue;
+            };
+            if !seen_parents.insert(*parent) || self.node(*parent).is_none() {
+                continue;
             }
+            let scanned = match self.node_mut(*parent) {
+                Some(parent_node) => {
+                    let scanned = parent_node.children.len() as u64;
+                    parent_node
+                        .children
+                        .retain(|child| !removed_ids.contains(child));
+                    scanned
+                }
+                None => 0,
+            };
+            self.detach_child_scans
+                .set(self.detach_child_scans.get().wrapping_add(scanned));
             self.mark_node_dirty(
-                parent,
+                *parent,
                 DirtyFlags::CHILDREN | DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::ACCESS,
             );
         }
-        if was_root {
-            self.roots.retain(|root| *root != id);
+        let removed_roots: FastSet<NodeId> = removed
+            .iter()
+            .filter(|(_, was_root, _)| *was_root)
+            .map(|(id, _, _)| *id)
+            .collect();
+        if !removed_roots.is_empty() {
+            self.roots.retain(|root| !removed_roots.contains(root));
         }
         if let Some(overlay_root) = self.overlay_root
-            && overlay_root != id
+            && !removed_ids.contains(&overlay_root)
             && let Some(root_node) = self.node_mut(overlay_root)
         {
             let before = root_node.children.len();
@@ -4649,7 +4695,16 @@ impl UiTree {
             let input = synthetic_input();
             self.set_focus_inner(None, false, &input, true);
         }
-        self.pipeline.record_removed(root_id, &subtree, was_root);
+        for (id, was_root, _) in &removed {
+            if *was_root {
+                // Parent pointers are untouched by the detach above, so the
+                // root ancestor is the same one a consecutive remove_subtree
+                // call would have computed.
+                let root_id = self.root_ancestor(*id);
+                self.pipeline.orphan_removed_root(root_id);
+            }
+        }
+        self.pipeline.record_removed_set(&subtree);
         {
             let mut shared = self.shared.borrow_mut();
             for node in &subtree {
@@ -4687,6 +4742,26 @@ impl UiTree {
         out.push(id);
         for child in node.children.clone() {
             self.collect_subtree(child, out);
+        }
+    }
+
+    /// Collects the subtree of `id` into `out`, skipping nodes already in
+    /// `seen` so batch removal visits every node exactly once.
+    fn collect_subtree_unique(
+        &self,
+        id: NodeId,
+        out: &mut Vec<NodeId>,
+        seen: &mut FastSet<NodeId>,
+    ) {
+        let Some(node) = self.node(id) else {
+            return;
+        };
+        if !seen.insert(id) {
+            return;
+        }
+        out.push(id);
+        for child in node.children.clone() {
+            self.collect_subtree_unique(child, out, seen);
         }
     }
 
@@ -9306,6 +9381,203 @@ mod tests {
             tree.nodes.len() <= 2,
             "node slot storage must reuse removed slots, got {} slots",
             tree.nodes.len()
+        );
+    }
+
+    #[test]
+    fn for_clear_detaches_rows_in_one_batch() {
+        let items = crate::reactive::signal((0..2_000_u32).collect::<Vec<_>>());
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(crate::view::For::new(
+            items,
+            |item| *item,
+            |item| crate::view::text(format!("{item}")),
+        ));
+        assert_eq!(tree.node(root).unwrap().children().len(), 2_000);
+        let before = tree.detach_child_scans.get();
+        items.set(Vec::new());
+        tree.apply_requests();
+        assert_eq!(tree.node(root).unwrap().children().len(), 0);
+        let scans = tree.detach_child_scans.get() - before;
+        assert!(
+            scans <= 4 * 2_000,
+            "clearing 2000 rows scanned {scans} child entries; expected one batch pass over the parent"
+        );
+    }
+
+    #[test]
+    fn batch_removal_matches_single_removals_for_nested_ids() {
+        // One id inside the subtree of another id in the same batch must end
+        // in the same state as consecutive remove_subtree calls, in either
+        // order. Identical builds yield identical NodeIds.
+        fn build() -> UiTree {
+            let mut tree = UiTree::new();
+            let root = tree.mount_view(div());
+            let parent = tree.mount_child(root, div());
+            let child = tree.mount_child(parent, div());
+            tree.mount_child(child, div());
+            tree.mount_child(root, div());
+            tree
+        }
+        let probe = build();
+        let root = probe.root().unwrap();
+        let parent = probe.node(root).unwrap().children()[0];
+        let child = probe.node(parent).unwrap().children()[0];
+        let grandchild = probe.node(child).unwrap().children()[0];
+        let sibling = probe.node(root).unwrap().children()[1];
+
+        let mut child_first_sequential = build();
+        child_first_sequential.remove_subtree(child);
+        child_first_sequential.remove_subtree(parent);
+
+        let mut child_first_batch = build();
+        child_first_batch.remove_subtrees(&[child, parent]);
+
+        let mut parent_first_sequential = build();
+        parent_first_sequential.remove_subtree(parent);
+        parent_first_sequential.remove_subtree(child);
+
+        let mut parent_first_batch = build();
+        parent_first_batch.remove_subtrees(&[parent, child]);
+
+        let trees = [
+            &child_first_sequential,
+            &child_first_batch,
+            &parent_first_sequential,
+            &parent_first_batch,
+        ];
+        for tree in &trees {
+            assert!(tree.node(parent).is_none());
+            assert!(tree.node(child).is_none());
+            assert!(tree.node(grandchild).is_none());
+            assert!(tree.node(sibling).is_some());
+            assert_eq!(tree.node(root).unwrap().children(), &[sibling]);
+        }
+        let alive: Vec<usize> = trees
+            .iter()
+            .map(|tree| tree.nodes.iter().filter(|node| node.is_some()).count())
+            .collect();
+        assert_eq!(
+            alive,
+            vec![alive[0]; 4],
+            "batch and single removals must release the same nodes"
+        );
+    }
+
+    #[test]
+    fn batch_removal_matches_single_removals_for_focus_hover_and_overlay() {
+        // Removing several rows at once must leave focus, hover, and open
+        // overlays in the same state as removing them one by one: the blur
+        // handler of the focused row runs exactly once, the hover falls back
+        // to a surviving ancestor, and the overlay entry and its scroll lock
+        // are released.
+        struct Fixture {
+            tree: UiTree,
+            root: NodeId,
+            rows: [NodeId; 3],
+            blurs: Rc<Cell<u32>>,
+        }
+
+        fn build() -> Fixture {
+            let blurs = Rc::new(Cell::new(0_u32));
+            let on_blur = blurs.clone();
+            let mut tree = UiTree::new();
+            let root = tree.mount_view(
+                div()
+                    .child(div().attr("tabindex", "0"))
+                    .child(
+                        div()
+                            .attr("tabindex", "0")
+                            .on(Event::Blur, move |_cx| on_blur.set(on_blur.get() + 1)),
+                    )
+                    .child(div().attr("tabindex", "0")),
+            );
+            let children = tree.node(root).unwrap().children().to_vec();
+            let rows = [children[0], children[1], children[2]];
+            // A hovered node and an open modal overlay placeholder, both
+            // inside the last row; the overlay layer lives under the
+            // overlay root like a portal layer does.
+            let hovered = tree.mount_child(rows[2], div());
+            let placeholder = tree.mount_child(rows[2], div());
+            let overlay_root = tree.create_node(NodeKind::Fragment);
+            let layer = tree.mount_child(overlay_root, div());
+            let content = tree.mount_child(layer, div());
+            tree.overlay_root = Some(overlay_root);
+            tree.overlay_entries.push(OverlayEntry {
+                id: OverlayId(1),
+                placeholder,
+                layer,
+                content,
+                modal: true,
+                priority: OverlayPriority::Normal,
+                anchor: AnchorSource::None,
+                options: PositionOptions::default(),
+                position: None,
+                position_signal: crate::reactive::signal(None),
+                dismiss: DismissConfig::default(),
+                trap_focus: false,
+                restore_focus: false,
+                auto_focus: false,
+                scope_active: false,
+                scroll_locked: true,
+                last_anchor: None,
+                last_viewport: None,
+                awaiting_natural_measure: false,
+                position_changed_since_scan: false,
+                measuring: false,
+                natural_size: None,
+            });
+            tree.scroll_lock_count = 1;
+            tree.shared.borrow_mut().scroll_lock_count = 1;
+            tree.focus_mut().focus(rows[1], true);
+            tree.hovered = Some(hovered);
+            Fixture {
+                tree,
+                root,
+                rows,
+                blurs,
+            }
+        }
+
+        let mut sequential = build();
+        let rows = sequential.rows;
+        for row in rows {
+            sequential.tree.remove_subtree(row);
+        }
+        let mut batch = build();
+        let rows = batch.rows;
+        batch.tree.remove_subtrees(&rows);
+
+        for (name, fixture) in [("sequential", &sequential), ("batch", &batch)] {
+            let tree = &fixture.tree;
+            assert_eq!(
+                tree.node(fixture.root).unwrap().children().len(),
+                0,
+                "{name}: all rows removed"
+            );
+            assert_eq!(tree.focus().focused(), None, "{name}: focus cleared");
+            assert_eq!(
+                fixture.blurs.get(),
+                1,
+                "{name}: the blur handler must run exactly once"
+            );
+            assert!(
+                tree.overlay_entries.is_empty(),
+                "{name}: overlay entry released"
+            );
+            assert_eq!(tree.scroll_lock_count, 0, "{name}: scroll lock released");
+            assert!(!tree.is_scroll_locked(), "{name}");
+            let hovered = tree
+                .hovered
+                .unwrap_or_else(|| panic!("{name}: hover fallback"));
+            assert!(
+                tree.node(hovered).is_some(),
+                "{name}: hover falls back to a surviving node"
+            );
+        }
+        assert_eq!(
+            sequential.tree.hovered, batch.tree.hovered,
+            "batch and single removals must pick the same hover fallback"
         );
     }
 

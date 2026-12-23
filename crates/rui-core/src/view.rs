@@ -1063,14 +1063,20 @@ impl For {
                                 }
                                 // Remove old entries that were not reused, in
                                 // their original order for deterministic
-                                // cleanup: remove each subtree, then dispose
-                                // its row owner like Show disposes a replaced
-                                // branch.
+                                // cleanup: detach the nodes in one batch, then
+                                // dispose the row owners like Show disposes a
+                                // replaced branch.
+                                let mut removed_ids: Vec<NodeId> = Vec::new();
+                                let mut removed_owners: Vec<Owner> = Vec::new();
                                 for (index, node_id) in old_node_ids.iter().enumerate() {
                                     if !reused[index] {
-                                        cx.tree_mut().remove_subtree(*node_id);
-                                        old_owners[index].dispose();
+                                        removed_ids.push(*node_id);
+                                        removed_owners.push(old_owners[index].clone());
                                     }
+                                }
+                                cx.tree_mut().remove_subtrees(&removed_ids);
+                                for row_owner in removed_owners {
+                                    row_owner.dispose();
                                 }
                                 *entries.borrow_mut() = new_entries;
                                 cx.set_children(id, &child_ids);
