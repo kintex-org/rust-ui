@@ -1173,6 +1173,117 @@ fn update_merges_crlf_file_and_keeps_its_line_endings() {
     assert!(!merged.replace("\r\n", "").contains('\n'), "{merged:?}");
 }
 
+/// Bumps the test registry's `dep` item to 0.2.0 with a second file.
+fn bump_dep_with_extra_file(dir: &TempDir) {
+    dir.write("reg/items/extra.rs", "// extra\npub fn extra() {}\n");
+    dir.write(
+        "reg/items/dep.json",
+        r#"{"name":"dep","type":"component","version":"0.2.0","files":[{"path":"dep.rs","target":"src/ui/dep.rs"},{"path":"extra.rs","target":"src/ui/extra.rs"}]}"#,
+    );
+    dir.write("reg/items/dep.rs", "// dep v2\npub fn dep() {}\n");
+}
+
+#[test]
+fn update_wires_mod_lines_for_new_upstream_files() {
+    let dir = project("update-wire");
+    test_registry(&dir);
+    add_namespace(&dir);
+    let (code, _, _) = run(dir.path(), &["add", "@test/dep"]);
+    assert_eq!(code, 0);
+    bump_dep_with_extra_file(&dir);
+
+    let (code, text, json) = run(dir.path(), &["update", "@test/dep"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(
+        text.contains("wired src/ui/mod.rs (pub mod extra;)"),
+        "{text}"
+    );
+    assert!(dir.join("src/ui/extra.rs").is_file());
+    let module = dir.read("src/ui/mod.rs");
+    assert!(module.contains("pub mod dep;"), "{module}");
+    assert!(module.contains("pub mod extra;"), "{module}");
+    let modules = json
+        .get("modules")
+        .and_then(Json::as_array)
+        .expect("modules");
+    assert_eq!(modules.len(), 1);
+    assert_eq!(
+        modules[0].get("target").and_then(Json::as_str),
+        Some("src/ui/mod.rs")
+    );
+    let added: Vec<&str> = modules[0]
+        .get("added")
+        .and_then(Json::as_array)
+        .expect("added")
+        .iter()
+        .filter_map(Json::as_str)
+        .collect();
+    assert_eq!(added, ["extra"]);
+
+    // Dry-run reports the wiring without writing anything.
+    let dir = project("update-wire-dry");
+    test_registry(&dir);
+    add_namespace(&dir);
+    let (code, _, _) = run(dir.path(), &["add", "@test/dep"]);
+    assert_eq!(code, 0);
+    bump_dep_with_extra_file(&dir);
+    let before = dir.read("src/ui/mod.rs");
+    let (code, text, _) = run(dir.path(), &["update", "@test/dep", "--dry-run"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("would wire src/ui/mod.rs"), "{text}");
+    assert_eq!(dir.read("src/ui/mod.rs"), before);
+    assert!(!dir.join("src/ui/extra.rs").exists());
+}
+
+#[test]
+fn update_enables_new_item_features() {
+    let dir = project("update-features");
+    feature_registry(&dir, &[("featured", r#"["icons"]"#)]);
+    dir.write(
+        "Cargo.toml",
+        "[package]\nname = \"test-app\"\nversion = \"0.1.0\"\n\n[dependencies]\nrui = \"0.1\"\n",
+    );
+    let (code, _, _) = run(dir.path(), &["add", "@test/featured"]);
+    assert_eq!(code, 0);
+    assert!(dir.read("Cargo.toml").contains("\"icons\""));
+
+    // Upstream 0.2.0 requests an additional feature.
+    dir.write(
+        "reg/items/featured.json",
+        r#"{"name":"featured","type":"component","version":"0.2.0","features":["icons","markdown"],"files":[{"path":"featured.rs","target":"src/ui/featured.rs"}]}"#,
+    );
+    let (code, text, json) = run(dir.path(), &["update", "@test/featured"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("added features: markdown"), "{text}");
+    let cargo = dir.read("Cargo.toml");
+    assert!(cargo.contains("\"markdown\""), "{cargo}");
+    let added: Vec<&str> = json
+        .get("features")
+        .and_then(|features| features.get("added"))
+        .and_then(Json::as_array)
+        .expect("added")
+        .iter()
+        .filter_map(Json::as_str)
+        .collect();
+    assert_eq!(added, ["markdown"]);
+
+    // An uneditable dependency form prints the manual instruction.
+    let dir = project("update-features-manual");
+    feature_registry(&dir, &[("featured", r#"["icons"]"#)]);
+    let manifest = "[package]\nname = \"test-app\"\nversion = \"0.1.0\"\n\n[dependencies]\nrui = { workspace = true }\n";
+    dir.write("Cargo.toml", manifest);
+    let (code, _, _) = run(dir.path(), &["add", "@test/featured"]);
+    assert_eq!(code, 0);
+    let (code, text, _) = run(dir.path(), &["update", "@test/featured"]);
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(dir.read("Cargo.toml"), manifest);
+    assert!(text.contains("Cargo.toml left unchanged"), "{text}");
+    assert!(
+        text.contains("rui = { workspace = true, features = [\"icons\"] }"),
+        "{text}"
+    );
+}
+
 #[test]
 fn search_finds_embedded_and_namespace_items() {
     let dir = project("search");

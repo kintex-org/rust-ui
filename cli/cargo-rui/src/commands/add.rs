@@ -55,16 +55,16 @@ struct PlannedFile {
     status: FileStatus,
 }
 
-/// One module file that `add` extends with `pub mod` lines.
-struct ModWiring {
+/// One module file that `add`/`update` extend with `pub mod` lines.
+pub(crate) struct ModWiring {
     /// Project-relative path of the module file, forward slashes.
-    target: String,
+    pub(crate) target: String,
     /// Absolute path of the module file.
-    absolute: PathBuf,
+    pub(crate) absolute: PathBuf,
     /// The full new content of the module file.
-    content: String,
+    pub(crate) content: String,
     /// Module names appended by this run.
-    added: Vec<String>,
+    pub(crate) added: Vec<String>,
 }
 
 /// Resolution result for one requested name, dependencies first.
@@ -90,26 +90,25 @@ fn module_stem(target: &str) -> Option<&str> {
     Some(stem)
 }
 
-/// Plans the `pub mod` lines for the copied files.
+/// Plans the `pub mod` lines for the given target files.
 ///
 /// Every copied `.rs` file becomes a module of the `mod.rs` in its
 /// directory; `add` appends the missing `pub mod <name>;` lines so the
 /// components compile without manual wiring. Existing lines — including a
 /// private `mod <name>;` — are left untouched, and a missing module file
 /// starts from the `init` template.
-fn plan_mod_wiring(project: &Project, files: &[PlannedFile]) -> Result<Vec<ModWiring>, Error> {
+pub(crate) fn plan_mod_wiring<'a>(
+    project: &Project,
+    targets: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<ModWiring>, Error> {
     // Group the module names by their directory's mod.rs, in file order.
     let mut order: Vec<String> = Vec::new();
     let mut grouped: HashMap<String, Vec<String>> = HashMap::new();
-    for file in files {
-        let Some(stem) = module_stem(&file.target) else {
+    for target in targets {
+        let Some(stem) = module_stem(target) else {
             continue;
         };
-        let dir = file
-            .target
-            .rsplit_once('/')
-            .map(|(dir, _)| dir)
-            .unwrap_or("");
+        let dir = target.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
         let mod_target = if dir.is_empty() {
             "mod.rs".to_string()
         } else {
@@ -605,7 +604,7 @@ impl Plan {
             }
             return Err(Error::new(codes::REFUSING_OVERWRITE, message));
         }
-        let mod_wiring = plan_mod_wiring(project, &files)?;
+        let mod_wiring = plan_mod_wiring(project, files.iter().map(|file| file.target.as_str()))?;
         Ok(Self {
             files,
             mod_wiring,
