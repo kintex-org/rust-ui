@@ -461,6 +461,11 @@ pub struct AccessUpdate {
     /// scrolled container. Consumers apply the bounds to their stored node
     /// instead of receiving a full copy; the core only moves nodes it
     /// published in an earlier update.
+    ///
+    /// Consumers apply `nodes`, then `moved`, then `removed`. When updates
+    /// from several frames are merged into one, a later full node supersedes
+    /// earlier moves and removals of the same id, and a later removal
+    /// supersedes earlier nodes and moves.
     pub moved: Vec<(NodeId, Rect)>,
     /// Node identifiers removed since the previous update.
     pub removed: Vec<NodeId>,

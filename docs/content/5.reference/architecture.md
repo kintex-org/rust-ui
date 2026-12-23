@@ -1343,7 +1343,10 @@ other modules use safe wrappers.
   5. Accessibility: `AccessUpdate` contains only changed, moved, or removed nodes as well as
      a changed focus; a node that only moved (for example inside a scrolled container)
      is reported as a bare `(NodeId, Rect)` entry in `moved` instead of a full copy, and
-     consumers apply it to their stored node. `AccessNode` carries role, name, description, value,
+     consumers apply it to their stored node. Consumers apply `nodes`, then `moved`, then
+     `removed`; when updates from several frames are merged, a later full node supersedes
+     earlier moves and removals of the same id, and a later removal supersedes earlier
+     nodes and moves. `AccessNode` carries role, name, description, value,
      states, bounds and children. `active_descendant` resolves `aria-activedescendant`
      via the `id` attribute to the referenced node so that composite
      widgets (select, combobox) can keep focus on the container and still point to the

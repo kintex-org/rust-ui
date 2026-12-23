@@ -14,7 +14,7 @@
 //! shared functions over the tree and its accessibility map, so both hosts
 //! answer with the same semantics.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -565,10 +565,28 @@ fn crop_image(image: &Image, rect: CoreRect, scale: f32) -> Result<Image, Backen
 
 /// Merges a frame's accessibility update into a pending flush for the
 /// platform adapter.
+///
+/// Several frames can accumulate before one flush, and consumers apply
+/// `nodes`, then `moved`, then `removed`. A later full node therefore
+/// supersedes earlier moves and removals of the same id, and a later removal
+/// supersedes earlier nodes and moves; the merge drops the superseded entries
+/// so the accumulated update applies in the same order the frames produced.
 fn merge_a11y(target: &mut AccessUpdate, source: &AccessUpdate) {
     if source.is_empty() {
         return;
     }
+    let source_node_ids: BTreeSet<_> = source.nodes.iter().map(|node| node.id).collect();
+    let source_removed_ids: BTreeSet<_> = source.removed.iter().copied().collect();
+    // A full node in this frame supersedes earlier moves and removals.
+    target.moved.retain(|(id, _)| !source_node_ids.contains(id));
+    target.removed.retain(|id| !source_node_ids.contains(id));
+    // A removal in this frame supersedes earlier nodes and moves.
+    target
+        .nodes
+        .retain(|node| !source_removed_ids.contains(&node.id));
+    target
+        .moved
+        .retain(|(id, _)| !source_removed_ids.contains(id));
     target.nodes.extend(source.nodes.iter().cloned());
     target.moved.extend(source.moved.iter().copied());
     target.removed.extend(source.removed.iter().copied());
@@ -1567,6 +1585,100 @@ mod tests {
         assert_eq!(target.focus, Some(NodeId(1)));
         merge_a11y(&mut target, &AccessUpdate::new());
         assert_eq!(target.nodes.len(), 1, "empty updates change nothing");
+    }
+
+    fn node_with_bounds(id: u64, x: f32) -> AccessNode {
+        let mut node = AccessNode::new(NodeId(id), rui_core::access::AccessRole::Generic);
+        node.bounds = CoreRect::new(x, 0.0, 10.0, 10.0);
+        node
+    }
+
+    #[test]
+    fn merge_a11y_later_full_node_supersedes_earlier_move() {
+        // Frame 1: the node only moves. Frame 2: it changes and is published
+        // in full. Consumers apply nodes before moved, so without dropping
+        // the stale move the stored bounds would regress to the old position.
+        let mut target = AccessUpdate::new();
+        let mut frame1 = AccessUpdate::new();
+        frame1
+            .moved
+            .push((NodeId(1), CoreRect::new(0.0, 0.0, 10.0, 10.0)));
+        merge_a11y(&mut target, &frame1);
+        let mut frame2 = AccessUpdate::new();
+        frame2.upsert(node_with_bounds(1, 50.0));
+        merge_a11y(&mut target, &frame2);
+        assert_eq!(target.nodes.len(), 1);
+        assert_eq!(target.nodes[0].bounds, CoreRect::new(50.0, 0.0, 10.0, 10.0));
+        assert!(
+            target.moved.is_empty(),
+            "the full node supersedes the earlier move"
+        );
+    }
+
+    #[test]
+    fn merge_a11y_later_move_supersedes_earlier_full_node() {
+        // The opposite order already works: consumers apply the move after
+        // the node, so the newer bounds win.
+        let mut target = AccessUpdate::new();
+        let mut frame1 = AccessUpdate::new();
+        frame1.upsert(node_with_bounds(1, 0.0));
+        merge_a11y(&mut target, &frame1);
+        let mut frame2 = AccessUpdate::new();
+        frame2
+            .moved
+            .push((NodeId(1), CoreRect::new(50.0, 0.0, 10.0, 10.0)));
+        merge_a11y(&mut target, &frame2);
+        assert_eq!(target.nodes.len(), 1);
+        assert_eq!(
+            target.moved,
+            vec![(NodeId(1), CoreRect::new(50.0, 0.0, 10.0, 10.0))]
+        );
+    }
+
+    #[test]
+    fn merge_a11y_later_full_node_supersedes_earlier_removal() {
+        // Frame 1: the node is removed. Frame 2: it reappears and is
+        // published in full. Consumers apply removed after nodes, so without
+        // dropping the stale removal the node would end up deleted.
+        let mut target = AccessUpdate::new();
+        let mut frame1 = AccessUpdate::new();
+        frame1.remove(NodeId(1));
+        merge_a11y(&mut target, &frame1);
+        let mut frame2 = AccessUpdate::new();
+        frame2.upsert(node_with_bounds(1, 50.0));
+        merge_a11y(&mut target, &frame2);
+        assert_eq!(target.nodes.len(), 1);
+        assert!(
+            target.removed.is_empty(),
+            "the full node supersedes the earlier removal"
+        );
+    }
+
+    #[test]
+    fn merge_a11y_later_removal_supersedes_earlier_node_and_move() {
+        // Frame 1: the node is published. Frame 2: it moves. Frame 3: it is
+        // removed. The removal must win over both earlier entries.
+        let mut target = AccessUpdate::new();
+        let mut frame1 = AccessUpdate::new();
+        frame1.upsert(node_with_bounds(1, 0.0));
+        merge_a11y(&mut target, &frame1);
+        let mut frame2 = AccessUpdate::new();
+        frame2
+            .moved
+            .push((NodeId(1), CoreRect::new(50.0, 0.0, 10.0, 10.0)));
+        merge_a11y(&mut target, &frame2);
+        let mut frame3 = AccessUpdate::new();
+        frame3.remove(NodeId(1));
+        merge_a11y(&mut target, &frame3);
+        assert!(
+            target.nodes.is_empty(),
+            "the removal supersedes the earlier node"
+        );
+        assert!(
+            target.moved.is_empty(),
+            "the removal supersedes the earlier move"
+        );
+        assert_eq!(target.removed, vec![NodeId(1)]);
     }
 
     #[test]
