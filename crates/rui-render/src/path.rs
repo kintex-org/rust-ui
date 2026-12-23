@@ -81,6 +81,54 @@ impl PathCache {
     }
 }
 
+/// Bounds over all points of the path commands, or `None` when the path has
+/// no points or a non-finite coordinate.
+pub(crate) fn command_bounds(commands: &[PathCommand]) -> Option<[f32; 4]> {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for command in commands {
+        let points: &[Point] = match command {
+            PathCommand::MoveTo(p) => std::slice::from_ref(p),
+            PathCommand::LineTo(p) => std::slice::from_ref(p),
+            PathCommand::QuadTo(c, p) => &[*c, *p],
+            PathCommand::CubicTo(c0, c1, p) => &[*c0, *c1, *p],
+            PathCommand::Close => &[],
+        };
+        for point in points {
+            min_x = min_x.min(point.x);
+            min_y = min_y.min(point.y);
+            max_x = max_x.max(point.x);
+            max_y = max_y.max(point.y);
+        }
+    }
+    if min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite() {
+        Some([min_x, min_y, max_x, max_y])
+    } else {
+        None
+    }
+}
+
+/// Adds `pad` to every side of `bounds` and returns `None` when the padded
+/// bounds are empty.
+///
+/// The padding is added before the emptiness check so that a lone horizontal
+/// or vertical line with a stroke still has bounds.
+pub(crate) fn pad_bounds(bounds: [f32; 4], pad: f32) -> Option<[f32; 4]> {
+    let padded = [
+        bounds[0] - pad,
+        bounds[1] - pad,
+        bounds[2] + pad,
+        bounds[3] + pad,
+    ];
+    if padded[2] > padded[0] && padded[3] > padded[1] {
+        Some(padded)
+    } else {
+        None
+    }
+}
+
 /// Computes the cache key for a path primitive at a given scale.
 pub(crate) fn path_cache_key(primitive: &PathPrimitive, scale: f32) -> u64 {
     let mut hasher = DefaultHasher::new();
@@ -415,5 +463,34 @@ mod tests {
         let mut blue = triangle();
         blue.fill = Some(Brush::Solid(Rgba::new(0.0, 0.0, 1.0, 1.0)));
         assert_ne!(path_cache_key(&red, 1.0), path_cache_key(&blue, 1.0));
+    }
+
+    #[test]
+    fn stroked_line_bounds_survive_the_emptiness_check() {
+        // A lone horizontal line has zero height; the stroke padding is added
+        // before the emptiness check so the bounds stay non-empty.
+        let primitive = PathPrimitive {
+            commands: vec![
+                PathCommand::MoveTo(Point::new(0.0, 5.0)),
+                PathCommand::LineTo(Point::new(20.0, 5.0)),
+            ],
+            fill: None,
+            stroke: Some(Stroke {
+                width: 2.0,
+                color: Rgba::BLACK,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+            }),
+        };
+        let stroke = primitive.stroke.expect("stroke");
+        let bounds =
+            command_bounds(&primitive.commands).and_then(|raw| pad_bounds(raw, stroke.width * 0.5));
+        assert_eq!(bounds, Some([-1.0, 4.0, 21.0, 6.0]));
+        // Without a stroke the line has no area and no bounds.
+        assert!(
+            command_bounds(&primitive.commands)
+                .and_then(|raw| pad_bounds(raw, 0.0))
+                .is_none()
+        );
     }
 }

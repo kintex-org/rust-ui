@@ -125,7 +125,7 @@ use crate::layers::{
     BlurAttachment, FramePlan, Kind, OffscreenPlan, OffscreenPool, Run, SceneBindGroups,
     TextureRef, clamp_radii, clip_limit, push_run_barrier, rounded_offscreen_size,
 };
-use crate::path::{PathCache, path_cache_key, rasterize_path};
+use crate::path::{PathCache, command_bounds, pad_bounds, path_cache_key, rasterize_path};
 use crate::pipelines::{
     ClipBlock, ClipShape, CompositeInstance, GlyphInstance, GpuLayouts, ImageInstance, MAX_STOPS,
     PersistentBuffer, Pipelines, QuadInstance, ShadowInstance, encode_frame_uniform,
@@ -2375,32 +2375,13 @@ impl WgpuRenderer {
                     }
                 }
                 SceneItem::Path(path) => {
-                    // Use the path's command bounds as a conservative estimate.
-                    let mut min_x = f32::INFINITY;
-                    let mut min_y = f32::INFINITY;
-                    let mut max_x = f32::NEG_INFINITY;
-                    let mut max_y = f32::NEG_INFINITY;
-                    for command in &path.commands {
-                        let points: &[Point] = match command {
-                            rui_core::scene::PathCommand::MoveTo(p) => std::slice::from_ref(p),
-                            rui_core::scene::PathCommand::LineTo(p) => std::slice::from_ref(p),
-                            rui_core::scene::PathCommand::QuadTo(c, p) => &[*c, *p],
-                            rui_core::scene::PathCommand::CubicTo(c0, c1, p) => &[*c0, *c1, *p],
-                            rui_core::scene::PathCommand::Close => &[],
-                        };
-                        for point in points {
-                            min_x = min_x.min(point.x);
-                            min_y = min_y.min(point.y);
-                            max_x = max_x.max(point.x);
-                            max_y = max_y.max(point.y);
-                        }
-                    }
-                    if min_x.is_finite() && min_y.is_finite() && max_x > min_x && max_y > min_y {
+                    // Command bounds padded for the stroke; the padding is
+                    // added before the emptiness check so a lone horizontal
+                    // or vertical line with a stroke still has bounds.
+                    command_bounds(&path.commands).and_then(|raw| {
                         let pad = path.stroke.as_ref().map(|s| s.width * 0.5).unwrap_or(0.0);
-                        Some([min_x - pad, min_y - pad, max_x + pad, max_y + pad])
-                    } else {
-                        None
-                    }
+                        pad_bounds(raw, pad)
+                    })
                 }
                 SceneItem::Surface(surface) => rect_bounds(
                     surface.rect.origin.x,

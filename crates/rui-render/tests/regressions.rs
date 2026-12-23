@@ -7,8 +7,8 @@ use std::sync::Arc;
 use common::{DummyText, assert_pixel, background_layer, expect_ok, pixel, quad, renderer, scene};
 use rui_core::geom::{Affine, Corners, Insets, Point, Rect, Size};
 use rui_core::scene::{
-    Border, Brush, Clip, GlyphRun, Image, ImagePrimitive, ImageSource, Layer, LayerId,
-    PositionedGlyph, Quad, Scene, SceneItem, Shadow,
+    Border, Brush, Clip, GlyphRun, Image, ImagePrimitive, ImageSource, Layer, LayerId, LineCap,
+    LineJoin, PathCommand, PathPrimitive, PositionedGlyph, Quad, Scene, SceneItem, Shadow, Stroke,
 };
 use rui_core::traits::{FontId, GlyphBitmap, GlyphFormat, RenderError, Renderer};
 use rui_render::WgpuRenderer;
@@ -1054,4 +1054,57 @@ fn oversized_offscreen_layer_is_clamped_instead_of_failing() {
         result.is_ok(),
         "oversized offscreen layer must not fail the frame: {result:?}"
     );
+}
+
+/// Stroked path item helper.
+fn stroked_path(
+    commands: Vec<PathCommand>,
+    width: f32,
+    color: Rgba,
+    cap: LineCap,
+    join: LineJoin,
+) -> SceneItem {
+    SceneItem::Path(PathPrimitive {
+        commands,
+        fill: None,
+        stroke: Some(Stroke {
+            width,
+            color,
+            line_cap: cap,
+            line_join: join,
+        }),
+    })
+}
+
+#[test]
+fn stroked_horizontal_line_survives_group_opacity() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let mut text = DummyText::new();
+    // A lone horizontal line has zero command height; the layer bounds must
+    // pad for the stroke before checking for empty, or the offscreen pass
+    // that group opacity requires drops the line.
+    let mut scene = full_background(64.0, 64.0);
+    let mut layer = Layer::new(LayerId(1));
+    layer.opacity = 0.5;
+    layer.items.push(stroked_path(
+        vec![
+            PathCommand::MoveTo(Point::new(8.0, 32.0)),
+            PathCommand::LineTo(Point::new(56.0, 32.0)),
+        ],
+        4.0,
+        RED,
+        LineCap::Round,
+        LineJoin::Round,
+    ));
+    scene.push_layer(layer);
+    let image = capture(&mut renderer, &mut text, &scene, 64.0, 64.0);
+    assert_pixel(
+        pixel(&image, 32, 32),
+        [255, 128, 128, 255],
+        3,
+        "half-opacity stroked horizontal line",
+    );
+    assert_pixel(pixel(&image, 32, 20), OPAQUE_WHITE, 0, "above the line");
 }
