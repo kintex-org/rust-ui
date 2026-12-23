@@ -377,7 +377,11 @@ fn list_covers_modules_crates_and_stable_schema() {
         }
         let id = story.get("id").and_then(Json::as_str).unwrap();
         let source = story.get("source_file").and_then(Json::as_str).unwrap();
-        assert!(id.starts_with(source), "{id} vs {source}");
+        // The id comes from `file!()`, which keeps the separators of Windows.
+        assert!(
+            id.replace('\\', "/").starts_with(source),
+            "{id} vs {source}"
+        );
         assert!(source.ends_with(".rs"), "{source}");
     }
     // Sorted by source_file, id, and name.
