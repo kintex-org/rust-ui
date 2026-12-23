@@ -49,7 +49,10 @@ mime = "application/x-rust-ui"
 
 `binary` selects the release binary; `--bin` wins over `[bundle] binary`.
 Without both, `default-run` from `Cargo.toml` applies, otherwise the only
-binary; ambiguity is an error. Invalid `[bundle]` values report `RUI0044`.
+binary; ambiguity is an error. Binary targets come from explicit `[[bin]]`
+entries and, unless `autobins = false`, the auto-discovered `src/main.rs`
+and `src/bin` files; a path that an explicit `[[bin]]` claims is not
+counted again. Invalid `[bundle]` values report `RUI0044`.
 Icons are chosen per target: macOS `.icns` or `.png`, Linux `.png` or
 `.svg`, Windows `.ico`. Missing fitting icons appear as a warning in the
 result; AppImage aborts before the tool call with a clear message. PNG
