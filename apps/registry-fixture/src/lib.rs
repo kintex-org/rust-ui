@@ -2834,6 +2834,139 @@ mod tests {
         );
     }
 
+    /// Whether the option subtree shows the selection checkmark.
+    fn option_has_checkmark(app: &HeadlessApp, option: NodeId) -> bool {
+        let mut stack = vec![option];
+        while let Some(id) = stack.pop() {
+            let Some(node) = app.tree().node(id) else {
+                continue;
+            };
+            if let rui::tree::NodeKind::Svg { markup } = node.kind()
+                && markup.get().contains("M20 6 9 17l-5-5")
+            {
+                return true;
+            }
+            stack.extend(node.children());
+        }
+        false
+    }
+
+    /// `(aria-selected, checkmark)` of the named option.
+    fn option_selection(app: &mut HeadlessApp, name: &str) -> (bool, bool) {
+        let node = app
+            .query_one(&Query::by_role(AccessRole::Option).name(name))
+            .expect("option")
+            .node_id();
+        (
+            attr(app, node, "aria-selected").as_deref() == Some("true"),
+            option_has_checkmark(app, node),
+        )
+    }
+
+    #[test]
+    fn registry_combobox_checkmark_follows_a_controlled_value() {
+        let value = signal(String::from("Bremen"));
+        let forward = value;
+        let Some(mut app) = headless_app(view! {
+            <div class="bg-background p-4 text-foreground">
+                <combobox::Combobox
+                    value={value}
+                    on_value_change={move |next: String| forward.set(next)}
+                >
+                    <combobox::ComboboxInput label="City" placeholder="Select city..." />
+                    <combobox::ComboboxContent>
+                        <combobox::ComboboxItem value="berlin" label="Berlin" />
+                        <combobox::ComboboxItem value="bremen" label="Bremen" />
+                        <combobox::ComboboxItem value="hamburg" label="Hamburg" />
+                    </combobox::ComboboxContent>
+                </combobox::Combobox>
+            </div>
+        }) else {
+            return;
+        };
+        app.click(Query::by_role(AccessRole::ComboBox))
+            .expect("open combobox");
+        app.advance_time(Duration::from_secs(1))
+            .expect("open frame");
+        assert_eq!(
+            option_selection(&mut app, "Bremen"),
+            (true, true),
+            "the controlled value shows the checkmark like aria-selected"
+        );
+        assert_eq!(option_selection(&mut app, "Berlin"), (false, false));
+        assert_eq!(option_selection(&mut app, "Hamburg"), (false, false));
+
+        // Clearing the text clears the checkmark exactly when aria-selected
+        // clears; the options stay visible while the text matches them.
+        for _ in 0.."Bremen".len() {
+            app.key("Backspace").expect("clear the text");
+        }
+        app.advance_time(Duration::ZERO).expect("cleared frame");
+        for name in ["Bremen", "Berlin", "Hamburg"] {
+            assert_eq!(
+                option_selection(&mut app, name),
+                (false, false),
+                "{name} with an empty value"
+            );
+        }
+        app.type_text("B").expect("type a partial match");
+        app.advance_time(Duration::ZERO).expect("typed frame");
+        assert_eq!(option_selection(&mut app, "Berlin"), (false, false));
+        assert_eq!(option_selection(&mut app, "Bremen"), (false, false));
+    }
+
+    #[test]
+    fn registry_combobox_checkmark_tracks_default_value_and_selection() {
+        let Some(mut app) = headless_app(view! {
+            <div class="bg-background p-4 text-foreground">
+                <combobox::Combobox value="Bremen">
+                    <combobox::ComboboxInput label="City" placeholder="Select city..." />
+                    <combobox::ComboboxContent>
+                        <combobox::ComboboxItem value="berlin" label="Berlin" />
+                        <combobox::ComboboxItem value="bremen" label="Bremen" />
+                    </combobox::ComboboxContent>
+                </combobox::Combobox>
+            </div>
+        }) else {
+            return;
+        };
+        app.click(Query::by_role(AccessRole::ComboBox))
+            .expect("open combobox");
+        app.advance_time(Duration::from_secs(1))
+            .expect("open frame");
+        assert_eq!(
+            option_selection(&mut app, "Bremen"),
+            (true, true),
+            "the default value shows the checkmark like aria-selected"
+        );
+        assert_eq!(option_selection(&mut app, "Berlin"), (false, false));
+
+        // Committing another option moves the checkmark with aria-selected.
+        app.click(Query::by_role(AccessRole::Option).name("Berlin"))
+            .expect("choose Berlin");
+        app.advance_time(Duration::ZERO).expect("committed frame");
+        app.click(Query::by_role(AccessRole::ComboBox))
+            .expect("reopen combobox");
+        app.advance_time(Duration::from_secs(1))
+            .expect("reopen frame");
+        assert_eq!(option_selection(&mut app, "Berlin"), (true, true));
+        assert_eq!(option_selection(&mut app, "Bremen"), (false, false));
+
+        // Editing the text away from the committed label clears the
+        // checkmark together with aria-selected instead of leaving it on the
+        // last chosen option.
+        for _ in 0.."Berlin".len() {
+            app.key("Backspace").expect("clear the text");
+        }
+        app.advance_time(Duration::ZERO).expect("cleared frame");
+        assert_eq!(option_selection(&mut app, "Berlin"), (false, false));
+        assert_eq!(option_selection(&mut app, "Bremen"), (false, false));
+        app.type_text("B").expect("type a partial match");
+        app.advance_time(Duration::ZERO).expect("typed frame");
+        assert_eq!(option_selection(&mut app, "Berlin"), (false, false));
+        assert_eq!(option_selection(&mut app, "Bremen"), (false, false));
+    }
+
     fn sized_app(height: f32, root: impl View) -> Option<HeadlessApp> {
         match HeadlessApp::new(rui::Size::new(640.0, height), 1.0, root) {
             Ok(app) => Some(app),
