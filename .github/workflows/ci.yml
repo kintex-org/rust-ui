@@ -98,7 +98,7 @@ jobs:
       - name: Tests
         env:
           RUI_REQUIRE_GPU: "1"
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: Inspect without default features
         run: cargo test -p rui-inspect --no-default-features --locked
