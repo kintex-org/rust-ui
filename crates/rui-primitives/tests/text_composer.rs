@@ -768,3 +768,30 @@ fn reactive_placeholder_repaints_the_field() {
         "a reactive placeholder change must repaint the field"
     );
 }
+
+#[test]
+fn access_set_value_replaces_value_and_clears_preedit() {
+    let Some(mut app) = app(div().child(TextInput(
+        TextInputProps::builder()
+            .test_id("field")
+            .default_value("abc")
+            .build(),
+    ))) else {
+        return;
+    };
+    app.click(Query::by_test_id("field")).unwrap();
+    // An IME composition is active when the assistive technology sets the value.
+    app.input(preedit("xy")).unwrap();
+    let id = field_node(&mut app);
+    app.tree_mut()
+        .access_action(id, AccessAction::SetValue(String::from("xyz")));
+    settle(&mut app);
+    assert_eq!(
+        value(&mut app),
+        "xyz",
+        "SetValue replaces the whole value, preedit included"
+    );
+    // No composition is left over: a following commit inserts at the caret.
+    app.input(commit("!")).unwrap();
+    assert_eq!(value(&mut app), "xyz!");
+}

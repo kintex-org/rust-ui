@@ -1725,8 +1725,10 @@ impl FieldCx {
             }
             InputEvent::Access(access) => {
                 // Assistive technology replaces the whole value; unlike an
-                // IME commit this must not insert at the caret.
+                // IME commit this must not insert at the caret. An active
+                // composition is abandoned: the new value replaces it too.
                 if let AccessAction::SetValue(value) = &access.action {
+                    self.clear_preedit(node);
                     let len = self.editor.borrow().text().len();
                     self.replace(node, Some(0..len), value);
                 }
