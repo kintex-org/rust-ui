@@ -2512,7 +2512,13 @@ and holds an override table per `UiTree` (`HotOverrides`).
   occurrence is replaced. Static bindings are replaced by the parsed value;
   reactive bindings keep their binding — a wrapper substitutes the text each
   time the binding is evaluated, and repeated patches update the substitution
-  list of the existing wrapper instead of growing a chain of wrappers.
+  list of the existing wrapper instead of growing a chain of wrappers. A patch
+  whose exact inverse is already in the substitution list cancels the last such
+  entry, whatever the binding currently evaluates to — this is how
+  `replace_hot_overrides_for_file` reverts a recorded patch — and an emptied
+  list restores the original binding and drops the wrapper. Wrappers of removed
+  nodes are dropped when the tree frees the node, and every binding of a node
+  is checked and parsed before any of them changes.
 - **Attributes:** `label`, `test_id`, `role` and free attributes are set,
   overwritten or removed (`Bool(false)` removes, like with the macro). `src`,
   `alt` and `markup` are routed to the node kind that consumes them (the `src`

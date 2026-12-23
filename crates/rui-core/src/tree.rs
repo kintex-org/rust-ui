@@ -6962,6 +6962,9 @@ impl UiTree {
         if let Some(slot) = self.nodes.get_mut(index)
             && let Some(mut taken) = slot.take()
         {
+            if !self.hot_class_text_wraps.is_empty() {
+                self.hot_class_text_wraps.retain(|(node, _), _| *node != id);
+            }
             if taken.computed_style.position == Position::Sticky {
                 self.sticky_node_count = self.sticky_node_count.saturating_sub(1);
             }

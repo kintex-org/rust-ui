@@ -1500,26 +1500,30 @@ impl UiTree {
     /// Static bindings are replaced by the parsed value. Reactive bindings keep
     /// their binding: a wrapper substitutes the text each time the binding is
     /// evaluated, and repeated patches update the substitution list of the
-    /// existing wrapper instead of growing a chain of wrappers.
+    /// existing wrapper instead of growing a chain of wrappers. A patch whose
+    /// exact inverse is already in the substitution list cancels the last such
+    /// entry — this is how `replace_hot_overrides_for_file` reverts a recorded
+    /// patch — and an emptied list restores the original binding. Every binding
+    /// is checked and parsed before any of them changes.
     fn hot_class_text(&mut self, id: NodeId, old: &str, new: &str) -> Outcome {
+        /// One planned change to a class binding, decided before any mutation.
+        enum Plan {
+            /// Drop the last substitution equal to the patch inverse.
+            Cancel,
+            /// Replace a static binding with the parsed class.
+            Replace(Class),
+            /// Push the substitution onto the binding's wrapper.
+            Push,
+        }
         let Some(node) = self.node(id) else {
             return Outcome::Missing;
         };
-        let mut matched = Vec::new();
+        let mut plans: Vec<(usize, Plan)> = Vec::new();
         for (index, binding) in node.classes.iter().enumerate() {
-            let source = binding.class.get();
-            if replace_class_segment(source.source(), old, new).is_some() {
-                matched.push(index);
+            if self.hot_class_text_cancels(id, index, old, new) {
+                plans.push((index, Plan::Cancel));
+                continue;
             }
-        }
-        if matched.is_empty() {
-            return Outcome::Missing;
-        }
-        for index in matched {
-            let Some(node) = self.node(id) else {
-                return Outcome::Missing;
-            };
-            let binding = &node.classes[index];
             let source = binding.class.get();
             let Some(replaced) = replace_class_segment(source.source(), old, new) else {
                 continue;
@@ -1529,11 +1533,23 @@ impl UiTree {
                 Err(reason) => return Outcome::Unsupported(reason),
             };
             if binding.class.is_value() {
-                if let Some(node) = self.node_mut(id) {
-                    node.classes[index].class = Prop::value(class);
-                }
+                plans.push((index, Plan::Replace(class)));
             } else {
-                self.hot_wrap_class_text(id, index, old, new);
+                plans.push((index, Plan::Push));
+            }
+        }
+        if plans.is_empty() {
+            return Outcome::Missing;
+        }
+        for (index, plan) in plans {
+            match plan {
+                Plan::Cancel => self.hot_class_text_cancel(id, index, old, new),
+                Plan::Replace(class) => {
+                    if let Some(node) = self.node_mut(id) {
+                        node.classes[index].class = Prop::value(class);
+                    }
+                }
+                Plan::Push => self.hot_wrap_class_text(id, index, old, new),
             }
         }
         self.hot_mark(
@@ -1541,6 +1557,58 @@ impl UiTree {
             DirtyFlags::STYLE | DirtyFlags::PAINT | DirtyFlags::ACCESS,
         );
         Outcome::Applied
+    }
+
+    /// Returns whether the patch reverts a recorded substitution of this
+    /// binding: the binding still has its wrapper and the exact inverse of the
+    /// patch is in the substitution list, whatever the binding evaluates to.
+    fn hot_class_text_cancels(&self, id: NodeId, index: usize, old: &str, new: &str) -> bool {
+        let Some(existing) = self.hot_class_text_wraps.get(&(id, index)) else {
+            return false;
+        };
+        let still_wrapped = match (self.node(id), &existing.wrapper) {
+            (Some(node), Prop::Closure(wrapper)) => match &node.classes[index].class {
+                Prop::Closure(current) => Arc::ptr_eq(current, wrapper),
+                _ => false,
+            },
+            _ => false,
+        };
+        if !still_wrapped {
+            return false;
+        }
+        existing
+            .state
+            .borrow()
+            .substitutions
+            .iter()
+            .any(|(from, to)| from.as_str() == new && to.as_str() == old)
+    }
+
+    /// Removes the last substitution equal to the patch inverse from the
+    /// binding's wrapper. An emptied list restores the original binding and
+    /// drops the side table entry.
+    fn hot_class_text_cancel(&mut self, id: NodeId, index: usize, old: &str, new: &str) {
+        let Some(existing) = self.hot_class_text_wraps.get(&(id, index)) else {
+            return;
+        };
+        let (emptied, inner) = {
+            let mut state = existing.state.borrow_mut();
+            let Some(position) = state
+                .substitutions
+                .iter()
+                .rposition(|(from, to)| from.as_str() == new && to.as_str() == old)
+            else {
+                return;
+            };
+            state.substitutions.remove(position);
+            (state.substitutions.is_empty(), state.inner.clone())
+        };
+        if emptied {
+            if let Some(node) = self.node_mut(id) {
+                node.classes[index].class = inner;
+            }
+            self.hot_class_text_wraps.remove(&(id, index));
+        }
     }
 
     /// Installs or updates the class-text wrapper of one reactive binding.
@@ -2396,6 +2464,132 @@ mod tests {
         );
         classes.set(class("flex p-4"));
         assert_eq!(tree.node(root).unwrap().classes()[0].source(), "flex p-2");
+    }
+
+    /// Builds a class-text patch for the file the replace path works on.
+    fn class_text_patch(file: &str, old: &str, new: &str) -> HotPatch {
+        HotPatch::ClassText {
+            kind: HotClassMacro::Tw,
+            invocation: HotLocation::new(String::from(file), 2, 12),
+            literal_index: 0,
+            old: String::from(old),
+            new: String::from(new),
+        }
+    }
+
+    #[test]
+    fn class_text_revert_cancels_the_substitution_when_the_branch_changed() {
+        use crate::reactive::signal;
+
+        let file = "app.rs";
+        let location = SourceLocation::new(file, 2, 5);
+        let on = signal(true);
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(
+            div()
+                .class(move || if on.get() { class("p-4") } else { class("m-2") })
+                .source_location(location),
+        );
+        let report =
+            tree.replace_hot_overrides_for_file(file, vec![class_text_patch(file, "p-4", "p-8")]);
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(tree.node(root).unwrap().classes()[0].source(), "p-8");
+
+        // The other branch is active now; the wrapper evaluates to m-2.
+        on.set(false);
+        assert_eq!(tree.node(root).unwrap().classes()[0].source(), "m-2");
+
+        // The revert applies the inverse p-8 -> p-4, which does not match m-2,
+        // but it must still cancel the recorded substitution.
+        let report = tree.replace_hot_overrides_for_file(file, Vec::new());
+        assert!(report.is_complete(), "{report:?}");
+        assert!(
+            tree.hot_class_text_wraps.is_empty(),
+            "a full revert drops the wrapper"
+        );
+        on.set(true);
+        assert_eq!(
+            tree.node(root).unwrap().classes()[0].source(),
+            "p-4",
+            "the reverted node shows the baseline text again"
+        );
+
+        // A following edit applies to the restored binding.
+        let report =
+            tree.replace_hot_overrides_for_file(file, vec![class_text_patch(file, "p-4", "p-6")]);
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(tree.node(root).unwrap().classes()[0].source(), "p-6");
+    }
+
+    #[test]
+    fn class_text_revert_does_not_rewrite_the_other_branch() {
+        use crate::reactive::signal;
+
+        let file = "app.rs";
+        let location = SourceLocation::new(file, 2, 5);
+        let on = signal(true);
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(
+            div()
+                .class(move || if on.get() { class("p-4") } else { class("p-8") })
+                .source_location(location),
+        );
+        let report =
+            tree.replace_hot_overrides_for_file(file, vec![class_text_patch(file, "p-4", "p-8")]);
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(tree.node(root).unwrap().classes()[0].source(), "p-8");
+
+        let report = tree.replace_hot_overrides_for_file(file, Vec::new());
+        assert!(report.is_complete(), "{report:?}");
+        assert!(tree.hot_class_text_wraps.is_empty());
+        assert_eq!(tree.node(root).unwrap().classes()[0].source(), "p-4");
+        on.set(false);
+        assert_eq!(
+            tree.node(root).unwrap().classes()[0].source(),
+            "p-8",
+            "the other branch keeps its own baseline text"
+        );
+    }
+
+    #[test]
+    fn removing_a_patched_node_drops_its_class_text_wrappers() {
+        use crate::reactive::signal;
+
+        let file = "app.rs";
+        let location = SourceLocation::new(file, 2, 5);
+        let classes = signal(class("flex p-4"));
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div());
+        let child = tree.mount_child(root, div().class(classes).source_location(location));
+        let report = tree.apply_hot_patches([class_text_patch(file, "p-4", "p-8")]);
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(tree.hot_class_text_wraps.len(), 1);
+
+        tree.remove_subtree(child);
+        assert!(
+            tree.hot_class_text_wraps.is_empty(),
+            "removed nodes drop their wrappers and signals"
+        );
+    }
+
+    #[test]
+    fn class_text_patch_parses_all_bindings_before_changing_any() {
+        let file = "app.rs";
+        let location = SourceLocation::new(file, 2, 5);
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(
+            div()
+                .class(class("flex p-4"))
+                .class(class("p-4"))
+                .source_location(location),
+        );
+        // Removing the literal leaves the second binding empty, which does not
+        // parse; the first binding must stay untouched.
+        let report = tree.apply_hot_patches([class_text_patch(file, "p-4", "")]);
+        assert_eq!(report.unsupported().len(), 1, "{report:?}");
+        let classes = tree.node(root).unwrap().classes();
+        assert_eq!(classes[0].source(), "flex p-4", "no binding may change");
+        assert_eq!(classes[1].source(), "p-4");
     }
 
     #[test]
