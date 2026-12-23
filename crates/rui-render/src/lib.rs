@@ -441,8 +441,11 @@ impl WgpuRenderer {
     /// usage flags. The renderer keeps the texture alive until it is replaced or
     /// removed with [`WgpuRenderer::remove_surface`].
     ///
-    /// Returns an error when the texture format is not filterable or the usage
-    /// flags are missing `TEXTURE_BINDING`.
+    /// Returns an error instead of panicking when the texture cannot be sampled:
+    /// the format is not filterable, the usage flags are missing
+    /// `TEXTURE_BINDING`, the texture is not a single-sampled 2D texture with
+    /// one array layer, or wgpu rejects the sampling view (an sRGB texture whose
+    /// non-sRGB view format is not listed in the texture's `view_formats`).
     ///
     /// # Synchronization
     ///
@@ -1027,7 +1030,9 @@ impl WgpuRenderer {
     /// wiring. A surface repaints when its texture is missing, its physical
     /// size (logical rect times scale) changed, or a repaint was requested
     /// through a tracked signal change or `request_surface_repaint`. Textures
-    /// whose paint registration was removed are freed.
+    /// whose paint registration was removed are freed. A target larger than
+    /// the device texture limit is scaled down uniformly; the drawn rectangle
+    /// stays the logical rect and the sampler upscales the texture.
     fn paint_surfaces(&mut self, scene: &Scene, scale: f32) {
         let targets = surface_paint::collect_paint_targets(scene);
         let stale: Vec<rui_core::scene::SurfaceId> = self
@@ -1047,8 +1052,15 @@ impl WgpuRenderer {
             if !surface_paint::is_registered(id) {
                 continue;
             }
-            let width = (rect.size.width.max(0.0) * scale).round().max(1.0) as u32;
-            let height = (rect.size.height.max(0.0) * scale).round().max(1.0) as u32;
+            let requested_width = (rect.size.width.max(0.0) * scale).round().max(1.0);
+            let requested_height = (rect.size.height.max(0.0) * scale).round().max(1.0);
+            // Scale the paint target down uniformly when it exceeds the device
+            // texture limit; the drawn rectangle stays the logical rect and
+            // the sampler upscales the texture.
+            let max_dimension = self.device().limits().max_texture_dimension_2d;
+            let fit = (max_dimension as f32 / requested_width.max(requested_height)).min(1.0);
+            let width = ((requested_width * fit).round().max(1.0) as u32).min(max_dimension);
+            let height = ((requested_height * fit).round().max(1.0) as u32).min(max_dimension);
             let size_changed = self
                 .paint_textures
                 .get(&id)

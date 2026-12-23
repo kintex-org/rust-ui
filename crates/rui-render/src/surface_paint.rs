@@ -50,9 +50,10 @@ pub struct SurfacePaintCx<'a> {
     pub target: &'a wgpu::TextureView,
     /// The format of the target texture.
     pub format: wgpu::TextureFormat,
-    /// Target width in physical pixels.
+    /// Target width in physical pixels, clamped to the device texture limit
+    /// when the element's physical size is larger.
     pub width: u32,
-    /// Target height in physical pixels.
+    /// Target height in physical pixels, clamped like [`Self::width`].
     pub height: u32,
 }
 

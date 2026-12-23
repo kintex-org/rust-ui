@@ -39,8 +39,9 @@ use wgpu::{
 /// Texture format of offscreen targets (headless capture and layer textures).
 pub const OFFSCREEN_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 
-/// Minimal executor for the immediately-ready futures used during wgpu setup.
-fn block_on<F: Future>(future: F) -> F::Output {
+/// Minimal executor for the immediately-ready futures used during wgpu setup
+/// and error-scope pops.
+pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
     struct ThreadWaker(thread::Thread);
     impl Wake for ThreadWaker {
         fn wake(self: Arc<Self>) {

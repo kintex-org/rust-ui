@@ -851,7 +851,13 @@ rules. `Surface` items draw their texture from the
 `SurfaceRegistry`; a thread-local paint registration in `rui-render` lets the
 renderer paint into its own texture in physical element size before the UI pass (device,
 queue, encoder including target, format and size), again only on new size, changed
-read signals or explicit request.
+read signals or explicit request. Registered textures must be single-sampled 2D
+textures with one array layer; unusable
+textures (unfilterable format, missing `TEXTURE_BINDING`, multisampled, array,
+or an sRGB format whose non-sRGB view format is not listed in `view_formats`)
+are rejected with a `RenderError` instead of a wgpu validation panic, and paint
+targets larger than the device texture limit are scaled down uniformly while
+the drawn rectangle stays the logical rect.
 
 ## Contract 8 — Platform, Inputs and Event Loop (`rui_core::traits`, `rui_core::events`, `rui_core::access`)
 

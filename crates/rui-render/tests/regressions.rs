@@ -2,13 +2,15 @@
 
 mod common;
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use common::{DummyText, assert_pixel, background_layer, expect_ok, pixel, quad, renderer, scene};
 use rui_core::geom::{Affine, Corners, Insets, Point, Rect, Size};
 use rui_core::scene::{
     Border, Brush, Clip, GlyphRun, Image, ImagePrimitive, ImageSource, Layer, LayerId,
-    PositionedGlyph, Quad, Scene, SceneItem, Shadow,
+    PositionedGlyph, Quad, Scene, SceneItem, Shadow, Surface, SurfaceId,
 };
 use rui_core::traits::{FontId, GlyphBitmap, GlyphFormat, RenderError, Renderer};
 use rui_render::WgpuRenderer;
@@ -1055,3 +1057,195 @@ fn oversized_offscreen_layer_is_clamped_instead_of_failing() {
         "oversized offscreen layer must not fail the frame: {result:?}"
     );
 }
+
+fn surface_texture(
+    renderer: &WgpuRenderer,
+    label: &str,
+    format: wgpu::TextureFormat,
+    view_formats: &[wgpu::TextureFormat],
+    sample_count: u32,
+    array_layers: u32,
+) -> wgpu::Texture {
+    renderer.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: array_layers,
+        },
+        mip_level_count: 1,
+        sample_count,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats,
+        texture_binding_view_dimension: None,
+    })
+}
+
+#[test]
+fn surface_rejects_multisampled_texture_with_error() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let texture = surface_texture(
+        &renderer,
+        "multisampled surface",
+        wgpu::TextureFormat::Rgba8Unorm,
+        &[],
+        4,
+        1,
+    );
+    match renderer.register_surface(SurfaceId(9001), Arc::new(texture)) {
+        Err(RenderError::Other(message)) => assert!(
+            message.contains("sample"),
+            "error should name the sample count: {message}"
+        ),
+        other => panic!("expected a clear error, got {other:?}"),
+    }
+    assert!(!renderer.has_surface(SurfaceId(9001)));
+}
+
+#[test]
+fn surface_rejects_array_texture_with_error() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let texture = surface_texture(
+        &renderer,
+        "array surface",
+        wgpu::TextureFormat::Rgba8Unorm,
+        &[],
+        1,
+        2,
+    );
+    match renderer.register_surface(SurfaceId(9002), Arc::new(texture)) {
+        Err(RenderError::Other(message)) => assert!(
+            message.contains("array"),
+            "error should name the array layers: {message}"
+        ),
+        other => panic!("expected a clear error, got {other:?}"),
+    }
+    assert!(!renderer.has_surface(SurfaceId(9002)));
+}
+
+#[test]
+fn surface_rejects_srgb_texture_without_matching_view_format() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    // An sRGB texture whose descriptor does not list the non-sRGB view format:
+    // the renderer needs that view for sRGB-space blending, and wgpu would
+    // panic on the reinterpreted view without an error scope.
+    let texture = surface_texture(
+        &renderer,
+        "srgb surface without view formats",
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        &[],
+        1,
+        1,
+    );
+    match renderer.register_surface(SurfaceId(9003), Arc::new(texture)) {
+        Err(RenderError::Other(message)) => assert!(
+            message.contains("sampled"),
+            "error should explain the view failure: {message}"
+        ),
+        other => panic!("expected a clear error, got {other:?}"),
+    }
+    assert!(!renderer.has_surface(SurfaceId(9003)));
+}
+
+#[test]
+fn surface_accepts_srgb_texture_with_matching_view_format() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let texture = surface_texture(
+        &renderer,
+        "srgb surface with view format",
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        &[wgpu::TextureFormat::Rgba8Unorm],
+        1,
+        1,
+    );
+    renderer
+        .register_surface(SurfaceId(9004), Arc::new(texture))
+        .expect("srgb texture with the non-sRGB view format listed registers");
+    assert!(renderer.has_surface(SurfaceId(9004)));
+}
+
+#[test]
+fn paint_target_is_clamped_to_the_device_limit() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let limit = renderer.device().limits().max_texture_dimension_2d;
+    let mut text = DummyText::new();
+    let id = SurfaceId(9010);
+    let seen = Rc::new(Cell::new((0u32, 0u32)));
+    let seen_in_paint = Rc::clone(&seen);
+    rui_render::surface_paint::register_surface_paint(
+        id,
+        move |cx| {
+            seen_in_paint.set((cx.width, cx.height));
+            let _pass = cx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("paint clamp test"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: cx.target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 1.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            Ok(())
+        },
+        || {},
+    );
+    // A surface rect twice the device texture limit wide: the paint target
+    // must be clamped instead of panicking in texture creation, and the drawn
+    // rectangle must stay the logical rect.
+    let mut scene = Scene::new();
+    let mut layer = Layer::new(LayerId::ROOT);
+    layer.items.push(SceneItem::Surface(Surface {
+        id,
+        rect: Rect::new(0.0, 0.0, (limit * 2) as f32, 8.0),
+        radii: Corners::ZERO,
+        opacity: 1.0,
+    }));
+    scene.push_layer(layer);
+    let image = capture(&mut renderer, &mut text, &scene, 16.0, 16.0);
+    let (width, height) = seen.get();
+    assert!(
+        (1..=limit).contains(&width),
+        "paint width {width} must be clamped to the limit {limit}"
+    );
+    assert!(
+        (1..=8).contains(&height),
+        "paint height {height} must stay within the requested 8"
+    );
+    assert_pixel(
+        pixel(&image, 4, 4),
+        OPAQUE_RED,
+        2,
+        "painted surface covers its rect",
+    );
+    assert_pixel(
+        pixel(&image, 4, 12),
+        TRANSPARENT,
+        0,
+        "outside the drawn rect stays empty",
+    );
+    assert!(rui_render::surface_paint::unregister_surface_paint(id));
+}
+
