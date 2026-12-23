@@ -10,7 +10,7 @@ use rui::prelude::*;
 use rui::primitives::virtual_list::{RowState, ScrollAlign, VirtualList, VirtualListHandle};
 use rui::view::Show;
 
-use super::common::keys;
+use super::common::{keys, secondary_press};
 use super::items::button::{Button, ButtonProps};
 use super::items::context_menu::{
     ContextMenu, ContextMenuContent, ContextMenuContentProps, ContextMenuItem,
@@ -238,9 +238,11 @@ fn line(state: AppState, row: RowState<Row>) -> impl View {
             aria-level={move || item.with(|line| (line.depth + 1).to_string())}
             data-path={move || item.with(|line| line.path.as_str().to_string())}
             test_id="tree-row"
-            on:press={move |_: &mut EventCtx<'_>| {
-                let line = item.get_untracked();
-                activate(&press, &line);
+            on:press={move |cx: &mut EventCtx<'_>| {
+                // The context menu takes the other buttons.
+                if !secondary_press(cx) {
+                    activate(&press, &item.get_untracked());
+                }
             }}
         >
             <svg src={CHEVRON_RIGHT.svg()} class={chevron} aria-hidden="true" />

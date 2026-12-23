@@ -7,7 +7,7 @@ use rui::icons::X;
 use rui::prelude::*;
 use rui::view::For;
 
-use super::common::{glyph, when};
+use super::common::{glyph, secondary_press, when};
 use super::items::sidebar::{SidebarTrigger, SidebarTriggerProps};
 use super::items::tabs::{Tabs, TabsList, TabsListProps, TabsProps, TabsTrigger, TabsTriggerProps};
 use crate::state::document::{Document, SaveState};
@@ -93,7 +93,11 @@ fn tab(state: AppState, document: Rc<Document>) -> impl View {
                 label={name}
                 aria-selected={move || is_active.get().to_string()}
                 test_id="tab"
-                on:press={move |_: &mut EventCtx<'_>| select.activate(id)}
+                on:press={move |cx: &mut EventCtx<'_>| {
+                    if !secondary_press(cx) {
+                        select.activate(id);
+                    }
+                }}
                 on:key-down={move |cx: &mut EventCtx<'_>| {
                     let InputEvent::Key(key) = cx.input() else {
                         return;
@@ -116,7 +120,11 @@ fn tab(state: AppState, document: Rc<Document>) -> impl View {
                 class="mr-1 inline-flex size-5 items-center justify-center rounded text-muted-foreground outline-none hover:bg-accent hover:text-accent-foreground focus-visible:ring-2 focus-visible:ring-ring"
                 label={move || format!("Close {}", name.get())}
                 test_id="tab-close"
-                on:press={move |_: &mut EventCtx<'_>| close.close(id)}
+                on:press={move |cx: &mut EventCtx<'_>| {
+                    if !secondary_press(cx) {
+                        close.close(id);
+                    }
+                }}
             >
                 {glyph(X, tw!("size-3"))}
             </button>

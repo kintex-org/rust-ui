@@ -5,7 +5,10 @@ mod support;
 use std::time::Duration;
 
 use rui::AccessRole;
-use rui::events::{InputEvent, Key, KeyEvent, KeyState, Modifiers, NamedKey};
+use rui::events::{
+    InputEvent, Key, KeyEvent, KeyState, Modifiers, MouseButton, NamedKey, PointerEvent,
+    PointerPhase,
+};
 use rui::test::{HeadlessApp, Query, TestError};
 use support::{Jobs, WELCOME, click, open, open_with, sample, settle, text_of, tree_row};
 
@@ -337,5 +340,101 @@ fn long_notes_are_previewed_only_on_their_own() -> Result<(), TestError> {
     state.menu("show-preview");
     settle(&mut app);
     assert!(!app.query(&boxes)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn the_context_menu_and_backlinks_act_on_their_note() -> Result<(), TestError> {
+    let fs = sample();
+    let (mut app, _state) = open(fs.clone());
+    let row = app.query_one(&tree_row("Ideas"))?.bounds;
+    let center = rui::geom::Point::new(row.origin.x + 40.0, row.origin.y + 14.0);
+    for phase in [PointerPhase::Down, PointerPhase::Up] {
+        app.input(InputEvent::Pointer(PointerEvent {
+            button: Some(MouseButton::Right),
+            ..PointerEvent::new(phase, center)
+        }))?;
+    }
+    settle(&mut app);
+    click(
+        &mut app,
+        Query::by_role(AccessRole::MenuItem).name("Rename"),
+    )?;
+    app.key_with("a", primary())?;
+    app.type_text("Thoughts")?;
+    app.key("Enter")?;
+    settle(&mut app);
+    assert!(fs.content("Thoughts.md").is_some());
+
+    click(&mut app, tree_row("Welcome"))?;
+    click(&mut app, Query::by_test_id("backlink-count"))?;
+    click(&mut app, Query::by_test_id("backlink"))?;
+    assert_eq!(text_of(&mut app, "note-path")?, "work/Project plan.md");
+    Ok(())
+}
+
+#[test]
+fn a_search_hit_opens_with_the_match_selected() -> Result<(), TestError> {
+    let (mut app, _state) = open(sample());
+    app.key_with(
+        "f",
+        Modifiers {
+            shift: true,
+            ..primary()
+        },
+    )?;
+    settle(&mut app);
+    app.type_text("wolken")?;
+    settle(&mut app);
+    app.key("Enter")?;
+    settle(&mut app);
+    assert_eq!(text_of(&mut app, "note-path")?, "journal/2026-12-01.md");
+    let editor = app.query_one(&Query::by_test_id("editor"))?;
+    assert!(editor.focused);
+    let (start, end) = editor.text_selection.expect("selection");
+    let value = editor.value.unwrap_or_default();
+    assert_eq!(&value[start.min(end)..start.max(end)], "Wolken");
+    Ok(())
+}
+
+#[test]
+fn tabs_close_and_cycle_with_the_keyboard() -> Result<(), TestError> {
+    let (mut app, state) = open(sample());
+    click(&mut app, tree_row("Ideas"))?;
+    click(&mut app, tree_row("Welcome"))?;
+    app.key_with(
+        "[",
+        Modifiers {
+            shift: true,
+            ..primary()
+        },
+    )?;
+    settle(&mut app);
+    assert_eq!(text_of(&mut app, "note-path")?, "Ideas.md");
+    app.key_with("w", primary())?;
+    settle(&mut app);
+    assert_eq!(text_of(&mut app, "note-path")?, "Welcome.md");
+    click(&mut app, Query::by_test_id("tab-close"))?;
+    assert!(!app.query(&Query::by_test_id("nothing-open"))?.is_empty());
+    assert!(state.menu("close-tab"), "with no tab the window closes");
+    Ok(())
+}
+
+#[test]
+fn a_note_deleted_elsewhere_can_be_saved_again() -> Result<(), TestError> {
+    let fs = sample().with_file("Ideas.md", "Ideas");
+    let (mut app, _state) = open(fs.clone());
+    click(&mut app, tree_row("Ideas"))?;
+    app.key_with("End", primary())?;
+    app.type_text(" kept")?;
+    fs.remove("Ideas.md");
+    settle(&mut app);
+    assert_eq!(fs.content("Ideas.md"), None);
+    assert!(!app.query(&Query::by_test_id("notice"))?.is_empty());
+    click(
+        &mut app,
+        Query::by_role(AccessRole::Button).name("Save it again"),
+    )?;
+    assert_eq!(fs.content("Ideas.md").as_deref(), Some(&b"Ideas kept"[..]));
     Ok(())
 }

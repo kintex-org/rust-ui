@@ -5,7 +5,7 @@ use rui::icons::LINK;
 use rui::prelude::*;
 use rui::view::For;
 
-use super::common::{glyph, when};
+use super::common::{glyph, secondary_press, when};
 use super::items::popover::{
     Align, Popover, PopoverContent, PopoverContentProps, PopoverProps, PopoverTrigger,
     PopoverTriggerProps, Side,
@@ -124,9 +124,11 @@ fn linking(state: AppState, links: Vec<Backlink>, open: rui::reactive::Signal<bo
             <button
                 class="flex w-full flex-col items-start gap-0.5 rounded px-2 py-1.5 text-left outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
                 test_id="backlink"
-                on:press={move |_: &mut EventCtx<'_>| {
-                    open.set(false);
-                    state.open_note(&target);
+                on:press={move |cx: &mut EventCtx<'_>| {
+                    if !secondary_press(cx) {
+                        open.set(false);
+                        state.open_note(&target);
+                    }
                 }}
             >
                 <span class="w-full truncate text-[13px] font-medium text-foreground">{name}</span>
