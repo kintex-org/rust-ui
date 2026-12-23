@@ -803,6 +803,88 @@ mod tests {
         assert!(thumb.size.width >= 7.0, "{thumb:?}");
     }
 
+    fn scroll_part(app: &HeadlessApp, attribute: &str) -> NodeId {
+        app.tree()
+            .nodes()
+            .find(|node| attr(app, node.id(), attribute).is_some())
+            .unwrap_or_else(|| panic!("no node with {attribute}"))
+            .id()
+    }
+
+    fn node_has_class(app: &HeadlessApp, id: NodeId, needle: &str) -> bool {
+        app.tree()
+            .node(id)
+            .expect("node")
+            .classes()
+            .iter()
+            .any(|class| class.source().contains(needle))
+    }
+
+    #[test]
+    fn registry_scroll_area_applies_reactive_classes() {
+        let root_class = signal(tw!("bg-red-500"));
+        let view_class = signal(tw!("bg-blue-500"));
+        let Some(mut app) = headless_app(view! {
+            <div class="bg-background p-4 text-foreground">
+                <scroll_area::ScrollArea class={root_class} viewport_class={view_class}>
+                    <div>"Content"</div>
+                </scroll_area::ScrollArea>
+            </div>
+        }) else {
+            return;
+        };
+        let root = scroll_part(&app, "data-scroll-area-root");
+        let viewport = scroll_part(&app, "data-scroll-area-viewport");
+        assert!(node_has_class(&app, root, "bg-red-500"));
+        assert!(node_has_class(&app, viewport, "bg-blue-500"));
+
+        root_class.set(tw!("bg-green-500"));
+        view_class.set(tw!("bg-yellow-500"));
+        app.advance_time(Duration::ZERO).expect("frame");
+        assert!(node_has_class(&app, root, "bg-green-500"));
+        assert!(!node_has_class(&app, root, "bg-red-500"));
+        assert!(node_has_class(&app, viewport, "bg-yellow-500"));
+        assert!(!node_has_class(&app, viewport, "bg-blue-500"));
+    }
+
+    #[test]
+    fn registry_scroll_area_label_makes_the_overflowing_viewport_a_tab_stop() {
+        let Some(mut app) = headless_app(view! {
+            <div class="bg-background p-4 text-foreground">
+                <scroll_area::ScrollArea class="h-40 w-56" label="Version tags">
+                    <div class="h-[1000px] shrink-0">"Tall content"</div>
+                </scroll_area::ScrollArea>
+            </div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("measured frame");
+        let viewport = scroll_part(&app, "data-scroll-area-viewport");
+        assert_eq!(attr(&app, viewport, "tabindex").as_deref(), Some("0"));
+        app.query_one(&Query::by_role(AccessRole::Group).name("Version tags"))
+            .expect("named viewport");
+        app.key("Tab").expect("tab into the scroll area");
+        let focused = focused(&mut app).expect("focused viewport");
+        assert_eq!(focused.role, AccessRole::Group);
+        assert_eq!(focused.name.as_deref(), Some("Version tags"));
+    }
+
+    #[test]
+    fn registry_scroll_area_label_adds_no_tab_stop_when_the_content_fits() {
+        let Some(mut app) = headless_app(view! {
+            <div class="bg-background p-4 text-foreground">
+                <scroll_area::ScrollArea class="h-40 w-56" label="Version tags">
+                    <div>"Short content"</div>
+                </scroll_area::ScrollArea>
+            </div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("measured frame");
+        let viewport = scroll_part(&app, "data-scroll-area-viewport");
+        assert_eq!(attr(&app, viewport, "tabindex"), None);
+    }
+
     #[test]
     fn registry_focus_ring_follows_the_input_like_in_a_browser() {
         let Some(mut app) = headless_app(view! {

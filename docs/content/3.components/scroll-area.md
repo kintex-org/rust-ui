@@ -33,20 +33,33 @@ const BAR_VERTICAL_CLASS: Class = tw!("relative flex h-full w-2.5 shrink-0 selec
 const THUMB_CLASS: Class = tw!("rounded-full bg-border");
 
 /// A scrollable container with a shadcn-styled vertical scrollbar thumb.
+///
+/// `class` and `viewport_class` are reactive and merge over the root and
+/// viewport styles. `label` names the viewport for assistive technology; while
+/// the content overflows, the viewport becomes a Tab stop with that name so
+/// keyboard users can scroll content that contains no focusable element.
 #[component]
 pub fn ScrollArea(
     class: Prop<Class>,
     #[prop(default)] viewport_class: Prop<Class>,
+    #[prop(default)] label: String,
     children: rui::Children,
 ) -> impl View {
-    let root_class = class.with_untracked(|c| ROOT_CLASS.merge(c.clone()));
-    let view_class = viewport_class.with_untracked(|c| VIEWPORT_CLASS.merge(c.clone()));
-    let viewport = Viewport(
-        ViewportProps::builder()
-            .class(view_class)
-            .children(children)
-            .build(),
-    );
+    let root_class = {
+        let class = class;
+        Prop::closure(move || ROOT_CLASS.merge(class.get()))
+    };
+    let view_class = {
+        let viewport_class = viewport_class;
+        Prop::closure(move || VIEWPORT_CLASS.merge(viewport_class.get()))
+    };
+    let mut viewport_builder = ViewportProps::builder()
+        .class(view_class)
+        .children(children);
+    if !label.is_empty() {
+        viewport_builder = viewport_builder.tab_stop(label);
+    }
+    let viewport = Viewport(viewport_builder.build());
     let scrollbar = Scrollbar(
         ScrollbarProps::builder()
             .orientation(ScrollbarOrientation::Vertical)
