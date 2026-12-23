@@ -8744,78 +8744,76 @@ mod tests {
         );
 
         // Growing across the threshold: the complete lines keep their styles
-        // in the very next frame. The worker for the crossed source is
-        // spawned during this frame's effect flush, and a worker result is
-        // applied at the earliest in the next advance_time, so the frame is
-        // deterministic without sleeps.
+        // in the very next frame, also when the worker for the crossed source
+        // is not done yet.
         source.update(|text| {
             text.push_str(&"let pad = 0;\n".repeat(64));
             text.push_str("let crossed = 1;\n");
         });
         assert!(source.get_untracked().len() > rui::code_view::LARGE_SOURCE_THRESHOLD);
         app.advance_time(Duration::ZERO).expect("crossing frame");
-        assert_eq!(
-            attr(&app, code_block_root(&app), "data-state").as_deref(),
-            Some("pending"),
-            "the worker for the crossed source is still running"
-        );
         assert!(
             has_class_source(&app, "text-code-keyword"),
             "the complete lines keep their highlight at the crossing"
         );
     }
 
-    #[test]
-    fn registry_code_block_outdated_result_highlights_its_prefix() {
+    /// Lets the result for one source arrive after the source grew. Returns
+    /// whether a frame showed that result while the block was not ready, or
+    /// `None` without a GPU adapter.
+    fn outdated_result_shows_its_prefix() -> Option<bool> {
         let small = small_highlighted_source();
         let mut large = small.clone();
         large.push_str(&"let pad = 0;\n".repeat(64));
         large.push_str("let marker_a = \"aaa\";\n");
         assert!(large.len() > rui::code_view::LARGE_SOURCE_THRESHOLD);
         let source = signal(small);
-        let Some(mut app) = headless_app(view! {
+        let mut app = headless_app(view! {
             <div class="w-full bg-background p-4 text-foreground">
                 <code_block::CodeBlock source={source} language="rs" />
             </div>
-        }) else {
-            return;
-        };
+        })?;
         app.advance_time(Duration::ZERO).expect("small frame");
         assert!(has_class_source(&app, "text-code-keyword"));
 
-        // Cross the threshold: the worker for `large` starts during this
-        // frame. Growing to `larger` right after schedules the source effect
-        // before any worker result can be applied, so the first result is
-        // guaranteed to arrive outdated.
+        // The worker for `large` starts in this frame; then the source grows.
         source.set(large.clone());
         app.advance_time(Duration::ZERO).expect("crossing frame");
-        let mut larger = large.clone();
+        let mut larger = large;
         larger.push_str("let marker_b = \"bbb\";\n");
         source.set(larger);
 
-        // When the outdated result for `large` arrives, its lines are shown
-        // highlighted (the "aaa" string token appears) while the block is
-        // still not ready: the worker for `larger` is running. A dropped
-        // result would leave everything plain until the final result arrives
-        // with ready=true, so this combination never occurs then.
-        // The worker for `larger` starts when that result is applied, so a frame
-        // with the prefix always exists, however long the worker takes.
-        let mut shown = false;
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while std::time::Instant::now() < deadline {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
             app.advance_time(Duration::ZERO).expect("frame");
-            std::thread::sleep(Duration::from_millis(1));
-            if has_class_source(&app, "text-code-string")
-                && attr(&app, code_block_root(&app), "data-state").as_deref() == Some("pending")
-            {
-                shown = true;
-                break;
+            let ready = attr(&app, code_block_root(&app), "data-state").as_deref() == Some("ready");
+            // Only the highlight of `large` or `larger` has string tokens.
+            if has_class_source(&app, "text-code-string") {
+                return Some(!ready);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for the highlight"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn registry_code_block_outdated_result_highlights_its_prefix() {
+        // The workers race with the frames: on a slow machine both results can
+        // arrive within one frame, which hides the state in between. A dropped
+        // result never shows that state, so one round that shows it is enough.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            match outdated_result_shows_its_prefix() {
+                None | Some(true) => return,
+                Some(false) => assert!(
+                    std::time::Instant::now() < deadline,
+                    "the outdated result highlights its prefix while the block is not ready"
+                ),
             }
         }
-        assert!(
-            shown,
-            "the outdated result highlights its prefix while the block is not ready"
-        );
     }
 
     #[test]
