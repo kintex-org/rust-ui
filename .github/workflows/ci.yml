@@ -143,7 +143,7 @@ jobs:
         run: cargo check --workspace --all-targets --locked
 
       - name: Test cargo-rui
-        run: cargo test -p cargo-rui --locked
+        run: cargo test -p cargo-rui --locked --no-fail-fast
 
   msrv:
     name: MSRV (workspace rust-version)
