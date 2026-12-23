@@ -840,6 +840,78 @@ fn diagnostics_report_codes_spans_and_suggestions() {
 }
 
 #[test]
+fn every_suggestion_parses() {
+    // RUI1001/RUI1004/RUI1005 suggestions are complete class names and must
+    // parse. RUI1002/RUI1003 suggestions are bare tokens or variant prefixes
+    // meant for substitution into the original class, so they are excluded.
+    let wrong_inputs = [
+        "flx",
+        "hover:flx",
+        "w-[abc]",
+        "items-centre",
+        "bg-[#zzzzzz]",
+        "bg-primary/150",
+        "-p-4",
+        "border-t-current",
+        "border-t-inherit",
+        "border-l-current",
+        "border-r-inherit",
+        "border-t-primary",
+        "border-b-red-500",
+        "border-t-transparent",
+        "ring-offset-primary",
+        "overscroll-sideways",
+        "col-start-abc",
+        "duration-abc",
+        "ease-abc",
+        "leading-abc",
+        "tracking-abc",
+        "blur-abc",
+        "transition-abc",
+        "",
+    ];
+    let theme = Theme::default();
+    for input in wrong_inputs {
+        if let Err(diagnostics) = parse_class(input, &theme) {
+            for diagnostic in &diagnostics {
+                // Only check suggestions that are complete classes (RUI1001,
+                // RUI1004, RUI1005), not bare tokens (RUI1002) or variant
+                // prefixes (RUI1003).
+                if diagnostic.code == RUI1002_UNKNOWN_TOKEN
+                    || diagnostic.code == RUI1003_UNKNOWN_VARIANT
+                {
+                    continue;
+                }
+                if let Some(suggestion) = &diagnostic.suggestion {
+                    assert!(
+                        parse_class(suggestion, &theme).is_ok(),
+                        "suggestion `{suggestion}` for input `{input}` (code {}) does not parse",
+                        diagnostic.code
+                    );
+                }
+            }
+        }
+    }
+    // `border-t-current` and `border-t-inherit` must not suggest
+    // `border-current`/`border-inherit`, which do not parse.
+    for input in ["border-t-current", "border-t-inherit"] {
+        let diagnostics = parse_class(input, &theme).unwrap_err();
+        for diagnostic in &diagnostics {
+            if let Some(suggestion) = &diagnostic.suggestion {
+                assert_ne!(
+                    suggestion, "border-current",
+                    "must not suggest unparseable `border-current`"
+                );
+                assert_ne!(
+                    suggestion, "border-inherit",
+                    "must not suggest unparseable `border-inherit`"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn color_parsing_and_contrast() {
     assert_eq!(Rgba::parse("#0b0b0f").unwrap().to_u8(), [11, 11, 15, 255]);
     assert_eq!(

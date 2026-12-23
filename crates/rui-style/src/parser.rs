@@ -2543,11 +2543,18 @@ fn parse_border(
     };
     if let Some((side, width_raw)) = border_side(rest) {
         if !width_raw.is_empty() && looks_like_color(width_raw, theme) {
+            // `current` and `inherit` are not supported as colors, so
+            // `border-current`/`border-inherit` would not parse either.
+            let suggestion = if matches!(width_raw, "current" | "inherit") {
+                None
+            } else {
+                Some(format!("border-{width_raw}"))
+            };
             return Err(invalid_value(
                 util,
                 "per-side border colors are not supported",
                 span.clone(),
-                Some(format!("border-{width_raw}")),
+                suggestion,
             ));
         }
         let width = if width_raw.is_empty() {
