@@ -6,7 +6,8 @@
 //! - Keyboard: typing appends to the text and filters the options by label,
 //!   Backspace removes the last character, Down/Up move the active option,
 //!   Home/End jump to the first/last match, Enter commits the active option,
-//!   and Escape closes the list
+//!   Escape closes the list (and bubbles while it is closed), and Tab moves
+//!   the focus on
 //! - State: the text is controlled via `value` or uncontrolled via
 //!   `default_value`; the list opens while the user types; options expose
 //!   `aria-selected`, `data-highlighted`, and `data-disabled`
@@ -1038,8 +1039,27 @@ fn input_key_down(cx: &mut EventCtx<'_>, context: &ComboboxContext) {
                 context.open_at_selection();
             }
         }
+        Key::Named(NamedKey::Escape) => {
+            // Escape closes only the list; with a closed list it bubbles so a
+            // surrounding dialog can close.
+            if context.open.get() {
+                cx.prevent_default();
+                if !key.repeat {
+                    context.close();
+                }
+            }
+        }
         _ => {
             if key.is_composing || key.modifiers.control || key.modifiers.alt || key.modifiers.meta
+            {
+                return;
+            }
+            // Named keys other than Space carry no text to insert. winit
+            // reports Tab and Escape with the control characters '\t' and
+            // '\x1b' as text; inserting them would corrupt the value, and
+            // preventing their default would keep Tab from moving the focus.
+            if let Key::Named(named) = &key.key
+                && !matches!(named, NamedKey::Space)
             {
                 return;
             }
@@ -1047,7 +1067,9 @@ fn input_key_down(cx: &mut EventCtx<'_>, context: &ComboboxContext) {
                 Key::Character(text) => Some(text.clone()),
                 _ => None,
             });
-            let Some(typed) = typed.filter(|typed| !typed.is_empty()) else {
+            let Some(typed) = typed.filter(|typed| {
+                !typed.is_empty() && !typed.chars().any(|character| character.is_control())
+            }) else {
                 return;
             };
             cx.prevent_default();

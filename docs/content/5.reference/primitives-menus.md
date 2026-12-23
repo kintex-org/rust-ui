@@ -152,9 +152,12 @@ therefore shows all options again and highlights the selected one.
 
 Keyboard model: arrows move the active option, Home/End jump to the edges
 without `editor`, Enter accepts the active option (text becomes the label,
-`on_select` fires with the value), Escape closes the list. Non-matching
-options are hidden via `display: none` and skipped by navigation — the
-registration maps the filter via the entry's `disabled` prop.
+`on_select` fires with the value), Escape closes the list. Tab moves the
+focus on, and Escape with a closed list bubbles so a surrounding dialog can
+close; named keys other than Space never insert text, and text with control
+characters is rejected. Non-matching options are hidden via
+`display: none` and skipped by navigation — the registration maps the
+filter via the entry's `disabled` prop.
 
 The application controls asynchronous results from the outside: it swaps
 the `Item` children (e.g. behind a `Show`) and sets the `loading` prop
