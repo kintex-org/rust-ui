@@ -267,6 +267,13 @@ impl App {
     /// tray context menu of [`tray`](Self::tray), whose activations run through
     /// the same handler.
     ///
+    /// On macOS the platform installs its own application menu (About,
+    /// Services, Hide, Hide Others, Show All, Quit) in front of the app's
+    /// entries, also when the app sets no menu. Its Quit item sends
+    /// `CloseRequested` to every window, so the configured close handler
+    /// decides whether the app exits; quitting from the Dock or on logout
+    /// still bypasses the close handler.
+    ///
     /// On Linux/BSD winit exposes no native menu bar handle, so installing a
     /// menu reports `PlatformError::Unsupported`: [`run`](Self::run) prints a
     /// single warning to stderr and starts without a native menu bar. Draw the

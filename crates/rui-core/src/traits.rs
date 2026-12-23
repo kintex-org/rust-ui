@@ -2745,6 +2745,12 @@ pub trait Platform {
 
     /// Installs or removes the application menu.
     ///
+    /// On macOS the platform's own application menu (About, Services, Hide,
+    /// Hide Others, Show All, Quit) is always installed in front of the given
+    /// entries, also for `None`; its Quit item asks every window to close
+    /// through [`crate::events::WindowEvent::CloseRequested`] instead of
+    /// terminating the process.
+    ///
     /// ```rust
     /// use rui_core::traits::{MenuSpec, Platform};
     ///

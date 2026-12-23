@@ -273,6 +273,37 @@ fn drop_position(os: Option<Point>, tracked: Point) -> Point {
     os.unwrap_or(tracked)
 }
 
+/// How a native menu activation is routed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuActivation {
+    /// Forward the item id to the app's menu handler.
+    App,
+    /// Ask every window to close through the regular close path.
+    #[cfg(target_os = "macos")]
+    CloseWindows,
+}
+
+/// Decides how a native menu activation is routed.
+///
+/// The macOS application menu's Quit item must not call `terminate:` (which
+/// skips the app's close handler), so the platform turns it into
+/// `CloseRequested` on every window; the close handler decides whether the
+/// loop exits.
+#[cfg(target_os = "macos")]
+fn menu_activation(id: &str) -> MenuActivation {
+    if id == crate::menus::MACOS_QUIT_ID {
+        MenuActivation::CloseWindows
+    } else {
+        MenuActivation::App
+    }
+}
+
+/// Decides how a native menu activation is routed; every id goes to the app.
+#[cfg(not(target_os = "macos"))]
+fn menu_activation(_id: &str) -> MenuActivation {
+    MenuActivation::App
+}
+
 /// Platform state shared by the pre-run facade and the running event loop.
 struct PlatformState {
     windows: BTreeMap<WindowId, WindowEntry>,
@@ -549,6 +580,25 @@ impl PlatformState {
         for entry in self.windows.values_mut() {
             if entry.occlusion.deliver_throttled() {
                 entry.window.request_redraw();
+            }
+        }
+    }
+
+    /// Routes a native menu activation.
+    ///
+    /// Returns the item id for the app's menu handler, or `None` when the
+    /// platform handled it: the macOS application menu's Quit asks every
+    /// window to close through the regular close path, so the app's close
+    /// handler decides whether the loop exits.
+    fn route_menu_activation(&mut self, id: &str) -> Option<String> {
+        match menu_activation(id) {
+            MenuActivation::App => Some(id.to_owned()),
+            #[cfg(target_os = "macos")]
+            MenuActivation::CloseWindows => {
+                for window in self.window_ids() {
+                    self.queue_close_requested(window);
+                }
+                None
             }
         }
     }
@@ -1040,7 +1090,9 @@ impl<A: AppHandler> ApplicationHandler<UserEvent> for Runner<A> {
             UserEvent::AccessKit(event) => self.access_kit_event(event),
             UserEvent::Menu(event) => {
                 let id = event.id.0;
-                self.app.menu_event(&mut self.state, &id);
+                if let Some(id) = self.state.route_menu_activation(&id) {
+                    self.app.menu_event(&mut self.state, &id);
+                }
             }
             UserEvent::Dialog { id, result } => {
                 complete_dialog(&mut self.state.dialog_callbacks, id, result);
@@ -1102,6 +1154,15 @@ impl WinitPlatform {
     pub fn new() -> Self {
         let mut inner = PlatformState::new();
         let mut builder = EventLoop::<UserEvent>::with_user_event();
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::EventLoopBuilderExtMacOS as _;
+
+            // The platform installs its own application menu (see menus);
+            // winit's default menu would call terminate: on Cmd+Q and skip
+            // the app's close handler.
+            builder.with_default_menu(false);
+        }
         #[cfg(target_os = "windows")]
         {
             use winit::platform::windows::EventLoopBuilderExtWindows as _;
@@ -1711,6 +1772,46 @@ mod tests {
         let mut state = PlatformState::new();
         state.running = true;
         assert_eq!(state.loop_action(), LoopDecision::Continue);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn application_menu_quit_queues_close_requested_for_every_window() {
+        let mut state = PlatformState::new();
+        let first = Platform::create_window(&mut state, WindowOptions::default()).unwrap();
+        let second = Platform::create_window(&mut state, WindowOptions::default()).unwrap();
+
+        // The reserved Quit id is handled by the platform: every window gets
+        // a CloseRequested, and the app's close handler decides per window.
+        assert_eq!(
+            state.route_menu_activation(crate::menus::MACOS_QUIT_ID),
+            None
+        );
+        assert_eq!(
+            state.queued_events,
+            vec![
+                (first, InputEvent::Window(CoreWindowEvent::CloseRequested)),
+                (second, InputEvent::Window(CoreWindowEvent::CloseRequested)),
+            ]
+        );
+
+        // Any other id reaches the app handler unchanged.
+        assert_eq!(
+            state.route_menu_activation("file-open"),
+            Some(String::from("file-open"))
+        );
+        assert_eq!(state.queued_events.len(), 2);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn menu_activations_always_reach_the_app_handler() {
+        let mut state = PlatformState::new();
+        assert_eq!(
+            state.route_menu_activation("quit"),
+            Some(String::from("quit"))
+        );
+        assert!(state.queued_events.is_empty());
     }
 
     #[test]

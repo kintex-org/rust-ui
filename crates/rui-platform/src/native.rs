@@ -47,9 +47,7 @@ pub(crate) fn pointer_position(
     _scale: f32,
 ) -> Option<rui_core::geom::Point> {
     let ns_window = app_kit_window(window)?;
-    // SAFETY: the window is live and retained above; the call only reads the
-    // current mouse location on the main thread.
-    let location = unsafe { ns_window.mouseLocationOutsideOfEventStream() };
+    let location = ns_window.mouseLocationOutsideOfEventStream();
     let height = ns_window.contentView()?.frame().size.height;
     Some(crate::input::top_left_point(location.x, location.y, height))
 }

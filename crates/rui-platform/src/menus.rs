@@ -8,9 +8,14 @@
 //!
 //! # Platform support
 //!
-//! - **macOS:** the application menu replaces the global menu bar through
-//!   `Menu::init_for_nsapp` and `Menu::remove_for_nsapp`. The tray icon carries
-//!   a context menu.
+//! - **macOS:** the menu bar always starts with the platform application menu
+//!   (About, Services, Hide, Hide Others, Show All, Quit); the app's own
+//!   entries follow it. The whole bar is installed through
+//!   `Menu::init_for_nsapp` and removed through `Menu::remove_for_nsapp`.
+//!   Quit is a regular item whose reserved id the platform routes to
+//!   `CloseRequested` on every window, so quitting runs through the app's
+//!   close handler instead of calling `terminate:`. The tray icon carries a
+//!   context menu.
 //! - **Windows:** the application menu is attached to the HWND of every window
 //!   registered with `NativeMenus::attach_window`. The tray icon carries a
 //!   context menu. The parent event loop translates keyboard accelerators
@@ -93,6 +98,10 @@ impl NativeMenus {
     /// keeps spec errors returnable before the loop starts while making sure
     /// winit's `applicationDidFinishLaunching` cannot overwrite the menu with
     /// its default menu on macOS.
+    ///
+    /// On macOS the platform application menu (About, Services, Hide, Hide
+    /// Others, Show All, Quit) is always installed; `None` installs it alone
+    /// and `Some` appends the app's entries after it.
     pub(crate) fn set_menu(
         &mut self,
         menu: Option<MenuSpec>,
@@ -100,7 +109,11 @@ impl NativeMenus {
     ) -> Result<(), PlatformError> {
         let Some(spec) = menu else {
             self.pending_menu = None;
-            self.clear_menu();
+            if running {
+                self.replace_menu(None)?;
+            } else {
+                self.clear_menu();
+            }
             return Ok(());
         };
         validate_menu_spec(&spec)?;
@@ -108,12 +121,19 @@ impl NativeMenus {
             self.pending_menu = Some(spec);
             return Ok(());
         }
-        let built = build_app_menu(&spec)?;
+        self.replace_menu(Some(spec))
+    }
+
+    /// Installs the menu built for `spec`, detaching the previous one first.
+    fn replace_menu(&mut self, spec: Option<MenuSpec>) -> Result<(), PlatformError> {
+        let built = build_installed_menu(spec.as_ref())?;
         self.clear_menu();
-        self.attach_menu(&built)?;
+        if let Some(menu) = &built {
+            self.attach_menu(menu)?;
+        }
         #[cfg(target_os = "windows")]
-        let accelerator = built.haccel();
-        self.menu = Some(built);
+        let accelerator = built.as_ref().map_or(0, |menu| menu.haccel());
+        self.menu = built;
         #[cfg(target_os = "windows")]
         self.accelerator.set(accelerator);
         Ok(())
@@ -127,13 +147,13 @@ impl NativeMenus {
     /// and [`set_tray`](Self::set_tray); only native construction errors can
     /// surface here.
     pub(crate) fn attach_pending(&mut self) -> Result<(), PlatformError> {
-        if let Some(spec) = self.pending_menu.take() {
-            let built = build_app_menu(&spec)?;
-            self.clear_menu();
-            self.attach_menu(&built)?;
-            #[cfg(target_os = "windows")]
-            self.accelerator.set(built.haccel());
-            self.menu = Some(built);
+        let pending = self.pending_menu.take();
+        #[cfg(target_os = "macos")]
+        // The application menu is installed even when the app set no menu.
+        self.replace_menu(pending)?;
+        #[cfg(not(target_os = "macos"))]
+        if pending.is_some() {
+            self.replace_menu(pending)?;
         }
         if let Some(spec) = self.pending_tray.take() {
             self.tray = Some(build_tray(&spec)?);
@@ -235,7 +255,7 @@ impl NativeMenus {
         Ok(())
     }
 
-    /// Unreachable on Linux/BSD: [`build_app_menu`] rejects the spec first.
+    /// Unreachable on Linux/BSD: [`validate_menu_spec`] rejects the spec first.
     #[cfg(any(
         target_os = "linux",
         target_os = "dragonfly",
@@ -305,10 +325,109 @@ pub(crate) fn install_event_handlers(
     tray_icon::TrayIconEvent::set_event_handler(Some(tray_sink));
 }
 
-/// Builds the native application menu, or reports that the platform has none.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-fn build_app_menu(spec: &MenuSpec) -> Result<muda::Menu, PlatformError> {
-    build_menu(spec)
+/// Item id of the macOS application menu's Quit item. The platform routes it
+/// to the regular close path instead of the app's menu handler, so it must
+/// not collide with an app-defined id.
+#[cfg(target_os = "macos")]
+pub(crate) const MACOS_QUIT_ID: &str = "rui:application-menu-quit";
+
+/// Builds the menu to install for the given app spec.
+///
+/// On macOS the result always contains the platform application menu with
+/// the app's own entries after it; `None` installs the application menu
+/// alone. On Windows `None` installs nothing.
+#[cfg(target_os = "macos")]
+fn build_installed_menu(spec: Option<&MenuSpec>) -> Result<Option<muda::Menu>, PlatformError> {
+    Ok(Some(build_macos_menu(spec)?))
+}
+
+/// Builds the menu to install for the given app spec; `None` installs nothing.
+#[cfg(target_os = "windows")]
+fn build_installed_menu(spec: Option<&MenuSpec>) -> Result<Option<muda::Menu>, PlatformError> {
+    spec.map(build_menu).transpose()
+}
+
+/// Builds the menu to install for the given app spec; `None` installs nothing.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+fn build_installed_menu(spec: Option<&MenuSpec>) -> Result<Option<muda::Menu>, PlatformError> {
+    spec.map(build_menu).transpose()
+}
+
+/// Returns the process name used in the macOS application menu labels.
+#[cfg(target_os = "macos")]
+fn application_name() -> String {
+    objc2_foundation::NSProcessInfo::processInfo()
+        .processName()
+        .to_string()
+}
+
+/// Appends one item to the macOS application menu, mapping muda failures into
+/// the platform error.
+#[cfg(target_os = "macos")]
+fn append_app_menu_item(
+    menu: &muda::Submenu,
+    item: &dyn muda::IsMenuItem,
+) -> Result<(), PlatformError> {
+    menu.append_item(item)
+        .map_err(|error| PlatformError::Menu(format!("application menu: {error}")))
+}
+
+/// Builds the macOS menu bar: the platform application menu (About, Services,
+/// Hide, Hide Others, Show All, Quit) followed by the app's own entries.
+///
+/// Quit is a regular item with a reserved id instead of muda's predefined
+/// quit item: the predefined item calls `terminate:`, which skips the app's
+/// close handler. The platform routes the reserved id to `CloseRequested` on
+/// every window instead, so quitting runs through the close handler.
+#[cfg(target_os = "macos")]
+fn build_macos_menu(spec: Option<&MenuSpec>) -> Result<muda::Menu, PlatformError> {
+    let name = application_name();
+    let menu = muda::Menu::new();
+    let app_menu = muda::Submenu::new(&name, true);
+    append_app_menu_item(
+        &app_menu,
+        &muda::PredefinedMenuItem::about(Some(&format!("About {name}")), None),
+    )?;
+    append_app_menu_item(&app_menu, &muda::PredefinedMenuItem::separator())?;
+    append_app_menu_item(
+        &app_menu,
+        &muda::PredefinedMenuItem::services(Some("Services")),
+    )?;
+    append_app_menu_item(
+        &app_menu,
+        &muda::PredefinedMenuItem::hide(Some(&format!("Hide {name}"))),
+    )?;
+    append_app_menu_item(
+        &app_menu,
+        &muda::PredefinedMenuItem::hide_others(Some("Hide Others")),
+    )?;
+    append_app_menu_item(
+        &app_menu,
+        &muda::PredefinedMenuItem::show_all(Some("Show All")),
+    )?;
+    append_app_menu_item(&app_menu, &muda::PredefinedMenuItem::separator())?;
+    let quit_accelerator = parse_accelerator(Some("CmdOrCtrl+Q"))?;
+    append_app_menu_item(
+        &app_menu,
+        &muda::MenuItem::with_id(
+            MACOS_QUIT_ID,
+            format!("Quit {name}"),
+            true,
+            quit_accelerator,
+        ),
+    )?;
+    menu.append_item(&app_menu)
+        .map_err(|error| PlatformError::Menu(format!("application menu: {error}")))?;
+    if let Some(spec) = spec {
+        materialize(&menu, &plan_menu(spec)?)?;
+    }
+    Ok(menu)
 }
 
 /// Validates a menu spec without creating native objects, so spec errors
@@ -333,21 +452,6 @@ fn validate_menu_support() -> Result<(), PlatformError> {
     target_os = "openbsd"
 ))]
 fn validate_menu_support() -> Result<(), PlatformError> {
-    Err(PlatformError::Unsupported(String::from(
-        "application menus on Linux/BSD (winit has no native menu bar handle; \
-         use a tray icon context menu instead)",
-    )))
-}
-
-/// winit on Linux/BSD exposes no native menu bar handle to attach a menu to.
-#[cfg(any(
-    target_os = "linux",
-    target_os = "dragonfly",
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd"
-))]
-fn build_app_menu(_spec: &MenuSpec) -> Result<muda::Menu, PlatformError> {
     Err(PlatformError::Unsupported(String::from(
         "application menus on Linux/BSD (winit has no native menu bar handle; \
          use a tray icon context menu instead)",
