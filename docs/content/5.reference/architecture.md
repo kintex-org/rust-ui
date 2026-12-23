@@ -1664,7 +1664,12 @@ counts neither for stacking order, hit test, painting nor dismiss. `compute_posi
 a pure function (table tests in `crates/rui-core/tests/overlay_position.rs`);
 the positioner uses the affine chain `window_to_local_affine_framing` for the
 anchor AABB, limits the size to the minimum of user class and available
-space and shifts the bounds in the first frame to the computed place. Dismiss
+space and shifts the bounds in the first frame to the computed place. The side
+is decided from the unconstrained natural size: when the content changes while
+a limit is active, the position and its limit are dropped for one layout pass
+so the content measures without the limit, then the position is recomputed and
+the limit re-imposed (a capped layout can hide the natural size, since flex
+children shrink instead of overflowing). Dismiss
 checks only the topmost normal, non-hiding layer;
 `outside_ignore` subtrees count as outside neither for pointer nor focus.
 Focus

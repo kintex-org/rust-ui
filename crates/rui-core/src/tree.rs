@@ -1873,6 +1873,12 @@ pub(crate) struct OverlayEntry {
     pub(crate) scroll_locked: bool,
     pub(crate) last_anchor: Option<Rect>,
     pub(crate) last_viewport: Option<Size>,
+    /// Set when the content changed while a size limit was active and the
+    /// position was dropped so the next layout measures the natural size.
+    pub(crate) awaiting_natural_measure: bool,
+    /// Set when the position changed since the last constraint scan, so the
+    /// scan can ignore the layout dirt the position update itself caused.
+    pub(crate) position_changed_since_scan: bool,
 }
 
 fn notify_request(shared: &Rc<RefCell<TreeShared>>, mutate: impl FnOnce(&mut TreeShared)) {
@@ -3573,6 +3579,8 @@ impl UiTree {
             scroll_locked: false,
             last_anchor: None,
             last_viewport: None,
+            awaiting_natural_measure: false,
+            position_changed_since_scan: false,
         });
         let index = self.overlay_entries.len() - 1;
         // The scope is pushed before the portal mounts its children so the
@@ -3805,11 +3813,20 @@ impl UiTree {
                 self.overlay_entries[index].position = None;
                 continue;
             }
+            // A re-measure was requested: wait until the style pass stripped
+            // the imposed max-size (it clears STYLE when it re-resolves), so
+            // this layout measured the natural size without the limit.
+            let style_dirty = content_node.dirty.intersects(DirtyFlags::STYLE);
             let size = content_node.bounds.size;
+            if self.overlay_entries[index].awaiting_natural_measure && style_dirty {
+                continue;
+            }
+            self.overlay_entries[index].awaiting_natural_measure = false;
             let result = compute_position(Anchor::Rect(anchor_rect), size, &options, viewport);
             let position_changed = previous != Some(result);
             if position_changed {
                 self.overlay_entries[index].position = Some(result);
+                self.overlay_entries[index].position_changed_since_scan = true;
                 let signal = self.overlay_entries[index].position_signal;
                 if signal.get_untracked() != Some(result) {
                     signal.set(Some(result));
@@ -3838,6 +3855,56 @@ impl UiTree {
     }
 
     pub(crate) fn apply_overlay_constraints(&mut self, viewport: Size) {
+        // When the content changed while a size limit was active, the capped
+        // layout can hide the natural size (flex children shrink instead of
+        // overflowing), so the side must be decided from a fresh unconstrained
+        // measurement. Drop the position and the limit; the style pass strips
+        // the imposed max-size, the next layout measures without it, and
+        // resolve_overlay_positions places and constrains again.
+        for index in 0..self.overlay_entries.len() {
+            let changed_since_scan = self.overlay_entries[index].position_changed_since_scan;
+            self.overlay_entries[index].position_changed_since_scan = false;
+            if self.overlay_entries[index].position.is_none()
+                || self.overlay_entries[index].awaiting_natural_measure
+            {
+                continue;
+            }
+            let content = self.overlay_entries[index].content;
+            let mut ids = Vec::new();
+            self.collect_subtree(content, &mut ids);
+            let mut external_dirt = false;
+            for (position, id) in ids.iter().enumerate() {
+                let Some(node) = self.node(*id) else {
+                    continue;
+                };
+                let layout_dirt = node.layout_style_dirty
+                    || node
+                        .dirty
+                        .intersects(DirtyFlags::LAYOUT | DirtyFlags::CHILDREN);
+                if !layout_dirt {
+                    continue;
+                }
+                if position == 0
+                    && changed_since_scan
+                    && !node.dirty.intersects(DirtyFlags::CHILDREN)
+                {
+                    // Layout dirt on the content node itself that the position
+                    // update caused (new insets, stripped limit) is not an
+                    // external change. Overlay marks never touch descendants
+                    // or set CHILDREN on the content node.
+                    continue;
+                }
+                external_dirt = true;
+                break;
+            }
+            if external_dirt {
+                self.overlay_entries[index].position = None;
+                self.overlay_entries[index].awaiting_natural_measure = true;
+                // STYLE forces the style pass to strip the imposed max-size;
+                // LAYOUT keeps the frame loop running until the re-measure.
+                self.mark_node_dirty(content, DirtyFlags::STYLE | DirtyFlags::LAYOUT);
+            }
+        }
         let mut changed = Vec::new();
         let constraints: Vec<(NodeId, Size)> = self
             .overlay_entries
@@ -9432,6 +9499,8 @@ mod tests {
             scroll_locked: false,
             last_anchor: None,
             last_viewport: None,
+            awaiting_natural_measure: false,
+            position_changed_since_scan: false,
         });
         assert_hit_test_matches_reference(&tree, 300.0, 300.0);
         assert_eq!(tree.hit_test(Point::new(50.0, 50.0)), Some(content));
