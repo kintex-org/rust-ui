@@ -858,6 +858,7 @@ changes, when an image it shows changed, when it shows app surfaces,
 when the damage is larger, or when the target format is not `Rgba8Unorm` or
 `Bgra8Unorm`. Scene content that reaches outside its bounds in a new way must be
 covered in `damage.rs`; `tests/partial.rs` compares random scenes drawn both ways.
+Instance buffers upload only the range that differs from the previous frame.
 `WgpuRenderer::frame_timings` and `redrawn_share` report the cost of the last
 frame.
 Paths are rasterized by tiny-skia, SVG by resvg (with

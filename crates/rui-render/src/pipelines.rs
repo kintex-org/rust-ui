@@ -784,6 +784,36 @@ fn create_pipeline(
 pub(crate) struct PersistentBuffer {
     buffer: Option<wgpu::Buffer>,
     capacity: u64,
+    /// Last content written, to upload only what differs from it.
+    content: Vec<u8>,
+}
+
+/// Returns the range in which `new` differs from `old`, aligned for a buffer
+/// write. Bytes past the end of `old` differ.
+fn changed_range(old: &[u8], new: &[u8]) -> std::ops::Range<usize> {
+    const BLOCK: usize = 256;
+    let same = |(old, new): &(&[u8], &[u8])| old == new;
+    let start = old
+        .chunks(BLOCK)
+        .zip(new.chunks(BLOCK))
+        .take_while(same)
+        .count()
+        * BLOCK;
+    if start >= new.len() {
+        return 0..0;
+    }
+    if old.len() < new.len() {
+        return start..new.len();
+    }
+    let tail = new[start..]
+        .chunks(BLOCK)
+        .zip(old[start..].chunks(BLOCK))
+        .enumerate()
+        .rfind(|(_, (new, old))| old[..new.len()] != **new);
+    match tail {
+        Some((index, (block, _))) => start..start + index * BLOCK + block.len(),
+        None => 0..0,
+    }
 }
 
 impl PersistentBuffer {
@@ -809,10 +839,19 @@ impl PersistentBuffer {
                 mapped_at_creation: false,
             }));
             self.capacity = capacity;
+            self.content.clear();
             recreated = true;
         }
-        if let Some(buffer) = &self.buffer {
-            queue.write_buffer(buffer, 0, data);
+        let changed = changed_range(&self.content, data);
+        if let Some(buffer) = &self.buffer
+            && !changed.is_empty()
+        {
+            queue.write_buffer(buffer, changed.start as u64, &data[changed.clone()]);
+            // Bytes past `data` stay in the buffer, so they stay here too.
+            if self.content.len() < data.len() {
+                self.content.resize(data.len(), 0);
+            }
+            self.content[changed.clone()].copy_from_slice(&data[changed]);
         }
         recreated
     }
@@ -1036,6 +1075,24 @@ impl CompositeInstance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_changed_part_of_a_buffer_is_written() {
+        let old = vec![1_u8; 1000];
+        assert_eq!(changed_range(&old, &old), 0..0);
+        assert_eq!(changed_range(&old, &old[..600]), 0..0);
+        assert_eq!(changed_range(&[], &old), 0..1000);
+
+        let mut new = old.clone();
+        new[300] = 2;
+        assert_eq!(changed_range(&old, &new), 256..512);
+        new[999] = 2;
+        assert_eq!(changed_range(&old, &new), 256..1000);
+
+        let mut longer = old.clone();
+        longer.extend([1; 24]);
+        assert_eq!(changed_range(&old, &longer), 768..1024);
+    }
 
     #[test]
     fn instance_encoders_match_declared_sizes() {

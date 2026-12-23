@@ -2696,31 +2696,45 @@ impl WgpuRenderer {
         if !plan.blur_uniforms.is_empty() {
             queue.write_buffer(&self.blur_uniform_buffer, 0, &plan.blur_uniforms);
         }
-        self.buffers
+        let mut recreated = false;
+        recreated |= self
+            .buffers
             .clips
             .write(&device, &queue, "rui-render clips", &plan.clips);
-        self.buffers
+        recreated |= self
+            .buffers
             .quads
             .write(&device, &queue, "rui-render quads", &plan.quads);
-        self.buffers
-            .shadows
-            .write(&device, &queue, "rui-render shadows", &plan.shadows);
-        self.buffers
-            .glyph_gray
-            .write(&device, &queue, "rui-render glyph gray", &plan.glyph_gray);
-        self.buffers.glyph_color.write(
+        recreated |=
+            self.buffers
+                .shadows
+                .write(&device, &queue, "rui-render shadows", &plan.shadows);
+        recreated |= self.buffers.glyph_gray.write(
+            &device,
+            &queue,
+            "rui-render glyph gray",
+            &plan.glyph_gray,
+        );
+        recreated |= self.buffers.glyph_color.write(
             &device,
             &queue,
             "rui-render glyph color",
             &plan.glyph_color,
         );
-        self.buffers
+        recreated |= self
+            .buffers
             .images
             .write(&device, &queue, "rui-render images", &plan.images);
-        self.buffers
-            .composites
-            .write(&device, &queue, "rui-render composites", &plan.composites);
+        recreated |= self.buffers.composites.write(
+            &device,
+            &queue,
+            "rui-render composites",
+            &plan.composites,
+        );
 
+        if !recreated {
+            return;
+        }
         self.scene_bind_groups = SceneBindGroups::default();
         let Some(clips) = self.buffers.clips.buffer() else {
             return;
