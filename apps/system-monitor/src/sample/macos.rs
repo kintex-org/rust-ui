@@ -152,11 +152,7 @@ fn parse_process(line: &str) -> Option<ProcessInfo> {
     if path.is_empty() {
         return None;
     }
-    // Only a path has a base name; process titles may contain slashes.
-    let name = match path.strip_prefix('/') {
-        Some(_) => path.rsplit('/').next().unwrap_or(path),
-        None => path,
-    };
+    let name = short_name(path);
     Some(ProcessInfo {
         key: ProcessKey {
             pid: pid.parse().ok()?,
@@ -172,6 +168,25 @@ fn parse_process(line: &str) -> Option<ProcessInfo> {
         threads: None,
         started: Some(started),
     })
+}
+
+/// The short name of a command as `ps` prints it.
+///
+/// Absolute and relative paths are cut to their base name, while process titles
+/// such as `nginx: worker /srv` keep their slashes. `ps` puts the name in
+/// parentheses when it cannot read a process.
+fn short_name(command: &str) -> &str {
+    let is_path = command
+        .split_once('/')
+        .is_some_and(|(head, _)| !head.contains([' ', ':']) || command.starts_with('/'));
+    let name = if is_path {
+        command.rsplit('/').next()
+    } else {
+        command
+            .strip_prefix('(')
+            .and_then(|rest| rest.strip_suffix(')'))
+    };
+    name.filter(|name| !name.is_empty()).unwrap_or(command)
 }
 
 /// Parses `[[days-]hours:]minutes:seconds[.fraction]`.
@@ -338,7 +353,7 @@ mod tests {
 
         // A process that `ps` cannot read has its name in parentheses.
         let hidden = processes.last().expect("lines");
-        assert_eq!(hidden.name, "(git)");
+        assert_eq!(hidden.name, "git");
         assert_eq!(hidden.state, ProcessState::Running);
     }
 
@@ -347,6 +362,18 @@ mod tests {
         let line = "9 1 alex S 10 0:00.00 Wed Dec 23 07:10:58 2026 nginx: worker /srv";
         let process = parse_process(line).expect("line");
         assert_eq!(process.name, "nginx: worker /srv");
+    }
+
+    #[test]
+    fn relative_paths_are_cut_to_their_base_name() {
+        let line = "9 1 alex S 10 0:00.00 Wed Dec 23 07:10:58 2026 ./externals/node24/bin/node";
+        let process = parse_process(line).expect("line");
+        assert_eq!(process.name, "node");
+        assert_eq!(process.path, "./externals/node24/bin/node");
+
+        assert_eq!(short_name("target/debug/My Tool"), "My Tool");
+        assert_eq!(short_name("(sd-pam)"), "sd-pam");
+        assert_eq!(short_name("()"), "()");
     }
 
     #[test]
