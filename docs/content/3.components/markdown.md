@@ -85,11 +85,12 @@ use std::rc::Rc;
 
 use rui::markdown::{Alignment, Block, Inline, List, Table, TopBlock};
 use rui::prelude::*;
+use rui::events::{InputEvent, WindowEvent};
 use rui::primitives::checkbox::{
     CheckState, Indicator, IndicatorProps, Root as CheckboxRoot, RootProps,
 };
 use rui::reactive::{effect, on_cleanup};
-use rui::tree::BuildCx;
+use rui::tree::{BuildCx, TreeHandle};
 use rui::view::{For, NodeRef, Show};
 use rui::{Condition, GridTemplate, StyleDecl};
 
@@ -746,15 +747,23 @@ struct RenderContext {
 /// Focus bookkeeping for task checkboxes across block remounts.
 ///
 /// Toggling a task changes the block revision, so the list remounts and the
-/// focused checkbox node is replaced. `restore` remembers the index of the
-/// toggled task that had focus; its remounted replacement takes the focus
-/// back on mount.
+/// focused checkbox node is replaced. `restore` remembers the index and node
+/// id of the toggled checkbox that had focus; its remounted replacement takes
+/// the focus back on mount, but only when the replaced node still holds the
+/// focus at that moment. A blur because the focus moved elsewhere (a
+/// different focused node, or a real input such as a click on the
+/// background) clears `restore`, so an ignored toggle cannot steal the focus
+/// back later; the blur the tree dispatches while removing the focused node
+/// during the remount (synthetic input, no focused node) leaves it alone.
 #[derive(Clone, Default)]
 struct TaskFocus {
     /// Node id of the task checkbox that currently has focus, if any.
     focused: Rc<Cell<Option<NodeId>>>,
-    /// Index of the task whose remounted checkbox should receive the focus.
-    restore: Rc<Cell<Option<usize>>>,
+    /// Index and node id of the toggled checkbox whose remounted replacement
+    /// should receive the focus.
+    restore: Rc<Cell<Option<(usize, NodeId)>>>,
+    /// Tree handle of the mounted checkboxes, to read the current focus.
+    handle: Rc<RefCell<Option<TreeHandle>>>,
 }
 
 fn find_block(blocks: &[TopBlock], id: rui::markdown::BlockId) -> Option<&TopBlock> {
@@ -1077,6 +1086,24 @@ fn checkbox_view(
                 if focus.focused.get() == Some(cx.target()) {
                     focus.focused.set(None);
                 }
+                // Clear a pending restore when the focus moved elsewhere.
+                // The tree updates the focused node before dispatching Blur,
+                // so a different focused node means the focus moved on (Tab,
+                // click on another element, programmatic focus). A blur with
+                // a real input also means the focus moved (for example a
+                // click on the background). Only the blur the tree dispatches
+                // while removing the focused node during a remount —
+                // synthetic input and no focused node — leaves the restore
+                // alone, so the remounted replacement still takes the focus.
+                let current = focus.handle.borrow().as_ref().and_then(|handle| {
+                    handle.focused_node().try_get_untracked().flatten()
+                });
+                let moved_elsewhere = current.is_some_and(|node| node != cx.target());
+                let synthetic =
+                    matches!(cx.input(), InputEvent::Window(WindowEvent::Focused(true)));
+                if moved_elsewhere || !synthetic {
+                    focus.restore.set(None);
+                }
             }
         })
         .child(indicator);
@@ -1094,8 +1121,11 @@ fn checkbox_view(
                         // The block remounts when the application applies the
                         // toggle; remember the focused task so its replacement
                         // receives the focus back.
-                        if focus.focused.get() == node_ref.id() {
-                            focus.restore.set(Some(index));
+                        if let (Some(my_node), Some(focused_node)) =
+                            (node_ref.id(), focus.focused.get())
+                            && my_node == focused_node
+                        {
+                            focus.restore.set(Some((index, my_node)));
                         }
                         on_task_toggle.call((index, next == CheckState::Checked));
                     }
@@ -1122,13 +1152,24 @@ struct TaskCheckbox {
 
 impl View for TaskCheckbox {
     fn mount(self, cx: &mut BuildCx<'_>) -> NodeId {
+        *self.focus.handle.borrow_mut() = Some(cx.handle());
         let node = self.inner.mount(cx);
-        if let (Some(index), Some(restore)) = (self.index, self.focus.restore.get())
-            && index == restore
+        if let (Some(index), Some((restore_index, old_node))) =
+            (self.index, self.focus.restore.get())
+            && index == restore_index
         {
             self.focus.restore.set(None);
-            self.node_ref.focus();
-            self.focus.focused.set(self.node_ref.id());
+            // Take the focus back only when the replaced checkbox still held
+            // it at this moment. New nodes mount before the old ones are
+            // removed, so the old node is still the focused one then; when
+            // the focus moved elsewhere in between, the blur already cleared
+            // the restore and this check fails safe as well.
+            let still_focused =
+                cx.handle().focused_node().try_get_untracked().flatten() == Some(old_node);
+            if still_focused {
+                self.node_ref.focus();
+                self.focus.focused.set(self.node_ref.id());
+            }
         }
         let focus = self.focus.clone();
         let node_ref = self.node_ref.clone();
