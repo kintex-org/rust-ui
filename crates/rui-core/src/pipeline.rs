@@ -792,23 +792,21 @@ fn frame_root_inner(
             _ => true,
         }
     });
-    let needs_work = snapshot_changed
+    let changed = snapshot_changed
         || tree.force_frame
         || state.pending_frame
         || any_dirty
-        || animations_running
         || presence_exit_ready
-        // `animations_active` was set by the previous frame's `step_animations`.
-        // When true, this frame must run `step_animations` again to sample the
-        // animations and clean up finished ones; otherwise the flag would stay
-        // stale and `needs_frame()` would never return to idle.
-        || state.animations_active
         || state.scene.is_none()
         || !state.pending_layout_removals.is_empty()
         || !tree.pipeline.orphan_layout_removals.is_empty()
         || !state.access_removed.is_empty()
         || !tree.pipeline.orphan_access_removals.is_empty();
-    if !needs_work {
+    // `animations_active` was set by the previous frame's `step_animations`.
+    // When true, this frame must run `step_animations` again to sample the
+    // animations and clean up finished ones; otherwise the flag would stay
+    // stale and `needs_frame()` would never return to idle.
+    if !changed && !animations_running && !state.animations_active {
         return FrameOutput {
             scene: state.scene.clone().unwrap_or_default(),
             a11y: AccessUpdate::default(),
@@ -818,6 +816,11 @@ fn frame_root_inner(
         };
     }
     state.pending_frame = false;
+    // Without a change the frame only samples running animations. Work that an
+    // idle frame does not do then has nothing to find either, unless the frame
+    // itself changes something along the way.
+    let only_animations = !changed && state.presence_exits.is_empty();
+    let start_scroll_revision = tree.scroll_revision();
 
     // Animation stepping and presence exits run once per frame, after the
     // first style resolution (they detect changed transition targets in the
@@ -848,9 +851,11 @@ fn frame_root_inner(
         // frees their layout nodes as well.
         tree.pipeline.apply_deferred_removals(state);
 
-        state.interaction = InteractionStyle::refresh(tree, &state.interaction, &snapshot);
-        let style_ctx = StyleCtx::new(&state.interaction, &snapshot);
-        resolve_style_tree(tree, root, &root_inherited, false, false, false, &style_ctx);
+        if !only_animations || pass > 1 {
+            state.interaction = InteractionStyle::refresh(tree, &state.interaction, &snapshot);
+            let style_ctx = StyleCtx::new(&state.interaction, &snapshot);
+            resolve_style_tree(tree, root, &root_inherited, false, false, false, &style_ctx);
+        }
         if tree.clear_invalid_focus(&subtree_set) {
             snapshot.focused = tree.focus.focused().filter(|id| subtree_set.contains(id));
             snapshot.focus_visible = tree.focus.focus_visible();
@@ -883,7 +888,7 @@ fn frame_root_inner(
         }
 
         if pass == 1 {
-            anim_wakeup = step_animations(tree, state, &subtree_ids, now);
+            anim_wakeup = step_animations(tree, state, &subtree_ids, only_animations, now);
             presence_warmup_cleared = process_presence_exits(tree, state, now);
         }
 
@@ -1269,7 +1274,9 @@ fn frame_root_inner(
     );
 
     // Notify resize handlers about content-box size or scale changes.
-    dispatch_resize_events(tree, state, scale, &subtree_ids);
+    if !only_animations || layout_ran || pass > 1 {
+        dispatch_resize_events(tree, state, scale, &subtree_ids);
+    }
 
     let paint_dirty = state.scene.is_none()
         || subtree_ids.iter().any(|id| {
@@ -1403,7 +1410,25 @@ fn frame_root_inner(
     state.ime_area = ime_area;
 
     let final_focused = tree.focus.focused().filter(|id| subtree_set.contains(id));
-    let a11y = update_access(tree, state, &subtree_ids, final_focused, root);
+    let access_unchanged = only_animations
+        && state.presence_exits.is_empty()
+        && pass == 1
+        && !layout_ran
+        && !work_remaining
+        && !tree.force_frame
+        && final_focused == state.last_access_focus
+        && tree.scroll_revision() == start_scroll_revision
+        && state.access_removed.is_empty()
+        && tree.pipeline.orphan_access_removals.is_empty()
+        && !subtree_ids.iter().any(|id| {
+            tree.node(*id)
+                .is_some_and(|node| node.dirty.intersects(DirtyFlags::ACCESS))
+        });
+    let a11y = if access_unchanged {
+        AccessUpdate::default()
+    } else {
+        update_access(tree, state, &subtree_ids, final_focused, root)
+    };
     // Keep force_frame set when the loop hit its pass limit with work left,
     // or when a presence exit warmup was cleared and needs a follow-up frame
     // to check whether the subtree can be removed.
@@ -1432,6 +1457,7 @@ fn step_animations(
     tree: &mut UiTree,
     state: &mut RootState,
     subtree_ids: &[NodeId],
+    only_known: bool,
     now: Instant,
 ) -> Option<Instant> {
     let reduced_motion = tree.reduced_motion;
@@ -1440,6 +1466,11 @@ fn step_animations(
     let mut to_remove = Vec::new();
 
     for &id in subtree_ids {
+        // Every shown node with a transition or an animation got its state in
+        // the frame that resolved its style.
+        if only_known && !state.animations.contains_key(&id) {
+            continue;
+        }
         let Some(node) = tree.node(id) else {
             continue;
         };
@@ -3217,14 +3248,11 @@ fn refresh_canvas_draws(
     paint_bounds: &mut PaintBounds,
 ) {
     for id in subtree_ids {
-        let extracted = tree.node(*id).and_then(|node| {
-            if node.computed_style.display == Display::None {
-                return None;
+        let extracted = tree.node(*id).and_then(|node| match &node.kind {
+            NodeKind::Canvas(draw) if node.computed_style.display != Display::None => {
+                Some((draw.clone(), node.layout_content_size))
             }
-            match &node.kind {
-                NodeKind::Canvas(draw) => Some((draw.clone(), node.layout_content_size)),
-                _ => None,
-            }
+            _ => None,
         });
         let Some((draw, size)) = extracted else {
             continue;
@@ -3503,12 +3531,12 @@ fn prepare_editors(
         let Some(node) = tree.node(*id) else {
             continue;
         };
-        if node.computed_style.display == Display::None {
-            continue;
-        }
         let Some(editor_handle) = node.editor() else {
             continue;
         };
+        if node.computed_style.display == Display::None {
+            continue;
+        }
         let single_line = is_single_line(node);
         let content_width = (node.bounds.size.width
             - node.layout_padding.horizontal()
