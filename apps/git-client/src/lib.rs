@@ -8,4 +8,10 @@
 //! assert!(CliGit::new().open(std::path::Path::new(".")).is_ok());
 //! ```
 
+pub mod config;
 pub mod git;
+mod state;
+mod ui;
+pub mod worker;
+
+pub use state::AppState;
