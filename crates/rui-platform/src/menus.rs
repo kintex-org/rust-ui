@@ -45,6 +45,12 @@ use crate::native::{attach_hwnd, detach_hwnd};
 pub(crate) struct NativeMenus {
     menu: Option<muda::Menu>,
     tray: Option<tray_icon::TrayIcon>,
+    /// Menu spec given before the event loop ran; attached in `resumed` so
+    /// winit's `applicationDidFinishLaunching` cannot overwrite it with a
+    /// default menu.
+    pending_menu: Option<MenuSpec>,
+    /// Tray spec given before the event loop ran; created in `resumed`.
+    pending_tray: Option<TraySpec>,
     /// HWNDs of the windows the current menu is attached to.
     #[cfg(target_os = "windows")]
     menu_hwnds: Vec<isize>,
@@ -59,6 +65,8 @@ impl NativeMenus {
         Self {
             menu: None,
             tray: None,
+            pending_menu: None,
+            pending_tray: None,
             #[cfg(target_os = "windows")]
             menu_hwnds: Vec::new(),
             #[cfg(target_os = "windows")]
@@ -78,11 +86,28 @@ impl NativeMenus {
     /// translation failure keeps the previous menu intact. On Linux/BSD `Some`
     /// returns [`PlatformError::Unsupported`] because winit has no native menu
     /// bar handle there; `None` always succeeds.
-    pub(crate) fn set_menu(&mut self, menu: Option<MenuSpec>) -> Result<(), PlatformError> {
+    ///
+    /// When the event loop is not running yet (`running` is false), the spec
+    /// is validated and stored, and the native menu is attached in
+    /// [`attach_pending`](Self::attach_pending) once the loop resumes. This
+    /// keeps spec errors returnable before the loop starts while making sure
+    /// winit's `applicationDidFinishLaunching` cannot overwrite the menu with
+    /// its default menu on macOS.
+    pub(crate) fn set_menu(
+        &mut self,
+        menu: Option<MenuSpec>,
+        running: bool,
+    ) -> Result<(), PlatformError> {
         let Some(spec) = menu else {
+            self.pending_menu = None;
             self.clear_menu();
             return Ok(());
         };
+        validate_menu_spec(&spec)?;
+        if !running {
+            self.pending_menu = Some(spec);
+            return Ok(());
+        }
         let built = build_app_menu(&spec)?;
         self.clear_menu();
         self.attach_menu(&built)?;
@@ -94,18 +119,51 @@ impl NativeMenus {
         Ok(())
     }
 
+    /// Attaches the menu and tray stored before the event loop ran.
+    ///
+    /// Called from `resumed`, after winit's `applicationDidFinishLaunching`
+    /// on macOS installed any default menu, so the application's own menu
+    /// wins. Spec errors were already returned by [`set_menu`](Self::set_menu)
+    /// and [`set_tray`](Self::set_tray); only native construction errors can
+    /// surface here.
+    pub(crate) fn attach_pending(&mut self) -> Result<(), PlatformError> {
+        if let Some(spec) = self.pending_menu.take() {
+            let built = build_app_menu(&spec)?;
+            self.clear_menu();
+            self.attach_menu(&built)?;
+            #[cfg(target_os = "windows")]
+            self.accelerator.set(built.haccel());
+            self.menu = Some(built);
+        }
+        if let Some(spec) = self.pending_tray.take() {
+            self.tray = Some(build_tray(&spec)?);
+        }
+        Ok(())
+    }
+
     /// Replaces the tray icon; `None` removes it.
     ///
     /// The icon RGBA pixels and the context menu are validated before any
-    /// native object is created.
-    pub(crate) fn set_tray(&mut self, tray: Option<TraySpec>) -> Result<(), PlatformError> {
+    /// native object is created. When the event loop is not running yet, the
+    /// spec is stored and the icon is created in
+    /// [`attach_pending`](Self::attach_pending).
+    pub(crate) fn set_tray(
+        &mut self,
+        tray: Option<TraySpec>,
+        running: bool,
+    ) -> Result<(), PlatformError> {
         let Some(spec) = tray else {
+            self.pending_tray = None;
             // Dropping the tray icon removes it from the notification area.
             self.tray = None;
             return Ok(());
         };
-        let built = build_tray(&spec)?;
-        self.tray = Some(built);
+        validate_tray_spec(&spec)?;
+        if !running {
+            self.pending_tray = Some(spec);
+            return Ok(());
+        }
+        self.tray = Some(build_tray(&spec)?);
         Ok(())
     }
 
@@ -251,6 +309,34 @@ pub(crate) fn install_event_handlers(
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn build_app_menu(spec: &MenuSpec) -> Result<muda::Menu, PlatformError> {
     build_menu(spec)
+}
+
+/// Validates a menu spec without creating native objects, so spec errors
+/// still reach the caller before the event loop runs.
+fn validate_menu_spec(spec: &MenuSpec) -> Result<(), PlatformError> {
+    plan_menu(spec)?;
+    validate_menu_support()
+}
+
+/// macOS and Windows have a native menu bar handle to attach to.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn validate_menu_support() -> Result<(), PlatformError> {
+    Ok(())
+}
+
+/// winit on Linux/BSD exposes no native menu bar handle to attach a menu to.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+fn validate_menu_support() -> Result<(), PlatformError> {
+    Err(PlatformError::Unsupported(String::from(
+        "application menus on Linux/BSD (winit has no native menu bar handle; \
+         use a tray icon context menu instead)",
+    )))
 }
 
 /// winit on Linux/BSD exposes no native menu bar handle to attach a menu to.
@@ -868,10 +954,49 @@ mod tests {
     #[test]
     fn app_menu_is_unsupported_on_linux() {
         let mut menus = NativeMenus::new();
-        assert!(menus.set_menu(None).is_ok());
+        assert!(menus.set_menu(None, false).is_ok());
         let error = menus
-            .set_menu(Some(spec(vec![item("quit", "Quit", false, None)])))
+            .set_menu(Some(spec(vec![item("quit", "Quit", false, None)])), false)
             .unwrap_err();
         assert!(matches!(error, PlatformError::Unsupported(_)));
+    }
+
+    #[test]
+    fn set_menu_validates_early_and_defers_until_the_loop_runs() {
+        let mut menus = NativeMenus::new();
+        // An invalid spec fails before anything is deferred.
+        let error = menus
+            .set_menu(Some(spec(vec![item("", "Quit", false, None)])), false)
+            .unwrap_err();
+        assert!(error.to_string().contains("must not be empty"));
+        assert!(menus.pending_menu.is_none());
+
+        // A valid spec is stored without creating native objects. Deferral is
+        // what keeps this testable: muda panics when menus are created off
+        // the main thread on macOS.
+        menus
+            .set_menu(Some(spec(vec![item("quit", "Quit", false, None)])), false)
+            .unwrap();
+        assert!(menus.pending_menu.is_some());
+        assert!(menus.menu.is_none());
+
+        // Removing the menu again clears the deferred spec.
+        menus.set_menu(None, false).unwrap();
+        assert!(menus.pending_menu.is_none());
+    }
+
+    #[test]
+    fn set_tray_validates_early_and_defers_until_the_loop_runs() {
+        let mut menus = NativeMenus::new();
+        let error = menus.set_tray(Some(tray(0, 1, 0)), false).unwrap_err();
+        assert!(error.to_string().contains("dimensions must be positive"));
+        assert!(menus.pending_tray.is_none());
+
+        menus.set_tray(Some(tray(1, 1, 4)), false).unwrap();
+        assert!(menus.pending_tray.is_some());
+        assert!(menus.tray.is_none());
+
+        menus.set_tray(None, false).unwrap();
+        assert!(menus.pending_tray.is_none());
     }
 }

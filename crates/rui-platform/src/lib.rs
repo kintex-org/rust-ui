@@ -743,11 +743,11 @@ impl Platform for PlatformState {
     }
 
     fn set_menu(&mut self, menu: Option<MenuSpec>) -> Result<(), PlatformError> {
-        self.menus.set_menu(menu)
+        self.menus.set_menu(menu, self.running)
     }
 
     fn set_tray(&mut self, tray: Option<TraySpec>) -> Result<(), PlatformError> {
-        self.menus.set_tray(tray)
+        self.menus.set_tray(tray, self.running)
     }
 
     fn system_settings(&mut self) -> SystemSettings {
@@ -972,6 +972,14 @@ impl<A: AppHandler> ApplicationHandler<UserEvent> for Runner<A> {
         self.state.drain_pending(event_loop);
         if !self.started {
             self.started = true;
+            // Attach the menu and tray stored before the loop ran. On macOS
+            // this runs after applicationDidFinishLaunching, so winit's
+            // default menu cannot overwrite the application's own menu.
+            if let Err(error) = self.state.menus.attach_pending() {
+                self.state.fatal_error = Some(error);
+                event_loop.exit();
+                return;
+            }
             self.app.ready(&mut self.state);
         }
         self.after_callback(event_loop);
