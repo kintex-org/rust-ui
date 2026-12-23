@@ -661,3 +661,133 @@ fn theme_toggle_switches_the_classes() {
         .background_color;
     assert_ne!(light, dark, "the background follows the theme toggle");
 }
+
+/// Loading the next page appends a row without rebuilding the existing
+/// ones: the content closure depends only on the content kind, so the `For`
+/// keys keep their nodes.
+#[test]
+fn load_more_keeps_the_existing_rows() {
+    let harness = support::harness();
+    harness.fake.push_list(Ok(Page::new(
+        vec![Note::new(2, "Beta", "Text", false)],
+        1,
+        1,
+        2,
+    )));
+    harness.fake.push_list(Ok(Page::new(
+        vec![Note::new(1, "Alpha", "Text", false)],
+        2,
+        1,
+        2,
+    )));
+    harness.state.refresh();
+    let Some(mut app) = support::app(&harness.state) else {
+        return;
+    };
+    harness.run_all_jobs();
+    app.advance_time(Duration::ZERO).expect("frame");
+    let first_node = app
+        .query_one(&Query::by_test_id("note-row-2"))
+        .expect("first row")
+        .node_id();
+
+    app.click(Query::by_test_id("load-more"))
+        .expect("load more");
+    harness.run_all_jobs();
+    app.advance_time(Duration::ZERO).expect("frame");
+    let first = app
+        .query_one(&Query::by_test_id("note-row-2"))
+        .expect("first row after load more");
+    assert_eq!(first.node_id(), first_node, "the first row keeps its node");
+    assert_eq!(
+        app.query(&Query::by_test_id("note-row-1"))
+            .expect("query rows")
+            .len(),
+        1,
+        "the loaded page appended a row"
+    );
+}
+
+/// Saving a note updates its row in place: the row reads the title and
+/// preview reactively from the notes signal and keeps its node.
+#[test]
+fn saving_a_note_updates_its_row_in_place() {
+    let Some((harness, mut app)) = loaded_app(&["Alpha"]) else {
+        return;
+    };
+    let row_node = app
+        .query_one(&Query::by_test_id("note-row-1"))
+        .expect("row")
+        .node_id();
+
+    // Save through the state, as the edit dialog does.
+    harness.state.open_edit(1);
+    harness.state.update_draft(|editor| {
+        editor.title = String::from("Beta");
+        editor.body = String::from("New text");
+    });
+    harness
+        .fake
+        .push_update(Ok(Note::new(1, "Beta", "New text", false)));
+    harness.state.submit_editor();
+    harness.run_all_jobs();
+    app.advance_time(Duration::ZERO).expect("frame");
+
+    let row = app
+        .query_one(&Query::by_test_id("note-row-1"))
+        .expect("row after save");
+    assert_eq!(row.node_id(), row_node, "the row keeps its node");
+    assert_eq!(
+        app.query(&Query::by_text("Beta"))
+            .expect("query title")
+            .len(),
+        1,
+        "the row shows the new title"
+    );
+    assert_eq!(
+        app.query(&Query::by_text("New text"))
+            .expect("query preview")
+            .len(),
+        1,
+        "the row shows the new preview"
+    );
+    assert_eq!(
+        app.query(&Query::by_text("Alpha"))
+            .expect("query title")
+            .len(),
+        0,
+        "the old title is gone"
+    );
+}
+
+/// Deleting a note removes only its row; the other rows keep their nodes.
+#[test]
+fn delete_removes_only_the_deleted_row() {
+    let Some((harness, mut app)) = loaded_app(&["Alpha", "Beta"]) else {
+        return;
+    };
+    let keep_node = app
+        .query_one(&Query::by_test_id("note-row-2"))
+        .expect("second row")
+        .node_id();
+
+    // Confirm the delete directly on the state; the dialog flow is covered
+    // by delete_requires_confirmation.
+    harness.state.confirm_delete.set(Some(1));
+    harness.fake.push_delete(Ok(()));
+    harness.state.confirm_delete();
+    harness.run_all_jobs();
+    app.advance_time(Duration::ZERO).expect("frame");
+
+    assert_eq!(
+        app.query(&Query::by_test_id("note-row-1"))
+            .expect("query rows")
+            .len(),
+        0,
+        "the deleted row is gone"
+    );
+    let kept = app
+        .query_one(&Query::by_test_id("note-row-2"))
+        .expect("second row after delete");
+    assert_eq!(kept.node_id(), keep_node, "the other row keeps its node");
+}
