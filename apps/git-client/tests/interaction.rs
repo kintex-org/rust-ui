@@ -478,6 +478,36 @@ fn the_status_is_read_again_when_the_window_gets_the_focus() {
 }
 
 #[test]
+fn the_window_focus_is_noticed_before_anything_was_clicked() {
+    let Some(mut ui) = Ui::open(sample()) else {
+        return;
+    };
+    let before = ui.repo.with(|data| data.snapshots_read);
+    for focused in [false, true] {
+        ui.app
+            .input(InputEvent::Window(WindowEvent::Focused(focused)))
+            .expect("focus");
+        ui.settle();
+    }
+    assert_eq!(ui.repo.with(|data| data.snapshots_read), before + 1);
+}
+
+#[test]
+fn a_file_with_staged_and_unstaged_changes_is_counted_once() {
+    let Some(mut ui) = Ui::open(sample()) else {
+        return;
+    };
+    assert!(ui.has(Query::by_name("4 changed files")));
+    ui.repo.with(|data| {
+        let partly = data.snapshot.status.staged[0].clone();
+        data.snapshot.status.unstaged.push(partly);
+    });
+    ui.command("r", false);
+    assert!(ui.has(Query::by_test_id("unstaged-README.md")));
+    assert!(ui.has(Query::by_name("4 changed files")));
+}
+
+#[test]
 fn the_palette_runs_commands_and_switches_branches() {
     let Some(mut ui) = Ui::open(sample()) else {
         return;

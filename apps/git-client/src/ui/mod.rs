@@ -78,18 +78,15 @@ fn follow_theme(state: &AppState, tree: TreeHandle) {
     });
 }
 
-/// The tree loses its focus while the window is in the background, so getting it
-/// back means files may have changed elsewhere.
+/// Getting the window back means files may have changed elsewhere.
 fn refresh_on_focus(state: &AppState, tree: &TreeHandle) {
-    let focused = tree.focused_node();
+    let focused = tree.window_focused();
     let had_focus = Cell::new(true);
     let state = state.clone();
     effect(move || {
-        let has_focus = focused.get().is_some();
-        if has_focus && !had_focus.replace(has_focus) {
+        let has_focus = focused.get();
+        if !had_focus.replace(has_focus) && has_focus {
             rui::reactive::untrack(|| state.refresh_on_focus());
-        } else {
-            had_focus.set(has_focus);
         }
     });
 }

@@ -1,5 +1,6 @@
 //! Repository switcher, views and branches.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use rui::events::{InputEvent, Key, KeyState, NamedKey};
@@ -56,10 +57,13 @@ pub(crate) fn sidebar(state: AppState) -> impl View {
             .cloned()
             .collect::<Vec<_>>()
     });
-    let changed = move || {
+    // A file with staged and unstaged changes is still one file.
+    let changed = memo(move || {
         let snapshot = snapshot.get();
-        snapshot.status.staged.len() + snapshot.status.unstaged.len()
-    };
+        let status = &snapshot.status;
+        let files = status.staged.iter().chain(&status.unstaged);
+        files.map(|file| &file.path).collect::<HashSet<_>>().len()
+    });
     let changes = state.clone();
     let history = state.clone();
     let new_branch = state.clone();
@@ -83,10 +87,15 @@ pub(crate) fn sidebar(state: AppState) -> impl View {
                                     "Changes"
                                 </SidebarMenuButton>
                                 <SidebarMenuBadge>
-                                    {move || {
-                                        let count = changed();
-                                        if count == 0 { String::new() } else { count.to_string() }
-                                    }}
+                                    <span
+                                        test_id="changes-count"
+                                        label={move || format!("{} changed files", changed.get())}
+                                    >
+                                        {move || {
+                                            let count = changed.get();
+                                            if count == 0 { String::new() } else { count.to_string() }
+                                        }}
+                                    </span>
                                 </SidebarMenuBadge>
                             </SidebarMenuItem>
                             <SidebarMenuItem>
