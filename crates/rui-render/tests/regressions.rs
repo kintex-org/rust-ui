@@ -2,13 +2,16 @@
 
 mod common;
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use common::{DummyText, assert_pixel, background_layer, expect_ok, pixel, quad, renderer, scene};
 use rui_core::geom::{Affine, Corners, Insets, Point, Rect, Size};
 use rui_core::scene::{
-    Border, Brush, Clip, GlyphRun, Image, ImagePrimitive, ImageSource, Layer, LayerId,
-    PositionedGlyph, Quad, Scene, SceneItem, Shadow,
+    Border, Brush, Clip, GlyphRun, Image, ImagePrimitive, ImageSource, Layer, LayerId, LineCap,
+    LineJoin, PathCommand, PathPrimitive, PositionedGlyph, Quad, Scene, SceneItem, Shadow, Stroke,
+    Surface, SurfaceId,
 };
 use rui_core::traits::{FontId, GlyphBitmap, GlyphFormat, RenderError, Renderer};
 use rui_render::WgpuRenderer;
@@ -1053,5 +1056,469 @@ fn oversized_offscreen_layer_is_clamped_instead_of_failing() {
     assert!(
         result.is_ok(),
         "oversized offscreen layer must not fail the frame: {result:?}"
+    );
+}
+
+/// Stroked path item helper.
+fn stroked_path(
+    commands: Vec<PathCommand>,
+    width: f32,
+    color: Rgba,
+    cap: LineCap,
+    join: LineJoin,
+) -> SceneItem {
+    SceneItem::Path(PathPrimitive {
+        commands,
+        fill: None,
+        stroke: Some(Stroke {
+            width,
+            color,
+            line_cap: cap,
+            line_join: join,
+        }),
+    })
+}
+
+#[test]
+fn stroked_horizontal_line_survives_group_opacity() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let mut text = DummyText::new();
+    // A lone horizontal line has zero command height; the layer bounds must
+    // pad for the stroke before checking for empty, or the offscreen pass
+    // that group opacity requires drops the line.
+    let mut scene = full_background(64.0, 64.0);
+    let mut layer = Layer::new(LayerId(1));
+    layer.opacity = 0.5;
+    layer.items.push(stroked_path(
+        vec![
+            PathCommand::MoveTo(Point::new(8.0, 32.0)),
+            PathCommand::LineTo(Point::new(56.0, 32.0)),
+        ],
+        4.0,
+        RED,
+        LineCap::Round,
+        LineJoin::Round,
+    ));
+    scene.push_layer(layer);
+    let image = capture(&mut renderer, &mut text, &scene, 64.0, 64.0);
+    assert_pixel(
+        pixel(&image, 32, 32),
+        [255, 128, 128, 255],
+        3,
+        "half-opacity stroked horizontal line",
+    );
+    assert_pixel(pixel(&image, 32, 20), OPAQUE_WHITE, 0, "above the line");
+}
+
+#[test]
+fn path_wider_than_the_max_dimension_is_cropped_to_the_target() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let mut text = DummyText::new();
+    // A 5220 px wide line exceeds the 4096 px bitmap limit; the visible part
+    // in the 200x100 target must still be drawn instead of skipped.
+    let mut items = vec![SceneItem::Quad(quad(0.0, 0.0, 200.0, 100.0, WHITE))];
+    items.push(stroked_path(
+        vec![
+            PathCommand::MoveTo(Point::new(-100.0, 50.0)),
+            PathCommand::LineTo(Point::new(5120.0, 50.0)),
+        ],
+        4.0,
+        RED,
+        LineCap::Round,
+        LineJoin::Round,
+    ));
+    let image = capture(&mut renderer, &mut text, &scene(items), 200.0, 100.0);
+    assert_pixel(
+        pixel(&image, 100, 50),
+        OPAQUE_RED,
+        3,
+        "visible part of huge line",
+    );
+    assert_pixel(
+        pixel(&image, 100, 20),
+        OPAQUE_WHITE,
+        0,
+        "above the huge line",
+    );
+}
+
+#[test]
+fn miter_join_tip_is_not_clipped() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let mut text = DummyText::new();
+    // The sharp corner's miter tip reaches ~8.9 px above the vertex with a
+    // width-8 stroke, beyond the old half-width plus one pixel pad of 5 px.
+    let mut items = vec![SceneItem::Quad(quad(0.0, 0.0, 64.0, 64.0, WHITE))];
+    items.push(stroked_path(
+        vec![
+            PathCommand::MoveTo(Point::new(-18.0, 110.0)),
+            PathCommand::LineTo(Point::new(32.0, 10.0)),
+            PathCommand::LineTo(Point::new(82.0, 110.0)),
+        ],
+        8.0,
+        Rgba::BLACK,
+        LineCap::Butt,
+        LineJoin::Miter,
+    ));
+    let image = capture(&mut renderer, &mut text, &scene(items), 64.0, 64.0);
+    assert_pixel(
+        pixel(&image, 32, 3),
+        [0, 0, 0, 255],
+        10,
+        "miter tip above vertex",
+    );
+    assert_pixel(pixel(&image, 32, 30), OPAQUE_WHITE, 0, "inside the open V");
+}
+
+fn surface_texture(
+    renderer: &WgpuRenderer,
+    label: &str,
+    format: wgpu::TextureFormat,
+    view_formats: &[wgpu::TextureFormat],
+    sample_count: u32,
+    array_layers: u32,
+) -> wgpu::Texture {
+    renderer.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: array_layers,
+        },
+        mip_level_count: 1,
+        sample_count,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats,
+        texture_binding_view_dimension: None,
+    })
+}
+
+fn register_solid_surface(renderer: &mut WgpuRenderer, id: SurfaceId, rgba: [u8; 4]) {
+    let texture = surface_texture(
+        renderer,
+        "regression surface",
+        wgpu::TextureFormat::Rgba8Unorm,
+        &[],
+        1,
+        1,
+    );
+    let mut data = Vec::with_capacity(4 * 4 * 4);
+    for _ in 0..4 * 4 {
+        data.extend_from_slice(&rgba);
+    }
+    renderer.queue().write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4 * 4),
+            rows_per_image: Some(4),
+        },
+        wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+    );
+    renderer
+        .register_surface(id, Arc::new(texture))
+        .expect("register surface");
+}
+
+#[test]
+fn surface_rejects_multisampled_texture_with_error() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let texture = surface_texture(
+        &renderer,
+        "multisampled surface",
+        wgpu::TextureFormat::Rgba8Unorm,
+        &[],
+        4,
+        1,
+    );
+    match renderer.register_surface(SurfaceId(9001), Arc::new(texture)) {
+        Err(RenderError::Other(message)) => assert!(
+            message.contains("sample"),
+            "error should name the sample count: {message}"
+        ),
+        other => panic!("expected a clear error, got {other:?}"),
+    }
+    assert!(!renderer.has_surface(SurfaceId(9001)));
+}
+
+#[test]
+fn surface_rejects_array_texture_with_error() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let texture = surface_texture(
+        &renderer,
+        "array surface",
+        wgpu::TextureFormat::Rgba8Unorm,
+        &[],
+        1,
+        2,
+    );
+    match renderer.register_surface(SurfaceId(9002), Arc::new(texture)) {
+        Err(RenderError::Other(message)) => assert!(
+            message.contains("array"),
+            "error should name the array layers: {message}"
+        ),
+        other => panic!("expected a clear error, got {other:?}"),
+    }
+    assert!(!renderer.has_surface(SurfaceId(9002)));
+}
+
+#[test]
+fn surface_rejects_srgb_texture_without_matching_view_format() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    // An sRGB texture whose descriptor does not list the non-sRGB view format:
+    // the renderer needs that view for sRGB-space blending, and wgpu would
+    // panic on the reinterpreted view without an error scope.
+    let texture = surface_texture(
+        &renderer,
+        "srgb surface without view formats",
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        &[],
+        1,
+        1,
+    );
+    match renderer.register_surface(SurfaceId(9003), Arc::new(texture)) {
+        Err(RenderError::Other(message)) => assert!(
+            message.contains("sampled"),
+            "error should explain the view failure: {message}"
+        ),
+        other => panic!("expected a clear error, got {other:?}"),
+    }
+    assert!(!renderer.has_surface(SurfaceId(9003)));
+}
+
+#[test]
+fn surface_accepts_srgb_texture_with_matching_view_format() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let texture = surface_texture(
+        &renderer,
+        "srgb surface with view format",
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        &[wgpu::TextureFormat::Rgba8Unorm],
+        1,
+        1,
+    );
+    renderer
+        .register_surface(SurfaceId(9004), Arc::new(texture))
+        .expect("srgb texture with the non-sRGB view format listed registers");
+    assert!(renderer.has_surface(SurfaceId(9004)));
+}
+
+#[test]
+fn paint_target_is_clamped_to_the_device_limit() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let limit = renderer.device().limits().max_texture_dimension_2d;
+    let mut text = DummyText::new();
+    let id = SurfaceId(9010);
+    let seen = Rc::new(Cell::new((0u32, 0u32)));
+    let seen_in_paint = Rc::clone(&seen);
+    rui_render::surface_paint::register_surface_paint(
+        id,
+        move |cx| {
+            seen_in_paint.set((cx.width, cx.height));
+            let _pass = cx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("paint clamp test"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: cx.target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 1.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            Ok(())
+        },
+        || {},
+    );
+    // A surface rect twice the device texture limit wide: the paint target
+    // must be clamped instead of panicking in texture creation, and the drawn
+    // rectangle must stay the logical rect.
+    let mut scene = Scene::new();
+    let mut layer = Layer::new(LayerId::ROOT);
+    layer.items.push(SceneItem::Surface(Surface {
+        id,
+        rect: Rect::new(0.0, 0.0, (limit * 2) as f32, 8.0),
+        radii: Corners::ZERO,
+        opacity: 1.0,
+    }));
+    scene.push_layer(layer);
+    let image = capture(&mut renderer, &mut text, &scene, 16.0, 16.0);
+    let (width, height) = seen.get();
+    assert!(
+        (1..=limit).contains(&width),
+        "paint width {width} must be clamped to the limit {limit}"
+    );
+    assert!(
+        (1..=8).contains(&height),
+        "paint height {height} must stay within the requested 8"
+    );
+    assert_pixel(
+        pixel(&image, 4, 4),
+        OPAQUE_RED,
+        2,
+        "painted surface covers its rect",
+    );
+    assert_pixel(
+        pixel(&image, 4, 12),
+        TRANSPARENT,
+        0,
+        "outside the drawn rect stays empty",
+    );
+    assert!(rui_render::surface_paint::unregister_surface_paint(id));
+}
+
+#[test]
+fn scaled_image_edge_over_white_stays_white() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let mut text = DummyText::new();
+    // 2x1 image: half-transparent white next to fully transparent, drawn
+    // scaled up so bilinear filtering blends across the texel boundary.
+    let source = ImageSource::Rgba(Arc::new(Image::new(
+        2,
+        1,
+        vec![255u8, 255, 255, 128, 0, 0, 0, 0],
+    )));
+    let mut scene = full_background(8.0, 4.0);
+    let mut layer = Layer::new(LayerId(1));
+    layer.items.push(image_item(
+        Rect::new(0.0, 0.0, 8.0, 4.0),
+        Corners::ZERO,
+        source,
+        ObjectFit::Fill,
+    ));
+    scene.push_layer(layer);
+    let image = capture(&mut renderer, &mut text, &scene, 8.0, 4.0);
+    // Premultiplied upload keeps the filtered edge at 255 over white;
+    // straight-alpha filtering would darken it to about 225.
+    for x in [3u32, 4] {
+        for y in [0u32, 3] {
+            assert_pixel(
+                pixel(&image, x, y),
+                OPAQUE_WHITE,
+                6,
+                &format!("filtered edge pixel ({x}, {y})"),
+            );
+        }
+    }
+}
+
+#[test]
+fn solid_images_keep_exact_colors_with_premultiplied_upload() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let mut text = DummyText::new();
+    // Opaque pixels are unchanged by premultiplication.
+    let opaque = scene(vec![image_item(
+        Rect::new(0.0, 0.0, 2.0, 2.0),
+        Corners::ZERO,
+        ImageSource::Rgba(Arc::new(Image::new(
+            2,
+            2,
+            [12u8, 34, 56, 255].repeat(4).to_vec(),
+        ))),
+        ObjectFit::Fill,
+    )]);
+    let image = capture(&mut renderer, &mut text, &opaque, 2.0, 2.0);
+    assert_pixel(
+        pixel(&image, 1, 1),
+        [12, 34, 56, 255],
+        1,
+        "opaque image pixel stays exact",
+    );
+
+    // A half-transparent solid over a transparent target round-trips through
+    // the premultiplied upload and the unpremultiplying readback.
+    let half = scene(vec![image_item(
+        Rect::new(0.0, 0.0, 2.0, 2.0),
+        Corners::ZERO,
+        ImageSource::Rgba(Arc::new(Image::new(
+            2,
+            2,
+            [200u8, 100, 50, 128].repeat(4).to_vec(),
+        ))),
+        ObjectFit::Fill,
+    )]);
+    let image = capture(&mut renderer, &mut text, &half, 2.0, 2.0);
+    assert_pixel(
+        pixel(&image, 1, 1),
+        [200, 100, 50, 128],
+        2,
+        "half-transparent image pixel keeps its color",
+    );
+}
+
+#[test]
+fn surface_opacity_scales_the_drawn_texture() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let mut text = DummyText::new();
+    register_solid_surface(&mut renderer, SurfaceId(9020), [255, 0, 0, 255]);
+    let surface_scene = |opacity: f32| {
+        let mut scene = full_background(8.0, 8.0);
+        let mut layer = Layer::new(LayerId(1));
+        layer.items.push(SceneItem::Surface(Surface {
+            id: SurfaceId(9020),
+            rect: Rect::new(0.0, 0.0, 8.0, 8.0),
+            radii: Corners::ZERO,
+            opacity,
+        }));
+        scene.push_layer(layer);
+        scene
+    };
+    // 0.25 * opaque red over white: r = 0.25 + 0.75 = 1.0, g/b = 0.75 * 255.
+    let faded = capture(&mut renderer, &mut text, &surface_scene(0.25), 8.0, 8.0);
+    assert_pixel(
+        pixel(&faded, 4, 4),
+        [255, 191, 191, 255],
+        2,
+        "surface drawn at 0.25 opacity",
+    );
+    let solid = capture(&mut renderer, &mut text, &surface_scene(1.0), 8.0, 8.0);
+    assert_pixel(
+        pixel(&solid, 4, 4),
+        OPAQUE_RED,
+        2,
+        "surface drawn at full opacity",
     );
 }

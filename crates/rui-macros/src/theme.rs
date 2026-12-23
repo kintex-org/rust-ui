@@ -18,6 +18,7 @@ pub const RUI3003_THEME_ERROR: &str = "RUI3003";
 pub const RUI3004_VARIANTS_SYNTAX: &str = "RUI3004";
 pub const RUI3005_COMPONENT_ERROR: &str = "RUI3005";
 pub const RUI3006_STORY_STORE_ERROR: &str = "RUI3006";
+pub const RUI3007_UNKNOWN_ROLE: &str = "RUI3007";
 
 #[derive(Clone)]
 pub struct ThemeContext {

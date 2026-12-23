@@ -41,8 +41,8 @@ use std::rc::Rc;
 use rui_core::access::AccessRole;
 use rui_core::events::{Event, InputEvent};
 use rui_core::reactive::{
-    Callback, IntoCallback, IntoProp, Prop, Signal, on_cleanup, provide_context, signal,
-    use_context,
+    Callback, IntoCallback, IntoProp, Memo, Prop, Signal, memo, on_cleanup, provide_context,
+    signal, use_context,
 };
 use rui_core::view::{Children, NodeRef, SourceLocation, View, component};
 use rui_style::Class;
@@ -59,6 +59,9 @@ struct ToggleGroupContext {
     group: RovingGroup,
     /// The item that has the keyboard focus.
     focused: Signal<Option<String>>,
+    /// The one tab stop of the group, computed once per change in a memo so
+    /// every item binding only compares its value with it.
+    tab_stop: Memo<Option<String>>,
 }
 
 impl ToggleGroupContext {
@@ -77,20 +80,6 @@ impl ToggleGroupContext {
             next.push(String::from(value));
         }
         (self.value.write)(next);
-    }
-
-    /// Returns whether Tab reaches the group at this item. The focused item
-    /// comes first, so Tab leaves the group instead of moving inside it.
-    fn is_tab_stop(&self, value: &str) -> bool {
-        let focused = self.focused.get();
-        let pressed = self.value.read.get();
-        let items = self.group.items();
-        let enabled = || items.iter().filter(|item| !item.disabled.get());
-        enabled()
-            .find(|item| focused.as_ref() == Some(&item.value))
-            .or_else(|| enabled().find(|item| pressed.contains(&item.value)))
-            .or_else(|| enabled().next())
-            .is_some_and(|item| item.value == value)
     }
 }
 
@@ -403,12 +392,42 @@ pub fn Root(props: RootProps) -> impl View {
         SourceLocation::new(file!(), line!(), column!()),
         move || {
             let disabled = props.disabled;
+            let value = controllable(props.value, props.default_value, props.on_change);
+            let group =
+                RovingGroup::with_direction(props.orientation, props.loops, props.direction);
+            let focused = signal(None);
+            // The tab stop is computed once per change for the whole group:
+            // the focused enabled item, then a pressed enabled item, then the
+            // first enabled item. Every item binding only compares its value
+            // with it, instead of cloning and scanning the group.
+            let tab_stop = {
+                let group = group.clone();
+                let read = value.read.clone();
+                memo(move || {
+                    let focused = focused.get();
+                    let pressed = read.get();
+                    group.with_items(|items| {
+                        let enabled = |item: &&RovingItem| !item.disabled.get();
+                        items
+                            .iter()
+                            .find(|item| enabled(item) && focused.as_ref() == Some(&item.value))
+                            .or_else(|| {
+                                items
+                                    .iter()
+                                    .find(|item| enabled(item) && pressed.contains(&item.value))
+                            })
+                            .or_else(|| items.iter().find(|item| enabled(item)))
+                            .map(|item| item.value.clone())
+                    })
+                })
+            };
             provide_context(ToggleGroupContext {
-                value: controllable(props.value, props.default_value, props.on_change),
+                value,
                 multiple: props.multiple,
                 disabled: disabled.clone(),
-                group: RovingGroup::with_direction(props.orientation, props.loops, props.direction),
-                focused: signal(None),
+                group,
+                focused,
+                tab_stop,
             });
 
             PartRoot::new(props.as_child)
@@ -711,7 +730,10 @@ pub fn Item(props: ItemProps) -> impl View {
                     let context = context.clone();
                     let value = value.clone();
                     move || {
-                        if context.is_tab_stop(&value) {
+                        // The focused item is the tab stop, then a pressed
+                        // item, then the first enabled one; the tab stop is
+                        // computed once per group in a memo.
+                        if context.tab_stop.get().as_deref() == Some(value.as_str()) {
                             "0"
                         } else {
                             "-1"

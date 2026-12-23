@@ -462,6 +462,14 @@ const EXPLANATIONS: &[(&str, Explanation)] = &[
         },
     ),
     (
+        "RUI3007",
+        Explanation {
+            title: "unknown role",
+            description: "The role attribute of a view! element is a string literal that names no known accessibility role. Known literals become the explicit role; dynamic values are resolved at runtime and fall back to the implicit tag role.",
+            example: "role=\"buton\" → role=\"button\"",
+        },
+    ),
+    (
         "RUI8800",
         Explanation {
             title: "inspect set_class target has no source location",
