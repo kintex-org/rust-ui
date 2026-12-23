@@ -8202,6 +8202,72 @@ fn parse_bool(value: &str) -> Option<bool> {
     }
 }
 
+/// Implicit accessibility roles of intrinsic tags as (tag, role variant) pairs.
+///
+/// `view!` gives an intrinsic element without an explicit `role` attribute the
+/// role of its tag, and hot reload applies the same table to inserted
+/// subtrees. The table mirrors `rui_template::TAG_ROLES` (rui-core cannot
+/// depend on rui-template); a test in the `rui` facade compares both tables.
+///
+/// # Example
+///
+/// ```
+/// use rui_core::tree::TAG_ROLES;
+/// assert!(TAG_ROLES.contains(&("button", "Button")));
+/// assert!(!TAG_ROLES.iter().any(|(tag, _)| *tag == "div"));
+/// ```
+pub const TAG_ROLES: &[(&str, &str)] = &[
+    ("button", "Button"),
+    ("a", "Link"),
+    ("h1", "Heading"),
+    ("h2", "Heading"),
+    ("h3", "Heading"),
+    ("h4", "Heading"),
+    ("h5", "Heading"),
+    ("h6", "Heading"),
+    ("p", "Paragraph"),
+    ("nav", "Region"),
+    ("main", "Region"),
+    ("section", "Region"),
+    ("article", "Region"),
+    ("header", "Region"),
+    ("footer", "Region"),
+    ("aside", "Region"),
+    ("form", "Region"),
+    ("ul", "List"),
+    ("ol", "List"),
+    ("li", "ListItem"),
+    ("table", "Table"),
+    ("tr", "Row"),
+    ("td", "Cell"),
+    ("th", "ColumnHeader"),
+    ("input", "TextInput"),
+    ("textarea", "MultilineTextInput"),
+    ("select", "ComboBox"),
+    ("dialog", "Dialog"),
+    ("progress", "ProgressIndicator"),
+    ("hr", "Separator"),
+    ("output", "Status"),
+];
+
+/// Returns the implicit accessibility role of an intrinsic tag.
+///
+/// # Example
+///
+/// ```
+/// use rui_core::access::AccessRole;
+/// use rui_core::tree::tag_access_role;
+/// assert_eq!(tag_access_role("button"), Some(AccessRole::Button));
+/// assert_eq!(tag_access_role("h1"), Some(AccessRole::Heading));
+/// assert_eq!(tag_access_role("div"), None);
+/// ```
+pub fn tag_access_role(tag: &str) -> Option<AccessRole> {
+    TAG_ROLES
+        .iter()
+        .find(|(candidate, _)| *candidate == tag)
+        .and_then(|(_, role)| role_from_name(role))
+}
+
 pub(crate) fn role_from_name(name: &str) -> Option<AccessRole> {
     let role = match name.trim().to_ascii_lowercase().as_str() {
         "button" => AccessRole::Button,
@@ -8211,6 +8277,9 @@ pub(crate) fn role_from_name(name: &str) -> Option<AccessRole> {
         "switch" => AccessRole::Switch,
         "slider" => AccessRole::Slider,
         "textbox" | "textinput" | "searchbox" => AccessRole::TextInput,
+        "textarea" | "multilinetextinput" | "multiline-text-input" => {
+            AccessRole::MultilineTextInput
+        }
         "link" => AccessRole::Link,
         "heading" => AccessRole::Heading,
         "img" | "image" => AccessRole::Image,
@@ -8237,7 +8306,7 @@ pub(crate) fn role_from_name(name: &str) -> Option<AccessRole> {
         "combobox" => AccessRole::ComboBox,
         "listbox" => AccessRole::ListBox,
         "option" => AccessRole::Option,
-        "progressbar" => AccessRole::ProgressIndicator,
+        "progressbar" | "progressindicator" | "progress-indicator" => AccessRole::ProgressIndicator,
         "separator" => AccessRole::Separator,
         "splitter" => AccessRole::Splitter,
         "group" => AccessRole::Group,

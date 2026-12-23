@@ -47,8 +47,9 @@ use crate::reactive::Prop;
 use crate::scene::ImageSrc;
 use crate::tree::{
     AttributeBinding, ClassBinding, DirtyFlags, Node, NodeId, NodeKind, UiTree, role_from_name,
+    tag_access_role,
 };
-use crate::view::{AnyView, SourceLocation, div, rich_text, text};
+use crate::view::{AnyView, SourceLocation, div, img, rich_text, svg, text};
 
 /// A baseline source position together with the file name it came from.
 ///
@@ -353,10 +354,10 @@ pub enum HotStaticChild {
 
 /// Complete description of a static intrinsic subtree to build at runtime.
 ///
-/// Every element mounts as a plain element node with the given class,
-/// attributes, and children. The tag name is informational: compiled templates
-/// build every intrinsic element the same way, so an inserted subtree does not
-/// reintroduce tag information the baseline build dropped.
+/// The subtree mounts with the same builders the baseline macro expansion
+/// uses: `<text>`, `<img>` and `<svg>` become text, image and SVG nodes with
+/// their content from the children or attributes, and every other tag becomes
+/// a `div` node with the implicit role of its tag ([`TAG_ROLES`](crate::tree::TAG_ROLES)).
 ///
 /// # Example
 ///
@@ -1757,16 +1758,90 @@ fn replace_class_segment(source: &str, old: &str, new: &str) -> Option<String> {
 }
 
 /// Builds a mountable view from a static subtree description.
+///
+/// The element is built with the same builder the baseline macro expansion
+/// uses: `<text>`, `<img>` and `<svg>` become text, image and SVG nodes, and
+/// every other intrinsic tag becomes a `div` with the implicit role of its
+/// tag. What the description cannot express returns an error, so the caller
+/// reports the patch as unsupported and a rebuild follows.
 fn hot_static_view(spec: &HotStaticElement) -> Result<AnyView, String> {
-    let mut element = if spec.tag == "rich_text" {
-        rich_text()
-    } else {
-        div()
+    let mut element = match spec.tag.as_str() {
+        "text" => {
+            let content = match spec.children.as_slice() {
+                [] => String::new(),
+                [HotStaticChild::Text(content)] => content.clone(),
+                _ => {
+                    return Err(String::from(
+                        "<text> expects exactly one text child; a rebuild is required",
+                    ));
+                }
+            };
+            text(content)
+        }
+        "img" => {
+            let mut src = None;
+            let mut alt = None;
+            for attr in &spec.attributes {
+                match attr.name.as_str() {
+                    "src" => src = attr.value.as_attribute_value(),
+                    "alt" => alt = attr.value.as_attribute_value(),
+                    _ => {}
+                }
+            }
+            let (Some(src), Some(alt)) = (src, alt) else {
+                return Err(String::from(
+                    "<img> requires `src` and `alt` attributes; a rebuild is required",
+                ));
+            };
+            if !spec.children.is_empty() {
+                return Err(String::from(
+                    "<img> does not accept children; a rebuild is required",
+                ));
+            }
+            img(src, alt)
+        }
+        "svg" => {
+            let mut markup = None;
+            for attr in &spec.attributes {
+                if attr.name == "src" || attr.name == "markup" {
+                    markup = attr.value.as_attribute_value();
+                }
+            }
+            let markup = match markup {
+                Some(markup) => markup,
+                None => match spec.children.as_slice() {
+                    [] => String::new(),
+                    [HotStaticChild::Text(content)] => content.clone(),
+                    _ => {
+                        return Err(String::from(
+                            "<svg> expects a single markup child or `src` attribute; a rebuild is required",
+                        ));
+                    }
+                },
+            };
+            svg(markup)
+        }
+        "rich_text" => rich_text(),
+        tag => {
+            let element = div();
+            match tag_access_role(tag) {
+                Some(role) => element.role(role),
+                None => element,
+            }
+        }
     };
     if let Some(class) = &spec.class {
         element = element.class(parse_hot_class(class)?);
     }
     for attr in &spec.attributes {
+        let consumed = match spec.tag.as_str() {
+            "img" => matches!(attr.name.as_str(), "src" | "alt"),
+            "svg" => matches!(attr.name.as_str(), "src" | "markup"),
+            _ => false,
+        };
+        if consumed {
+            continue;
+        }
         let Some(value) = attr.value.as_attribute_value() else {
             continue;
         };
@@ -1780,11 +1855,13 @@ fn hot_static_view(spec: &HotStaticElement) -> Result<AnyView, String> {
             name => element.attr(name.to_string(), value),
         };
     }
-    for child in &spec.children {
-        element = match child {
-            HotStaticChild::Text(content) => element.child(text(content.clone())),
-            HotStaticChild::Element(spec) => element.child(hot_static_view(spec)?),
-        };
+    if !matches!(spec.tag.as_str(), "text" | "img" | "svg") {
+        for child in &spec.children {
+            element = match child {
+                HotStaticChild::Text(content) => element.child(text(content.clone())),
+                HotStaticChild::Element(spec) => element.child(hot_static_view(spec)?),
+            };
+        }
     }
     Ok(AnyView::new(element))
 }
@@ -2279,6 +2356,101 @@ mod tests {
         assert!(report.is_complete(), "{report:?}");
         assert_eq!(tree.node(root).unwrap().children().len(), 1);
         assert!(tree.node(children[1]).is_none());
+    }
+
+    #[test]
+    fn inserted_subtrees_keep_their_tag_roles_and_node_kinds() {
+        let location = SourceLocation::new("app.rs", 2, 5);
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(element(location, "flex"));
+        let list = HotChildList::new(HotParent::Element {
+            location: class_target(location),
+        });
+        let leaf = |tag: &str, attributes: Vec<HotStaticAttr>, children: Vec<HotStaticChild>| {
+            HotStaticElement {
+                tag: String::from(tag),
+                class: None,
+                attributes,
+                children,
+            }
+        };
+        let text_child = |content: &str| HotStaticChild::Text(String::from(content));
+        let subtrees = vec![
+            leaf("button", Vec::new(), vec![text_child("Save")]),
+            leaf("h1", Vec::new(), vec![text_child("Title")]),
+            leaf(
+                "img",
+                vec![
+                    HotStaticAttr {
+                        name: String::from("alt"),
+                        value: HotAttrValue::Text(String::from("A")),
+                    },
+                    HotStaticAttr {
+                        name: String::from("src"),
+                        value: HotAttrValue::Text(String::from("a.png")),
+                    },
+                ],
+                Vec::new(),
+            ),
+            leaf("svg", Vec::new(), vec![text_child("<svg/>")]),
+            leaf("text", Vec::new(), vec![text_child("Hello")]),
+        ];
+        let patches: Vec<HotPatch> = subtrees
+            .into_iter()
+            .enumerate()
+            .map(|(index, subtree)| HotPatch::InsertSubtree {
+                parent: list.clone(),
+                index: index as u32,
+                subtree,
+            })
+            .collect();
+        let report = tree.apply_hot_patches(patches);
+        assert!(report.is_complete(), "{report:?}");
+        let children = tree.node(root).unwrap().children().to_vec();
+        assert_eq!(children.len(), 5);
+        assert_eq!(
+            tree.node(children[0]).unwrap().role(),
+            Some(AccessRole::Button),
+            "an inserted <button> keeps its implicit role"
+        );
+        assert_eq!(
+            tree.node(children[1]).unwrap().role(),
+            Some(AccessRole::Heading)
+        );
+        assert!(
+            matches!(
+                tree.node(children[2]).unwrap().kind(),
+                NodeKind::Image { .. }
+            ),
+            "an inserted <img> mounts as an image node"
+        );
+        match tree.node(children[3]).unwrap().kind() {
+            NodeKind::Svg { markup } => assert_eq!(markup.get(), "<svg/>"),
+            other => panic!("expected an SVG node, got {other:?}"),
+        }
+        assert_eq!(text_content(&tree, children[4]).as_deref(), Some("Hello"));
+    }
+
+    #[test]
+    fn inserted_img_without_src_is_unsupported() {
+        let location = SourceLocation::new("app.rs", 2, 5);
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(element(location, "flex"));
+        let report = tree.apply_hot_patches([HotPatch::InsertSubtree {
+            parent: HotChildList::new(HotParent::Element {
+                location: class_target(location),
+            }),
+            index: 0,
+            subtree: HotStaticElement {
+                tag: String::from("img"),
+                class: None,
+                attributes: Vec::new(),
+                children: Vec::new(),
+            },
+        }]);
+        assert_eq!(report.applied().len(), 0);
+        assert_eq!(report.unsupported().len(), 1);
+        assert_eq!(tree.node(root).unwrap().children().len(), 0);
     }
 
     #[test]

@@ -2522,8 +2522,12 @@ and holds an override table per `UiTree` (`HotOverrides`).
   content lives in the anchor itself: a patch at index 0 replaces, fills or
   empties that content, and any other index yields "not applicable".
   `InsertSubtree`, `RemoveSubtree` and `MoveSubtree` change existing
-  children; inserted static subtrees mount like compiled templates as
-  `div`/text nodes.
+  children; inserted static subtrees mount with the same builders as the
+  compiled baseline: `<text>`, `<img>` and `<svg>` become text, image and SVG
+  nodes, and every other tag becomes a `div` with the implicit role of its
+  tag. The tag-to-role table lives in `rui-template` (`TAG_ROLES`, next to the
+  parser) and is mirrored in `rui-core` (`tree::TAG_ROLES`), which cannot
+  depend on `rui-template`; a test in the `rui` facade compares both tables.
 - **Nodes mounted later:** value patches (class, conditional class, attribute,
   text replacement, `ClassText`) remain in the table, and `Element::mount` reads them
   via `apply_hot_mount_overrides` / `apply_hot_mount_child_overrides`. Nodes from

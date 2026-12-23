@@ -7,7 +7,7 @@ use proc_macro2::{Ident, Literal, Span, TokenStream};
 use quote::{quote, quote_spanned};
 use syn::{Expr, Lit, LitStr};
 
-use rui_template::{Attribute, ElementNode, Node, TagPath, expr_is_lit_str, parse_view};
+use rui_template::{Attribute, ElementNode, Node, TagPath, expr_is_lit_str, parse_view, tag_role};
 
 use crate::Diagnostics;
 use crate::classgen::checked_class_source;
@@ -174,30 +174,6 @@ fn role_variant(name: &str) -> Option<&'static str> {
         "document" => "Document",
         "paragraph" => "Paragraph",
         "statictext" | "static-text" => "StaticText",
-        _ => return None,
-    })
-}
-
-fn tag_role(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "button" => "Button",
-        "a" => "Link",
-        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => "Heading",
-        "p" => "Paragraph",
-        "nav" | "main" | "section" | "article" | "header" | "footer" | "aside" | "form" => "Region",
-        "ul" | "ol" => "List",
-        "li" => "ListItem",
-        "table" => "Table",
-        "tr" => "Row",
-        "td" => "Cell",
-        "th" => "ColumnHeader",
-        "input" => "TextInput",
-        "textarea" => "MultilineTextInput",
-        "select" => "ComboBox",
-        "dialog" => "Dialog",
-        "progress" => "ProgressIndicator",
-        "hr" => "Separator",
-        "output" => "Status",
         _ => return None,
     })
 }

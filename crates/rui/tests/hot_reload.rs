@@ -113,6 +113,20 @@ impl Session {
 }
 
 #[test]
+fn tag_role_tables_match_between_template_and_core() {
+    // rui-core cannot depend on rui-template, so both carry the implicit
+    // tag-to-role table; this test keeps the two copies in sync.
+    assert_eq!(rui::tree::TAG_ROLES, rui_template::TAG_ROLES);
+    for (tag, variant) in rui_template::TAG_ROLES {
+        assert_eq!(
+            rui::tree::tag_access_role(tag).map(|role| format!("{role:?}")),
+            Some((*variant).to_string()),
+            "tag {tag} resolves to the same role in both tables"
+        );
+    }
+}
+
+#[test]
 fn class_and_text_edits_patch_the_running_tree() {
     let mut session = Session::new();
     session.mount();
