@@ -1065,6 +1065,7 @@ mod tests {
         assert!(matches!(error, PlatformError::Unsupported(_)));
     }
 
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[test]
     fn set_menu_validates_early_and_defers_until_the_loop_runs() {
         let mut menus = NativeMenus::new();
