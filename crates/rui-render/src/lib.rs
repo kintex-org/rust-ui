@@ -2482,9 +2482,11 @@ impl WgpuRenderer {
                     image.rect.size.width,
                     image.rect.size.height,
                 ),
-                SceneItem::Shadow(shadow) => {
-                    shadow_instance(shadow, scale, 0, (0.0, 0.0)).map(|instance| instance.bounds)
-                }
+                SceneItem::Shadow(shadow) => shadow_instance(shadow, scale, 0, (0.0, 0.0))
+                    .and_then(|instance| {
+                        let [x, y, width, height] = instance.bounds;
+                        rect_bounds(x, y, width, height)
+                    }),
                 SceneItem::GlyphRun(run) => self.glyph_run_bounds(run, scale, frame),
                 SceneItem::Layer(child) => {
                     let opacity = child.opacity.clamp(0.0, 1.0);

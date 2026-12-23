@@ -1522,3 +1522,35 @@ fn surface_opacity_scales_the_drawn_texture() {
         "surface drawn at full opacity",
     );
 }
+
+#[test]
+fn a_group_keeps_the_shadow_of_an_offset_child() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let shadow = SceneItem::Shadow(rui_core::scene::Shadow {
+        rect: Rect::new(40.0, 40.0, 10.0, 10.0),
+        radii: Corners::ZERO,
+        offset: Point::new(0.0, 0.0),
+        blur: 0.0,
+        spread: 8.0,
+        color: Rgba::BLACK,
+        inset: false,
+    });
+    let mut group = Layer::new(LayerId(7));
+    group.opacity = 0.5;
+    group.items = vec![
+        shadow,
+        SceneItem::Quad(quad(40.0, 40.0, 10.0, 10.0, Rgba::WHITE)),
+    ];
+    let image = expect_ok(renderer.capture(
+        &scene(vec![SceneItem::Layer(group)]),
+        Size::new(64.0, 64.0),
+        1.0,
+        &mut DummyText::new(),
+    ));
+    // The spread reaches eight pixels past the box on every side.
+    for (x, y) in [(35, 45), (54, 45), (45, 35), (45, 54)] {
+        assert!(pixel(&image, x, y)[3] > 100, "no shadow at ({x}, {y})");
+    }
+}
