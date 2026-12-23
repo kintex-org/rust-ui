@@ -1556,3 +1556,101 @@ fn background_font_build_shapes_identically_to_synchronous_build() {
     };
     assert_eq!(project(&a), project(&b));
 }
+
+/// With preserved whitespace, an overflowing hard line must be truncated on
+/// its own instead of dropping every line after it.
+#[test]
+fn ellipsis_truncates_each_overflowing_hard_line_and_keeps_the_others() {
+    let mut text = system();
+    let long_line = "wrap ".repeat(40);
+    let content = format!("short\n{long_line}\ntail");
+    let paragraph = ParagraphStyle {
+        white_space: WhiteSpace::Pre,
+        text_overflow: TextOverflow::Ellipsis,
+        ..ParagraphStyle::default()
+    };
+    let layout = layout_text(&mut text, &content, &paragraph, Some(120.0));
+
+    assert_eq!(
+        layout.lines().len(),
+        3,
+        "lines after the overflowing hard line must stay visible"
+    );
+    let shown = layout.text();
+    assert!(
+        shown.starts_with("short\n"),
+        "the first hard line must stay whole: {shown:?}"
+    );
+    assert!(
+        shown.ends_with("\ntail"),
+        "the last hard line must stay whole: {shown:?}"
+    );
+    let middle = &shown["short\n".len()..shown.len() - "\ntail".len()];
+    assert!(
+        middle.ends_with('…'),
+        "the overflowing hard line must end with an ellipsis: {middle:?}"
+    );
+    assert_eq!(shown.matches('…').count(), 1);
+    let kept = &middle[..middle.len() - '…'.len_utf8()];
+    assert!(!kept.is_empty());
+    assert!(
+        long_line.starts_with(kept),
+        "the truncation must be a prefix of the hard line: {kept:?}"
+    );
+    assert!(
+        layout.size().width <= 120.01,
+        "the truncated line must fit the box, got {}",
+        layout.size().width
+    );
+
+    // Byte offsets used by selection and hit testing must stay consistent.
+    assert_eq!(layout.lines()[0].range, 0.."short\n".len());
+    let last_line = layout.lines()[2].clone();
+    assert_eq!(last_line.range.end, shown.len());
+    let caret = layout
+        .caret_rect(last_line.range.start, Affinity::Downstream)
+        .expect("caret at the last line start");
+    let hit = layout
+        .hit_test(Point::new(
+            caret.origin.x + 0.5,
+            caret.origin.y + caret.size.height * 0.5,
+        ))
+        .expect("hit on the last line");
+    assert_eq!(hit.line, 2);
+    assert!(last_line.range.contains(&hit.byte_index));
+    let rects = layout.selection_rects(last_line.range.clone());
+    assert!(!rects.is_empty(), "the last line must be selectable");
+    assert!(
+        rects
+            .iter()
+            .all(|rect| rect.origin.y >= caret.origin.y - 0.01),
+        "selection rects must lie on the last line"
+    );
+}
+
+/// `max_lines` clamping with preserved whitespace must behave as before: the
+/// first lines stay and one ellipsis ends the last visible line.
+#[test]
+fn ellipsis_keeps_max_lines_clamping_with_preserved_whitespace() {
+    let mut text = system();
+    let content = "one\ntwo\nthree\nfour\nfive";
+    let paragraph = ParagraphStyle {
+        white_space: WhiteSpace::Pre,
+        max_lines: Some(2),
+        text_overflow: TextOverflow::Ellipsis,
+        ..ParagraphStyle::default()
+    };
+    let layout = layout_text(&mut text, content, &paragraph, Some(400.0));
+    assert_eq!(layout.lines().len(), 2);
+    let shown = layout.text();
+    assert!(
+        shown.starts_with("one\ntwo"),
+        "the first two hard lines must stay: {shown:?}"
+    );
+    assert!(shown.ends_with('…'), "the clamp must end with an ellipsis");
+    assert_eq!(shown.matches('…').count(), 1);
+    assert!(
+        !shown.contains("three"),
+        "lines past the clamp must be dropped: {shown:?}"
+    );
+}

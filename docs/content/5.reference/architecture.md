@@ -624,7 +624,12 @@ min and max content differ and text can shrink in flex lines.
   it starts on the left. `LineHeight::Rem(v)` is resolved with 16 px if the value
   arrives directly at the backend. `max_width = Some(0.0)` is the min-content convention:
   `rui-text` switches off `OverflowWrap::BreakWord` and ellipsis and measures the longest
-  unbreakable word; `None` is max content. The frame pipeline re-lays-out text after the
+  unbreakable word; `None` is max content. With `text_overflow: Ellipsis` the text is
+  truncated to the largest prefix that fits `max_lines` and `max_width` and ends with one
+  ellipsis; with preserved whitespace (`Pre`, `PreWrap`, `PreLine`) each hard line that
+  overflows the width is truncated with its own ellipsis and the other hard lines are
+  kept, while `max_lines` still clamps the visible lines with one ellipsis at the end.
+  The frame pipeline re-lays-out text after the
   final `LayoutEngine::compute` with the final content width (rect minus
   padding/border from `NodeLayout`) and draws that layout.
 - `TextEditor`: `text`, `set_text`, `selection`/`set_selection(TextSelection {

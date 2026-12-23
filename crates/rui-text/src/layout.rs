@@ -1291,7 +1291,194 @@ fn span_ranges_for(
 }
 
 /// Truncates a layout with an ellipsis to fit the line and width limits.
+///
+/// With preserved whitespace each hard line that overflows the width is
+/// truncated on its own and the other lines are kept; otherwise one ellipsis
+/// ends the largest fitting prefix of the whole text.
 fn ellipsize(
+    fonts: &mut FontStore,
+    spans: &[LayoutSpan],
+    full: &BuiltText,
+    paragraph: &ParagraphStyle,
+    break_width: Option<f32>,
+    align_width: Option<f32>,
+) -> Result<(BuiltText, Vec<LayoutSpan>), TextError> {
+    if matches!(
+        paragraph.white_space,
+        WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine
+    ) && let Some(result) =
+        ellipsize_hard_lines(fonts, spans, paragraph, break_width, align_width)?
+    {
+        return Ok(result);
+    }
+    ellipsize_whole_text(fonts, spans, full, paragraph, break_width, align_width)
+}
+
+/// Truncates each hard line that overflows the width on its own and keeps
+/// the other lines, instead of dropping everything after the first
+/// overflowing hard line.
+///
+/// Returns `None` when there are no hard lines or none of them overflows, so
+/// the caller keeps the whole-text search, which preserves `max_lines`
+/// clamping and the wrapping modes exactly as before.
+fn ellipsize_hard_lines(
+    fonts: &mut FontStore,
+    spans: &[LayoutSpan],
+    paragraph: &ParagraphStyle,
+    break_width: Option<f32>,
+    align_width: Option<f32>,
+) -> Result<Option<(BuiltText, Vec<LayoutSpan>)>, TextError> {
+    let Some(break_width) = break_width else {
+        return Ok(None);
+    };
+    let lines = split_spans_at_hard_breaks(spans);
+    if lines.len() <= 1 {
+        return Ok(None);
+    }
+    let candidate_paragraph = clipped_paragraph(paragraph);
+    let mut shaped = Vec::with_capacity(lines.len());
+    let mut any_overflow = false;
+    for line_spans in &lines {
+        let built = shape_raw(
+            fonts,
+            line_spans,
+            &candidate_paragraph,
+            Some(break_width),
+            align_width,
+        )?;
+        // The same threshold as the whole-text overflow decision: a hard
+        // line that fits only through the wrap tolerance is not truncated.
+        any_overflow |= built.layout.width() > break_width + WIDTH_EPSILON;
+        shaped.push(built);
+    }
+    if !any_overflow {
+        return Ok(None);
+    }
+    let mut final_spans = Vec::new();
+    for (line_spans, built) in lines.iter().zip(&shaped) {
+        if built.layout.width() > break_width + WIDTH_EPSILON {
+            let (_, mut truncated) = ellipsize_whole_text(
+                fonts,
+                line_spans,
+                built,
+                &candidate_paragraph,
+                Some(break_width),
+                align_width,
+            )?;
+            // The cut lies before the hard break that ends the line and the
+            // ellipsis takes its place, so put the break back after the
+            // ellipsis to keep the next hard line separate.
+            if let Some((break_text, style, origin)) = trailing_break(line_spans) {
+                truncated.push(LayoutSpan {
+                    text: break_text,
+                    style,
+                    padding_left: 0.0,
+                    padding_right: 0.0,
+                    origin,
+                });
+            }
+            final_spans.extend(truncated);
+        } else {
+            final_spans.extend(line_spans.iter().cloned());
+        }
+    }
+    let final_built = shape_raw(
+        fonts,
+        &final_spans,
+        &candidate_paragraph,
+        Some(break_width),
+        align_width,
+    )?;
+    let target_lines = paragraph.max_lines.unwrap_or(usize::MAX);
+    if final_built.layout.len() > target_lines {
+        // Line clamping keeps its whole-text behavior on the truncated text.
+        let (built, clamped) = ellipsize_whole_text(
+            fonts,
+            &final_spans,
+            &final_built,
+            paragraph,
+            Some(break_width),
+            align_width,
+        )?;
+        return Ok(Some((built, clamped)));
+    }
+    Ok(Some((final_built, final_spans)))
+}
+
+/// Splits spans into one span list per hard line, keeping each break with the
+/// line it ends. Inline padding stays on the first and last fragment of a
+/// span, so a span crossing a break keeps its padding exactly once.
+fn split_spans_at_hard_breaks(spans: &[LayoutSpan]) -> Vec<Vec<LayoutSpan>> {
+    let mut lines: Vec<Vec<LayoutSpan>> = vec![Vec::new()];
+    for span in spans {
+        let bytes = span.text.as_bytes();
+        let mut fragments: Vec<(Range<usize>, bool)> = Vec::new();
+        let mut start = 0usize;
+        for (index, &byte) in bytes.iter().enumerate() {
+            let break_here =
+                byte == b'\n' || (byte == b'\r' && bytes.get(index + 1) != Some(&b'\n'));
+            if break_here {
+                fragments.push((start..index + 1, true));
+                start = index + 1;
+            }
+        }
+        fragments.push((start..bytes.len(), false));
+        let first = fragments.iter().position(|(range, _)| !range.is_empty());
+        let last = fragments.iter().rposition(|(range, _)| !range.is_empty());
+        let (Some(first), Some(last)) = (first, last) else {
+            // An empty span keeps its padding boxes on the current line.
+            lines.last_mut().expect("one line list").push(span.clone());
+            continue;
+        };
+        for (position, (range, breaks)) in fragments.into_iter().enumerate() {
+            if range.is_empty() {
+                continue;
+            }
+            let fragment = LayoutSpan {
+                text: span.text[range].to_owned(),
+                style: span.style.clone(),
+                padding_left: if position == first {
+                    span.padding_left
+                } else {
+                    0.0
+                },
+                padding_right: if position == last {
+                    span.padding_right
+                } else {
+                    0.0
+                },
+                origin: span.origin,
+            };
+            lines.last_mut().expect("one line list").push(fragment);
+            if breaks {
+                lines.push(Vec::new());
+            }
+        }
+    }
+    lines
+}
+
+/// Returns the hard break that ends a line's last fragment, with the style
+/// and origin of the fragment containing it, or `None` for the last line.
+fn trailing_break(line_spans: &[LayoutSpan]) -> Option<(String, TextStyle, usize)> {
+    let last = line_spans.last()?;
+    let text = last.text.as_str();
+    let break_len = if text.ends_with("\r\n") {
+        2
+    } else if text.ends_with(['\n', '\r']) {
+        1
+    } else {
+        return None;
+    };
+    Some((
+        text[text.len() - break_len..].to_owned(),
+        last.style.clone(),
+        last.origin,
+    ))
+}
+
+/// Truncates the whole text with one ellipsis at the largest fitting prefix.
+fn ellipsize_whole_text(
     fonts: &mut FontStore,
     spans: &[LayoutSpan],
     full: &BuiltText,
