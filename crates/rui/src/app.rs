@@ -461,6 +461,7 @@ impl App {
             frame_handler: self.frame_handler,
             frame_stats_handler: self.frame_stats_handler,
             frame_meter: FrameMeter::default(),
+            render_retry: RenderRetry::new(),
             wakeups: 0,
             hot_reload: DevHook::from_env(),
             started: Instant::now(),
@@ -548,6 +549,8 @@ struct AppRunner {
     frame_handler: Option<FrameHandler>,
     frame_stats_handler: Option<FrameStatsHandler>,
     frame_meter: FrameMeter,
+    /// Backoff state for retried skipped or failed frames.
+    render_retry: RenderRetry,
     /// Event-loop wakeups processed since the loop started.
     wakeups: u64,
     hot_reload: DevHook,
@@ -570,6 +573,82 @@ struct AppRunner {
 /// handler returning `false` vetoes.
 fn close_allowed(handler: &mut Option<Box<dyn FnMut() -> bool>>) -> bool {
     handler.as_mut().is_none_or(|handler| handler())
+}
+
+/// Backoff state for retrying frames that were skipped or failed to render.
+///
+/// A skipped frame presented nothing, and a render error can be transient
+/// (for example a surface timeout), so the frame is retried after a delay
+/// that doubles up to a cap. The delay keeps the event loop out of a tight
+/// redraw loop while a surface recovers.
+#[derive(Debug)]
+struct RenderRetry {
+    delay: Duration,
+    deadline: Option<Instant>,
+    last_error: Option<String>,
+}
+
+impl RenderRetry {
+    /// Delay before the first retry.
+    const INITIAL_DELAY: Duration = Duration::from_millis(50);
+    /// Upper bound of the backoff delay.
+    const MAX_DELAY: Duration = Duration::from_secs(1);
+
+    fn new() -> Self {
+        Self {
+            delay: Self::INITIAL_DELAY,
+            deadline: None,
+            last_error: None,
+        }
+    }
+
+    /// Records a skipped or failed frame and returns the wakeup deadline for
+    /// the retry. A pending deadline that is still in the future wins so a
+    /// steady stream of failures cannot push the retry out indefinitely.
+    fn record_failure(&mut self, now: Instant) -> Instant {
+        let deadline = now + self.delay;
+        self.delay = (self.delay * 2).min(Self::MAX_DELAY);
+        self.deadline = Some(match self.deadline {
+            Some(pending) if pending > now => pending.min(deadline),
+            _ => deadline,
+        });
+        self.deadline.expect("deadline was just set")
+    }
+
+    /// Records a presented frame and resets the backoff.
+    fn record_success(&mut self) {
+        self.delay = Self::INITIAL_DELAY;
+        self.deadline = None;
+        self.last_error = None;
+    }
+
+    /// Returns the pending retry deadline, if any.
+    fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// Handles a wakeup: returns `true` when the retry is due and the frame
+    /// should be requested again. A deadline still in the future is kept so
+    /// the caller can re-arm it.
+    fn poll(&mut self, now: Instant) -> bool {
+        if self.deadline.is_some_and(|deadline| deadline <= now) {
+            self.deadline = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns whether an error with this message should be logged, recording
+    /// it so a persisting error reaches stderr only once.
+    fn should_log(&mut self, message: &str) -> bool {
+        if self.last_error.as_deref() == Some(message) {
+            false
+        } else {
+            self.last_error = Some(message.to_owned());
+            true
+        }
+    }
 }
 
 fn menu_requests_close(handler: &mut Option<MenuHandler>, id: &str) -> Option<bool> {
@@ -889,9 +968,10 @@ impl AppHandler for AppRunner {
         if let Some(deadline) = output.next_wakeup {
             platform.schedule_wakeup(deadline);
         }
-        let (render, image_layout_changes) = match &mut self.renderer {
+        let (render, skipped, image_layout_changes) = match &mut self.renderer {
             Some(renderer) => {
                 let result = renderer.render(&output.scene, target, &mut self.text);
+                let skipped = renderer.take_frame_skipped();
                 if let Some(deadline) = renderer.next_image_wakeup() {
                     platform.schedule_wakeup(deadline);
                 }
@@ -899,7 +979,7 @@ impl AppHandler for AppRunner {
                     self.tree.handle().request_frame();
                 }
                 let changes = renderer.take_image_layout_changes();
-                (result, changes)
+                (result, skipped, changes)
             }
             None => return,
         };
@@ -907,8 +987,22 @@ impl AppHandler for AppRunner {
             self.tree.invalidate_images(&image_layout_changes);
             self.tree.handle().request_frame();
         }
-        if let Err(error) = render {
-            eprintln!("rust-ui: render failed: {error}");
+        match render {
+            Ok(()) if !skipped => self.render_retry.record_success(),
+            Ok(()) => {
+                // The surface acquired no texture, so the frame presented
+                // nothing. Retry after a backoff delay instead of requesting
+                // the next redraw immediately.
+                let deadline = self.render_retry.record_failure(now);
+                platform.schedule_wakeup(deadline);
+            }
+            Err(error) => {
+                if self.render_retry.should_log(&error.to_string()) {
+                    eprintln!("rust-ui: render failed: {error}");
+                }
+                let deadline = self.render_retry.record_failure(now);
+                platform.schedule_wakeup(deadline);
+            }
         }
         if let Some(handler) = &mut self.frame_stats_handler {
             let stats = self.frame_meter.record(now, now.elapsed(), self.wakeups);
@@ -940,13 +1034,24 @@ impl AppHandler for AppRunner {
         let smoke_pending = self
             .smoke_frame_limit
             .is_some_and(|limit| self.frames_drawn < limit);
-        if self.tree.needs_frame() || smoke_pending {
+        // While a retry is pending the wakeup at its deadline drives the next
+        // frame; requesting a redraw here as well would spin in a tight loop.
+        if (self.tree.needs_frame() || smoke_pending) && self.render_retry.deadline().is_none() {
             platform.request_redraw(target.window);
         }
     }
 
     fn wakeup(&mut self, platform: &mut dyn Platform) {
         self.wakeups = self.wakeups.wrapping_add(1);
+        let now = Instant::now();
+        if self.render_retry.poll(now) {
+            // A skipped or failed frame is retried now.
+            self.tree.handle().request_frame();
+        } else if let Some(deadline) = self.render_retry.deadline() {
+            // The platform consumes its deadline when firing; restore a
+            // future one.
+            platform.schedule_wakeup(deadline);
+        }
         if let Some(renderer) = &self.renderer {
             let retry_due = renderer
                 .next_image_wakeup()
@@ -1257,6 +1362,7 @@ mod tests {
             frame_handler: None,
             frame_stats_handler: None,
             frame_meter: FrameMeter::default(),
+            render_retry: RenderRetry::new(),
             wakeups: 0,
             hot_reload: DevHook::from_env(),
             started: Instant::now(),
@@ -1311,6 +1417,69 @@ mod tests {
         let app = App::window("Hello", Size::new(640.0, 400.0));
         assert_eq!(app.initial_size(), Size::new(640.0, 400.0));
         assert_eq!(app.options.title, "Hello");
+    }
+
+    #[test]
+    fn render_retry_backs_off_and_resets_on_success() {
+        let start = Instant::now();
+        let mut retry = RenderRetry::new();
+        assert_eq!(retry.deadline(), None);
+
+        // The first failure retries after the initial delay.
+        let first = retry.record_failure(start);
+        assert_eq!(first, start + RenderRetry::INITIAL_DELAY);
+        assert_eq!(retry.deadline(), Some(first));
+
+        // A failure while a future deadline is pending keeps the earlier one.
+        let second = retry.record_failure(start + Duration::from_millis(10));
+        assert_eq!(second, first, "a pending future deadline wins");
+
+        // A failure after the pending deadline passed replaces it with
+        // now + the doubled delay.
+        let third = retry.record_failure(first + Duration::from_millis(1));
+        assert_eq!(
+            third,
+            first + Duration::from_millis(1) + Duration::from_millis(200)
+        );
+
+        // The backoff caps at MAX_DELAY.
+        let mut retry = RenderRetry::new();
+        let mut now = start;
+        for _ in 0..16 {
+            now = retry.record_failure(now) + Duration::from_millis(1);
+        }
+        let capped = retry.record_failure(now);
+        assert_eq!(capped, now + RenderRetry::MAX_DELAY);
+
+        // A presented frame resets the backoff and clears the deadline.
+        retry.record_success();
+        assert_eq!(retry.deadline(), None);
+        assert_eq!(
+            retry.record_failure(start),
+            start + RenderRetry::INITIAL_DELAY
+        );
+    }
+
+    #[test]
+    fn render_retry_polls_due_deadlines_and_deduplicates_errors() {
+        let start = Instant::now();
+        let mut retry = RenderRetry::new();
+        assert!(!retry.poll(start), "no deadline is never due");
+
+        let deadline = retry.record_failure(start);
+        assert!(!retry.poll(start), "a future deadline is not due");
+        assert_eq!(retry.deadline(), Some(deadline), "kept for re-arming");
+        assert!(retry.poll(deadline), "the deadline is due at its instant");
+        assert_eq!(retry.deadline(), None, "a due deadline is consumed");
+        assert!(!retry.poll(deadline));
+
+        // A persisting error is logged once; a different or recovered error
+        // logs again.
+        assert!(retry.should_log("surface lost"));
+        assert!(!retry.should_log("surface lost"));
+        assert!(retry.should_log("device lost"));
+        retry.record_success();
+        assert!(retry.should_log("surface lost"));
     }
 
     #[test]
@@ -1376,6 +1545,7 @@ mod tests {
             frame_handler: None,
             frame_stats_handler: None,
             frame_meter: FrameMeter::default(),
+            render_retry: RenderRetry::new(),
             wakeups: 0,
             hot_reload: DevHook::from_env(),
             started: Instant::now(),
