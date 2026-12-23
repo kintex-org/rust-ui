@@ -10,9 +10,12 @@
 //! never logged). The diff runs inside the app; the answer tells this command
 //! whether patches were applied, a rebuild is required, or the file has a
 //! syntax error. A required rebuild restarts the session automatically unless
-//! `--no-rebuild` was passed. Progress goes to stderr; `--json` collects the
-//! events into a stable document. The wire protocol and the decision to run
-//! the diff in the app are documented in `docs/content/5.reference/architecture.md`.
+//! `--no-rebuild` was passed. The rebuild builds before the running app is
+//! stopped; a failed build is reported as an event, keeps the previous app
+//! and its baseline, and is retried on the next source change. Progress goes
+//! to stderr; `--json` collects the events into a stable document. The wire
+//! protocol and the decision to run the diff in the app are documented in
+//! `docs/content/5.reference/architecture.md`.
 
 mod process;
 mod token;
@@ -131,6 +134,12 @@ pub(crate) enum Event {
         /// Why the running build had to be replaced.
         reason: String,
     },
+    /// A rebuild during the session failed; the previous app and its
+    /// baseline stay, and the next source change retries the build.
+    BuildFailed {
+        /// The build error message.
+        message: String,
+    },
     /// The app reported a syntax error in the edited file.
     SyntaxError {
         /// The changed file.
@@ -166,6 +175,7 @@ impl Event {
                 format!("{file}: rebuild required: {reason}")
             }
             Self::Rebuild { reason, .. } => format!("rebuilding and restarting: {reason}"),
+            Self::BuildFailed { message } => format!("build failed: {message}"),
             Self::SyntaxError { file, message } => {
                 format!("{file}: syntax error: {message}")
             }
@@ -204,6 +214,10 @@ impl Event {
                 ("file".to_string(), Json::string(file)),
                 ("reason".to_string(), Json::string(reason)),
             ]),
+            Self::BuildFailed { message } => Json::object(vec![
+                ("event".to_string(), Json::string("build-failed")),
+                ("message".to_string(), Json::string(message)),
+            ]),
             Self::SyntaxError { file, message } => Json::object(vec![
                 ("event".to_string(), Json::string("syntax-error")),
                 ("file".to_string(), Json::string(file)),
@@ -235,6 +249,9 @@ pub(crate) struct SessionConfig {
     auto_rebuild: bool,
     /// Whether progress is printed live to stderr (text mode).
     live: bool,
+    /// Whether the running executable is locked during a build (Windows):
+    /// the app is stopped before the build instead of after it.
+    lock_running_executable: bool,
 }
 
 /// How a session ended.
@@ -331,6 +348,7 @@ pub fn dev(ctx: &Context, args: &[String]) -> Result<CommandOutput, Error> {
         poll,
         auto_rebuild: !no_rebuild,
         live: !ctx.is_json(),
+        lock_running_executable: cfg!(windows),
     };
     let mut events = Vec::new();
     match run_session(&mut host, &root, bin.as_deref(), &config, &mut events) {
@@ -461,6 +479,119 @@ fn emit(events: &mut Vec<Event>, config: &SessionConfig, event: Event) {
     events.push(event);
 }
 
+/// The source baseline of the package; a read error ends the session.
+fn snapshot_baseline(project: &ProjectInfo) -> Result<watch::Baseline, Error> {
+    watch::Baseline::snapshot(&project.package_dir, &project.workspace_root).map_err(|error| {
+        Error::new(
+            codes::IO_FAILED,
+            format!(
+                "cannot read the sources below {}: {error}",
+                project.package_dir.join("src").display()
+            ),
+        )
+    })
+}
+
+/// A started app process with its optional hot-reload connection.
+struct StartedApp {
+    /// The running app process.
+    child: Box<dyn DevChild>,
+    /// The hot-reload connection, or `None` when the app has no listener.
+    connection: Option<Box<dyn DevConnection>>,
+}
+
+/// Spawns the app and connects to its dev listener; a missing listener
+/// degrades to a warning and no connection.
+fn start_app(
+    host: &mut dyn DevHost,
+    executable: &Path,
+    config: &SessionConfig,
+    events: &mut Vec<Event>,
+) -> Result<StartedApp, Error> {
+    let addr = free_addr()?;
+    let token = token::generate_token();
+    let child = host.spawn(executable, &addr, &token)?;
+    emit(events, config, Event::Started);
+    let connection = match host.connect(&addr, &token) {
+        Ok(connection) => Some(connection),
+        Err(error) => {
+            emit(
+                events,
+                config,
+                Event::Warning {
+                    message: format!(
+                        "the app does not accept hot-reload connections ({error}); continuing without hot reload"
+                    ),
+                },
+            );
+            None
+        }
+    };
+    Ok(StartedApp { child, connection })
+}
+
+/// The outcome of a rebuild attempt during a running session.
+enum RebuildOutcome {
+    /// The build succeeded; replace the app with this executable and
+    /// baseline.
+    Built {
+        /// The freshly built executable.
+        executable: PathBuf,
+        /// The source state taken before the build.
+        baseline: watch::Baseline,
+    },
+    /// The build failed; the session keeps the previous app and baseline.
+    Failed,
+}
+
+/// Attempts a rebuild while the session keeps running.
+///
+/// The baseline is taken before the build so that edits saved during the
+/// build are noticed afterwards. Where the running executable is locked
+/// (Windows), the app is stopped before the build; everywhere else the old
+/// app keeps running until the build succeeded. A failed build is reported
+/// as an event and does not end the session.
+fn attempt_rebuild(
+    host: &mut dyn DevHost,
+    project: &ProjectInfo,
+    bin: &str,
+    config: &SessionConfig,
+    events: &mut Vec<Event>,
+    child: &mut Option<Box<dyn DevChild>>,
+    connection: &mut Option<Box<dyn DevConnection>>,
+) -> Result<RebuildOutcome, Error> {
+    let baseline = snapshot_baseline(project)?;
+    emit(
+        events,
+        config,
+        Event::Build {
+            bin: bin.to_string(),
+        },
+    );
+    if config.lock_running_executable {
+        if let Some(mut old) = child.take() {
+            let _ = old.kill();
+        }
+        *connection = None;
+    }
+    Ok(match host.build(project, bin) {
+        Ok(executable) => RebuildOutcome::Built {
+            executable,
+            baseline,
+        },
+        Err(error) => {
+            emit(
+                events,
+                config,
+                Event::BuildFailed {
+                    message: error.message,
+                },
+            );
+            RebuildOutcome::Failed
+        }
+    })
+}
+
 /// Runs the build-watch-reload loop until the app exits.
 fn run_session(
     host: &mut dyn DevHost,
@@ -471,45 +602,28 @@ fn run_session(
 ) -> Result<SessionEnd, Error> {
     let project = host.project(root)?;
     let bin = select_bin(&project, bin_arg)?;
+
+    // The baseline is taken before the build so that edits saved during the
+    // build are noticed afterwards. Only this first build may still end the
+    // session on a compile error.
+    emit(events, config, Event::Build { bin: bin.clone() });
+    let mut baseline = snapshot_baseline(&project)?;
+    let executable = host.build(&project, &bin)?;
+    let StartedApp { child, connection } = start_app(host, &executable, config, events)?;
+    let mut child = Some(child);
+    let mut connection = connection;
+    // Last content sent per file in this app instance; a re-send of the
+    // same content would re-apply the same patches on every poll.
+    let mut sent: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    // Set when a rebuild was requested but the build failed: the previous
+    // app and its baseline stay, and the next source change retries the
+    // build instead of looping here.
+    let mut rebuild_pending = false;
+
     loop {
-        emit(events, config, Event::Build { bin: bin.clone() });
-        let executable = host.build(&project, &bin)?;
-        let baseline = watch::Baseline::snapshot(&project.package_dir, &project.workspace_root)
-            .map_err(|error| {
-                Error::new(
-                    codes::IO_FAILED,
-                    format!(
-                        "cannot read the sources below {}: {error}",
-                        project.package_dir.join("src").display()
-                    ),
-                )
-            })?;
-        let addr = free_addr()?;
-        let token = token::generate_token();
-        let mut child = host.spawn(&executable, &addr, &token)?;
-        emit(events, config, Event::Started);
-        let mut connection = match host.connect(&addr, &token) {
-            Ok(connection) => Some(connection),
-            Err(error) => {
-                emit(
-                    events,
-                    config,
-                    Event::Warning {
-                        message: format!(
-                            "the app does not accept hot-reload connections ({error}); continuing without hot reload"
-                        ),
-                    },
-                );
-                None
-            }
-        };
-        // Last content sent per file in this app instance; a re-send of the
-        // same content would re-apply the same patches on every poll.
-        let mut sent: std::collections::BTreeMap<String, String> =
-            std::collections::BTreeMap::new();
-        let rebuild = loop {
-            std::thread::sleep(config.poll);
-            match child.try_wait() {
+        std::thread::sleep(config.poll);
+        if let Some(active) = child.as_mut() {
+            match active.try_wait() {
                 Ok(ChildExit::Running) => {}
                 Ok(ChildExit::Exited(status)) => {
                     emit(
@@ -535,32 +649,37 @@ fn run_session(
                     );
                 }
             }
-            let Some(active) = connection.as_mut() else {
+        }
+        if connection.is_none() && !rebuild_pending {
+            continue;
+        }
+        let changes = match baseline.diff(&project.package_dir, &project.workspace_root, &sent) {
+            Ok(changes) => changes,
+            Err(error) => {
+                emit(
+                    events,
+                    config,
+                    Event::Warning {
+                        message: format!("cannot re-read the sources: {error}"),
+                    },
+                );
                 continue;
-            };
-            let changes = match baseline.diff(&project.package_dir, &project.workspace_root, &sent)
-            {
-                Ok(changes) => changes,
-                Err(error) => {
-                    emit(
-                        events,
-                        config,
-                        Event::Warning {
-                            message: format!("cannot re-read the sources: {error}"),
-                        },
-                    );
-                    continue;
-                }
-            };
-            let mut restart = false;
+            }
+        };
+        // Changes whose content this app instance has not handled yet.
+        let fresh: Vec<&watch::Change> = changes
+            .iter()
+            .filter(|change| sent.get(&change.file) != Some(&change.current))
+            .collect();
+        // A pending rebuild is retried on the next source change, not in a
+        // loop; a fresh rebuild demand builds right away.
+        let mut rebuild_now = rebuild_pending && !fresh.is_empty();
+        if !rebuild_pending && !fresh.is_empty() {
             let mut lost = false;
-            for change in &changes {
-                if sent
-                    .get(&change.file)
-                    .is_some_and(|last| last == &change.current)
-                {
-                    continue;
-                }
+            for change in &fresh {
+                let Some(active) = connection.as_mut() else {
+                    break;
+                };
                 let result = active.send_update(&change.file, &change.baseline, &change.current);
                 if result.is_ok() {
                     sent.insert(change.file.clone(), change.current.clone());
@@ -603,7 +722,7 @@ fn run_session(
                                     reason,
                                 },
                             );
-                            restart = true;
+                            rebuild_now = true;
                             break;
                         }
                         emit(
@@ -644,12 +763,49 @@ fn run_session(
             if lost {
                 connection = None;
             }
-            if restart {
-                break true;
+        }
+        if !rebuild_now {
+            continue;
+        }
+        // Build before stopping the old app; only a successful build
+        // replaces it. A failed build keeps the session alive and is
+        // retried on the next source change.
+        match attempt_rebuild(
+            host,
+            &project,
+            &bin,
+            config,
+            events,
+            &mut child,
+            &mut connection,
+        )? {
+            RebuildOutcome::Built {
+                executable,
+                baseline: new_baseline,
+            } => {
+                // On a locked executable attempt_rebuild already stopped
+                // the app before the build.
+                if let Some(mut old) = child.take() {
+                    let _ = old.kill();
+                }
+                let StartedApp {
+                    child: new_child,
+                    connection: new_connection,
+                } = start_app(host, &executable, config, events)?;
+                child = Some(new_child);
+                connection = new_connection;
+                baseline = new_baseline;
+                sent.clear();
+                rebuild_pending = false;
             }
-        };
-        if rebuild {
-            let _ = child.kill();
+            RebuildOutcome::Failed => {
+                rebuild_pending = true;
+                // Mark this disk state as handled so the same change does
+                // not retrigger the build on every poll.
+                for change in &fresh {
+                    sent.insert(change.file.clone(), change.current.clone());
+                }
+            }
         }
     }
 }
@@ -664,8 +820,16 @@ mod tests {
     struct FakeState {
         builds: Vec<String>,
         spawns: usize,
+        kills: usize,
+        /// Order of build, spawn and kill calls, for ordering assertions.
+        order: Vec<&'static str>,
         updates: Vec<(String, String, String)>,
         script: Vec<Status>,
+        /// Whether each build fails, by build number; empty means success.
+        build_script: Vec<bool>,
+        /// Content written to `src/main.rs` during each build, by build
+        /// number; `None` writes nothing.
+        build_writes: Vec<Option<String>>,
         wait_count: usize,
         /// Content written to `src/main.rs` on each try_wait, by wait number.
         writes: Vec<String>,
@@ -696,7 +860,18 @@ mod tests {
         }
 
         fn build(&mut self, _project: &ProjectInfo, bin: &str) -> Result<PathBuf, Error> {
-            FakeState::lock(&self.state).builds.push(bin.to_string());
+            let mut state = FakeState::lock(&self.state);
+            state.builds.push(bin.to_string());
+            state.order.push("build");
+            if !state.build_writes.is_empty()
+                && let Some(content) = state.build_writes.remove(0)
+            {
+                std::fs::write(&state.main_rs, content).expect("write fake source during build");
+            }
+            let fail = !state.build_script.is_empty() && state.build_script.remove(0);
+            if fail {
+                return Err(Error::new(codes::DEV_BUILD_FAILED, "fake compile error"));
+            }
             Ok(PathBuf::from("/fake/app"))
         }
 
@@ -706,7 +881,9 @@ mod tests {
             _addr: &str,
             _token: &str,
         ) -> Result<Box<dyn DevChild>, Error> {
-            FakeState::lock(&self.state).spawns += 1;
+            let mut state = FakeState::lock(&self.state);
+            state.spawns += 1;
+            state.order.push("spawn");
             Ok(Box::new(FakeChild {
                 state: Arc::clone(&self.state),
                 exited: false,
@@ -754,6 +931,9 @@ mod tests {
         }
 
         fn kill(&mut self) -> std::io::Result<()> {
+            let mut state = FakeState::lock(&self.state);
+            state.kills += 1;
+            state.order.push("kill");
             self.exited = true;
             Ok(())
         }
@@ -802,8 +982,12 @@ mod tests {
             let state = Arc::new(Mutex::new(FakeState {
                 builds: Vec::new(),
                 spawns: 0,
+                kills: 0,
+                order: Vec::new(),
                 updates: Vec::new(),
                 script: Vec::new(),
+                build_script: Vec::new(),
+                build_writes: Vec::new(),
                 wait_count: 0,
                 writes: Vec::new(),
                 exit_after_updates: None,
@@ -830,6 +1014,7 @@ mod tests {
                 poll: Duration::from_millis(5),
                 auto_rebuild: true,
                 live: false,
+                lock_running_executable: false,
             }
         }
     }
@@ -1042,6 +1227,118 @@ mod tests {
             events
                 .iter()
                 .any(|event| matches!(event, Event::Rebuild { .. }))
+        );
+    }
+
+    #[test]
+    fn a_failed_rebuild_keeps_the_old_app_and_retries_on_the_next_change() {
+        let mut fixture = Fixture::new("failed-rebuild");
+        {
+            let mut state = FakeState::lock(&fixture.state);
+            // The first build succeeds, the rebuild fails, the retry after
+            // the next edit succeeds again.
+            state.build_script = vec![false, true, false];
+            state.writes = vec![
+                String::from("fn main() { let x = 1; }\n"),
+                String::from("fn main() { let y = 2; }\n"),
+            ];
+            state.script = vec![
+                Status::Rebuild(String::from("structure changed")),
+                Status::Patched(1),
+            ];
+            state.exit_after_waits = Some(6);
+        }
+        let mut events = Vec::new();
+        let config = fixture.config();
+        let end = run_session(&mut fixture.host, &fixture.dir, None, &config, &mut events)
+            .expect("session runs");
+        assert!(matches!(end, SessionEnd::AppExited(Some(0))));
+
+        let state = FakeState::lock(&fixture.state);
+        assert_eq!(state.builds.len(), 3, "no retry loop: {:?}", state.builds);
+        assert_eq!(state.spawns, 2, "the old app survives the failed build");
+        assert_eq!(
+            state.kills, 1,
+            "the old app is stopped only after a successful build"
+        );
+        drop(state);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Event::BuildFailed { message } if message.contains("fake compile error")
+        )));
+        assert!(events.contains(&Event::RebuildRequired {
+            file: String::from("member/src/main.rs"),
+            reason: String::from("structure changed"),
+        }));
+    }
+
+    #[test]
+    fn the_rebuild_builds_before_stopping_the_old_app() {
+        let mut fixture = Fixture::new("build-first");
+        {
+            let mut state = FakeState::lock(&fixture.state);
+            state.writes = vec![String::from("fn main() { let x = 1; }\n")];
+            // An edit saved while the rebuild runs.
+            state.build_writes = vec![None, Some(String::from("fn main() { let z = 3; }\n"))];
+            state.script = vec![
+                Status::Rebuild(String::from("structure changed")),
+                Status::Patched(1),
+            ];
+            state.exit_after_updates = Some(2);
+        }
+        let mut events = Vec::new();
+        let config = fixture.config();
+        let end = run_session(&mut fixture.host, &fixture.dir, None, &config, &mut events)
+            .expect("session runs");
+        assert!(matches!(end, SessionEnd::AppExited(Some(0))));
+
+        let state = FakeState::lock(&fixture.state);
+        assert_eq!(
+            state.order,
+            vec!["build", "spawn", "build", "kill", "spawn"],
+            "the build runs before the old app is stopped"
+        );
+        assert_eq!(state.updates.len(), 2, "{:?}", state.updates);
+        // The baseline of the restarted app is the state before the build,
+        // so the edit saved during the build arrives as a change.
+        assert_eq!(state.updates[1].1, "fn main() { let x = 1; }\n");
+        assert_eq!(state.updates[1].2, "fn main() { let z = 3; }\n");
+    }
+
+    #[test]
+    fn a_locked_executable_is_stopped_before_the_build_and_the_session_watches_on() {
+        let mut fixture = Fixture::new("locked");
+        {
+            let mut state = FakeState::lock(&fixture.state);
+            state.build_script = vec![false, true, false];
+            state.writes = vec![String::from("fn main() { let x = 1; }\n")];
+            // The fix for the compile error is saved while the failing
+            // build runs.
+            state.build_writes = vec![None, Some(String::from("fn main() { let y = 2; }\n")), None];
+            state.script = vec![Status::Rebuild(String::from("structure changed"))];
+            state.exit_after_waits = Some(5);
+        }
+        let mut config = fixture.config();
+        config.lock_running_executable = true;
+        let mut events = Vec::new();
+        let end = run_session(&mut fixture.host, &fixture.dir, None, &config, &mut events)
+            .expect("session runs");
+        assert!(matches!(end, SessionEnd::AppExited(Some(0))));
+
+        let state = FakeState::lock(&fixture.state);
+        assert_eq!(state.builds.len(), 3, "{:?}", state.builds);
+        assert_eq!(state.spawns, 2);
+        assert_eq!(state.kills, 1, "the app is stopped before the build");
+        assert_eq!(
+            state.order,
+            vec!["build", "spawn", "kill", "build", "build", "spawn"],
+            "the stop precedes the failing build, and the session retries"
+        );
+        drop(state);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::BuildFailed { .. }))
         );
     }
 

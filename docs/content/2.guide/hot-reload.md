@@ -33,7 +33,8 @@ cargo rui dev --dry-run        # only show the plan (build, start, poll interval
 ```
 
 The command builds the app, remembers the source state of all `src/**/*.rs`
-as a baseline and watches the files via polling. On a change it sends
+as a baseline (taken before the build, so edits saved during the build are
+noticed) and watches the files via polling. On a change it sends
 baseline and new state to the running app; the app compares itself and
 applies the patches in the UI thread between two frames. Classes, texts,
 static attributes and static subtrees become visible this way without a
@@ -44,7 +45,12 @@ restart.
 - **Rebuild necessary:** everything else (handlers, expressions,
   component props, `for`/`show` headers, logic outside the templates). The
   app reports the reason; `cargo rui dev` then automatically rebuilds and
-  restarts, except with `--no-rebuild`.
+  restarts, except with `--no-rebuild`. The rebuild builds first and stops
+  the old app only after the build succeeded (on Windows, where the running
+  executable is locked, the app is stopped before the build). If the build
+  fails, the error appears as a `build-failed` event, the previous app and
+  its baseline keep running, and the next save retries the build — only the
+  very first build ends the session on a compile error.
 - **Syntax errors:** only a message with the reason; the session continues,
   the next save is checked again.
 - **Revert without restart:** if a file is reset entirely or partly to the
@@ -55,8 +61,8 @@ restart.
 
 Progress appears on stderr. With `--json` the command collects the events
 (`build`, `started`, `patched`, `unchanged`, `rebuild-required`,
-`rebuild`, `syntax-error`, `warning`, `app-exited`) into a machine-readable
-document that appears on stdout at the end of the session. A cleanly closed
+`rebuild`, `build-failed`, `syntax-error`, `warning`, `app-exited`) into a
+machine-readable document that appears on stdout at the end of the session. A cleanly closed
 app window ends the session with exit code 0; errors carry RUI codes
 (RUI0032–RUI0036, see [error-codes](/reference/error-codes)).
 
