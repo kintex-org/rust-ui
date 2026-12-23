@@ -492,7 +492,7 @@ Mean of three runs each, 64 cards; before and after are from the same series.
 | Step | Value | Before | After |
 | --- | --- | --- | --- |
 | Hidden window draws nothing | frames per second | 120 | 0 |
-| | CPU time per second | 140–200 ms | 0–20 ms |
+| | CPU time per second | 140–200 ms | 0–30 ms |
 | | GPU time per second | 110–370 ms | 0 ms |
 | Redraw only the damage | GPU of the process | 32.2 % | 6.9 % |
 | | GPU of the window server | 34.7 % | 23.6 % |
@@ -504,6 +504,17 @@ Mean of three runs each, 64 cards; before and after are from the same series.
 | | frames per second | 120.5 | 119.9 |
 | | CPU of the process | 9.0 % | 8.4 % |
 
+A frame in which nothing but an animation runs also skips the work that an
+idle frame skips: style resolution, the accessibility update, and the resize
+check. `UiTree::frame` alone, headless, median of two alternating runs
+(`animation_frame_time_rough_check` in `apps/perf/tests/perf.rs` repeats it):
+
+| Cards | Nodes, about | Before | After |
+| --- | --- | --- | --- |
+| 64 | 850 | 43 µs | 23 µs |
+| 256 | 3,300 | 176 µs | 91 µs |
+| 1,024 | 13,300 | 817 µs | 367 µs |
+
 Pacing does not lower the frame rate: the interval is 8.333 ms with a p95 of
 8.345 ms. The rate before was slightly above the cadence because the UI thread
 filled the queue of drawables.
@@ -511,7 +522,8 @@ filled the queue of drawables.
 ### Limits
 
 - The tree still rebuilds the display lists of the ancestors of the animated
-  node (0.07 to 0.15 ms per frame here).
+  node. Together with the walks that remain, this grows with the number of
+  mounted nodes.
 - The kept picture costs width × height × 4 bytes in physical pixels, about
   15 MB in this window, and stays until a large change replaces it.
 - Not measured: a 60 Hz display, input latency, Windows and Linux. The display
