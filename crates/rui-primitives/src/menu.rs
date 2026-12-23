@@ -59,8 +59,8 @@ use rui_core::access::AccessRole;
 use rui_core::events::{Event, EventCtx, InputEvent, Key, KeyState, NamedKey, TimerId};
 use rui_core::geom::{Point, Rect};
 use rui_core::reactive::{
-    Callback, IntoCallback, IntoProp, Prop, Signal, effect, on_cleanup, provide_context, signal,
-    use_context,
+    Callback, IntoCallback, IntoProp, Memo, Prop, Signal, effect, memo, on_cleanup,
+    provide_context, signal, use_context,
 };
 use rui_core::tree::{BuildCx, NodeId, TreeHandle};
 use rui_core::view::{AnyView, Children, NodeRef, SourceLocation, View, component};
@@ -112,6 +112,9 @@ pub(crate) struct MenuContext {
     pub(crate) typeahead: Typeahead,
     pub(crate) parent: Option<Rc<MenuContext>>,
     pub(crate) hover: HoverTimers,
+    /// The one tab stop of the level, computed once per change in a memo so
+    /// every item binding only compares its identity with it.
+    pub(crate) tab_stop: Memo<Option<String>>,
     /// Tree handle captured at mount, so cleanups can cancel pending timers.
     pub(crate) tree: Rc<RefCell<Option<TreeHandle>>>,
     /// Pointer path from this level toward an open submenu, if any.
@@ -321,12 +324,38 @@ pub(crate) fn level_context(
         Some(parent) => Rc::clone(&parent.close_all),
         None => Rc::clone(&close_self),
     };
+    let group = RovingGroup::new(Orientation::Vertical, true);
+    // The tab stop is computed once per change for the whole level: the
+    // highlighted enabled item, or the first enabled item when nothing is
+    // highlighted. Every item binding only compares its identity with it,
+    // instead of cloning and scanning the group per item.
+    let tab_stop = {
+        let group = group.clone();
+        memo(move || {
+            let current = highlight.get();
+            group.with_items(|items| {
+                let highlighted_present = current.as_deref().is_some_and(|value| {
+                    items
+                        .iter()
+                        .any(|item| !item.disabled.get() && item.value == value)
+                });
+                if highlighted_present {
+                    current.clone()
+                } else {
+                    items
+                        .iter()
+                        .find(|item| !item.disabled.get())
+                        .map(|item| item.value.clone())
+                }
+            })
+        })
+    };
     MenuContext {
         open,
         set_open,
         close_self,
         close_all,
-        group: RovingGroup::new(Orientation::Vertical, true),
+        group,
         highlight,
         trigger,
         content: NodeRef::new(),
@@ -338,6 +367,7 @@ pub(crate) fn level_context(
             opening: Rc::new(Cell::new(None)),
             closing: Rc::new(Cell::new(None)),
         },
+        tab_stop,
         tree: Rc::new(RefCell::new(None)),
         grace: Rc::new(RefCell::new(None)),
     }
@@ -1397,19 +1427,10 @@ fn render_item(spec: ItemSpec) -> AnyView {
 
 /// Returns the `tabindex` of an item: the highlighted item is the tab stop,
 /// and when nothing is highlighted the first enabled item keeps the level
-/// reachable.
+/// reachable. The tab stop is computed once per level in a memo; the item
+/// only compares its identity with it.
 fn item_tabindex(context: &MenuContext, identity: &str) -> String {
-    let items = context.group.items();
-    let enabled: Vec<&RovingItem> = items.iter().filter(|item| !item.disabled.get()).collect();
-    let current = context.highlight.get();
-    let highlighted_present = current
-        .as_deref()
-        .is_some_and(|value| enabled.iter().any(|item| item.value == value));
-    let tabbable = if highlighted_present {
-        current.as_deref() == Some(identity)
-    } else {
-        enabled.first().is_some_and(|item| item.value == identity)
-    };
+    let tabbable = context.tab_stop.get().as_deref() == Some(identity);
     String::from(if tabbable { "0" } else { "-1" })
 }
 
