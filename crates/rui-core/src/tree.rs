@@ -1928,6 +1928,9 @@ fn window_maximized_signal(shared: &Rc<RefCell<TreeShared>>) -> crate::reactive:
 struct PointerDown {
     chain: Vec<NodeId>,
     start: Point,
+    /// Whether a Press handler default-prevented the press. A prevented press
+    /// claims the touch and never turns into a touch scroll.
+    prevented: bool,
 }
 
 struct DragState {
@@ -2077,6 +2080,10 @@ pub struct UiTree {
     /// or a z-order effect among the siblings); plainer lists iterate the
     /// stored children directly.
     hit_test_slow_paths: Cell<u64>,
+    /// Whether the current touch gesture scrolls: an unclaimed touch drag
+    /// beyond the touch slop scrolls the press target's scroll chain and must
+    /// not end in a click.
+    touch_scroll: bool,
     /// Timestamp of the input event currently being dispatched; handed to
     /// every `EventCtx` built while dispatching it.
     pub(crate) event_now: Instant,
@@ -2159,6 +2166,7 @@ impl UiTree {
             sticky_node_count: 0,
             hit_test_visits: Cell::new(0),
             hit_test_slow_paths: Cell::new(0),
+            touch_scroll: false,
             event_now: Instant::now(),
             overlay_root: None,
             overlay_entries: Vec::new(),
@@ -3203,6 +3211,7 @@ impl UiTree {
         self.pointer_down = None;
         self.drag = None;
         self.click = None;
+        self.touch_scroll = false;
         self.file_drag = None;
         self.suspended_focus = None;
         self.text_selection.reset();
@@ -4734,12 +4743,14 @@ impl UiTree {
                     let result = self.dispatch_event(Event::Move, input, target, true);
                     handled |= result.handled;
                 }
+                let mut drag_handled = false;
                 if self.drag.as_ref().is_some_and(|drag| drag.active)
                     && let Some(target) = self.drag_target()
                     && self.node(target).is_some()
                 {
                     let result = self.dispatch_event(Event::Drag, input, target, true);
                     handled |= result.handled;
+                    drag_handled = result.handled;
                 }
                 let (passed, claimed) = self
                     .drag
@@ -4750,11 +4761,42 @@ impl UiTree {
                     self.click = None;
                     handled = true;
                 }
+                // An unclaimed touch drag scrolls instead of ending in a
+                // click: no drag handler ran, nothing captured the pointer,
+                // the press was not default-prevented, and no text selection
+                // drag is running. Beyond the touch slop, each move scrolls
+                // the press target's scroll chain by the negated finger delta
+                // so the content follows the finger.
+                if pointer.kind == PointerKind::Touch {
+                    let down = self.pointer_down.as_ref().map(|down| {
+                        (
+                            down.start,
+                            down.prevented,
+                            self.resolve_surviving(&down.chain, None),
+                        )
+                    });
+                    if let Some((start, prevented, target)) = down
+                        && !prevented
+                        && !drag_handled
+                        && self.pointer_capture.is_none()
+                        && !self.drag.as_ref().is_some_and(|drag| drag.started)
+                        && !self.text_selection.is_dragging()
+                        && (self.touch_scroll || start.distance(pointer.position) > 8.0)
+                        && let Some(target) = target
+                        && self.node(target).is_some()
+                        && self.scroll_allowed_for(Some(target))
+                    {
+                        self.touch_scroll = true;
+                        let delta = Point::new(-pointer.delta.x, -pointer.delta.y);
+                        handled |= self.apply_scroll_chain(target, delta) != Point::ZERO;
+                    }
+                }
                 handled
             }
             PointerPhase::Down => {
                 // A previous window drag may have swallowed its pointer up.
                 self.drag_region_press = None;
+                self.touch_scroll = false;
                 self.pointer_modality = true;
                 let hit = self.hit_test(pointer.position);
                 let mut handled = self.update_hover(hit, input);
@@ -4807,6 +4849,7 @@ impl UiTree {
                         self.pointer_down = Some(PointerDown {
                             chain: press_chain.clone(),
                             start: pointer.position,
+                            prevented: result.default_prevented,
                         });
                         self.drag = Some(DragState {
                             chain: press_chain,
@@ -4881,6 +4924,7 @@ impl UiTree {
                     handled |= result.handled;
                 }
                 if primary
+                    && !self.touch_scroll
                     && !drag_started
                     && !selected_by_drag
                     && !capture_blocks
@@ -4922,6 +4966,7 @@ impl UiTree {
                     self.shared.borrow_mut().pointer_capture = None;
                     self.request_frame_internal();
                 }
+                self.touch_scroll = false;
                 handled
             }
             PointerPhase::Cancel => {
@@ -4971,6 +5016,7 @@ impl UiTree {
         self.pointer_down = None;
         self.drag_region_press = None;
         self.drag = None;
+        self.touch_scroll = false;
         self.text_selection.cancel_drag();
         self.pointer_capture = None;
         self.shared.borrow_mut().pointer_capture = None;
@@ -6503,9 +6549,8 @@ impl UiTree {
                         .unwrap_or(0)
                         .max(0);
                     let key = (u8::from(tab_index == 0), tab_index, document_order);
-                    let position = collected.partition_point(|(ti, order, _)| {
-                        (u8::from(*ti == 0), *ti, *order) < key
-                    });
+                    let position = collected
+                        .partition_point(|(ti, order, _)| (u8::from(*ti == 0), *ti, *order) < key);
                     if reverse {
                         if position == 0 {
                             candidates[candidates.len() - 1]
@@ -9284,9 +9329,8 @@ mod tests {
 
         // Fragment children are flattened through the allocating path.
         let mut tree = UiTree::new();
-        let root = tree.mount_view(
-            div().child(Fragment::new(Children::new().child(div()).child(div()))),
-        );
+        let root =
+            tree.mount_view(div().child(Fragment::new(Children::new().child(div()).child(div()))));
         let fragment = tree.node(root).unwrap().children()[0];
         let first = tree.node(fragment).unwrap().children()[0];
         let second = tree.node(fragment).unwrap().children()[1];

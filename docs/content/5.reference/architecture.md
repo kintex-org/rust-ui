@@ -1197,7 +1197,13 @@ other modules use safe wrappers.
   dispatched: `Release` goes to the captured or pressed target without a `Click`,
   pressed/active state is cleared, and the engine's drag, text-selection drag, and
   window-drag-press states are reset. Touch and pen moves carry no mouse buttons and
-  never trigger this rule. Click sequences yield `Click`, `DoubleClick` and `TripleClick` with a
+  never trigger this rule. An unclaimed touch drag — no drag handler ran, no pointer
+  capture, no default-prevented press, no running text-selection drag — scrolls once
+  the finger moves beyond an 8px slop: each move scrolls the press target's scroll
+  chain by the negated finger delta so the content follows the finger, and the
+  gesture does not end in a `Click`. Taps (also with sub-slop movement) and claimed
+  gestures such as sliders, resizable handles, and text fields keep their existing
+  behavior. Click sequences yield `Click`, `DoubleClick` and `TripleClick` with a
   window of 500 ms (after that the count starts over; after the third click the
   next begins at 1). `Click` goes to the nearest common ancestor of press
   and release target (fragments are skipped where possible); on press, the
