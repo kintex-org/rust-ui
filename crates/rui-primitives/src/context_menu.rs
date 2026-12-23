@@ -35,18 +35,21 @@
 //! assert!(tree.node(root).is_some());
 //! ```
 
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
 use rui_core::events::{Event, InputEvent, Key, KeyState, MouseButton, NamedKey, TimerId};
 use rui_core::geom::Point;
 use rui_core::reactive::{
-    Callback, IntoCallback, IntoProp, Prop, Signal, provide_context, signal, use_context,
+    Callback, IntoCallback, IntoProp, Prop, Signal, on_cleanup, provide_context, signal,
+    use_context,
 };
+use rui_core::tree::TreeHandle;
 use rui_core::view::{Children, NodeRef, SourceLocation, View, component};
 use rui_style::Class;
 
-use crate::menu::{self, MenuContext, OpenFocus};
+use crate::menu::{self, CaptureHandle, MenuContext, OpenFocus};
 use crate::popper::{Align, Popper, PopperProps, Side, mounted_list};
 use crate::shared::{PartRoot, controllable, fixed_point_class, is_primary_pointer};
 
@@ -71,8 +74,13 @@ pub(crate) struct ContextMenuContext {
     menu: MenuContext,
     anchor: Signal<Point>,
     anchor_ref: NodeRef,
-    long_press: Signal<Option<TimerId>>,
+    /// Pending long-press timer as a plain cell: the timer callback runs on
+    /// the tree clock and must not write a signal after the root unmounted.
+    long_press: Rc<Cell<Option<TimerId>>>,
     press_point: Signal<Point>,
+    /// Tree handle captured at mount, so the trigger cleanup can cancel a
+    /// pending long press.
+    tree: Rc<RefCell<Option<TreeHandle>>>,
 }
 
 /// Sets the anchor position and opens the menu level at it.
@@ -86,6 +94,18 @@ fn cancel_long_press(context: &ContextMenuContext, cx: &mut rui_core::events::Ev
     if let Some(timer) = context.long_press.get() {
         cx.cancel_timer(timer);
         context.long_press.set(None);
+    }
+}
+
+/// Cancels a pending long press when the trigger unmounts, so the timer
+/// callback never opens a menu whose trigger is gone and never writes the
+/// disposed signals of a removed root.
+fn cancel_long_press_on_cleanup(context: &ContextMenuContext) {
+    let Some(handle) = context.tree.borrow().clone() else {
+        return;
+    };
+    if let Some(timer) = context.long_press.take() {
+        handle.cancel_timer(timer);
     }
 }
 
@@ -340,22 +360,31 @@ pub fn Root(props: RootProps) -> impl View {
             );
             // The re-exported menu parts read the menu level directly.
             provide_context(menu_context.clone());
-            provide_context(ContextMenuContext {
+            let context = ContextMenuContext {
                 menu: menu_context,
                 anchor: signal(Point::ZERO),
                 anchor_ref: NodeRef::new(),
-                long_press: signal(None),
+                long_press: Rc::new(Cell::new(None)),
                 press_point: signal(Point::ZERO),
+                tree: Rc::new(RefCell::new(None)),
+            };
+            provide_context(context.clone());
+            on_cleanup({
+                let context = context.clone();
+                move || cancel_long_press_on_cleanup(&context)
             });
 
-            PartRoot::new(as_child)
-                .class(class)
-                .test_id(test_id)
-                .attr("data-disabled", {
-                    let disabled = disabled.clone();
-                    move || disabled.get()
-                })
-                .finish(children)
+            CaptureHandle {
+                child: PartRoot::new(as_child)
+                    .class(class)
+                    .test_id(test_id)
+                    .attr("data-disabled", {
+                        let disabled = disabled.clone();
+                        move || disabled.get()
+                    })
+                    .finish(children),
+                tree: Rc::clone(&context.tree),
+            }
         },
     )
 }
@@ -594,6 +623,10 @@ pub fn Trigger(props: TriggerProps) -> impl View {
             } = props;
             let context = use_context::<ContextMenuContext>()
                 .expect("ContextMenu.Trigger must be placed inside ContextMenu.Root");
+            on_cleanup({
+                let context = context.clone();
+                move || cancel_long_press_on_cleanup(&context)
+            });
             let menu = context.menu.clone();
             let node_ref = menu.trigger.clone();
             let open = menu.open.clone();

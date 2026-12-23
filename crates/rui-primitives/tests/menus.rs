@@ -654,6 +654,49 @@ fn releasing_early_cancels_the_long_press() {
 }
 
 #[test]
+fn removing_the_context_menu_with_a_pending_long_press_does_not_panic() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut harness = TreeHarness::new(context_menu(&log));
+    let center = trigger_center(&harness, "cm-trigger");
+    harness.pointer_with_button(PointerPhase::Down, center, MouseButton::Left, true);
+    assert!(
+        !visible(&harness, "cm-menu"),
+        "the long-press timer is pending"
+    );
+
+    harness.remove_component("cm-root");
+    harness.advance(Duration::from_millis(600));
+    harness.frame();
+    harness.frame();
+    assert!(
+        !visible(&harness, "cm-menu"),
+        "the pending long press never opens the menu after the removal"
+    );
+    assert!(log.borrow().is_empty(), "no app callback runs");
+}
+
+#[test]
+fn removing_the_context_menu_trigger_cancels_the_pending_long_press() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut harness = TreeHarness::new(context_menu(&log));
+    let center = trigger_center(&harness, "cm-trigger");
+    harness.pointer_with_button(PointerPhase::Down, center, MouseButton::Left, true);
+    assert!(
+        !visible(&harness, "cm-menu"),
+        "the long-press timer is pending"
+    );
+
+    harness.remove_component("cm-trigger");
+    harness.advance(Duration::from_millis(600));
+    harness.frame();
+    assert!(
+        !visible(&harness, "cm-menu"),
+        "the pending long press never opens the menu after the trigger unmounted"
+    );
+    assert!(log.borrow().is_empty(), "no app callback runs");
+}
+
+#[test]
 fn shift_f10_and_the_menu_key_open_the_context_menu() {
     let log = Rc::new(RefCell::new(Vec::new()));
     let mut harness = TreeHarness::new(context_menu(&log));
@@ -1091,6 +1134,45 @@ fn hovering_a_submenu_trigger_opens_it_after_the_delay() {
 fn hover(harness: &mut TreeHarness, test_id: &str) {
     let center = trigger_center(harness, test_id);
     harness.pointer(PointerPhase::Move, center, false);
+}
+
+#[test]
+fn removing_the_menu_with_a_pending_submenu_hover_timer_does_not_panic() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut harness = TreeHarness::new(edit_menu(&log));
+    open_menu(&mut harness);
+    hover(&mut harness, "share-trigger");
+    assert!(
+        !visible(&harness, "share-menu"),
+        "the hover-open timer is pending"
+    );
+
+    harness.remove_component("root");
+    harness.advance(Duration::from_millis(400));
+    harness.frame();
+    harness.frame();
+    assert!(log.borrow().is_empty(), "no app callback runs");
+}
+
+#[test]
+fn removing_a_submenu_trigger_cancels_its_pending_hover_open() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut harness = TreeHarness::new(edit_menu(&log));
+    open_menu(&mut harness);
+    hover(&mut harness, "share-trigger");
+    assert!(
+        !visible(&harness, "share-menu"),
+        "the hover-open timer is pending"
+    );
+
+    harness.remove_component("share-trigger");
+    harness.advance(Duration::from_millis(400));
+    harness.frame();
+    assert!(
+        !visible(&harness, "share-menu"),
+        "the pending hover open never fires after the trigger unmounted"
+    );
+    assert!(log.borrow().is_empty(), "no app callback runs");
 }
 
 #[test]

@@ -822,6 +822,80 @@ fn provider_delay_applies_again_after_the_window() {
     assert!(harness.find("second-content").is_some());
 }
 
+/// Builds one uncontrolled tooltip whose open changes are logged.
+fn logged_tooltip(log: &Rc<RefCell<Vec<bool>>>) -> impl View {
+    use rui_primitives::tooltip::{Content, ContentProps, Root, RootProps, Trigger, TriggerProps};
+    let changes = Rc::clone(log);
+    Root(
+        RootProps::builder()
+            .test_id("tip-root")
+            .on_open_change(move |open| log_state(&changes, open))
+            .children(
+                Children::new()
+                    .child(Trigger(
+                        TriggerProps::builder()
+                            .label("Help")
+                            .test_id("tip-trigger")
+                            .class(class("w-[80px] h-[30px]"))
+                            .build(),
+                    ))
+                    .child(Content(
+                        ContentProps::builder()
+                            .test_id("tip-content")
+                            .content(|| Children::new().child(text("Hint")))
+                            .build(),
+                    )),
+            )
+            .build(),
+    )
+}
+
+#[test]
+fn removing_a_tooltip_with_a_pending_open_timer_does_not_panic() {
+    use rui_core::events::PointerPhase;
+
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut harness = TreeHarness::new(logged_tooltip(&log));
+    let trigger = harness.find("tip-trigger").expect("trigger");
+    pointer_at(&mut harness, trigger, PointerPhase::Enter);
+    assert!(
+        harness.find("tip-content").is_none(),
+        "the open timer is pending"
+    );
+
+    harness.remove_component("tip-root");
+    harness.advance(std::time::Duration::from_millis(800));
+    harness.frame();
+    harness.frame();
+    assert!(
+        log.borrow().is_empty(),
+        "the pending open never fires after the removal"
+    );
+}
+
+#[test]
+fn removing_the_tooltip_trigger_cancels_the_pending_open() {
+    use rui_core::events::PointerPhase;
+
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut harness = TreeHarness::new(logged_tooltip(&log));
+    let trigger = harness.find("tip-trigger").expect("trigger");
+    pointer_at(&mut harness, trigger, PointerPhase::Enter);
+    assert!(
+        harness.find("tip-content").is_none(),
+        "the open timer is pending"
+    );
+
+    harness.remove_component("tip-trigger");
+    harness.advance(std::time::Duration::from_millis(800));
+    harness.frame();
+    assert!(
+        harness.find("tip-content").is_none(),
+        "the pending open never fires after the trigger unmounted"
+    );
+    assert!(log.borrow().is_empty(), "no app callback runs");
+}
+
 /// Returns a toast provider with a viewport and a short duration.
 fn toast_host(queue: &rui_primitives::toast::Queue, max_visible: usize) -> impl View {
     use rui_primitives::toast::{Provider, ProviderProps, Viewport, ViewportProps};

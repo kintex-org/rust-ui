@@ -61,7 +61,7 @@
 //! assert!(tree.node(root).is_some());
 //! ```
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -69,7 +69,10 @@ use std::time::Duration;
 use rui_core::access::AccessRole;
 use rui_core::events::{Event, EventCtx, InputEvent, TimerId};
 use rui_core::overlay::DismissReason;
-use rui_core::reactive::{Callback, IntoCallback, IntoProp, Prop, provide_context, use_context};
+use rui_core::reactive::{
+    Callback, IntoCallback, IntoProp, Prop, on_cleanup, provide_context, use_context,
+};
+use rui_core::tree::{BuildCx, NodeId, TreeHandle};
 use rui_core::view::{AnyView, Children, NodeRef, Presence, SourceLocation, View, component};
 use rui_style::Class;
 
@@ -111,6 +114,9 @@ struct Context {
     trigger: NodeRef,
     prefix: String,
     pending: Rc<Cell<Option<TimerId>>>,
+    /// Tree handle captured at mount, so the trigger cleanup can cancel a
+    /// pending open timer.
+    tree: Rc<RefCell<Option<TreeHandle>>>,
 }
 
 impl Context {
@@ -172,6 +178,32 @@ fn close_now(
     if open.get() {
         provider.last_closed.set(Some(cx.now()));
         set_open(false);
+    }
+}
+
+/// Cancels a pending open when the trigger unmounts, so the timer callback
+/// never writes the disposed open signal of a removed tooltip.
+fn cancel_pending_on_cleanup(context: &Context) {
+    let Some(handle) = context.tree.borrow().clone() else {
+        return;
+    };
+    if let Some(timer) = context.pending.take() {
+        handle.cancel_timer(timer);
+    }
+}
+
+/// Captures the tree handle at mount into `tree`, so the cleanup of a part
+/// can cancel timers that are still pending when the part unmounts.
+struct CaptureHandle<V> {
+    child: V,
+    tree: Rc<RefCell<Option<TreeHandle>>>,
+}
+
+impl<V: View> View for CaptureHandle<V> {
+    fn mount(self, cx: &mut BuildCx<'_>) -> NodeId {
+        let id = self.child.mount(cx);
+        *self.tree.borrow_mut() = Some(cx.handle());
+        id
     }
 }
 
@@ -545,6 +577,7 @@ pub fn Root(props: RootProps) -> impl View {
                 trigger: NodeRef::new(),
                 prefix: next_id_prefix(),
                 pending: Rc::new(Cell::new(None)),
+                tree: Rc::new(RefCell::new(None)),
             };
             let state = {
                 let open = context.open.clone();
@@ -556,12 +589,19 @@ pub fn Root(props: RootProps) -> impl View {
                     }
                 }
             };
-            provide_context(context);
-            PartRoot::new(as_child)
-                .class(class)
-                .test_id(test_id)
-                .attr("data-state", state)
-                .finish(children)
+            provide_context(context.clone());
+            on_cleanup({
+                let context = context.clone();
+                move || cancel_pending_on_cleanup(&context)
+            });
+            CaptureHandle {
+                child: PartRoot::new(as_child)
+                    .class(class)
+                    .test_id(test_id)
+                    .attr("data-state", state)
+                    .finish(children),
+                tree: Rc::clone(&context.tree),
+            }
         },
     )
 }
@@ -743,6 +783,10 @@ pub fn Trigger(props: TriggerProps) -> impl View {
         SourceLocation::new(file!(), line!(), column!()),
         move || {
             let context = Context::require("Tooltip.Trigger");
+            on_cleanup({
+                let context = context.clone();
+                move || cancel_pending_on_cleanup(&context)
+            });
             let state = {
                 let open = context.open.clone();
                 move || {
