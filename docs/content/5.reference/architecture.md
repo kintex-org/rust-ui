@@ -171,6 +171,14 @@ Further fields and rules:
   multiplied by the element's final `font_size` after all props;
   `Prop::LetterSpacing(f32)` remains logical pixels. Percentage font sizes refer to
   the inherited parent size.
+- Line height declarations use three `Prop` variants: `Prop::LineHeight` sets
+  the line height directly (the `text-<size>/<line-height>` slash form),
+  `Prop::ExplicitLineHeight` carries a `leading-*` utility, and
+  `Prop::ImpliedLineHeight` carries the line height implied by a `text-*` size
+  token. An `ImpliedLineHeight` resolves to the last matching
+  `ExplicitLineHeight` value when a `leading-*` matches, and to its own value
+  otherwise, so `leading-none md:text-sm` keeps `leading-none` at the
+  breakpoint while `text-sm/6 md:text-lg` resolves to the `lg` line height.
 - The window root is resolved in `frame_root_inner` with
   `line_height = LineHeight::Multiplier(1.5)` as the inherited starting value
   (Tailwind preflight): text without its own `text-*` or `leading-*` class inherits the
@@ -220,7 +228,10 @@ Further fields and rules:
 - Additional `Prop` variants for resetting optional fields:
   `ClearAspectRatio`, `ClearLineClamp`, `ClearAnimation`, `ClearGradient`,
   `ClearGridColumnStart/End`, `ClearGridRowStart/End`; also added are
-  `Prop::LetterSpacingEm`, `Prop::AnimationWithKeyframes` (carries theme keyframes
+  `Prop::LetterSpacingEm`, `Prop::ExplicitLineHeight` (`leading-*`) and
+  `Prop::ImpliedLineHeight` (`text-*` token line height, yields to the last
+  matching `ExplicitLineHeight`),
+  `Prop::AnimationWithKeyframes` (carries theme keyframes
   for macro and runtime classes) and the `Length` payloads of the width, offset
   and blur props. `ComputedStyle::animation_keyframes` holds the theme keyframes
   belonging to the animation descriptor. `ComputedStyle` keeps all
@@ -575,8 +586,9 @@ min and max content differ and text can shrink in flex lines.
   stored axes, `synthetic_oblique: Some(_)` overrides the stored
   slant. Artificial bold draws an additionally horizontally shifted contour.
 - `GlyphBitmap.format`: `Grayscale` is an 8-bit coverage mask (row by row);
-  `Color` is straight-alpha RGBA8 because the shader multiplies alpha itself and
-  the atlas expects straight alpha. COLR layers are composited with their own pixmap and
+  `Color` is straight-alpha RGBA8 from the backend; the renderer premultiplies
+  color bitmaps when caching them in the atlas and the color shader blends them
+  directly. COLR layers are composited with their own pixmap and
   matching blend mode; palette index `0xFFFF` (foreground color) is drawn
   as black times alpha for lack of a color in the contract.
 - `TextLayout`: `size()`, `glyph_runs()`, `hit_test(Point)`, `caret_rect(byte_index,
@@ -775,11 +787,18 @@ offscreen layers only for group opacity below 1, non-translation transforms or
 clip overflow. If a shifted group consists only of a borderless `Quad`, its
 opacity is computed directly into the fill color without an offscreen layer.
 Offscreen textures are cropped to the visible content, rounded to 64
-pixels and released after a period of disuse. Input colors are
+pixels and released after a period of disuse; the pool also holds a byte
+budget and evicts the least recently used textures first, never those of
+the current frame, and window-sized exact intermediates are dropped as soon
+as the target size changes. Input colors are
 straight-alpha sRGB; mixing happens browser-style in sRGB space, premultiplied in
 unorm targets (`Rgba8Unorm`; windows prefer a non-sRGB format from the capabilities
 or use a non-sRGB `view_formats` view, otherwise sRGB fallback); `scale` maps
 logical to physical pixels, and `capture` again yields straight-alpha RGBA8.
+Image and color glyph textures are uploaded premultiplied (straight-alpha
+`scene::Image` pixels and backend color bitmaps are converted at upload) and
+sampled directly, so bilinear filtering blends color and coverage together
+instead of producing dark fringes at transparent edges.
 Glyph atlases grow up to `max_texture_dimension_2d` and then add further pages;
 before growing a page beyond 2048 pixels or adding a new page, they remove
 glyphs that have been unused for at least 120 frames, repack the page and also limit
@@ -795,16 +814,20 @@ on the GPU: with `backdrop: true`, the running pass is ended before the item; th
 affected area plus a radius-dependent margin is copied from the current target (window or
 surrounding group layer) into a texture, downscaled in stages, blurred,
 upscaled and inserted with the round corners as a mask; afterwards a new pass continues painting with
-`LoadOp::Load`. If the element with the backdrop blur itself lies in an
+`LoadOp::Load`. Every sampling pass clamps its UVs half a texel inside the
+copied region, so the alignment padding of the rounded pool textures is never
+sampled. If the element with the backdrop blur itself lies in an
 offscreen layer (own opacity below 1, transform or clip), the renderer
 copies the area instead from the enclosing pass at the point where the layer
 is inserted, and draws the blurred result at the bottom into the layer: it lies in
 that group, is masked with its transform and inserted with its opacity.
 To do this, such layers are taken inline into the enclosing pass (after its
 previous draws, before the composite). Translation and scaling are exact; for
-rotation, the axis-aligned bounding box counts as the copied region. If `COPY_SRC` is missing on the
-window target, a scene with blur renders into an
-intermediate target and transfers at the end (premultiplied alpha is preserved).
+rotation, the axis-aligned bounding box counts as the copied region. If `COPY_SRC` is
+missing on the window target, a scene whose backdrop blur copies out of the
+target renders into an intermediate target and transfers at the end
+(premultiplied alpha is preserved); an own-layer blur alone does not force the
+intermediate.
 With
 `backdrop: false`, the layer itself is blurred before it is inserted, and it may
 bleed past the element boundary. The radius is the CSS standard deviation times the
@@ -816,7 +839,13 @@ within a stage rasterizes nothing anew.
 Paths are rasterized by tiny-skia, SVG by resvg (with
 `currentColor` tint from `ImagePrimitive::tint`, hardened against external references,
 blocked image href resolvers, depth limits and size limits capped to the image
-limits), both in bounded caches; inline SVG validation reuses the SVG cache.
+limits), both in bounded caches; inline SVG validation reuses the SVG cache. Path
+bitmaps are cached by content relative to their padded bounds origin, quantized to a
+sixteenth of a physical pixel, so scrolling by whole pixels reuses the cached bitmap
+and only subpixel drift across a quantization step rasterizes anew; a path whose
+padded bounds exceed 4096 physical pixels is cropped to the visible region plus one
+pixel of margin and clamped to that maximum, so memory stays bounded and the visible
+part is still drawn, and the crop window is part of the cache key.
 `ImageSource::File` and `ImageSource::Encoded` detect the format by content (PNG
 via tiny-skia, JPEG and WebP via the `image` crate with default features off and
 only `jpeg`/`webp` enabled, SVG as text) and decode on a bounded worker pool
@@ -859,7 +888,14 @@ rules. `Surface` items draw their texture from the
 `SurfaceRegistry`; a thread-local paint registration in `rui-render` lets the
 renderer paint into its own texture in physical element size before the UI pass (device,
 queue, encoder including target, format and size), again only on new size, changed
-read signals or explicit request.
+read signals or explicit request. Registered textures must be single-sampled 2D
+textures with one array layer and hold premultiplied sRGB values; unusable
+textures (unfilterable format, missing `TEXTURE_BINDING`, multisampled, array,
+or an sRGB format whose non-sRGB view format is not listed in `view_formats`)
+are rejected with a `RenderError` instead of a wgpu validation panic, and paint
+targets larger than the device texture limit are scaled down uniformly while
+the drawn rectangle stays the logical rect. `Surface.opacity` scales the drawn
+texture through the image instance.
 
 ## Contract 8 — Platform, Inputs and Event Loop (`rui_core::traits`, `rui_core::events`, `rui_core::access`)
 
@@ -1197,6 +1233,10 @@ other modules use safe wrappers.
   sibling list contains a sticky node, stable child order), transform inverse,
   overflow clips including radii,
   `display: none` and `pointer-events-none` (children are checked before the self test;
+  sibling lists without fragment children or a z-order effect between the
+  siblings iterate the stored child order directly instead of allocating and
+  sorting a copy — the results are identical, and a point outside a clipped
+  node's clip skips its whole subtree;
   multiple roots in reverse mount order). Inline descendants of a rich text node
   are hit-tested against their stored line fragments instead of their union
   `bounds`: a link wrapped over two lines is hittable on both line fragments and
@@ -1220,7 +1260,11 @@ other modules use safe wrappers.
   remains hittable on the border even with `overflow-hidden`; children are clipped to the
   padding box (minus border, radii reduced by the border).
   Pointer capture
-  redirects move/release to the capture node and is implicitly released after `Up` and `Cancel`;
+  redirects move/release to the capture node and is implicitly released after a
+  primary `Up` and after `Cancel`; the release of another button still delivers
+  its `Release` event but tears down neither the primary press, drag, text
+  selection, nor capture (a capture started by that button's own press is
+  released again by its release, so no stale capture remains).
   `PointerPhase::Leave` only clears hover and ends neither press
   nor drag. Window focus loss does not end a press or drag because the platform keeps
   delivering moves and the release while the button is held; instead, a mouse `Move`
@@ -1228,18 +1272,31 @@ other modules use safe wrappers.
   dispatched: `Release` goes to the captured or pressed target without a `Click`,
   pressed/active state is cleared, and the engine's drag, text-selection drag, and
   window-drag-press states are reset. Touch and pen moves carry no mouse buttons and
-  never trigger this rule. Click sequences yield `Click`, `DoubleClick` and `TripleClick` with a
+  never trigger this rule. An unclaimed touch drag — no drag handler ran, no pointer
+  capture, no default-prevented press, no running text-selection drag — scrolls once
+  the finger moves beyond an 8px slop: each move scrolls the press target's scroll
+  chain by the negated finger delta so the content follows the finger, and the
+  gesture does not end in a `Click`. Taps (also with sub-slop movement) and claimed
+  gestures such as sliders, resizable handles, and text fields keep their existing
+  behavior. Click sequences yield `Click`, `DoubleClick` and `TripleClick` with a
   window of 500 ms (after that the count starts over; after the third click the
   next begins at 1). `Click` goes to the nearest common ancestor of press
   and release target (fragments are skipped where possible); on press, the
   ancestor chain is stored, and removed targets fall back to the next still
-  living ancestor for click, pressed state (`active:`) and drag.
+  living ancestor for click, pressed state (`active:`), drag, and hover (the
+  hovered node falls back to its nearest surviving ancestor, so surviving
+  ancestors keep their hover chain without a second `PointerEnter` or a
+  missing `PointerLeave`).
   Hover chains yield `PointerEnter`/`PointerLeave`; drag starts after 3 px of movement
   (`DragStart`, `Drag`, `DragEnd`); the subsequent click is only suppressed if
   a `DragStart` handler actually ran or another node captured the pointer.
   File drop yields `DragStart`/`Drag`/`DragEnd` and `Drop`.
 - Focus: tab order sorts positive `tabindex` ascending before `0` in
   document order; negative, `disabled` and `display: none` are skipped.
+  Tab from a focused node that is no tab candidate (for example
+  `tabindex=-1`) continues from that node's position in document order in
+  both directions, also inside focus traps, instead of jumping to the
+  start or end.
   `focus_visible` follows `:focus-visible` in the browser: set after keyboard focus
   (`Tab`), not after pointer focus. Programmatic focus (`NodeRef::focus`,
   `EventCtx::focus`, initial focus of scopes and overlays) sets it as long as the
@@ -1371,8 +1428,13 @@ other modules use safe wrappers.
      subtrees use the paint cache. Without changes to snapshot, dirty flags, removals or
      frame request, neither layout nor text nor paint is executed; the frame
      yields the cached scene and an empty `AccessUpdate`.
-  5. Accessibility: `AccessUpdate` contains only changed or removed nodes as well as
-     a changed focus; `AccessNode` carries role, name, description, value,
+  5. Accessibility: `AccessUpdate` contains only changed, moved, or removed nodes as well as
+     a changed focus; a node that only moved (for example inside a scrolled container)
+     is reported as a bare `(NodeId, Rect)` entry in `moved` instead of a full copy, and
+     consumers apply it to their stored node. Consumers apply `nodes`, then `moved`, then
+     `removed`; when updates from several frames are merged, a later full node supersedes
+     earlier moves and removals of the same id, and a later removal supersedes earlier
+     nodes and moves. `AccessNode` carries role, name, description, value,
      states, bounds and children. `active_descendant` resolves `aria-activedescendant`
      via the `id` attribute to the referenced node so that composite
      widgets (select, combobox) can keep focus on the container and still point to the
@@ -1426,7 +1488,7 @@ other modules use safe wrappers.
   min_numeric_value, max_numeric_value, numeric_value_step, numeric_value_jump,
   bounds, checked, disabled, focused, expanded, selected, orientation, live, modal,
   children, test_id, actions, text_selection, editor_selection, character_lengths, … }`
-  and `AccessUpdate { nodes, removed, focus, focus_cleared }` are own,
+  and `AccessUpdate { nodes, moved, removed, focus, focus_cleared }` are own,
   platform-neutral types; the platform adapter translates them into AccessKit.
   The semantic roles include `Table`, `Row`, `Cell`, `ColumnHeader`, `RowHeader`,
   `Tree`, `TreeItem`, `Separator` and `Splitter` (written in `view!` as
@@ -1519,10 +1581,14 @@ shared state; timers are thus testable without window and GPU.
   event); before the first frame/event, the fallback `Instant::now()`.
 
 At the beginning of every frame, `run_due_timers(now)` runs (pipeline.rs, before
-`apply_requests`): due timers (`deadline <= now`) are removed from the queue,
-sorted by `(deadline, TimerId)` and their callbacks executed in one
-`batch`; afterwards `force_frame` is set so that the effects become visible in the
-same frame. Pending timers report via
+`apply_requests`): the due timers (`deadline <= now`) are snapshotted in
+`(deadline, TimerId)` order, but each callback is taken out of the queue only
+just before it runs, so a callback can still cancel another due timer; the
+callbacks execute in one `batch`. Timers scheduled during the run are not part
+of the snapshot and wait for the next frame, so a callback that reschedules
+itself with an already due deadline cannot loop within one frame. Afterwards
+`force_frame` is set when a callback ran, so that the effects become visible in
+the same frame. Pending timers report via
 `next_timer_wakeup()` (earliest deadline) and do not mark the tree as needing a frame
 before their due time. The pipeline mixes this wakeup into
 `FrameOutput::next_wakeup` (earliest wakeup wins) — in the single-root path
@@ -1806,7 +1872,12 @@ snapshots.
   publishes bounds, content and padding boxes as well as the document order only
   when layout, scroll offset (scroll revision) or structure have changed; pure
   paint changes like a color do not trigger republishing
-  (`TreeHandle::bounds_publish_count` counts the rounds). Accessibility bounds and
+  (`TreeHandle::bounds_publish_count` counts the rounds). Every round also
+  increments the `BoundsVersion` context signal (readable via
+  `TreeHandle::bounds_version` as well), which composite widgets read to
+  recompute document-order dependent state, such as a roving group's tab
+  stop, when positions move without any other signal changing. The version
+  is set outside the shared borrow like the metrics signals. Accessibility bounds and
   `FrameOutput::ime_area` remain bound to the respective current box.
 - **Layout loop:** `frame_root_inner` runs through style resolution, layout,
   publishing and requests in a loop with at most `MAX_LAYOUT_PASSES = 4`
@@ -1869,6 +1940,9 @@ snapshots.
   outside the clip continues to be drawn because of a visible descendant.
   If this bound does not overlap the clip, the node yields no scene items and
   does not descend into children; on uncertainty or mere edge contact, it is painted.
+  The bounds are memoized across frames in the root state: the frame drops the
+  entries of paint-dirty nodes before painting (the same signal that drops cached
+  paint output), and an older entry is served only while the node is clean.
   The children's clip is the intersection of ancestor clip and own clip, mapped
   through the inverse of the child transform into child space (singular transform → paint unclipped).
   Only unclipped nodes read and write the paint cache; clipped
@@ -2739,7 +2813,10 @@ running process.
   programmatic focus whose `focus-visible` follows the last input.
   `TreeHandle::request_focus(node, visible)` explicitly determines it; it and
   `TreeHandle::blur()` run via `set_focus` and dispatch `Focus`/`Blur` events
-  like pointer or tab focus.
+  like pointer or tab focus. A focus change dispatches `Blur` to the old node
+  first; `Focus` reaches the new target only when it is still the focused node
+  afterwards, because a `Blur` handler can move the focus again through
+  `EventCtx::focus` (applied at the end of the `Blur` dispatch).
 - `Node::classes()`, `attributes()` and `label()` return evaluated, own values
   (`Vec<Class>`, `Vec<(Cow, Cow)>`, `Option<String>`) because the bindings
   are evaluated reactively. `NodeKind::Text` continues to store `Prop<String>`.
@@ -2961,6 +3038,9 @@ HTTP worker thread repeats the check via the channel (default interval 10 ms) an
 ends the call at `timeout_ms` with `RUI9010`. `InspectLimits::max_wait_timeout_ms`
 (default 60,000 ms) limits the argument: the tool schema names it as `maximum`;
 larger values are rejected with JSON-RPC error `-32602` (Invalid Params).
+The `steps` argument of `drag` is limited to 1000 (`MAX_DRAG_STEPS`) so a
+hostile value cannot freeze the UI thread: the tool schema names `minimum` 0
+and `maximum` 1000, and larger values are rejected with `-32602`.
 If the client closes the connection, the worker ends the wait loop instead of further
 waking the UI thread.
 
@@ -2997,7 +3077,10 @@ JSON schemas for all twelve tools (`tree`, `query`, `click`, `type`, `key`,
 use the standard codes `-32700` (Parse Error), `-32600` (Invalid Request), `-32601`
 (Method Not Found), `-32602` (Invalid Params) and `-32603` (Internal Error).
 Invalid JSON yields HTTP 400 with `-32700`; unknown methods/arguments yield
-HTTP 200 with JSON-RPC error. Backend errors are reported as MCP tool result with
+HTTP 200 with JSON-RPC error. Tool arguments are decoded strictly
+(`deny_unknown_fields`): an unknown field, also nested inside `query`,
+`target` or `modifiers`, is rejected with `-32602` instead of being ignored.
+Backend errors are reported as MCP tool result with
 `isError: true` and `{code, message}` in the text content; `wait_for` timeout with
 `RUI9010`.
 

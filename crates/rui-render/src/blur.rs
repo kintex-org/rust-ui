@@ -36,7 +36,7 @@ pub const MAX_BLUR_STAGES: u32 = 4;
 const MAX_TAPS: i32 = 16;
 
 /// Bytes of one blur uniform slot.
-pub(crate) const BLUR_UNIFORM_BYTES: u64 = 96;
+pub(crate) const BLUR_UNIFORM_BYTES: u64 = 112;
 
 /// Computes the number of downsample stages for a blur sigma in pixels.
 ///
@@ -92,6 +92,23 @@ fn uv_scale(width: u32, height: u32) -> [f32; 2] {
     ]
 }
 
+/// UV bounds half a texel inside the logical region of a pooled texture of
+/// `width` x `height` logical pixels, as `[low_x, low_y, high_x, high_y]`.
+///
+/// Pool textures are rounded up to the pool alignment and only the logical
+/// region is written, so every sampling pass clamps its UVs to these bounds:
+/// bilinear filtering then never blends with the unwritten padding, which
+/// would darken edges and leak pixels of previous frames.
+pub(crate) fn texel_clamp_uv(width: u32, height: u32) -> [f32; 4] {
+    let (alloc_w, alloc_h) = rounded_offscreen_size(width, height);
+    [
+        0.5 / alloc_w as f32,
+        0.5 / alloc_h as f32,
+        (width as f32 - 0.5) / alloc_w as f32,
+        (height as f32 - 0.5) / alloc_h as f32,
+    ]
+}
+
 /// Aligned pool texture size as floats, for vertex NDC mapping.
 fn aligned_size(width: u32, height: u32) -> [f32; 2] {
     let (alloc_w, alloc_h) = rounded_offscreen_size(width, height);
@@ -134,7 +151,7 @@ pub(crate) struct BlurCommand {
     pub(crate) composite: Option<BlurComposite>,
 }
 
-/// Uniform data of one blur pass, encoded little-endian into 96 bytes.
+/// Uniform data of one blur pass, encoded little-endian into 112 bytes.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BlurUniform {
     pub(crate) src_rect: [f32; 4],
@@ -143,6 +160,9 @@ pub(crate) struct BlurUniform {
     pub(crate) dir: [f32; 4],
     pub(crate) mask_rect: [f32; 4],
     pub(crate) radii: [f32; 4],
+    /// UV clamp bounds half a texel inside the logical region of the sampled
+    /// pool texture, as `[low_x, low_y, high_x, high_y]`.
+    pub(crate) texel_clamp: [f32; 4],
 }
 
 impl BlurUniform {
@@ -158,6 +178,7 @@ impl BlurUniform {
             .chain(self.dir.iter())
             .chain(self.mask_rect.iter())
             .chain(self.radii.iter())
+            .chain(self.texel_clamp.iter())
         {
             out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
             offset += 4;
@@ -166,35 +187,30 @@ impl BlurUniform {
 }
 
 /// Uniform of a blit pass (downsample or upsample).
-fn blit_uniform(src_uv: [f32; 4], dst_rect: [f32; 4], pass_size: [f32; 2]) -> BlurUniform {
+fn blit_uniform(src: (u32, u32), dst_rect: [f32; 4], pass_size: [f32; 2]) -> BlurUniform {
     BlurUniform {
-        src_rect: src_uv,
+        src_rect: level_uv(src.0, src.1),
         dst_rect,
         viewport: [pass_size[0], pass_size[1], 0.0, 0.0],
         dir: [0.0; 4],
         mask_rect: [0.0; 4],
         radii: [0.0; 4],
+        texel_clamp: texel_clamp_uv(src.0, src.1),
     }
 }
 
 /// Uniform of a Gaussian pass.
 ///
-/// `src_size` and `dst_size` are logical sizes; pool textures are aligned
-/// larger, so `src_uv_scale` maps logical UVs onto the source texture and
-/// `dst_aligned` is the attachment size used for the vertex NDC mapping.
-#[allow(clippy::too_many_arguments)]
-fn gaussian_uniform(
-    horizontal: bool,
-    sigma: f32,
-    taps: i32,
-    src_size: [f32; 2],
-    src_uv_scale: [f32; 2],
-    dst_size: [f32; 2],
-    dst_aligned: [f32; 2],
-) -> BlurUniform {
+/// `size` is the logical size of both the source and the destination; pool
+/// textures are aligned larger, so the uniform maps logical UVs onto the
+/// source texture and uses the aligned size for the vertex NDC mapping.
+fn gaussian_uniform(horizontal: bool, sigma: f32, taps: i32, size: (u32, u32)) -> BlurUniform {
+    let src_size = [size.0 as f32, size.1 as f32];
+    let src_uv_scale = uv_scale(size.0, size.1);
+    let dst_aligned = aligned_size(size.0, size.1);
     BlurUniform {
         src_rect: [0.0; 4],
-        dst_rect: [0.0, 0.0, dst_size[0], dst_size[1]],
+        dst_rect: [0.0, 0.0, src_size[0], src_size[1]],
         viewport: [dst_aligned[0], dst_aligned[1], sigma, taps as f32],
         dir: [
             if horizontal { 1.0 } else { 0.0 },
@@ -202,8 +218,9 @@ fn gaussian_uniform(
             src_size[0],
             src_size[1],
         ],
-        mask_rect: [src_uv_scale[0], src_uv_scale[1], dst_size[0], dst_size[1]],
+        mask_rect: [src_uv_scale[0], src_uv_scale[1], src_size[0], src_size[1]],
         radii: [0.0; 4],
+        texel_clamp: texel_clamp_uv(size.0, size.1),
     }
 }
 
@@ -214,6 +231,7 @@ pub(crate) fn composite_uniform(
     pass_size: [f32; 2],
     mask: [f32; 4],
     radii_px: [f32; 4],
+    texel_clamp: [f32; 4],
 ) -> BlurUniform {
     BlurUniform {
         src_rect: uv,
@@ -222,6 +240,7 @@ pub(crate) fn composite_uniform(
         dir: [1.0, 0.0, 0.0, 0.0],
         mask_rect: mask,
         radii: radii_px,
+        texel_clamp,
     }
 }
 
@@ -252,6 +271,7 @@ struct BlurUniforms {
     dir: vec4<f32>,
     mask_rect: vec4<f32>,
     radii: vec4<f32>,
+    texel_clamp: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: BlurUniforms;
 @group(1) @binding(0) var tex: texture_2d<f32>;
@@ -305,7 +325,8 @@ fn vs_blit(@builtin(vertex_index) vertex_index: u32) -> BlitVarying {
 
 @fragment
 fn fs_blit(in: BlitVarying) -> @location(0) vec4<f32> {
-    return textureSample(tex, tex_sampler, in.uv);
+    let uv = clamp(in.uv, u.texel_clamp.xy, u.texel_clamp.zw);
+    return textureSample(tex, tex_sampler, uv);
 }
 
 @fragment
@@ -322,7 +343,11 @@ fn fs_gaussian(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32>
         let fi = f32(i);
         let weight = exp(-0.5 * fi * fi / (sigma * sigma));
         let offset = u.dir.xy * fi;
-        let uv = (center + offset) / src_size * uv_scale;
+        let uv = clamp(
+            (center + offset) / src_size * uv_scale,
+            u.texel_clamp.xy,
+            u.texel_clamp.zw,
+        );
         sum = sum + textureSampleLevel(tex, tex_sampler, uv, 0.0) * weight;
         weight_sum = weight_sum + weight;
     }
@@ -331,7 +356,8 @@ fn fs_gaussian(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32>
 
 @fragment
 fn fs_composite(in: BlitVarying) -> @location(0) vec4<f32> {
-    let color = textureSample(tex, tex_sampler, in.uv);
+    let uv = clamp(in.uv, u.texel_clamp.xy, u.texel_clamp.zw);
+    let color = textureSample(tex, tex_sampler, uv);
     let center = u.mask_rect.xy + u.mask_rect.zw * 0.5;
     let half = u.mask_rect.zw * 0.5;
     let d = sdf_rounded_box(in.position.xy, center, half, u.radii);
@@ -585,16 +611,13 @@ pub(crate) fn plan_chain(
 
     if stages == 0 {
         let (w, h) = sizes[0];
-        let size = [w as f32, h as f32];
-        let scale = uv_scale(w, h);
-        let aligned = aligned_size(w, h);
         let taps = taps_for_sigma(sigma_px);
         let scratch = pool.acquire(device, layouts, sampler, w, h);
         let uniform_slot = push_uniform(
             uniforms,
             uniform_stride,
             next_uniform_slot,
-            &gaussian_uniform(true, sigma_px, taps, size, scale, size, aligned),
+            &gaussian_uniform(true, sigma_px, taps, (w, h)),
         );
         passes.push(BlurPass {
             gaussian: true,
@@ -606,7 +629,7 @@ pub(crate) fn plan_chain(
             uniforms,
             uniform_stride,
             next_uniform_slot,
-            &gaussian_uniform(false, sigma_px, taps, size, scale, size, aligned),
+            &gaussian_uniform(false, sigma_px, taps, (w, h)),
         );
         passes.push(BlurPass {
             gaussian: true,
@@ -627,7 +650,7 @@ pub(crate) fn plan_chain(
             uniform_stride,
             next_uniform_slot,
             &blit_uniform(
-                level_uv(src_w, src_h),
+                (src_w, src_h),
                 [0.0, 0.0, dst_size[0], dst_size[1]],
                 aligned_size(dst_w, dst_h),
             ),
@@ -641,25 +664,14 @@ pub(crate) fn plan_chain(
     }
     // Gaussian at the lowest resolution.
     let (bottom_w, bottom_h) = sizes[stages];
-    let bottom = [bottom_w as f32, bottom_h as f32];
     let bottom_sigma = (sigma_px / (1u32 << stages as u32) as f32).max(0.5);
     let taps = taps_for_sigma(bottom_sigma);
     let scratch = pool.acquire(device, layouts, sampler, bottom_w, bottom_h);
-    let bottom_scale = uv_scale(bottom_w, bottom_h);
-    let bottom_aligned = aligned_size(bottom_w, bottom_h);
     let uniform_slot = push_uniform(
         uniforms,
         uniform_stride,
         next_uniform_slot,
-        &gaussian_uniform(
-            true,
-            bottom_sigma,
-            taps,
-            bottom,
-            bottom_scale,
-            bottom,
-            bottom_aligned,
-        ),
+        &gaussian_uniform(true, bottom_sigma, taps, (bottom_w, bottom_h)),
     );
     passes.push(BlurPass {
         gaussian: true,
@@ -671,15 +683,7 @@ pub(crate) fn plan_chain(
         uniforms,
         uniform_stride,
         next_uniform_slot,
-        &gaussian_uniform(
-            false,
-            bottom_sigma,
-            taps,
-            bottom,
-            bottom_scale,
-            bottom,
-            bottom_aligned,
-        ),
+        &gaussian_uniform(false, bottom_sigma, taps, (bottom_w, bottom_h)),
     );
     passes.push(BlurPass {
         gaussian: true,
@@ -697,7 +701,7 @@ pub(crate) fn plan_chain(
             uniform_stride,
             next_uniform_slot,
             &blit_uniform(
-                level_uv(src_w, src_h),
+                (src_w, src_h),
                 [0.0, 0.0, dst_size[0], dst_size[1]],
                 aligned_size(dst_w, dst_h),
             ),

@@ -500,6 +500,76 @@ fn pointer_click_activates_an_item_and_closes_the_menu() {
 }
 
 #[test]
+fn items_without_value_and_label_keep_distinct_identities() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let plain_item = |test_id: &str, log: &Rc<RefCell<Vec<String>>>| {
+        let log = Rc::clone(log);
+        Item(
+            ItemProps::builder()
+                .test_id(test_id)
+                .class(class("w-[200px] h-[28px]"))
+                .on_select(move |value: String| log.borrow_mut().push(value))
+                .build(),
+        )
+    };
+    let mut harness = TreeHarness::new(Root(
+        RootProps::builder()
+            .children(
+                Children::new()
+                    .child(Trigger(
+                        TriggerProps::builder()
+                            .label("Edit")
+                            .test_id("trigger")
+                            .class(class("w-[120px] h-[32px]"))
+                            .build(),
+                    ))
+                    .child(Content(
+                        ContentProps::builder()
+                            .test_id("menu")
+                            .class(class("w-[200px] h-[320px]"))
+                            .children(
+                                Children::new()
+                                    .child(plain_item("plain-a", &log))
+                                    .child(plain_item("plain-b", &log)),
+                            )
+                            .build(),
+                    )),
+            )
+            .build(),
+    ));
+    open_menu_by_keyboard(&mut harness);
+    assert!(
+        highlighted(&harness, "plain-a"),
+        "the first item is highlighted"
+    );
+    assert!(
+        !highlighted(&harness, "plain-b"),
+        "the second item does not share the first item's identity"
+    );
+    let plain_a = harness.find("plain-a").expect("plain a");
+    let plain_b = harness.find("plain-b").expect("plain b");
+    assert_ne!(
+        harness.attr(plain_a, "id"),
+        harness.attr(plain_b, "id"),
+        "the items have distinct DOM ids"
+    );
+
+    harness.key(NamedKey::ArrowDown);
+    assert!(
+        highlighted(&harness, "plain-b"),
+        "arrow down moves the highlight to the second item"
+    );
+    assert!(!highlighted(&harness, "plain-a"));
+
+    harness.click(plain_b);
+    assert_eq!(
+        log.borrow().as_slice(),
+        [""],
+        "the public callback receives the empty value, not the internal identity"
+    );
+}
+
+#[test]
 fn click_outside_and_focus_outside_close_the_menu() {
     let log = Rc::new(RefCell::new(Vec::new()));
     let mut harness = TreeHarness::new(
@@ -651,6 +721,49 @@ fn releasing_early_cancels_the_long_press() {
         !visible(&harness, "cm-menu"),
         "a released press never turns into a long press"
     );
+}
+
+#[test]
+fn removing_the_context_menu_with_a_pending_long_press_does_not_panic() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut harness = TreeHarness::new(context_menu(&log));
+    let center = trigger_center(&harness, "cm-trigger");
+    harness.pointer_with_button(PointerPhase::Down, center, MouseButton::Left, true);
+    assert!(
+        !visible(&harness, "cm-menu"),
+        "the long-press timer is pending"
+    );
+
+    harness.remove_component("cm-root");
+    harness.advance(Duration::from_millis(600));
+    harness.frame();
+    harness.frame();
+    assert!(
+        !visible(&harness, "cm-menu"),
+        "the pending long press never opens the menu after the removal"
+    );
+    assert!(log.borrow().is_empty(), "no app callback runs");
+}
+
+#[test]
+fn removing_the_context_menu_trigger_cancels_the_pending_long_press() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut harness = TreeHarness::new(context_menu(&log));
+    let center = trigger_center(&harness, "cm-trigger");
+    harness.pointer_with_button(PointerPhase::Down, center, MouseButton::Left, true);
+    assert!(
+        !visible(&harness, "cm-menu"),
+        "the long-press timer is pending"
+    );
+
+    harness.remove_component("cm-trigger");
+    harness.advance(Duration::from_millis(600));
+    harness.frame();
+    assert!(
+        !visible(&harness, "cm-menu"),
+        "the pending long press never opens the menu after the trigger unmounted"
+    );
+    assert!(log.borrow().is_empty(), "no app callback runs");
 }
 
 #[test]
@@ -1091,6 +1204,45 @@ fn hovering_a_submenu_trigger_opens_it_after_the_delay() {
 fn hover(harness: &mut TreeHarness, test_id: &str) {
     let center = trigger_center(harness, test_id);
     harness.pointer(PointerPhase::Move, center, false);
+}
+
+#[test]
+fn removing_the_menu_with_a_pending_submenu_hover_timer_does_not_panic() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut harness = TreeHarness::new(edit_menu(&log));
+    open_menu(&mut harness);
+    hover(&mut harness, "share-trigger");
+    assert!(
+        !visible(&harness, "share-menu"),
+        "the hover-open timer is pending"
+    );
+
+    harness.remove_component("root");
+    harness.advance(Duration::from_millis(400));
+    harness.frame();
+    harness.frame();
+    assert!(log.borrow().is_empty(), "no app callback runs");
+}
+
+#[test]
+fn removing_a_submenu_trigger_cancels_its_pending_hover_open() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut harness = TreeHarness::new(edit_menu(&log));
+    open_menu(&mut harness);
+    hover(&mut harness, "share-trigger");
+    assert!(
+        !visible(&harness, "share-menu"),
+        "the hover-open timer is pending"
+    );
+
+    harness.remove_component("share-trigger");
+    harness.advance(Duration::from_millis(400));
+    harness.frame();
+    assert!(
+        !visible(&harness, "share-menu"),
+        "the pending hover open never fires after the trigger unmounted"
+    );
+    assert!(log.borrow().is_empty(), "no app callback runs");
 }
 
 #[test]

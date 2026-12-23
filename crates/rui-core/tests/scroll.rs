@@ -10,7 +10,8 @@ use rui_core::FrameServices;
 use rui_core::access::AccessRole;
 use rui_core::canvas::{CanvasContext, CanvasDraw};
 use rui_core::events::{
-    InputEvent, Key, KeyEvent, KeyState, NamedKey, PointerEvent, PointerPhase, ScrollEvent,
+    Event, InputEvent, Key, KeyEvent, KeyState, NamedKey, PointerEvent, PointerKind, PointerPhase,
+    ScrollEvent,
 };
 use rui_core::geom::{Insets, Point, Rect, Size};
 use rui_core::reactive::signal;
@@ -21,7 +22,7 @@ use rui_core::traits::{
     NodeLayout, ParagraphStyle, Preedit, SelectionMode, TextDecorationLine, TextEditor, TextError,
     TextHit, TextLayout, TextSelection, TextSpan, TextStyle, TextSystem,
 };
-use rui_core::tree::UiTree;
+use rui_core::tree::{NodeId, UiTree};
 use rui_core::view::{AnyView, Children, For, Show, canvas, div, surface, svg, text};
 use rui_style::{Class, ComputedStyle, Position, Rgba, TextAlign, Theme, parse_class};
 
@@ -3896,4 +3897,235 @@ fn backdrop_blur_cached_under_clip_matches_uncached_scene() {
         "the clipped backdrop-blur element is served from the cache"
     );
     assert_eq!(count_scene_blurs(&cached_scene, true), 1);
+}
+
+fn touch(phase: PointerPhase, x: f32, y: f32, delta: Point) -> InputEvent {
+    let mut event = PointerEvent::new(phase, Point::new(x, y));
+    event.kind = PointerKind::Touch;
+    event.delta = delta;
+    InputEvent::Pointer(event)
+}
+
+/// Mounts a scroll container with 200px of content in a 100px viewport and
+/// frames it once so the scroll metrics are computed.
+fn touch_scroll_container(
+    configure: impl FnOnce(rui_core::view::Element) -> rui_core::view::Element,
+) -> (UiTree, NodeId, TestLayout) {
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(configure(
+        div()
+            .class(cls("w-[200px] h-[100px] overflow-y-auto"))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("a")))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("b")))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("c")))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("d"))),
+    ));
+    let mut layout = TestLayout::new();
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    (tree, root, layout)
+}
+
+#[test]
+fn scroll_moves_publish_bare_moves_instead_of_full_access_nodes() {
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(
+        div()
+            .class(cls("w-[200px] h-[100px] overflow-y-auto"))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("a")))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("b")))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("c")))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("d"))),
+    );
+    let mut layout = TestLayout::new();
+    let mut frame = |tree: &mut UiTree| {
+        let mut text = NoText;
+        let mut services = FrameServices::new(&mut layout, &mut text);
+        tree.frame(&mut services, Size::new(800.0, 600.0), 1.0, Instant::now())
+    };
+    let first = frame(&mut tree);
+    assert!(!first.a11y.nodes.is_empty());
+    assert!(first.a11y.moved.is_empty());
+
+    tree.handle_event(scroll_event(40.0));
+    let second = frame(&mut tree);
+    // A pure scroll moves the published nodes below the container; none of
+    // them is cloned into the update.
+    assert!(
+        second.a11y.nodes.is_empty(),
+        "a pure scroll clones no access nodes"
+    );
+    assert!(
+        !second.a11y.moved.is_empty(),
+        "the scrolled nodes are reported as moves"
+    );
+    for (id, bounds) in &second.a11y.moved {
+        assert_eq!(
+            tree.visual_bounds(*id),
+            Some(*bounds),
+            "the move carries the node's new window bounds"
+        );
+    }
+    // The scrolled container itself did not move.
+    assert!(!second.a11y.moved.iter().any(|(id, _)| *id == root));
+}
+
+#[test]
+fn scroll_reuses_cached_paint_bounds_of_unchanged_rows() {
+    let red = color_of_bg("bg-red-500");
+    let mut tree = UiTree::new();
+    tree.mount_view(
+        div()
+            .class(cls("w-[200px] h-[100px] overflow-y-auto"))
+            .children((0..20).map(|index| {
+                div()
+                    .class(cls("w-[200px] h-[50px] bg-red-500"))
+                    .child(text(format!("row {index}")))
+            })),
+    );
+    let mut layout = TestLayout::new();
+    let size = Size::new(200.0, 100.0);
+    let mut frame = |tree: &mut UiTree| {
+        let mut text = NoText;
+        let mut services = FrameServices::new(&mut layout, &mut text);
+        tree.frame(&mut services, size, 1.0, Instant::now())
+    };
+    let handle = tree.handle();
+    let first = frame(&mut tree);
+    let first_evaluations = handle.paint_bounds_count();
+    let node_count = tree.nodes().count() as u64;
+    assert!(
+        first_evaluations > node_count / 2,
+        "the first frame evaluates the rows: {first_evaluations} for {node_count} nodes"
+    );
+    assert_eq!(count_quad_fill(&first.scene, red), 2, "two rows fit");
+
+    tree.handle_event(scroll_event(40.0));
+    let before = handle.paint_bounds_count();
+    let second = frame(&mut tree);
+    let evaluations = handle.paint_bounds_count() - before;
+    assert!(
+        evaluations * 8 < first_evaluations,
+        "a scroll re-evaluates only what changed, not every row: {evaluations} evaluations against {first_evaluations} in the first frame"
+    );
+    assert_eq!(count_quad_fill(&second.scene, red), 3, "three rows show");
+
+    // Scrolling back reproduces the first scene exactly, so the reused
+    // bounds never culled a visible row or kept a hidden one.
+    tree.handle_event(scroll_event(-40.0));
+    let third = frame(&mut tree);
+    assert_eq!(third.scene, first.scene);
+}
+
+#[test]
+fn touch_drag_scrolls_an_unclaimed_container_without_click() {
+    let clicks = Rc::new(Cell::new(0_u32));
+    let clicks_clone = clicks.clone();
+    let (mut tree, root, _layout) = touch_scroll_container(|div| {
+        div.on(Event::Click, move |_cx| {
+            clicks_clone.set(clicks_clone.get() + 1)
+        })
+    });
+
+    // Finger down inside the container, then a drag upward beyond the slop.
+    tree.handle_event(touch(PointerPhase::Down, 100.0, 80.0, Point::ZERO));
+    tree.handle_event(touch(
+        PointerPhase::Move,
+        100.0,
+        70.0,
+        Point::new(0.0, -10.0),
+    ));
+    tree.handle_event(touch(
+        PointerPhase::Move,
+        100.0,
+        50.0,
+        Point::new(0.0, -20.0),
+    ));
+    assert_eq!(
+        tree.scroll_offset(root).y,
+        30.0,
+        "the content follows the finger: dragging up scrolls toward the end"
+    );
+
+    // The release ends the scroll gesture without a click.
+    tree.handle_event(touch(PointerPhase::Up, 100.0, 50.0, Point::ZERO));
+    assert_eq!(clicks.get(), 0, "a touch scroll must not end in a click");
+}
+
+#[test]
+fn touch_tap_and_small_move_still_click() {
+    let clicks = Rc::new(Cell::new(0_u32));
+    let clicks_clone = clicks.clone();
+    let (mut tree, root, _layout) = touch_scroll_container(|div| {
+        div.on(Event::Click, move |_cx| {
+            clicks_clone.set(clicks_clone.get() + 1)
+        })
+    });
+
+    // A tap without movement clicks.
+    tree.handle_event(touch(PointerPhase::Down, 100.0, 25.0, Point::ZERO));
+    tree.handle_event(touch(PointerPhase::Up, 100.0, 25.0, Point::ZERO));
+    assert_eq!(clicks.get(), 1, "a tap still clicks");
+
+    // A move below the touch slop still counts as a tap and does not scroll.
+    tree.handle_event(touch(PointerPhase::Down, 100.0, 25.0, Point::ZERO));
+    tree.handle_event(touch(
+        PointerPhase::Move,
+        100.0,
+        20.0,
+        Point::new(0.0, -5.0),
+    ));
+    tree.handle_event(touch(PointerPhase::Up, 100.0, 20.0, Point::ZERO));
+    assert_eq!(clicks.get(), 2, "a move below the touch slop still clicks");
+    assert_eq!(tree.scroll_offset(root).y, 0.0);
+}
+
+#[test]
+fn touch_drag_on_a_claimed_press_does_not_scroll() {
+    // A default-prevented press claims the touch.
+    let (mut tree, root, _layout) =
+        touch_scroll_container(|div| div.on(Event::Press, |cx| cx.prevent_default()));
+    tree.handle_event(touch(PointerPhase::Down, 100.0, 80.0, Point::ZERO));
+    tree.handle_event(touch(
+        PointerPhase::Move,
+        100.0,
+        40.0,
+        Point::new(0.0, -40.0),
+    ));
+    assert_eq!(
+        tree.scroll_offset(root),
+        Point::ZERO,
+        "a default-prevented press claims the touch"
+    );
+
+    // A press that captures the pointer claims the touch.
+    let (mut tree, root, _layout) =
+        touch_scroll_container(|div| div.on(Event::Press, |cx| cx.capture_pointer()));
+    tree.handle_event(touch(PointerPhase::Down, 100.0, 80.0, Point::ZERO));
+    tree.handle_event(touch(
+        PointerPhase::Move,
+        100.0,
+        40.0,
+        Point::new(0.0, -40.0),
+    ));
+    assert_eq!(
+        tree.scroll_offset(root),
+        Point::ZERO,
+        "a captured press claims the touch"
+    );
+
+    // A drag handler claims the touch.
+    let (mut tree, root, _layout) =
+        touch_scroll_container(|div| div.on(Event::DragStart, |_cx| {}));
+    tree.handle_event(touch(PointerPhase::Down, 100.0, 80.0, Point::ZERO));
+    tree.handle_event(touch(
+        PointerPhase::Move,
+        100.0,
+        40.0,
+        Point::new(0.0, -40.0),
+    ));
+    assert_eq!(
+        tree.scroll_offset(root),
+        Point::ZERO,
+        "a running drag handler claims the touch"
+    );
 }

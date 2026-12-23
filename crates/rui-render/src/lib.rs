@@ -19,7 +19,10 @@
 //! sRGB conversion ([`OFFSCREEN_FORMAT`] for headless capture and offscreen
 //! layers, a non-sRGB surface format or view format for windows; a surface that
 //! offers neither falls back to sRGB so window creation still succeeds, with
-//! backend conversion applying). Gradients interpolate premultiplied in sRGB,
+//! backend conversion applying). Image and color glyph textures are uploaded
+//! premultiplied and sampled directly, so bilinear filtering produces no dark
+//! fringes at transparent edges; external surface textures must contain
+//! premultiplied values too. Gradients interpolate premultiplied in sRGB,
 //! matching CSS. Headless readback unpremultiplies in sRGB and returns
 //! straight-alpha RGBA8.
 //!
@@ -116,7 +119,7 @@ use wgpu::{
 use crate::atlas::{AtlasKind, GlyphAtlas, GlyphKey, subpixel_level};
 use crate::blur::{
     BLUR_UNIFORM_BYTES, BlurCommand, BlurComposite, BlurPipelines, blur_margin_px,
-    composite_uniform, plan_chain, push_uniform, record_blur_command,
+    composite_uniform, plan_chain, push_uniform, record_blur_command, texel_clamp_uv,
 };
 use crate::context::{SurfaceControl, SurfacePoll, WindowSurface, drive_surface};
 use crate::frame_cache::FrameCache;
@@ -125,7 +128,9 @@ use crate::layers::{
     BlurAttachment, FramePlan, Kind, OffscreenPlan, OffscreenPool, Run, SceneBindGroups,
     TextureRef, clamp_radii, clip_limit, push_run_barrier, rounded_offscreen_size,
 };
-use crate::path::{PathCache, path_cache_key, rasterize_path};
+use crate::path::{
+    PathCache, command_bounds, pad_bounds, plan_path_raster, rasterize_path, stroke_pad,
+};
 use crate::pipelines::{
     ClipBlock, ClipShape, CompositeInstance, GlyphInstance, GpuLayouts, ImageInstance, MAX_STOPS,
     PersistentBuffer, Pipelines, QuadInstance, ShadowInstance, encode_frame_uniform,
@@ -188,7 +193,7 @@ struct ActiveClip {
 struct BackdropDraw {
     /// Pool slot holding the blurred backdrop in enclosing-pass pixels.
     result_slot: usize,
-    /// Aligned pixel size of the result slot texture.
+    /// Logical pixel size of the copied region in the result slot texture.
     result_size: (u32, u32),
     /// Origin of the copied region in enclosing-pass pixels.
     region_origin: (f32, f32),
@@ -441,8 +446,11 @@ impl WgpuRenderer {
     /// usage flags. The renderer keeps the texture alive until it is replaced or
     /// removed with [`WgpuRenderer::remove_surface`].
     ///
-    /// Returns an error when the texture format is not filterable or the usage
-    /// flags are missing `TEXTURE_BINDING`.
+    /// Returns an error instead of panicking when the texture cannot be sampled:
+    /// the format is not filterable, the usage flags are missing
+    /// `TEXTURE_BINDING`, the texture is not a single-sampled 2D texture with
+    /// one array layer, or wgpu rejects the sampling view (an sRGB texture whose
+    /// non-sRGB view format is not listed in the texture's `view_formats`).
     ///
     /// # Synchronization
     ///
@@ -454,9 +462,13 @@ impl WgpuRenderer {
     ///
     /// # Color convention
     ///
-    /// The UI blends in sRGB space with premultiplied alpha. Write straight-alpha
-    /// sRGB values into the texture; the renderer creates a non-sRGB view for
-    /// sRGB formats.
+    /// The UI blends in sRGB space with premultiplied alpha. Write
+    /// **premultiplied** sRGB values into the texture (color channels already
+    /// multiplied by alpha); the image pipeline samples the texture directly.
+    /// For sRGB texture formats the renderer creates a non-sRGB view so the
+    /// stored bytes reach the shader unchanged; create the texture with the
+    /// non-sRGB format listed in `view_formats`, or use the non-sRGB format
+    /// directly.
     ///
     /// # Example
     ///
@@ -969,6 +981,13 @@ impl WgpuRenderer {
         if source.data.len() < expected {
             return Ok(None);
         }
+        // The image pipeline blends premultiplied alpha and samples the
+        // texture directly, so upload premultiplied pixels: bilinear filtering
+        // then blends color and coverage together instead of producing dark
+        // fringes at transparent edges. `Image` data stays straight-alpha;
+        // only the upload converts.
+        let mut pixels = source.data[..expected].to_vec();
+        crate::pipelines::premultiply_rgba8(&mut pixels);
         let device = self.context.device();
         let texture = device.create_texture(&TextureDescriptor {
             label: Some("rui-render image"),
@@ -993,7 +1012,7 @@ impl WgpuRenderer {
                 origin: Origin3d::ZERO,
                 aspect: TextureAspect::All,
             },
-            &source.data[..expected],
+            &pixels,
             TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(source.width * 4),
@@ -1027,7 +1046,9 @@ impl WgpuRenderer {
     /// wiring. A surface repaints when its texture is missing, its physical
     /// size (logical rect times scale) changed, or a repaint was requested
     /// through a tracked signal change or `request_surface_repaint`. Textures
-    /// whose paint registration was removed are freed.
+    /// whose paint registration was removed are freed. A target larger than
+    /// the device texture limit is scaled down uniformly; the drawn rectangle
+    /// stays the logical rect and the sampler upscales the texture.
     fn paint_surfaces(&mut self, scene: &Scene, scale: f32) {
         let targets = surface_paint::collect_paint_targets(scene);
         let stale: Vec<rui_core::scene::SurfaceId> = self
@@ -1047,8 +1068,15 @@ impl WgpuRenderer {
             if !surface_paint::is_registered(id) {
                 continue;
             }
-            let width = (rect.size.width.max(0.0) * scale).round().max(1.0) as u32;
-            let height = (rect.size.height.max(0.0) * scale).round().max(1.0) as u32;
+            let requested_width = (rect.size.width.max(0.0) * scale).round().max(1.0);
+            let requested_height = (rect.size.height.max(0.0) * scale).round().max(1.0);
+            // Scale the paint target down uniformly when it exceeds the device
+            // texture limit; the drawn rectangle stays the logical rect and
+            // the sampler upscales the texture.
+            let max_dimension = self.device().limits().max_texture_dimension_2d;
+            let fit = (max_dimension as f32 / requested_width.max(requested_height)).min(1.0);
+            let width = ((requested_width * fit).round().max(1.0) as u32).min(max_dimension);
+            let height = ((requested_height * fit).round().max(1.0) as u32).min(max_dimension);
             let size_changed = self
                 .paint_textures
                 .get(&id)
@@ -1506,7 +1534,6 @@ impl WgpuRenderer {
                         );
                         plan.blur_uniform_count = next_uniform;
                         if let Some(copy_target) = copy_target {
-                            let (chain_w, chain_h) = rounded_offscreen_size(region_w, region_h);
                             backdrop_cmd = Some(BlurCommand {
                                 copy: Some((
                                     [rx0 as u32, ry0 as u32, region_w, region_h],
@@ -1518,7 +1545,7 @@ impl WgpuRenderer {
                             });
                             backdrop_draw = Some(BackdropDraw {
                                 result_slot,
-                                result_size: (chain_w, chain_h),
+                                result_size: (region_w, region_h),
                                 region_origin: (rx0, ry0),
                                 parent_rect: [ex0, ey0, ex1, ey1],
                             });
@@ -2018,48 +2045,45 @@ impl WgpuRenderer {
                     );
                 }
                 SceneItem::Path(path) => {
-                    let key = path_cache_key(path, scale);
-                    let entry = match self.path_cache.get(key, frame) {
-                        Some(entry) => {
-                            let image = Arc::clone(&entry.image);
-                            let origin_x = entry.origin_x;
-                            let origin_y = entry.origin_y;
-                            let logical_width = entry.logical_width;
-                            let logical_height = entry.logical_height;
-                            (image, origin_x, origin_y, logical_width, logical_height)
-                        }
+                    // Visible region in path pixel space (commands times
+                    // `scale`): the pass scissor minus the snapped offset.
+                    let visible = [
+                        clip.scissor[0] as f32 - snapped.0,
+                        clip.scissor[1] as f32 - snapped.1,
+                        (clip.scissor[0] + clip.scissor[2]) as f32 - snapped.0,
+                        (clip.scissor[1] + clip.scissor[3]) as f32 - snapped.1,
+                    ];
+                    let Some(raster) = plan_path_raster(path, scale, visible) else {
+                        continue;
+                    };
+                    let image = match self.path_cache.get(raster.key, frame) {
+                        Some(entry) => Arc::clone(&entry.image),
                         None => {
-                            let Some(entry) = rasterize_path(path, scale) else {
+                            let Some(entry) = rasterize_path(path, &raster) else {
                                 continue;
                             };
                             let image = Arc::clone(&entry.image);
-                            let origin_x = entry.origin_x;
-                            let origin_y = entry.origin_y;
-                            let logical_width = entry.logical_width;
-                            let logical_height = entry.logical_height;
-                            self.path_cache.insert(key, entry, frame);
-                            (image, origin_x, origin_y, logical_width, logical_height)
+                            self.path_cache.insert(raster.key, entry, frame);
+                            image
                         }
                     };
-                    let (source, origin_x, origin_y, logical_width, logical_height) = entry;
-                    let Some(tex_key) = self.ensure_image(&source, frame)? else {
+                    let Some(tex_key) = self.ensure_image(&image, frame)? else {
                         continue;
                     };
                     // Draw the rasterized path at its bounds origin.
                     let path_image = ImagePrimitive {
                         rect: Rect::new(
-                            origin_x + offset.0,
-                            origin_y + offset.1,
-                            logical_width,
-                            logical_height,
+                            raster.origin_x + offset.0,
+                            raster.origin_y + offset.1,
+                            image.width as f32 / scale,
+                            image.height as f32 / scale,
                         ),
                         radii: rui_core::geom::Corners::ZERO,
-                        source: ImageSource::Rgba(Arc::clone(&source)),
+                        source: ImageSource::Rgba(Arc::clone(&image)),
                         fit: rui_style::ObjectFit::Fill,
                         tint: None,
                     };
-                    let instance =
-                        image_instance(&path_image, &source, clip.clip_index, (0.0, 0.0));
+                    let instance = image_instance(&path_image, &image, clip.clip_index, (0.0, 0.0));
                     let start = plan.image_count;
                     instance.encode(&mut plan.images);
                     plan.image_count += 1;
@@ -2246,6 +2270,7 @@ impl WgpuRenderer {
             [pass.width_px as f32, pass.height_px as f32],
             element,
             radii_px,
+            texel_clamp_uv(region_w, region_h),
         );
         let uniform_slot = push_uniform(
             &mut plan.blur_uniforms,
@@ -2309,11 +2334,12 @@ impl WgpuRenderer {
         }
         // Source UV rect within the chain result: the element's rect in the
         // enclosing pass, mapped onto the aligned pool texture.
+        let (alloc_w, alloc_h) = rounded_offscreen_size(draw.result_size.0, draw.result_size.1);
         let uv = [
-            (draw.parent_rect[0] - draw.region_origin.0) / draw.result_size.0 as f32,
-            (draw.parent_rect[1] - draw.region_origin.1) / draw.result_size.1 as f32,
-            (draw.parent_rect[2] - draw.region_origin.0) / draw.result_size.0 as f32,
-            (draw.parent_rect[3] - draw.region_origin.1) / draw.result_size.1 as f32,
+            (draw.parent_rect[0] - draw.region_origin.0) / alloc_w as f32,
+            (draw.parent_rect[1] - draw.region_origin.1) / alloc_h as f32,
+            (draw.parent_rect[2] - draw.region_origin.0) / alloc_w as f32,
+            (draw.parent_rect[3] - draw.region_origin.1) / alloc_h as f32,
         ];
         let radii = clamp_radii(blur.radii, blur.rect.size.width, blur.rect.size.height);
         let radii_px = [
@@ -2329,6 +2355,7 @@ impl WgpuRenderer {
             [pass.width_px as f32, pass.height_px as f32],
             element,
             radii_px,
+            texel_clamp_uv(draw.result_size.0, draw.result_size.1),
         );
         let mut next_uniform = plan.blur_uniform_count;
         let uniform_slot = push_uniform(
@@ -2397,32 +2424,13 @@ impl WgpuRenderer {
                     }
                 }
                 SceneItem::Path(path) => {
-                    // Use the path's command bounds as a conservative estimate.
-                    let mut min_x = f32::INFINITY;
-                    let mut min_y = f32::INFINITY;
-                    let mut max_x = f32::NEG_INFINITY;
-                    let mut max_y = f32::NEG_INFINITY;
-                    for command in &path.commands {
-                        let points: &[Point] = match command {
-                            rui_core::scene::PathCommand::MoveTo(p) => std::slice::from_ref(p),
-                            rui_core::scene::PathCommand::LineTo(p) => std::slice::from_ref(p),
-                            rui_core::scene::PathCommand::QuadTo(c, p) => &[*c, *p],
-                            rui_core::scene::PathCommand::CubicTo(c0, c1, p) => &[*c0, *c1, *p],
-                            rui_core::scene::PathCommand::Close => &[],
-                        };
-                        for point in points {
-                            min_x = min_x.min(point.x);
-                            min_y = min_y.min(point.y);
-                            max_x = max_x.max(point.x);
-                            max_y = max_y.max(point.y);
-                        }
-                    }
-                    if min_x.is_finite() && min_y.is_finite() && max_x > min_x && max_y > min_y {
-                        let pad = path.stroke.as_ref().map(|s| s.width * 0.5).unwrap_or(0.0);
-                        Some([min_x - pad, min_y - pad, max_x + pad, max_y + pad])
-                    } else {
-                        None
-                    }
+                    // Command bounds padded for the stroke; the padding is
+                    // added before the emptiness check so a lone horizontal
+                    // or vertical line with a stroke still has bounds.
+                    command_bounds(&path.commands).and_then(|raw| {
+                        let pad = path.stroke.as_ref().map(stroke_pad).unwrap_or(0.0);
+                        pad_bounds(raw, pad)
+                    })
                 }
                 SceneItem::Surface(surface) => rect_bounds(
                     surface.rect.origin.x,
@@ -3122,12 +3130,12 @@ pub struct ExternalTarget<'a> {
 impl WgpuRenderer {
     /// Renders a scene into a caller-provided target texture through the same
     /// target path as [`Renderer::render`]: pipelines are selected for
-    /// `target.format`, and when the scene contains backdrop blurs while the
-    /// target cannot be copied (its format differs from [`OFFSCREEN_FORMAT`]
-    /// or `copy_src` is false), the scene renders into an intermediate
-    /// texture that is transferred to the target at the end. Nothing is
-    /// presented; the caller reads the target back through its own copy
-    /// usage.
+    /// `target.format`, and when the scene contains a backdrop blur that copies
+    /// out of the target while the target cannot be copied (its format differs
+    /// from [`OFFSCREEN_FORMAT`] or `copy_src` is false), the scene renders
+    /// into an intermediate texture that is transferred to the target at the
+    /// end. Nothing is presented; the caller reads the target back through its
+    /// own copy usage.
     ///
     /// # Example
     ///
@@ -3197,11 +3205,14 @@ impl WgpuRenderer {
 
     /// Decides whether the scene renders into an intermediate texture first.
     ///
-    /// Backdrop blurs copy out of the current target. When the target cannot
-    /// be copied (format mismatch with [`OFFSCREEN_FORMAT`] or no `COPY_SRC`),
-    /// the whole scene renders into an intermediate texture that is
-    /// transferred to the target at the end. Returns the intermediate slot
-    /// and the encoded transfer composite instance when a transfer is needed.
+    /// Only backdrop blurs that copy out of the target pass itself need a
+    /// copyable target; own-layer blurs and blurs inside offscreen layers read
+    /// pool textures, which always allow copies. When such a copy exists and
+    /// the target cannot be copied (format mismatch with [`OFFSCREEN_FORMAT`]
+    /// or no `COPY_SRC`), the whole scene renders into an intermediate texture
+    /// that is transferred to the target at the end. Returns the intermediate
+    /// slot and the encoded transfer composite instance when a transfer is
+    /// needed.
     fn plan_transfer(
         &mut self,
         plan: &mut FramePlan,
@@ -3211,13 +3222,12 @@ impl WgpuRenderer {
         height_px: u32,
         scale: f32,
     ) -> Result<Option<(usize, u32)>, RenderError> {
-        let has_blur = !plan.target_blurs.is_empty()
-            || plan
-                .offscreen
-                .iter()
-                .any(|offscreen| !offscreen.blurs.is_empty() || !offscreen.post.is_empty());
+        let copies_from_target = plan
+            .target_blurs
+            .iter()
+            .any(|attachment| attachment.cmd.copy.is_some());
         let copyable = format == OFFSCREEN_FORMAT && copy_src;
-        if !has_blur || copyable {
+        if !copies_from_target || copyable {
             return Ok(None);
         }
         // The intermediate target must match the frame viewport exactly: an
@@ -3835,6 +3845,7 @@ fn image_instance(
         radii: clamp_radii(image.radii, image.rect.size.width, image.rect.size.height),
         image_size: [source.width as f32, source.height as f32, 0.0, 0.0],
         fit_code,
+        opacity: 1.0,
         clip_index,
     }
 }
@@ -3847,6 +3858,9 @@ fn surface_instance(
     clip_index: u32,
     offset: (f32, f32),
 ) -> ImageInstance {
+    // Like layer opacity, an invalid (NaN) opacity draws nothing.
+    let opacity = surface.opacity.clamp(0.0, 1.0);
+    let opacity = if opacity.is_nan() { 0.0 } else { opacity };
     ImageInstance {
         rect: [
             surface.rect.origin.x + offset.0,
@@ -3861,6 +3875,7 @@ fn surface_instance(
         ),
         image_size: [tex_width as f32, tex_height as f32, 0.0, 0.0],
         fit_code: 0.0,
+        opacity,
         clip_index,
     }
 }
@@ -3870,6 +3885,28 @@ mod tests {
     use super::*;
     use rui_core::scene::LayerId;
     use std::sync::Arc;
+
+    #[test]
+    fn surface_instance_passes_opacity_through() {
+        let surface = Surface {
+            id: rui_core::scene::SurfaceId(1),
+            rect: Rect::new(0.0, 0.0, 4.0, 4.0),
+            radii: rui_core::geom::Corners::ZERO,
+            opacity: 0.25,
+        };
+        let instance = surface_instance(&surface, 4, 4, 0, (0.0, 0.0));
+        assert_eq!(instance.opacity, 0.25);
+        let clamped = Surface {
+            opacity: 2.0,
+            ..surface
+        };
+        assert_eq!(surface_instance(&clamped, 4, 4, 0, (0.0, 0.0)).opacity, 1.0);
+        let nan = Surface {
+            opacity: f32::NAN,
+            ..surface
+        };
+        assert_eq!(surface_instance(&nan, 4, 4, 0, (0.0, 0.0)).opacity, 0.0);
+    }
 
     #[test]
     fn preload_scene_images_caches_inline_svg_rasterization() {

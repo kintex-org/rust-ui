@@ -90,6 +90,15 @@ transition fields are not inherited.
   `text-<size>/<line-height>` uses the same parser.
   `--text-*--line-height: calc(1.25 / 0.875)` yields a multiplier (~1.43)
   and no pixels.
+- Like Tailwind v4, only `leading-*` sets the shared leading value: the
+  line height implied by a `text-*` size token becomes the last matching
+  `leading-*` value when one exists, and the token's own line height
+  otherwise. `leading-none md:text-sm` therefore keeps `leading-none` at
+  the `md` breakpoint, and `leading-none text-sm` keeps it in either
+  order. The slash form `text-sm/6` sets the line height directly and does
+  not affect other declarations: `text-sm/6 md:text-lg` resolves to the
+  `lg` line height, and `leading-none text-sm/6` resolves to `6` because
+  the slash declaration comes later.
 - The built-in text size scale `text-xs` to `text-9xl` corresponds to
   Tailwind: `xs` to `4xl` pair the size with a rem line height (`xs` 1rem,
   `sm` 1.25rem, `base` 1.5rem, `lg`/`xl` 1.75rem, `2xl` 2rem, `3xl` 2.25rem,
@@ -151,7 +160,10 @@ transition fields are not inherited.
   (`border-t-primary`, `border-l-transparent`) are not mapped and yield
   RUI1004 with suggestion `border-<color>`. `border-none` sets the widths
   to 0; `border-solid`/`dashed`/`dotted`/`double` yield RUI1004 because
-  `ComputedStyle` has no border style fields.
+  `ComputedStyle` has no border style fields. The CSS-wide color keywords
+  `current` and `inherit` are not supported as color values anywhere;
+  `border-current` and `border-inherit` yield RUI1002, and the border
+  default already resolves to `currentColor` via the element's `foreground`.
 - Widths and offsets (`BorderTopWidth` etc., `OutlineWidth`/`OutlineOffset`,
   `RingWidth`/`RingOffset`) as well as `Blur`/`BackdropBlur` carry
   `Length`; `rem` values scale with `ResolveCx.rem_px`, `px` values remain
@@ -223,7 +235,8 @@ transition fields are not inherited.
   `out`, `in-out`, own) or arbitrary `ease-[cubic-bezier(...)]`/
   `ease-[linear]` values.
 - `animate-in`/`animate-out` (tailwindcss-animate) start an animation of
-  150 ms with `ease`; `duration-*` and `ease-*` change it. Start and end
+  150 ms with `ease`; `duration-*`, `delay-*`, and `ease-*` change it.
+  Start and end
   set `fade-in-*`/`fade-out-*`, `zoom-in-*`/`zoom-out-*`,
   `slide-in-from-{top,bottom,left,right}-*` and `slide-out-to-…-*`. While
   it runs, its transform replaces a static one (`translate-*`, `scale-*`,

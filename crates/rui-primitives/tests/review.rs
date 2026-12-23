@@ -2014,3 +2014,41 @@ fn p6_tab_stop_follows_the_document_order_after_a_reorder() {
         "Tab enters the group at the new first item"
     );
 }
+
+#[test]
+fn p5_added_item_takes_the_tab_stop_when_nothing_is_selected() {
+    // No item matches the group value, so the tab stop is the first enabled
+    // item; adding an item at the front moves it.
+    let items = signal(vec![String::from("b"), String::from("c")]);
+    let read = items;
+    let mut harness = TreeHarness::new(
+        div().child(RadioGroup(
+            RadioGroupProps::builder()
+                .default_value("missing")
+                .class(class("w-[200px] h-[120px]"))
+                .children(Children::new().child(For::new(
+                    read,
+                    |item| item.clone(),
+                    |item| Item(radio_item(item)),
+                )))
+                .build(),
+        )),
+    );
+    let b = harness.find("item-b").expect("item b");
+    assert_eq!(harness.attr(b, "tabindex").as_deref(), Some("0"));
+
+    items.set(vec![
+        String::from("a"),
+        String::from("b"),
+        String::from("c"),
+    ]);
+    harness.frame();
+
+    let a = harness.find("item-a").expect("item a");
+    assert_eq!(
+        harness.attr(a, "tabindex").as_deref(),
+        Some("0"),
+        "the added first item takes the tab stop"
+    );
+    assert_eq!(harness.attr(b, "tabindex").as_deref(), Some("-1"));
+}
