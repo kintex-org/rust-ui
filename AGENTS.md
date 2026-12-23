@@ -26,7 +26,7 @@ cargo build --workspace
 
 ## Runnable examples
 
-Window app (opens a real window, see `apps/hello/src/main.rs`):
+Window app (opens a real window, see `fixtures/hello/src/main.rs`):
 
 ```rust
 use rui::prelude::*;
@@ -209,3 +209,5 @@ rui              facade; wires all implementations (+ rui-template optional with
 - `docs/content/5.reference/releasing.md` - release process with release-please.
 - `apps/`, `registry/`, `.agents/` - reference apps, reference registry, and
   agent skills.
+- `bench/`, `fixtures/` - benchmark packages with the Tauri comparison, and the
+  gate, story, and registry test packages.

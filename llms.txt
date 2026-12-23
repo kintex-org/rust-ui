@@ -50,7 +50,7 @@
 - [apps/notes-api](apps/notes-api/src/lib.rs): example app for the asynchronous pattern, including a JSON REST API, worker threads, optimistic updates with a search filter, debounce, and automatic loading while scrolling.
 - [bench/perf](bench/perf/src/main.rs): measurement app for the performance budgets (scrolling, idle, cold start).
 - [bench/bench-rui](bench/bench-rui/src/lib.rs): benchmark app with a 10,000-row list and interaction scenarios for the Tauri comparison ([measurement report](docs/content/5.reference/benchmark-tauri-react.md)).
-- Overview: [apps/README.md](apps/README.md).
+- Overview: [apps/README.md](apps/README.md), [bench/README.md](bench/README.md), and [fixtures/README.md](fixtures/README.md).
 
 ## Registry
 
