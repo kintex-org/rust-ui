@@ -5265,7 +5265,10 @@ fn place_cached(cached: CachedPaint, offset: Point, out: &mut Vec<SceneItem>) {
 
 fn translate_scene_item(item: &mut SceneItem, offset: Point) {
     match item {
-        SceneItem::Quad(quad) => quad.rect = quad.rect.translate(offset),
+        SceneItem::Quad(quad) => {
+            quad.rect = quad.rect.translate(offset);
+            translate_brush(&mut quad.fill, offset);
+        }
         SceneItem::Shadow(shadow) => shadow.rect = shadow.rect.translate(offset),
         SceneItem::GlyphRun(run) => {
             for glyph in &mut run.glyphs {
@@ -5278,6 +5281,9 @@ fn translate_scene_item(item: &mut SceneItem, offset: Point) {
             for command in &mut path.commands {
                 translate_path_command(command, offset);
             }
+            if let Some(fill) = &mut path.fill {
+                translate_brush(fill, offset);
+            }
         }
         SceneItem::Blur(blur) => blur.rect = blur.rect.translate(offset),
         SceneItem::Surface(surface) => surface.rect = surface.rect.translate(offset),
@@ -5287,6 +5293,15 @@ fn translate_scene_item(item: &mut SceneItem, offset: Point) {
                 clip.rect = clip.rect.translate(offset);
             }
         }
+    }
+}
+
+/// Moves a gradient along with the shape it fills; its points share the
+/// coordinate space of the shape.
+fn translate_brush(brush: &mut Brush, offset: Point) {
+    if let Brush::LinearGradient(gradient) = brush {
+        gradient.start = gradient.start + offset;
+        gradient.end = gradient.end + offset;
     }
 }
 
