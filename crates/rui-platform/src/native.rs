@@ -26,6 +26,96 @@ pub(crate) fn app_kit_window(
     }
 }
 
+#[cfg(target_os = "macos")]
+objc2::define_class!(
+    // SAFETY: NSObject has no subclassing requirements and the class does not
+    // implement Drop.
+    #[unsafe(super(objc2::runtime::NSObject))]
+    #[thread_kind = objc2::MainThreadOnly]
+    #[ivars = Box<dyn Fn()>]
+    struct FrameClockTarget;
+
+    impl FrameClockTarget {
+        #[unsafe(method(tick:))]
+        fn tick(&self, _link: &objc2::runtime::AnyObject) {
+            use objc2::DefinedClass as _;
+            (self.ivars())();
+        }
+    }
+);
+
+/// Calls back once per refresh of the display that shows a window.
+#[cfg(target_os = "macos")]
+pub(crate) struct FrameClock {
+    link: objc2::rc::Retained<objc2::runtime::AnyObject>,
+}
+
+#[cfg(target_os = "macos")]
+impl FrameClock {
+    /// Creates a paused clock. Returns `None` before macOS 14, which has no
+    /// display link for views.
+    pub(crate) fn new(window: &winit::window::Window, tick: Box<dyn Fn()>) -> Option<Self> {
+        use objc2::rc::Retained;
+        use objc2::runtime::{AnyObject, NSObjectProtocol as _};
+        use objc2::{MainThreadMarker, MainThreadOnly as _, msg_send, sel};
+        use objc2_foundation::{NSRunLoop, NSRunLoopCommonModes};
+
+        let main_thread = MainThreadMarker::new()?;
+        let view = app_kit_window(window)?.contentView()?;
+        if !view.respondsToSelector(sel!(displayLinkWithTarget:selector:)) {
+            return None;
+        }
+        let target = FrameClockTarget::alloc(main_thread).set_ivars(tick);
+        // SAFETY: `init` of NSObject takes no arguments. The view answers the
+        // selector (checked above), the target implements `tick:` with one
+        // object argument, and the link retains its target. The run loop is
+        // the one of the main thread, which also runs winit.
+        let link = unsafe {
+            let target: Retained<FrameClockTarget> = msg_send![super(target), init];
+            let link: Option<Retained<AnyObject>> = msg_send![
+                &*view,
+                displayLinkWithTarget: &*target,
+                selector: sel!(tick:)
+            ];
+            let link = link?;
+            let _: () = msg_send![&*link, setPaused: true];
+            let _: () = msg_send![
+                &*link,
+                addToRunLoop: &*NSRunLoop::currentRunLoop(),
+                forMode: NSRunLoopCommonModes
+            ];
+            link
+        };
+        Some(Self { link })
+    }
+
+    pub(crate) fn set_running(&self, running: bool) {
+        // SAFETY: `setPaused:` of CADisplayLink takes one BOOL.
+        let _: () = unsafe { objc2::msg_send![&*self.link, setPaused: !running] };
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for FrameClock {
+    fn drop(&mut self) {
+        // SAFETY: `invalidate` takes no arguments; it removes the link from the
+        // run loop and releases the target.
+        let _: () = unsafe { objc2::msg_send![&*self.link, invalidate] };
+    }
+}
+
+/// Returns whether macOS reports that no part of the window can be seen.
+#[cfg(target_os = "macos")]
+pub(crate) fn window_hidden(window: &winit::window::Window) -> bool {
+    use objc2_app_kit::NSWindowOcclusionState;
+
+    app_kit_window(window).is_some_and(|window| {
+        !window
+            .occlusionState()
+            .contains(NSWindowOcclusionState::Visible)
+    })
+}
+
 /// Reads the macOS preference for double-clicking the window title bar.
 #[cfg(target_os = "macos")]
 pub(crate) fn title_bar_double_click_setting() -> Option<String> {

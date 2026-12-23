@@ -2295,23 +2295,41 @@ impl UiTree {
     /// assert!(tree.needs_frame());
     /// ```
     pub fn needs_frame(&self) -> bool {
+        // Active animations (past their delay, not yet finished) keep frames
+        // coming. Animations still waiting out their delay do not set this
+        // flag; they wake the platform through `FrameOutput::next_wakeup`.
+        self.pipeline
+            .roots
+            .values()
+            .any(|state| state.animations_active)
+            || self.needs_hidden_frame()
+    }
+
+    /// Returns whether the tree has pending work besides running animations.
+    ///
+    /// Nobody sees an animation in a hidden window, so it is no reason for a
+    /// frame there. Timers, requests, and state changes still are. The next
+    /// frame samples every animation at its own time, so an animation that was
+    /// not framed for a while goes on at the right phase.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::tree::UiTree;
+    /// use rui_core::view::div;
+    ///
+    /// let mut tree = UiTree::new();
+    /// assert!(!tree.needs_hidden_frame());
+    /// tree.mount_view(div());
+    /// assert!(tree.needs_hidden_frame());
+    /// ```
+    pub fn needs_hidden_frame(&self) -> bool {
         if self.force_frame {
             return true;
         }
         if self.nodes.iter().flatten().any(|node| {
             (!node.dirty.is_empty() || node.paint_subtree_dirty) && self.is_framed(node.id)
         }) {
-            return true;
-        }
-        // Active animations (past their delay, not yet finished) keep frames
-        // coming. Animations still waiting out their delay do not set this
-        // flag; they wake the platform through `FrameOutput::next_wakeup`.
-        if self
-            .pipeline
-            .roots
-            .values()
-            .any(|state| state.animations_active)
-        {
             return true;
         }
         let animations_pending = self.has_pending_animations();

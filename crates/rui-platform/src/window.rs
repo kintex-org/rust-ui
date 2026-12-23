@@ -1,6 +1,7 @@
 //! Native window creation and management.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[cfg(any(target_os = "macos", test))]
 use rui_core::geom::Point;
@@ -12,6 +13,60 @@ use winit::window::{CursorIcon, ResizeDirection, Window, WindowAttributes};
 use crate::access::AccessState;
 use crate::ime::{ImeNativeState, ImeTransition};
 use crate::input::{EventTranslator, logical_size};
+
+/// Time a new window has to become visible before it can count as hidden.
+const OPENING_TIME: Duration = Duration::from_secs(1);
+
+/// Spreads the redraws of one window over the refreshes of its display.
+///
+/// winit delivers a requested redraw at once. An animation that asks for the
+/// next frame while it draws one would run ahead of the display until the
+/// surface has no texture left and then block the UI thread for most of every
+/// refresh, with input waiting behind it. So a window draws once per refresh,
+/// and a further request waits for the next tick of its frame clock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FramePacing {
+    /// The clock ticks; otherwise requests are delivered at once.
+    running: bool,
+    /// A frame was drawn or requested since the last tick.
+    busy: bool,
+    held: bool,
+}
+
+impl FramePacing {
+    /// Records a redraw request; returns `true` when it is delivered now.
+    pub(crate) fn request_redraw(&mut self) -> bool {
+        if self.running && self.busy {
+            self.held = true;
+            return false;
+        }
+        self.busy = self.running;
+        true
+    }
+
+    /// Records a drawn frame; returns `true` when the clock has to start.
+    pub(crate) fn frame_drawn(&mut self) -> bool {
+        self.busy = true;
+        !std::mem::replace(&mut self.running, true)
+    }
+
+    /// Records a refresh of the display; returns `true` when a held redraw is
+    /// due. A refresh without a frame since the last one stops the clock.
+    pub(crate) fn tick(&mut self) -> bool {
+        let due = std::mem::take(&mut self.held);
+        self.running = due || self.busy;
+        self.busy = due;
+        due
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        self.running
+    }
+
+    pub(crate) fn holds_redraw(&self) -> bool {
+        self.held
+    }
+}
 
 /// Occlusion state of one window and the redraw requests held back while
 /// the window is occluded.
@@ -33,11 +88,22 @@ impl OcclusionState {
         self.take_if_visible()
     }
 
-    /// Records an occlusion change; returns `true` when a held redraw is
-    /// delivered now that the window is visible again.
+    /// Records an occlusion change; returns `true` when the window shows again
+    /// and has to be redrawn. That does not depend on a held request: the app
+    /// asks for no animation frames while the window is hidden, so what is on
+    /// screen can be outdated without one.
     pub(crate) fn set_occluded(&mut self, occluded: bool) -> bool {
+        let shows_again = self.occluded && !occluded;
         self.occluded = occluded;
-        self.take_if_visible()
+        self.take_if_visible() || shows_again
+    }
+
+    pub(crate) fn is_occluded(&self) -> bool {
+        self.occluded
+    }
+
+    pub(crate) fn holds_redraw(&self) -> bool {
+        self.held_redraw
     }
 
     /// Delivers one throttled redraw while occluded; returns `true` when a
@@ -70,6 +136,10 @@ pub(crate) struct WindowEntry {
     pub(crate) scale: f32,
     pub(crate) translator: EventTranslator,
     pub(crate) occlusion: OcclusionState,
+    created: Instant,
+    pacing: FramePacing,
+    #[cfg(target_os = "macos")]
+    clock: Option<crate::native::FrameClock>,
     pub(crate) transparent: bool,
     titlebar: TitleBarOptions,
     ime_allowed: bool,
@@ -97,6 +167,10 @@ impl WindowEntry {
             scale,
             translator: EventTranslator::new(scale),
             occlusion: OcclusionState::default(),
+            created: Instant::now(),
+            pacing: FramePacing::default(),
+            #[cfg(target_os = "macos")]
+            clock: None,
             transparent,
             titlebar,
             ime_allowed: false,
@@ -105,6 +179,71 @@ impl WindowEntry {
             ime_session: 0,
             ime_applied: ImeNativeState::DISABLED,
         }
+    }
+
+    /// Draws at the pace of `clock` from now on.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn set_clock(&mut self, clock: Option<crate::native::FrameClock>) {
+        self.clock = clock;
+    }
+
+    /// Requests a redraw; returns `false` when it is held back.
+    pub(crate) fn request_redraw(&mut self) -> bool {
+        let deliver = self.occlusion.request_redraw() && self.pacing.request_redraw();
+        if deliver {
+            self.window.request_redraw();
+        }
+        deliver
+    }
+
+    /// Notes that a frame is being drawn.
+    pub(crate) fn frame_drawn(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(clock) = &self.clock
+            && self.pacing.frame_drawn()
+        {
+            clock.set_running(true);
+        }
+    }
+
+    /// Delivers a redraw held back for the next refresh of the display.
+    pub(crate) fn frame_tick(&mut self) {
+        if self.pacing.tick() {
+            self.window.request_redraw();
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(clock) = &self.clock
+            && !self.pacing.is_running()
+        {
+            clock.set_running(false);
+        }
+    }
+
+    pub(crate) fn holds_redraw(&self) -> bool {
+        self.occlusion.holds_redraw() || self.pacing.holds_redraw()
+    }
+
+    /// Delivers a redraw held back for too long: the window is hidden, or its
+    /// frame clock stopped ticking, for example because the display sleeps.
+    pub(crate) fn deliver_overdue_redraw(&mut self) {
+        if self.occlusion.deliver_throttled() {
+            self.window.request_redraw();
+        } else {
+            self.frame_tick();
+        }
+    }
+
+    /// Notices a window that was opened out of sight, for example on another
+    /// space. macOS only reports changes, so no event says so. A window that is
+    /// just opening is not visible yet either and has to draw its first frames.
+    pub(crate) fn sync_occlusion(&mut self) {
+        #[cfg(target_os = "macos")]
+        if self.created.elapsed() >= OPENING_TIME && crate::native::window_hidden(&self.window) {
+            self.occlusion.set_occluded(true);
+        }
+        // The event is reliable elsewhere.
+        #[cfg(not(target_os = "macos"))]
+        let _ = (self.created, OPENING_TIME);
     }
 
     /// Re-applies the configured macOS title bar geometry.
@@ -313,6 +452,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_animation_draws_once_per_refresh() {
+        let mut pacing = FramePacing::default();
+        // An idle window draws at once and starts its clock.
+        assert!(pacing.request_redraw());
+        assert!(pacing.frame_drawn());
+        // The next frame waits for the refresh, however often it is asked for.
+        assert!(!pacing.request_redraw());
+        assert!(!pacing.request_redraw());
+        assert!(pacing.tick());
+        assert!(!pacing.frame_drawn(), "the clock already runs");
+        assert!(!pacing.request_redraw());
+        assert!(pacing.tick());
+        assert!(!pacing.frame_drawn());
+    }
+
+    #[test]
+    fn the_frame_clock_stops_after_the_last_frame() {
+        let mut pacing = FramePacing::default();
+        assert!(pacing.request_redraw());
+        pacing.frame_drawn();
+        assert!(!pacing.tick());
+        assert!(pacing.is_running());
+        // Nothing was drawn for this refresh, so a request need not wait.
+        assert!(pacing.request_redraw());
+        pacing.frame_drawn();
+        assert!(!pacing.tick());
+        assert!(!pacing.tick());
+        assert!(!pacing.is_running());
+        assert!(pacing.request_redraw());
+    }
+
+    #[test]
     fn occlusion_holds_redraws_until_the_window_is_visible() {
         let mut state = OcclusionState::default();
         // A visible window delivers every request immediately.
@@ -328,6 +499,12 @@ mod tests {
         assert!(state.set_occluded(false));
         assert!(!state.set_occluded(false));
         assert!(state.request_redraw());
+
+        // It redraws even when nothing was requested while it was hidden.
+        assert!(!state.set_occluded(true));
+        assert!(state.is_occluded());
+        assert!(state.set_occluded(false));
+        assert!(!state.is_occluded());
     }
 
     #[test]

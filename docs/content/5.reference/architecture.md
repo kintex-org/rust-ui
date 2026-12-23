@@ -843,6 +843,24 @@ exactly the same passes and textures as before. Layers with scaling above 1 are 
 stages (1, 1.5, 2, 3, 4, limited by `max_texture_dimension_2d`); paths,
 SVG, canvas and glyphs use the same stage, and a running scaling animation
 within a stage rasterizes nothing anew.
+Window frames redraw only what changed. The renderer compares each scene with
+the last one it drew for the window (`damage.rs`) and collects at most four
+non-overlapping rectangles in physical pixels; they include the area that shadows,
+blurs and glyphs reach outside their node, before and after the change. A layer
+that needs an offscreen texture is damaged as a whole, and a backdrop blur that
+touches the damage adds its complete region. After two small changes in a row
+(at most half of the window) the renderer keeps the window picture in a texture of
+its own (`retained.rs`): later frames clear and draw only the damaged rectangles
+there and copy the picture to the drawable, because a swapchain hands out
+drawables with undefined content. The result is identical to a full redraw. A
+frame is drawn completely and directly when the size or the scale factor
+changes, when an image it shows changed, when it shows app surfaces,
+when the damage is larger, or when the target format is not `Rgba8Unorm` or
+`Bgra8Unorm`. Scene content that reaches outside its bounds in a new way must be
+covered in `damage.rs`; `tests/partial.rs` compares random scenes drawn both ways.
+Instance buffers upload only the range that differs from the previous frame.
+`WgpuRenderer::frame_timings` and `redrawn_share` report the cost of the last
+frame.
 Paths are rasterized by tiny-skia, SVG by resvg (with
 `currentColor` tint from `ImagePrimitive::tint`, hardened against external references,
 blocked image href resolvers, depth limits and size limits capped to the image
@@ -943,11 +961,20 @@ Platform-neutral input types:
 - Windows: `create_window(WindowOptions)`, `close_window(WindowId)`,
   `window_ids()`, `window_size(WindowId)`, `scale_factor(WindowId)`,
   `request_redraw(WindowId)` and `window_command(WindowId, WindowCommand)`.
-  Redraw requests of an occluded window are held back: one redraw is
-  delivered when the window becomes visible again (`Occluded(false)`), and a
-  throttled redraw every 250 ms while it stays occluded, so occluded windows
-  stop drawing while frame-driven runs (such as `RUI_SMOKE_FRAMES`) still
+  `window_occluded(WindowId)` reports a hidden, minimized, or completely
+  covered window. The app does not draw it: its tree still updates when a
+  timer is due, a task finishes, or the state changes, but a running animation
+  requests no frame (`UiTree::needs_hidden_frame`). Becoming visible always
+  requests one redraw, and animations go on at the phase of that moment.
+  Redraw requests of an occluded window are held back and delivered at most
+  every 250 ms, so frame-driven runs (such as `RUI_SMOKE_FRAMES`) still
   terminate.
+  On macOS 14 and later a `CADisplayLink` paces the redraws of a visible
+  window: a redraw that is requested within one display interval of the last
+  one waits for the next tick instead of blocking the UI thread in the
+  swapchain. The first redraw after a pause is delivered at once, and the link
+  is paused while nothing asks for a redraw. The 250 ms deadline also covers a
+  link that stops ticking. Other systems deliver redraws immediately.
 - `WindowCommand`: `StartDrag`, `Resize(ResizeEdge)` with the eight directions
   `Top`, `TopRight`, `Right`, `BottomRight`, `Bottom`, `BottomLeft`, `Left`,
   `TopLeft`, `Minimize`, `ToggleMaximize`, `Close`, `SetTitle(String)`,

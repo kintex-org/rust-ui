@@ -110,3 +110,72 @@ fn row_view(item: usize, index: usize) -> impl View {
                 .child(text(format!("#{item}"))),
         )
 }
+
+/// Number of static cards beside the spinner in the default spinner view.
+///
+/// # Example
+///
+/// ```rust
+/// assert_eq!(perf::CARD_COUNT, 64);
+/// ```
+pub const CARD_COUNT: usize = 64;
+
+/// Builds one turning ring beside `cards` static cards.
+///
+/// The cards carry what a real window draws around a loader: shadows,
+/// gradients, borders, rounded clips, translucent badges, and text. Nothing
+/// but the ring changes, so everything a frame costs beyond the ring is
+/// overhead. With `cards` set to zero only the ring is left.
+///
+/// # Example
+///
+/// ```rust
+/// let _view = perf::spinner_view(perf::CARD_COUNT);
+/// ```
+pub fn spinner_view(cards: usize) -> impl View {
+    let mut grid = div().class(tw!("flex flex-1 flex-wrap content-start gap-3 p-3"));
+    for index in 0..cards {
+        grid = grid.child(card_view(index));
+    }
+    div()
+        .class(tw!("flex h-screen w-screen flex-col bg-zinc-100"))
+        .child(
+            div()
+                .class(tw!(
+                    "flex items-center gap-3 border-b border-zinc-200 bg-white px-4 py-2 text-sm text-zinc-900"
+                ))
+                .child(
+                    div()
+                        .class(tw!(
+                            "size-6 shrink-0 animate-spin rounded-full border-2 border-zinc-900"
+                        ))
+                        .child(div().class(tw!("size-2 rounded-full bg-red-500"))),
+                )
+                .child(text("Loading")),
+        )
+        .child(grid)
+}
+
+/// Builds one static card of [`spinner_view`].
+fn card_view(index: usize) -> impl View {
+    let mut badges = div().class(tw!("flex gap-1 overflow-hidden rounded"));
+    for badge in 0..3 {
+        badges = badges.child(
+            div()
+                .class(tw!("rounded bg-zinc-900/75 px-1 text-xs text-zinc-50"))
+                .child(text(format!("b{badge}"))),
+        );
+    }
+    div()
+        .class(tw!(
+            "flex w-32 flex-col gap-1 rounded-lg border border-zinc-200 bg-white p-2 text-xs text-zinc-900 shadow-md"
+        ))
+        .child(
+            div().class(tw!(
+                "h-3 w-full rounded bg-linear-to-r from-sky-500 to-indigo-500"
+            )),
+        )
+        .child(text(format!("Card {index}")))
+        .child(text("Static text line"))
+        .child(badges)
+}

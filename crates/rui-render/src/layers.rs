@@ -93,6 +93,9 @@ pub(crate) struct OffscreenPlan {
     /// instead of up front with the other offscreen passes. Inline passes
     /// sample their enclosing pass and must run after its earlier draws.
     pub(crate) inline: bool,
+    /// Whether a partial frame leaves this pass out because nothing in the
+    /// damage shows its result.
+    pub(crate) skipped: bool,
 }
 
 /// All GPU data produced while planning one frame.
@@ -116,6 +119,9 @@ pub(crate) struct FramePlan {
     /// Blur commands attached after the given number of target runs.
     pub(crate) target_blurs: Vec<BlurAttachment>,
     pub(crate) offscreen: Vec<OffscreenPlan>,
+    /// Rectangles of the target a partial frame clears and redraws; the rest
+    /// keeps its content. `None` clears the whole target.
+    pub(crate) damage: Option<Vec<[u32; 4]>>,
     /// Encoded blur uniform slots for all blur commands of this frame.
     pub(crate) blur_uniforms: Vec<u8>,
     /// Number of blur uniform slots used by this frame.

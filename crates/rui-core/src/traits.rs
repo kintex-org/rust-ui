@@ -2899,6 +2899,25 @@ pub trait Platform {
         false
     }
 
+    /// Returns whether nothing of the window can be seen, because it is
+    /// hidden, minimized, or completely covered.
+    ///
+    /// The app does not draw such a window and asks for no animation frames.
+    /// The backend requests a redraw as soon as the window shows again.
+    /// Backends that cannot tell report `false`.
+    ///
+    /// ```rust
+    /// use rui_core::traits::{Platform, WindowId};
+    ///
+    /// fn occluded(platform: &dyn Platform, window: WindowId) -> bool {
+    ///     platform.window_occluded(window)
+    /// }
+    /// ```
+    fn window_occluded(&self, id: WindowId) -> bool {
+        let _ = id;
+        false
+    }
+
     /// Executes a window management command for the given window.
     ///
     /// ```rust
