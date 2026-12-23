@@ -843,6 +843,23 @@ exactly the same passes and textures as before. Layers with scaling above 1 are 
 stages (1, 1.5, 2, 3, 4, limited by `max_texture_dimension_2d`); paths,
 SVG, canvas and glyphs use the same stage, and a running scaling animation
 within a stage rasterizes nothing anew.
+Window frames redraw only what changed. The renderer compares each scene with
+the last one it drew for the window (`damage.rs`) and collects at most four
+non-overlapping rectangles in physical pixels; they include the area that shadows,
+blurs and glyphs reach outside their node, before and after the change. A layer
+that needs an offscreen texture is damaged as a whole, and a backdrop blur that
+touches the damage adds its complete region. After two small changes in a row
+(at most half of the window) the renderer keeps the window picture in a texture of
+its own (`retained.rs`): later frames clear and draw only the damaged rectangles
+there and copy the picture to the drawable, because a swapchain hands out
+drawables with undefined content. The result is identical to a full redraw. A
+frame is drawn completely and directly when the size or the scale factor
+changes, when an image it shows changed, when it shows app surfaces,
+when the damage is larger, or when the target format is not `Rgba8Unorm` or
+`Bgra8Unorm`. Scene content that reaches outside its bounds in a new way must be
+covered in `damage.rs`; `tests/partial.rs` compares random scenes drawn both ways.
+`WgpuRenderer::frame_timings` and `redrawn_share` report the cost of the last
+frame.
 Paths are rasterized by tiny-skia, SVG by resvg (with
 `currentColor` tint from `ImagePrimitive::tint`, hardened against external references,
 blocked image href resolvers, depth limits and size limits capped to the image

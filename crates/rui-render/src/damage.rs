@@ -1,0 +1,489 @@
+//! Finds the part of a window that differs between two frames.
+//!
+//! [`scene_damage`] compares the scene on screen with the next one and returns
+//! pixel rectangles that contain every difference. The rectangles may be too
+//! large but never too small: a layer that is drawn through a texture of its
+//! own is damaged as a whole, because a change inside it can move the grid the
+//! rest of the layer is sampled on.
+//!
+//! [`restrict_plan`] then cuts a planned frame down to the damage. It leaves
+//! the draw instances alone and only narrows where they may write, so every
+//! pixel inside the damage gets the value a full redraw gives it.
+
+use rui_core::geom::{Affine, Rect};
+use rui_core::scene::{Clip, GlyphRun, ImageSource, Layer, Scene, SceneItem};
+
+use crate::layers::{FramePlan, Kind, Run, TextureRef, clip_limit};
+use crate::path::{command_bounds, pad_bounds, stroke_pad};
+use crate::{
+    intersect_scissor, is_pure_translation, rect_bounds, shadow_instance, transform_rect_aabb,
+    union_bounds,
+};
+
+/// Rectangles kept apart; more are merged. Every rectangle repeats the draw
+/// runs it touches, so many small ones cost more than they save.
+const MAX_RECTS: usize = 4;
+
+/// Pixels added around every damaged rectangle for offset snapping,
+/// antialiasing, and texture filtering.
+const PAD_PX: f32 = 2.0;
+
+/// Damaged rectangles `[x, y, width, height]` in pixels. They do not overlap.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Damage {
+    rects: Vec<[u32; 4]>,
+}
+
+impl Damage {
+    pub(crate) fn rects(&self) -> &[[u32; 4]] {
+        &self.rects
+    }
+
+    /// Number of damaged pixels.
+    pub(crate) fn area(&self) -> u64 {
+        self.rects.iter().map(|rect| area(*rect)).sum()
+    }
+
+    fn touches(&self, rect: [u32; 4]) -> bool {
+        self.rects
+            .iter()
+            .any(|damaged| intersect_scissor(*damaged, rect).is_some())
+    }
+
+    fn contains(&self, rect: [u32; 4]) -> bool {
+        self.rects
+            .iter()
+            .any(|damaged| union(*damaged, rect) == *damaged)
+    }
+
+    /// Adds a rectangle, merging it with every one it overlaps.
+    fn add(&mut self, rect: [u32; 4]) {
+        if rect[2] == 0 || rect[3] == 0 {
+            return;
+        }
+        let mut merged = rect;
+        while let Some(index) = self
+            .rects
+            .iter()
+            .position(|other| intersect_scissor(*other, merged).is_some())
+        {
+            merged = union(merged, self.rects.swap_remove(index));
+        }
+        self.rects.push(merged);
+        if self.rects.len() > MAX_RECTS {
+            let mut best = (0, 1, u64::MAX);
+            for first in 0..self.rects.len() {
+                for second in first + 1..self.rects.len() {
+                    let (a, b) = (self.rects[first], self.rects[second]);
+                    let growth = area(union(a, b)).saturating_sub(area(a) + area(b));
+                    if growth < best.2 {
+                        best = (first, second, growth);
+                    }
+                }
+            }
+            let second = self.rects.swap_remove(best.1);
+            let first = self.rects.swap_remove(best.0);
+            self.add(union(first, second));
+        }
+    }
+}
+
+fn area(rect: [u32; 4]) -> u64 {
+    u64::from(rect[2]) * u64::from(rect[3])
+}
+
+fn union(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+    let x = a[0].min(b[0]);
+    let y = a[1].min(b[1]);
+    let right = (a[0] + a[2]).max(b[0] + b[2]);
+    let bottom = (a[1] + a[3]).max(b[1] + b[3]);
+    [x, y, right - x, bottom - y]
+}
+
+/// Returns the damage between two scenes drawn at the same size and scale, or
+/// `None` when only a full redraw is safe.
+pub(crate) fn scene_damage(
+    old: &Scene,
+    new: &Scene,
+    width_px: u32,
+    height_px: u32,
+    scale: f32,
+) -> Option<Damage> {
+    if old.layers().len() != new.layers().len() {
+        return None;
+    }
+    let mut diff = SceneDiff {
+        damage: Damage::default(),
+        scale,
+        unbounded: false,
+    };
+    let place = Place {
+        offset_px: (0.0, 0.0),
+        clip: [0, 0, width_px, height_px],
+        rounded_clips: 0,
+    };
+    for (old, new) in old.layers().iter().zip(new.layers()) {
+        diff.layers(old, new, place);
+    }
+    (!diff.unbounded).then_some(diff.damage)
+}
+
+/// Where the items of a layer land in the window.
+#[derive(Clone, Copy)]
+struct Place {
+    offset_px: (f32, f32),
+    clip: [u32; 4],
+    rounded_clips: usize,
+}
+
+struct SceneDiff {
+    damage: Damage,
+    scale: f32,
+    /// A change without finite bounds was found.
+    unbounded: bool,
+}
+
+impl SceneDiff {
+    fn layers(&mut self, old: &Layer, new: &Layer, place: Place) {
+        if same_layer(old, new) {
+            return;
+        }
+        let rounded_clips = place.rounded_clips + new.clips.len();
+        let inline = |layer: &Layer| {
+            layer.opacity >= 1.0
+                && is_pure_translation(layer.transform)
+                && !layer
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, SceneItem::Blur(blur) if !blur.backdrop))
+        };
+        if old.transform != new.transform
+            || old.clips != new.clips
+            || rounded_clips > clip_limit()
+            || !inline(old)
+            || !inline(new)
+        {
+            self.add(layer_bounds(old), place);
+            self.add(layer_bounds(new), place);
+            return;
+        }
+        let mut clip = place.clip;
+        for shape in &new.clips {
+            let Some(visible) = self
+                .to_pixels(clip_bounds(shape), place)
+                .and_then(|bounds| intersect_scissor(clip, bounds))
+            else {
+                return;
+            };
+            clip = visible;
+        }
+        let inner = Place {
+            offset_px: (
+                place.offset_px.0 + new.transform.m31 * self.scale,
+                place.offset_px.1 + new.transform.m32 * self.scale,
+            ),
+            clip,
+            rounded_clips,
+        };
+        self.items(&old.items, &new.items, inner);
+    }
+
+    fn items(&mut self, old: &[SceneItem], new: &[SceneItem], place: Place) {
+        let prefix = old
+            .iter()
+            .zip(new)
+            .take_while(|(old, new)| same_item(old, new))
+            .count();
+        let (old, new) = (&old[prefix..], &new[prefix..]);
+        let suffix = old
+            .iter()
+            .rev()
+            .zip(new.iter().rev())
+            .take_while(|(old, new)| same_item(old, new))
+            .count();
+        let old = &old[..old.len() - suffix];
+        let new = &new[..new.len() - suffix];
+        if old.len() == new.len() {
+            for (old, new) in old.iter().zip(new) {
+                match (old, new) {
+                    (SceneItem::Layer(old), SceneItem::Layer(new)) => self.layers(old, new, place),
+                    _ if same_item(old, new) => {}
+                    _ => {
+                        self.add(item_bounds(old), place);
+                        self.add(item_bounds(new), place);
+                    }
+                }
+            }
+        } else {
+            for item in old.iter().chain(new) {
+                self.add(item_bounds(item), place);
+            }
+        }
+    }
+
+    fn add(&mut self, bounds: Bounds, place: Place) {
+        match bounds {
+            Bounds::Empty => {}
+            Bounds::Unknown => self.unbounded = true,
+            Bounds::Rect(_) => {
+                if let Some(rect) = self
+                    .to_pixels(bounds, place)
+                    .and_then(|rect| intersect_scissor(rect, place.clip))
+                {
+                    self.damage.add(rect);
+                }
+            }
+        }
+    }
+
+    /// Rounds local bounds outwards to padded window pixels.
+    fn to_pixels(&self, bounds: Bounds, place: Place) -> Option<[u32; 4]> {
+        let Bounds::Rect(bounds) = bounds else {
+            return None;
+        };
+        // The float to integer conversion saturates, which clamps to the window
+        // origin; the caller intersects with the clip on the far side.
+        let x0 = (bounds[0] * self.scale + place.offset_px.0 - PAD_PX).floor() as u32;
+        let y0 = (bounds[1] * self.scale + place.offset_px.1 - PAD_PX).floor() as u32;
+        let x1 = (bounds[2] * self.scale + place.offset_px.0 + PAD_PX).ceil() as u32;
+        let y1 = (bounds[3] * self.scale + place.offset_px.1 + PAD_PX).ceil() as u32;
+        (x1 > x0 && y1 > y0).then(|| [x0, y0, x1 - x0, y1 - y0])
+    }
+}
+
+fn same_layer(old: &Layer, new: &Layer) -> bool {
+    old.opacity == new.opacity
+        && old.transform == new.transform
+        && old.clips == new.clips
+        && old.items.len() == new.items.len()
+        && old
+            .items
+            .iter()
+            .zip(&new.items)
+            .all(|(old, new)| same_item(old, new))
+}
+
+fn same_item(old: &SceneItem, new: &SceneItem) -> bool {
+    match (old, new) {
+        (SceneItem::Layer(old), SceneItem::Layer(new)) => same_layer(old, new),
+        (SceneItem::Image(old), SceneItem::Image(new)) => {
+            // Comparing pixels would cost more than redrawing them.
+            let same_source = match (&old.source, &new.source) {
+                (ImageSource::Rgba(old), ImageSource::Rgba(new)) => {
+                    std::sync::Arc::ptr_eq(old, new)
+                }
+                (old, new) => old == new,
+            };
+            same_source
+                && old.rect == new.rect
+                && old.radii == new.radii
+                && old.fit == new.fit
+                && old.tint == new.tint
+        }
+        _ => old == new,
+    }
+}
+
+/// Conservative bounds in the space of the enclosing layer.
+#[derive(Clone, Copy)]
+enum Bounds {
+    /// Draws nothing.
+    Empty,
+    /// `[left, top, right, bottom]`.
+    Rect([f32; 4]),
+    /// Not finite.
+    Unknown,
+}
+
+impl Bounds {
+    fn new(rect: Option<[f32; 4]>) -> Self {
+        match rect {
+            Some(rect) if rect.iter().all(|side| side.is_finite()) => Self::Rect(rect),
+            Some(_) => Self::Unknown,
+            None => Self::Empty,
+        }
+    }
+
+    fn union(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
+            (Self::Empty, bounds) | (bounds, Self::Empty) => bounds,
+            (Self::Rect(a), Self::Rect(b)) => Self::Rect(union_bounds(a, b)),
+        }
+    }
+}
+
+fn rect_bounds_of(rect: Rect) -> Bounds {
+    Bounds::new(rect_bounds(
+        rect.origin.x,
+        rect.origin.y,
+        rect.size.width,
+        rect.size.height,
+    ))
+}
+
+fn clip_bounds(clip: &Clip) -> Bounds {
+    rect_bounds_of(clip.rect)
+}
+
+fn item_bounds(item: &SceneItem) -> Bounds {
+    match item {
+        SceneItem::Quad(quad) => rect_bounds_of(quad.rect),
+        SceneItem::Image(image) => rect_bounds_of(image.rect),
+        SceneItem::Surface(surface) => rect_bounds_of(surface.rect),
+        SceneItem::Shadow(shadow) => {
+            Bounds::new(shadow_instance(shadow, 1.0, 0, (0.0, 0.0)).map(|instance| {
+                let [x, y, width, height] = instance.bounds;
+                [x, y, x + width, y + height]
+            }))
+        }
+        SceneItem::GlyphRun(run) => glyph_run_bounds(run),
+        SceneItem::Path(path) => Bounds::new(command_bounds(&path.commands).and_then(|bounds| {
+            pad_bounds(bounds, path.stroke.as_ref().map(stroke_pad).unwrap_or(0.0))
+        })),
+        // A backdrop blur writes inside its rectangle and samples around it.
+        // `restrict_plan` adds the sampled region when the damage touches it.
+        SceneItem::Blur(blur) => rect_bounds_of(blur.rect),
+        SceneItem::Layer(layer) => layer_bounds(layer),
+    }
+}
+
+/// Bounds of the ink of a glyph run. Glyphs may leave their advance box, so
+/// the box grows by a full em on every side.
+fn glyph_run_bounds(run: &GlyphRun) -> Bounds {
+    let em = run.font_size.max(0.0);
+    let mut bounds: Option<[f32; 4]> = None;
+    for glyph in &run.glyphs {
+        let glyph_bounds = [
+            glyph.x - em,
+            glyph.y - 2.0 * em,
+            glyph.x + glyph.advance.max(em) + em,
+            glyph.y + em,
+        ];
+        bounds = Some(match bounds {
+            Some(existing) => union_bounds(existing, glyph_bounds),
+            None => glyph_bounds,
+        });
+    }
+    Bounds::new(bounds)
+}
+
+fn layer_bounds(layer: &Layer) -> Bounds {
+    let mut bounds = Bounds::Empty;
+    let mut spread = 0.0f32;
+    for item in &layer.items {
+        bounds = bounds.union(item_bounds(item));
+        if let SceneItem::Blur(blur) = item
+            && !blur.backdrop
+        {
+            // Three standard deviations, rounded up to whole pixels while
+            // blurring; the extra units cover that at any scale above one half.
+            spread = spread.max(blur.radius.max(0.0) * 3.0 + 4.0);
+        }
+    }
+    let Bounds::Rect(rect) = bounds else {
+        return bounds;
+    };
+    let local = [
+        rect[0] - spread,
+        rect[1] - spread,
+        rect[2] + spread,
+        rect[3] + spread,
+    ];
+    match transform_bounds(layer.transform, local) {
+        Some(mapped) => Bounds::new(Some(mapped)),
+        None => Bounds::Unknown,
+    }
+}
+
+fn transform_bounds(transform: Affine, rect: [f32; 4]) -> Option<[f32; 4]> {
+    transform_rect_aabb(transform, rect[0], rect[1], rect[2], rect[3])
+}
+
+/// Cuts the plan down to what the damage needs and returns the damage that has
+/// to be redrawn, which backdrop blurs can enlarge.
+///
+/// A backdrop blur reads the window around its element while the frame is
+/// drawn. Outside the damage the kept picture already shows the finished
+/// frame, including what lies above the blur, so a blur the damage touches is
+/// redrawn with everything it reads.
+pub(crate) fn restrict_plan(plan: &mut FramePlan, damage: Damage) -> Damage {
+    let mut damage = damage;
+    let reads: Vec<[u32; 4]> = plan
+        .target_blurs
+        .iter()
+        .flat_map(|attachment| {
+            let copied = attachment.cmd.copy.map(|(region, _)| region);
+            // The layer that owns the blur can reach further than the region.
+            let layer = (!attachment.then.is_empty())
+                .then(|| plan.target_runs.get(attachment.at).map(|run| run.scissor))
+                .flatten();
+            match (copied, layer) {
+                (Some(copied), Some(layer)) => Some(union(copied, layer)),
+                (copied, layer) => copied.or(layer),
+            }
+        })
+        .collect();
+    while let Some(region) = reads
+        .iter()
+        .find(|region| damage.touches(**region) && !damage.contains(**region))
+    {
+        damage.add(*region);
+    }
+
+    let mut runs: Vec<Run> = Vec::new();
+    let mut starts = Vec::with_capacity(plan.target_runs.len() + 1);
+    for run in &plan.target_runs {
+        starts.push(runs.len());
+        for rect in damage.rects() {
+            if let Some(scissor) = intersect_scissor(run.scissor, *rect) {
+                runs.push(Run {
+                    scissor,
+                    ..run.clone()
+                });
+            }
+        }
+    }
+    starts.push(runs.len());
+    plan.target_runs = runs;
+    plan.target_blurs.retain(|attachment| {
+        attachment
+            .cmd
+            .copy
+            .is_none_or(|(region, _)| damage.touches(region))
+    });
+    for attachment in &mut plan.target_blurs {
+        attachment.at = starts[attachment.at.min(starts.len() - 1)];
+    }
+
+    // Offscreen passes feed composites; keep those a remaining run reads.
+    let mut needed = vec![false; plan.offscreen.len()];
+    for attachment in &plan.target_blurs {
+        for &index in &attachment.then {
+            needed[index] = true;
+        }
+    }
+    let mut slots: Vec<usize> = composite_slots(&plan.target_runs).collect();
+    for index in (0..plan.offscreen.len()).filter(|index| needed[*index]) {
+        slots.extend(composite_slots(&plan.offscreen[index].runs));
+    }
+    while let Some(slot) = slots.pop() {
+        for (index, pass) in plan.offscreen.iter().enumerate() {
+            if pass.slot == slot && !needed[index] {
+                needed[index] = true;
+                slots.extend(composite_slots(&pass.runs));
+            }
+        }
+    }
+    for (pass, needed) in plan.offscreen.iter_mut().zip(needed) {
+        pass.skipped = !needed;
+    }
+    damage
+}
+
+fn composite_slots(runs: &[Run]) -> impl Iterator<Item = usize> + '_ {
+    runs.iter().filter_map(|run| match (run.kind, run.texture) {
+        (Kind::Composite, Some(TextureRef::Composite(slot))) => Some(slot),
+        _ => None,
+    })
+}

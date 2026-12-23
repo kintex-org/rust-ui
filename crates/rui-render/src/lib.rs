@@ -68,6 +68,7 @@ pub mod atlas;
 pub mod blur;
 /// GPU device, queue, window surface, and headless capture context.
 pub mod context;
+mod damage;
 mod frame_cache;
 /// File-based image loading with caching.
 pub mod image_loader;
@@ -79,6 +80,7 @@ pub mod layers;
 pub mod path;
 /// Render pipelines, WGSL shaders, and instance encoding.
 pub mod pipelines;
+mod retained;
 /// External surface textures.
 pub mod surface;
 /// Surface paint function registry.
@@ -95,12 +97,13 @@ pub use wgpu;
 
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash as _, Hasher as _};
 use std::sync::Arc;
 use std::task::Waker;
 use std::time::{Duration, Instant};
 
 use rui_core::geom::{Affine, Point, Rect, Size};
-use rui_core::hash::FastSet;
+use rui_core::hash::{FastHasher, FastSet};
 use rui_core::scene::{
     Brush, Clip, Gradient, GradientStop, Image, ImageLoadState, ImagePrimitive, ImageSource, Layer,
     Quad, Scene, SceneItem, Shadow, Surface, set_image_load_state,
@@ -122,6 +125,7 @@ use crate::blur::{
     composite_uniform, plan_chain, push_uniform, record_blur_command, texel_clamp_uv,
 };
 use crate::context::{SurfaceControl, SurfacePoll, WindowSurface, drive_surface};
+use crate::damage::restrict_plan;
 use crate::frame_cache::FrameCache;
 use crate::image_loader::{ImageLoadOutcome, ImageLoadResult, ImageLoader};
 use crate::layers::{
@@ -134,6 +138,9 @@ use crate::path::{
 use crate::pipelines::{
     ClipBlock, ClipShape, CompositeInstance, GlyphInstance, GpuLayouts, ImageInstance, MAX_STOPS,
     PersistentBuffer, Pipelines, QuadInstance, ShadowInstance, encode_frame_uniform,
+};
+use crate::retained::{
+    FrameInputs, Picture, Redraw, RetainedPipelines, WindowHistory, supports_format,
 };
 use crate::surface::SurfaceRegistry;
 use crate::svg::{SvgCache, rasterize_svg, svg_cache_key};
@@ -292,6 +299,13 @@ pub struct WgpuRenderer {
     frame_skipped: bool,
     /// Phase times of the most recent window frame.
     frame_timings: FrameTimings,
+    retained_pipelines: RetainedPipelines,
+    /// Last frame of every window, for drawing only what changed.
+    history: HashMap<WindowId, WindowHistory>,
+    /// Hash of the images planned for the current frame, in drawing order.
+    image_hash: u64,
+    /// Pixels the most recent window frame redrew, and pixels of the window.
+    redrawn_pixels: (u64, u64),
 }
 
 impl WgpuRenderer {
@@ -387,6 +401,7 @@ impl WgpuRenderer {
             blur_pipelines.uniform_layout(),
             &blur_uniform_buffer,
         );
+        let retained_pipelines = RetainedPipelines::new(&device);
         Self {
             context,
             layouts,
@@ -423,6 +438,10 @@ impl WgpuRenderer {
             frame_pass_count: Cell::new(0),
             frame_skipped: false,
             frame_timings: FrameTimings::default(),
+            retained_pipelines,
+            history: HashMap::new(),
+            image_hash: 0,
+            redrawn_pixels: (0, 0),
         }
     }
 
@@ -937,6 +956,23 @@ impl WgpuRenderer {
         (self.frame_pass_count.get(), self.offscreen.len())
     }
 
+    /// Returns the share of the window the most recent window frame redrew,
+    /// from zero to one. A frame that only turns a spinner redraws the spinner
+    /// and keeps the rest of the picture.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui_render::WgpuRenderer;
+    ///
+    /// let renderer = WgpuRenderer::new();
+    /// assert_eq!(renderer.redrawn_share(), 0.0);
+    /// ```
+    pub fn redrawn_share(&self) -> f32 {
+        let (redrawn, all) = self.redrawn_pixels;
+        redrawn as f32 / all.max(1) as f32
+    }
+
     /// Returns how long each phase of the most recent window frame took.
     ///
     /// # Example
@@ -1248,6 +1284,7 @@ impl WgpuRenderer {
         self.requested_glyphs.clear();
         self.offscreen.begin_frame(frame);
         self.surface_bind_groups.clear();
+        self.image_hash = 0;
         self.paint_surfaces(scene, scale);
         // Rasterize every glyph at the scale planning will look it up, so the
         // atlas stays stable while instances are encoded. A growing atlas
@@ -1691,6 +1728,7 @@ impl WgpuRenderer {
             blurs: content_blurs,
             post,
             inline: deferred,
+            skipped: false,
         });
 
         let tex_size = (alloc_w as f32 / render_scale, alloc_h as f32 / render_scale);
@@ -1710,7 +1748,20 @@ impl WgpuRenderer {
             pass_x = (pass_x * scale).round() / scale;
             pass_y = (pass_y * scale).round() / scale;
         }
+        // The composite writes nothing outside its quad. Saying so lets a
+        // partial frame skip the layer when the damage lies elsewhere.
+        let region = transformed_quad_pixel_bounds(affine, (pass_x, pass_y), tex_size, scale);
         if combined_rounded.len() <= clip_limit() {
+            let scissor = region
+                .and_then(|region| {
+                    let x0 = (region[0] - 1.0).floor() as u32;
+                    let y0 = (region[1] - 1.0).floor() as u32;
+                    let x1 = (region[2] + 1.0).ceil() as u32;
+                    let y1 = (region[3] + 1.0).ceil() as u32;
+                    let size = [x1.saturating_sub(x0), y1.saturating_sub(y0)];
+                    intersect_scissor(scissor, [x0, y0, size[0], size[1]])
+                })
+                .unwrap_or(scissor);
             let clip_index = if combined_rounded.is_empty() {
                 0
             } else {
@@ -1746,8 +1797,7 @@ impl WgpuRenderer {
 
         // More than eight rounded clips: resolve them through an offscreen chain
         // in parent pass space, split into chunks of at most eight shapes.
-        let Some(region) = transformed_quad_pixel_bounds(affine, (pass_x, pass_y), tex_size, scale)
-        else {
+        let Some(region) = region else {
             return Ok(());
         };
         let region_x0 = (region[0].floor() as i64).max(scissor[0] as i64);
@@ -1837,6 +1887,7 @@ impl WgpuRenderer {
             blurs: Vec::new(),
             post: Vec::new(),
             inline: false,
+            skipped: false,
         }];
         let mut previous_slot = first_slot;
         for chunk in &chunks[1..chunk_count - 1] {
@@ -1864,6 +1915,7 @@ impl WgpuRenderer {
                 blurs: Vec::new(),
                 post: Vec::new(),
                 inline: false,
+                skipped: false,
             });
             previous_slot = next_slot;
         }
@@ -2111,6 +2163,9 @@ impl WgpuRenderer {
                     let Some(key) = self.ensure_image(&source, frame)? else {
                         continue;
                     };
+                    let mut hasher = FastHasher::default();
+                    (self.image_hash, key, source.width, source.height).hash(&mut hasher);
+                    self.image_hash = hasher.finish();
                     let instance = image_instance(image, &source, clip.clip_index, offset);
                     let start = plan.image_count;
                     instance.encode(&mut plan.images);
@@ -2707,6 +2762,9 @@ impl WgpuRenderer {
     ) {
         self.frame_pass_count.set(0);
         for index in 0..plan.offscreen.len() {
+            if plan.offscreen[index].skipped {
+                continue;
+            }
             if plan.offscreen[index].inline {
                 // Recorded inline through a blur attachment of the enclosing
                 // pass, after that pass's earlier draws.
@@ -2790,6 +2848,7 @@ impl WgpuRenderer {
             let stop = attachment.at.min(runs.len()).max(run_index);
             self.record_segment(
                 encoder,
+                plan,
                 &runs[run_index..stop],
                 view,
                 pipelines,
@@ -2817,6 +2876,7 @@ impl WgpuRenderer {
         }
         self.record_segment(
             encoder,
+            plan,
             &runs[run_index..],
             view,
             pipelines,
@@ -2831,6 +2891,7 @@ impl WgpuRenderer {
     fn record_segment(
         &self,
         encoder: &mut CommandEncoder,
+        plan: &FramePlan,
         runs: &[Run],
         view: &TextureView,
         pipelines: &Pipelines,
@@ -2839,6 +2900,8 @@ impl WgpuRenderer {
         label: &str,
     ) {
         self.frame_pass_count.set(self.frame_pass_count.get() + 1);
+        // Frame slot zero belongs to the target pass.
+        let damage = plan.damage.as_deref().filter(|_| clear && frame_slot == 0);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(label),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2846,7 +2909,7 @@ impl WgpuRenderer {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: if clear {
+                    load: if clear && damage.is_none() {
                         wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
                     } else {
                         wgpu::LoadOp::Load
@@ -2859,6 +2922,9 @@ impl WgpuRenderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        if let Some(damage) = damage {
+            self.retained_pipelines.clear(&mut pass, damage);
+        }
         self.draw_runs(&mut pass, runs, pipelines, frame_slot);
     }
 
@@ -3127,24 +3193,21 @@ impl Renderer for WgpuRenderer {
         };
         self.ensure_pipelines(format);
 
-        let started = Instant::now();
-        let mut plan =
-            self.prepare_frame(scene, target.size, width_px, height_px, target.scale, text)?;
-
         let copy_src = self
             .surfaces
             .get(&target.window)
             .is_some_and(|surface| surface.config.usage.contains(TextureUsages::COPY_SRC));
-        let transfer = self.plan_transfer(
-            &mut plan,
-            format,
-            copy_src,
+        let started = Instant::now();
+        let frame_size = FrameSize {
+            size: target.size,
             width_px,
             height_px,
-            target.scale,
-        )?;
+            scale: target.scale,
+        };
+        let prepared =
+            self.prepare_window_frame(target.window, scene, format, copy_src, frame_size, text)?;
         let planned = Instant::now();
-        self.upload_plan(&plan, width_px, height_px, target.scale);
+        self.upload_plan(&prepared.plan, width_px, height_px, target.scale);
         let uploaded = Instant::now();
         self.frame_timings = FrameTimings {
             plan: planned - started,
@@ -3180,15 +3243,14 @@ impl Renderer for WgpuRenderer {
             .create_command_encoder(&CommandEncoderDescriptor {
                 label: Some("rui-render window frame"),
             });
-        self.record_target(
+        self.record_window_frame(
             &mut encoder,
-            &plan,
-            transfer,
+            target.window,
+            scene,
+            &prepared,
             &view,
             &frame.texture,
             format,
-            width_px,
-            height_px,
         )?;
         self.context.queue().submit([encoder.finish()]);
         self.context.queue().present(frame);
@@ -3208,7 +3270,26 @@ impl Renderer for WgpuRenderer {
 
     fn window_closed(&mut self, window: WindowId) {
         self.surfaces.remove(&window);
+        self.history.remove(&window);
     }
+}
+
+/// Size of a window frame in logical and physical pixels.
+#[derive(Clone, Copy)]
+struct FrameSize {
+    size: Size,
+    width_px: u32,
+    height_px: u32,
+    scale: f32,
+}
+
+/// A planned window frame and how it reaches the window.
+struct WindowFrame {
+    plan: FramePlan,
+    transfer: Option<(usize, u32)>,
+    redraw: Redraw,
+    small_change: bool,
+    inputs: FrameInputs,
 }
 
 /// An external render target for [`WgpuRenderer::render_to_texture`]: a
@@ -3304,6 +3385,218 @@ impl WgpuRenderer {
         )?;
         self.context.queue().submit([encoder.finish()]);
         Ok(())
+    }
+
+    /// Renders a scene into a caller-provided target the way
+    /// [`Renderer::render`] draws the window `window`: small changes since the
+    /// last frame of that window redraw only the pixels they touch. The target
+    /// needs no content from earlier frames and is always written completely.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui_core::geom::Size;
+    /// use rui_core::scene::Scene;
+    /// use rui_core::traits::{RenderError, TextSystem, WindowId};
+    /// use rui_render::{ExternalTarget, WgpuRenderer};
+    ///
+    /// fn demo(
+    ///     renderer: &mut WgpuRenderer,
+    ///     target: &ExternalTarget<'_>,
+    ///     text: &mut dyn TextSystem,
+    /// ) -> Result<(), RenderError> {
+    ///     let size = Size::new(64.0, 64.0);
+    ///     renderer.render_window_to_texture(WindowId(1), &Scene::new(), target, size, 1.0, text)
+    /// }
+    /// ```
+    pub fn render_window_to_texture(
+        &mut self,
+        window: WindowId,
+        scene: &Scene,
+        target: &ExternalTarget<'_>,
+        size: Size,
+        scale: f32,
+        text: &mut dyn TextSystem,
+    ) -> Result<(), RenderError> {
+        if self.context.is_device_lost() {
+            return Err(RenderError::DeviceLost);
+        }
+        let (width_px, height_px) = physical_size(size, scale)?;
+        self.check_target_size(width_px, height_px)?;
+        self.ensure_pipelines(target.format);
+        let frame_size = FrameSize {
+            size,
+            width_px,
+            height_px,
+            scale,
+        };
+        let prepared = self.prepare_window_frame(
+            window,
+            scene,
+            target.format,
+            target.copy_src,
+            frame_size,
+            text,
+        )?;
+        self.upload_plan(&prepared.plan, width_px, height_px, scale);
+        let mut encoder = self
+            .context
+            .device()
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("rui-render external window frame"),
+            });
+        self.record_window_frame(
+            &mut encoder,
+            window,
+            scene,
+            &prepared,
+            target.view,
+            target.texture,
+            target.format,
+        )?;
+        self.context.queue().submit([encoder.finish()]);
+        Ok(())
+    }
+
+    /// Plans a window frame and cuts it down to what changed.
+    fn prepare_window_frame(
+        &mut self,
+        window: WindowId,
+        scene: &Scene,
+        format: TextureFormat,
+        copy_src: bool,
+        frame: FrameSize,
+        text: &mut dyn TextSystem,
+    ) -> Result<WindowFrame, RenderError> {
+        let FrameSize {
+            size,
+            width_px,
+            height_px,
+            scale,
+        } = frame;
+        let mut plan = self.prepare_frame(scene, size, width_px, height_px, scale, text)?;
+        let inputs = FrameInputs {
+            width_px,
+            height_px,
+            scale,
+            images: self.image_hash,
+            surfaces: !self.surface_bind_groups.is_empty(),
+        };
+        let (mut redraw, small_change) = if supports_format(format) {
+            self.history.entry(window).or_default().plan(scene, inputs)
+        } else {
+            (Redraw::Direct, false)
+        };
+        if let Redraw::Partial(damage) = &mut redraw {
+            *damage = restrict_plan(&mut plan, std::mem::take(damage));
+            plan.damage = Some(damage.rects().to_vec());
+        }
+        let transfer = if redraw == Redraw::Direct {
+            self.plan_transfer(&mut plan, format, copy_src, width_px, height_px, scale)?
+        } else {
+            self.ensure_pipelines(OFFSCREEN_FORMAT);
+            self.retained_pipelines
+                .ensure_copy(self.context.device(), format);
+            None
+        };
+        Ok(WindowFrame {
+            plan,
+            transfer,
+            redraw,
+            small_change,
+            inputs,
+        })
+    }
+
+    /// Records a prepared window frame and remembers it for the next one.
+    #[allow(clippy::too_many_arguments)]
+    fn record_window_frame(
+        &mut self,
+        encoder: &mut CommandEncoder,
+        window: WindowId,
+        scene: &Scene,
+        prepared: &WindowFrame,
+        view: &TextureView,
+        texture: &wgpu::Texture,
+        format: TextureFormat,
+    ) -> Result<(), RenderError> {
+        let inputs = prepared.inputs;
+        let (width_px, height_px) = (inputs.width_px, inputs.height_px);
+        let all = u64::from(width_px) * u64::from(height_px);
+        let mut history = self.history.remove(&window).unwrap_or_default();
+        if prepared.redraw == Redraw::Keep {
+            history.set_picture(self.retained_pipelines.create_picture(
+                self.context.device(),
+                width_px,
+                height_px,
+            ));
+        }
+        self.redrawn_pixels = match &prepared.redraw {
+            Redraw::Partial(damage) => (damage.area(), all),
+            Redraw::Direct | Redraw::Keep => (all, all),
+        };
+        match (&prepared.redraw, history.picture()) {
+            (Redraw::Keep | Redraw::Partial(_), Some(picture)) => {
+                self.frame_pass_count.set(0);
+                // Without damage the picture already shows this frame.
+                if prepared
+                    .plan
+                    .damage
+                    .as_ref()
+                    .is_none_or(|damage| !damage.is_empty())
+                {
+                    self.record(
+                        encoder,
+                        &prepared.plan,
+                        &picture.view,
+                        &picture.texture,
+                        OFFSCREEN_FORMAT,
+                    );
+                }
+                self.record_copy(encoder, picture, view, format);
+            }
+            _ => self.record_target(
+                encoder,
+                &prepared.plan,
+                prepared.transfer,
+                view,
+                texture,
+                format,
+                width_px,
+                height_px,
+            )?,
+        }
+        history.drawn(scene, inputs, &prepared.redraw, prepared.small_change);
+        self.history.insert(window, history);
+        Ok(())
+    }
+
+    /// Records the copy of the kept picture into the target.
+    fn record_copy(
+        &self,
+        encoder: &mut CommandEncoder,
+        picture: &Picture,
+        view: &TextureView,
+        format: TextureFormat,
+    ) {
+        self.frame_pass_count.set(self.frame_pass_count.get() + 1);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("rui-render kept picture copy"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        self.retained_pipelines.copy(&mut pass, picture, format);
     }
 
     /// Decides whether the scene renders into an intermediate texture first.
