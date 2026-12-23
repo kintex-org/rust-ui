@@ -81,7 +81,9 @@ fn main() {
                 .label("Note")
                 .default_value(content.clone())
                 .handle(handle.clone())
-                .class(tw!("h-screen w-full overflow-auto px-16 py-8 text-base leading-7"))
+                .class(tw!(
+                    "h-screen w-full overflow-auto px-16 py-8 text-base leading-7"
+                ))
                 .build(),
         ));
         let mut run = Run {
