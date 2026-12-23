@@ -780,7 +780,8 @@ are rasterized by the text backend. `window_closed` frees surface resources.
 `capture` renders offscreen and yields an RGBA8 `Image`. `rui-render` implements
 `Renderer` with `WgpuRenderer`: window surface via `raw-window-handle` with resize and
 recovery (`Outdated` reconfigures, `Lost` discards the old surface before
-recreating it), headless capture to RGBA8 and PNG, instancing pipelines for quad, shadow,
+recreating it), device-lost detection through wgpu's device-lost callback
+(rendering on a lost device returns `RenderError::DeviceLost`), headless capture to RGBA8 and PNG, instancing pipelines for quad, shadow,
 glyph, image and composite, scissor and SDF clipping (more than eight round clips are
 resolved via an offscreen chain), nested layers via `SceneItem::Layer` and
 offscreen layers only for group opacity below 1, non-translation transforms or
@@ -2064,6 +2065,34 @@ The gate is complete; the points are secured by tests:
   to 1 s, driven by a platform wakeup instead of an immediate redraw request,
   so a recovering surface never spins in a tight loop. A persisting render
   error is printed to stderr only once.
+- **Device-lost recovery:** `GpuContext` registers wgpu's device-lost callback
+  and sets a thread-safe flag shared across clones. Rendering on a lost device
+  returns `RenderError::DeviceLost` instead of panicking. The app runner drives
+  recovery through a `DeviceRecovery` state machine that decides whether to
+  notify the app, rebuild now, wait until a deadline, or stop. When the
+  renderer owns its device (`WgpuRenderer::try_new`), the runner drops the
+  renderer, builds a new one through the same creation path, and repaints
+  fully; all caches, atlases, pools, and pipelines are rebuilt with the
+  renderer, and the image waker is reinstalled. Painted surfaces repaint on
+  the next frame because the paint registry is thread-local. Textures
+  registered through `WgpuRenderer::register_surface` belong to the old device
+  and are lost; the app is notified through `App::on_device_lost` and must
+  re-register them. The handler runs exactly once per loss episode; a new loss
+  after a presented frame notifies again. The first rebuild attempt is
+  immediate; failed rebuilds are retried after a backoff that doubles from
+  50 ms up to 1 s, up to 10 attempts per episode, so a driver reset that takes
+  seconds can recover and a permanently broken GPU does not loop. A rebuild
+  that succeeded but was lost again before any presented frame counts against
+  the same budget; a presented frame resets it. After the last attempt the
+  runner prints one message, schedules no more wakeups, and keeps the window
+  and the event loop alive so the app can still save and close normally.
+  When the application shares its own GPU context (`App::with_gpu_context`),
+  the runner notifies once through `App::on_device_lost`, prints once, and
+  never rebuilds or retries the application-owned device. Note that
+  `GpuContext::from_parts` installs a device-lost callback on the device,
+  replacing any callback the application registered itself (wgpu keeps only
+  one); `GpuContext::is_device_lost` and `App::on_device_lost` are the
+  supported way to observe the loss.
 
 ## Contract 10 — Macro Paths (`::rui::__rt::…`)
 
