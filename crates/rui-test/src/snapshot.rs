@@ -15,7 +15,10 @@ use rui_core::scene::Image;
 use rui_render::{image_to_png, png_to_image};
 
 use crate::command::{SNAPSHOT_DIR_ENV, UPDATE_SNAPSHOTS_ENV};
-use crate::{SnapshotDiff, Tolerance, compare_images};
+use crate::{
+    CLUSTER_TILE, SnapshotDiff, Tolerance, compare_images, max_strong_per_tile,
+    strong_channel_delta,
+};
 
 /// Returns whether snapshot assertions currently update goldens instead of
 /// comparing against them.
@@ -444,7 +447,7 @@ pub fn check_snapshot(
     write_text(
         &report_path,
         &format!(
-            "snapshot {name}\ngolden: {}\nexpected: {}x{}\nactual: {}x{}\ndifferent pixels: {} / {}\nfraction: {:.6}\nmax channel delta: {}\ntolerance: delta <= {}, fraction <= {}\nset {UPDATE_SNAPSHOTS_ENV}=1 to update the golden\n",
+            "snapshot {name}\ngolden: {}\nexpected: {}x{}\nactual: {}x{}\ndifferent pixels: {} / {}\nfraction: {:.6}\nmax channel delta: {}\ntolerance: delta <= {}, fraction <= {}, strong pixels (delta > {}) limited to {} per {}x{} tile\nset {UPDATE_SNAPSHOTS_ENV}=1 to update the golden\n",
             golden.display(),
             expected.width,
             expected.height,
@@ -456,6 +459,10 @@ pub fn check_snapshot(
             diff.max_channel_delta,
             options.tolerance.max_channel_delta,
             options.tolerance.max_different_fraction,
+            strong_channel_delta(options.tolerance),
+            max_strong_per_tile(options.tolerance),
+            CLUSTER_TILE,
+            CLUSTER_TILE,
         ),
     )?;
     Err(SnapshotError::Mismatch(Box::new(SnapshotReport {

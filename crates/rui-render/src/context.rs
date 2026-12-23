@@ -7,10 +7,12 @@
 //!
 //! # Color space
 //!
-//! Blending happens in sRGB space like in a browser. Scene colors and images are
-//! straight-alpha sRGB; shaders premultiply them in sRGB and blend with
-//! `One` / `OneMinusSrcAlpha` into non-sRGB (`Unorm`) targets without automatic
-//! sRGB conversion. Offscreen targets use [`OFFSCREEN_FORMAT`] (`Rgba8Unorm`),
+//! Blending happens in sRGB space like in a browser. Scene colors are
+//! straight-alpha sRGB and shaders premultiply them in sRGB; image and color
+//! glyph textures are uploaded premultiplied and sampled directly. Everything
+//! blends with `One` / `OneMinusSrcAlpha` into non-sRGB (`Unorm`) targets
+//! without automatic sRGB conversion. Offscreen targets use
+//! [`OFFSCREEN_FORMAT`] (`Rgba8Unorm`),
 //! and window surfaces prefer a non-sRGB format from the surface capabilities
 //! (or a non-sRGB view format). If neither is offered, the sRGB format is used
 //! as a fallback so window creation still succeeds; that fallback is subject to
@@ -21,6 +23,7 @@
 use std::future::Future;
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::task::{Context as TaskContext, Poll, Wake, Waker};
 use std::thread;
@@ -39,8 +42,9 @@ use wgpu::{
 /// Texture format of offscreen targets (headless capture and layer textures).
 pub const OFFSCREEN_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 
-/// Minimal executor for the immediately-ready futures used during wgpu setup.
-fn block_on<F: Future>(future: F) -> F::Output {
+/// Minimal executor for the immediately-ready futures used during wgpu setup
+/// and error-scope pops.
+pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
     struct ThreadWaker(thread::Thread);
     impl Wake for ThreadWaker {
         fn wake(self: Arc<Self>) {
@@ -81,6 +85,14 @@ pub struct GpuContext {
     adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    /// Set by the device-lost callback when the GPU device is lost (driver
+    /// reset, TDR, eGPU removal, or an explicit `Device::destroy`). Shared
+    /// across clones so every handle observes the loss.
+    device_lost: Arc<AtomicBool>,
+    /// Whether this context created its own device (`new`) or wraps one owned
+    /// by the application (`from_parts`). The app runner only rebuilds the
+    /// renderer when the context owns the device.
+    owns_device: bool,
 }
 
 impl GpuContext {
@@ -113,11 +125,18 @@ impl GpuContext {
             ..Default::default()
         }))
         .map_err(|error| RenderError::Other(format!("device request failed: {error}")))?;
+        let device_lost = Arc::new(AtomicBool::new(false));
+        let lost_flag = Arc::clone(&device_lost);
+        device.set_device_lost_callback(move |_reason, _message| {
+            lost_flag.store(true, Ordering::SeqCst);
+        });
         Ok(Self {
             instance,
             adapter,
             device,
             queue,
+            device_lost,
+            owns_device: true,
         })
     }
 
@@ -127,6 +146,11 @@ impl GpuContext {
     /// The application must pass the same instance and adapter that created the
     /// surface and device; a surface from another instance cannot be used with
     /// the shared device.
+    ///
+    /// This installs a device-lost callback on the device, replacing any
+    /// callback the application registered itself (wgpu keeps only one). Use
+    /// [`GpuContext::is_device_lost`] to observe the loss; applications running
+    /// through `rui::app::App` are notified through `App::on_device_lost`.
     ///
     /// # Example
     ///
@@ -148,11 +172,18 @@ impl GpuContext {
         device: wgpu::Device,
         queue: wgpu::Queue,
     ) -> Self {
+        let device_lost = Arc::new(AtomicBool::new(false));
+        let lost_flag = Arc::clone(&device_lost);
+        device.set_device_lost_callback(move |_reason, _message| {
+            lost_flag.store(true, Ordering::SeqCst);
+        });
         Self {
             instance,
             adapter,
             device,
             queue,
+            device_lost,
+            owns_device: false,
         }
     }
 
@@ -214,6 +245,44 @@ impl GpuContext {
     /// ```
     pub fn adapter(&self) -> &wgpu::Adapter {
         &self.adapter
+    }
+
+    /// Returns whether the GPU device was lost (driver reset, TDR, eGPU
+    /// removal, or an explicit `Device::destroy`).
+    ///
+    /// The flag is set by wgpu's device-lost callback and shared across clones
+    /// of this context. Once set it stays set; the context must not be used for
+    /// rendering anymore.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui_render::GpuContext;
+    ///
+    /// let context = GpuContext::new().unwrap();
+    /// assert!(!context.is_device_lost());
+    /// ```
+    pub fn is_device_lost(&self) -> bool {
+        self.device_lost.load(Ordering::SeqCst)
+    }
+
+    /// Returns whether this context created its own device ([`GpuContext::new`])
+    /// or wraps a device owned by the application ([`GpuContext::from_parts`]).
+    ///
+    /// The app runner uses this to decide whether it may rebuild the renderer
+    /// after a device loss: contexts that own their device are rebuilt,
+    /// application-owned devices are left under the application's control.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui_render::GpuContext;
+    ///
+    /// let context = GpuContext::new().unwrap();
+    /// assert!(context.owns_device());
+    /// ```
+    pub fn owns_device(&self) -> bool {
+        self.owns_device
     }
 }
 

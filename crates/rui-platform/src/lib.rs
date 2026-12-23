@@ -32,14 +32,12 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Wake, Waker};
-#[cfg(not(target_os = "linux"))]
-use std::time::Duration;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use accesskit_winit::WindowEvent as AccessKitWindowEvent;
 use rui_core::access::AccessUpdate;
 use rui_core::events::{InputEvent, WindowEvent as InputWindowEvent};
-use rui_core::geom::{Rect, Size};
+use rui_core::geom::{Point, Rect, Size};
 use rui_core::traits::{
     AppHandler, Cursor, MenuSpec, OpenDialogCallback, OpenDialogOptions, Platform, PlatformError,
     SaveDialogCallback, SaveDialogOptions, SystemSettings, TraySpec, WindowCommand, WindowHandle,
@@ -66,6 +64,10 @@ use crate::window::{PendingWindow, WindowEntry, cursor_icon, resize_direction, w
 #[cfg(not(target_os = "linux"))]
 const SETTINGS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Longest time a redraw is held back, and so the interval between the
+/// throttled redraws of an occluded window.
+const HELD_REDRAW_INTERVAL: Duration = Duration::from_millis(250);
+
 #[cfg(not(target_os = "linux"))]
 fn settings_poll_due(last: Option<Instant>, now: Instant) -> bool {
     last.is_none_or(|last| now.saturating_duration_since(last) >= SETTINGS_POLL_INTERVAL)
@@ -82,6 +84,14 @@ fn earliest_deadline(first: Option<Instant>, second: Option<Instant>) -> Option<
         (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
         (None, None) => None,
     }
+}
+
+/// Arms the deadline that delivers held redraws.
+///
+/// The first held-back request arms the deadline; further requests keep the
+/// armed deadline so a steady requester cannot starve it.
+fn held_redraw_deadline(armed: Option<Instant>, now: Instant) -> Option<Instant> {
+    armed.or(Some(now + HELD_REDRAW_INTERVAL))
 }
 
 fn prefer_observed_theme(
@@ -190,6 +200,9 @@ enum UserEvent {
     },
     /// Tray icon mouse notification.
     Tray,
+    /// The display that shows a window refreshed.
+    #[cfg(target_os = "macos")]
+    FrameTick(WindowId),
 }
 
 impl From<accesskit_winit::Event> for UserEvent {
@@ -254,6 +267,47 @@ enum LoopDecision {
     Fail(PlatformError),
 }
 
+/// Chooses the pointer position for a file drop event: the OS-reported
+/// position when the platform provides one, otherwise the last tracked
+/// position.
+///
+/// During an OS file drag the window receives no cursor-move events, so the
+/// tracked position can be stale or (0,0) after CursorLeft.
+fn drop_position(os: Option<Point>, tracked: Point) -> Point {
+    os.unwrap_or(tracked)
+}
+
+/// How a native menu activation is routed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuActivation {
+    /// Forward the item id to the app's menu handler.
+    App,
+    /// Ask every window to close through the regular close path.
+    #[cfg(target_os = "macos")]
+    CloseWindows,
+}
+
+/// Decides how a native menu activation is routed.
+///
+/// The macOS application menu's Quit item must not call `terminate:` (which
+/// skips the app's close handler), so the platform turns it into
+/// `CloseRequested` on every window; the close handler decides whether the
+/// loop exits.
+#[cfg(target_os = "macos")]
+fn menu_activation(id: &str) -> MenuActivation {
+    if id == crate::menus::MACOS_QUIT_ID {
+        MenuActivation::CloseWindows
+    } else {
+        MenuActivation::App
+    }
+}
+
+/// Decides how a native menu activation is routed; every id goes to the app.
+#[cfg(not(target_os = "macos"))]
+fn menu_activation(_id: &str) -> MenuActivation {
+    MenuActivation::App
+}
+
 /// Platform state shared by the pre-run facade and the running event loop.
 struct PlatformState {
     windows: BTreeMap<WindowId, WindowEntry>,
@@ -271,6 +325,8 @@ struct PlatformState {
     #[cfg(not(target_os = "linux"))]
     last_settings_poll: Option<Instant>,
     next_wakeup: Option<Instant>,
+    /// Deadline for the next throttled redraw of occluded windows.
+    held_redraw_at: Option<Instant>,
     exit_requested: bool,
     running: bool,
     proxy: Option<EventLoopProxy<UserEvent>>,
@@ -297,6 +353,7 @@ impl PlatformState {
             #[cfg(not(target_os = "linux"))]
             last_settings_poll: None,
             next_wakeup: None,
+            held_redraw_at: None,
             exit_requested: false,
             running: false,
             proxy: None,
@@ -329,13 +386,23 @@ impl PlatformState {
                         continue;
                     }
                     window.set_visible(true);
-                    let entry = WindowEntry::new(
+                    #[cfg(target_os = "macos")]
+                    let clock = self.proxy.clone().and_then(|proxy| {
+                        let id = pending_window.id;
+                        let tick = move || {
+                            let _ = proxy.send_event(UserEvent::FrameTick(id));
+                        };
+                        crate::native::FrameClock::new(&window, Box::new(tick))
+                    });
+                    #[cfg_attr(not(target_os = "macos"), expect(unused_mut))]
+                    let mut entry = WindowEntry::new(
                         window,
-                        pending_window.redraw_requested,
                         access,
                         pending_window.options.transparent,
                         pending_window.options.titlebar,
                     );
+                    #[cfg(target_os = "macos")]
+                    entry.set_clock(clock);
                     entry.apply_titlebar();
                     if pending_window.redraw_requested {
                         entry.window.request_redraw();
@@ -395,6 +462,15 @@ impl PlatformState {
                 let logical = logical_size(physical, entry.scale);
                 entry.size = logical;
                 entry.apply_titlebar();
+                // Windows reports no occlusion, but gives a minimized window
+                // an empty client area.
+                #[cfg(target_os = "windows")]
+                if entry
+                    .occlusion
+                    .set_occluded(physical.width == 0 || physical.height == 0)
+                {
+                    entry.window.request_redraw();
+                }
                 Some(InputEvent::Window(InputWindowEvent::Resized(logical)))
             }
             WinitWindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -413,15 +489,29 @@ impl PlatformState {
                     entry.scale,
                 )))
             }
-            WinitWindowEvent::DroppedFile(path) => Some(file_dropped(
-                vec![path],
-                entry.translator.pointer_position(),
-            )),
-            WinitWindowEvent::HoveredFile(path) => Some(file_hovered(
-                vec![path],
-                entry.translator.pointer_position(),
-            )),
+            WinitWindowEvent::DroppedFile(path) => {
+                let position = drop_position(
+                    crate::native::pointer_position(&entry.window, entry.scale),
+                    entry.translator.pointer_position(),
+                );
+                Some(file_dropped(vec![path], position))
+            }
+            WinitWindowEvent::HoveredFile(path) => {
+                let position = drop_position(
+                    crate::native::pointer_position(&entry.window, entry.scale),
+                    entry.translator.pointer_position(),
+                );
+                Some(file_hovered(vec![path], position))
+            }
             WinitWindowEvent::HoveredFileCancelled => Some(file_left()),
+            WinitWindowEvent::Occluded(occluded) => {
+                // Occlusion is tracked per window to hold back redraw
+                // requests; the event itself is not forwarded to the app.
+                if entry.occlusion.set_occluded(occluded) {
+                    entry.window.request_redraw();
+                }
+                None
+            }
             WinitWindowEvent::Touch(touch) => Some(entry.translator.touch(
                 touch.id,
                 touch.phase,
@@ -506,6 +596,32 @@ impl PlatformState {
         if self.windows.contains_key(&id) || self.pending.iter().any(|pending| pending.id == id) {
             self.queued_events
                 .push((id, InputEvent::Window(InputWindowEvent::CloseRequested)));
+        }
+    }
+
+    /// Delivers the redraw of every window that has held one for too long.
+    fn deliver_held_redraws(&mut self) {
+        for entry in self.windows.values_mut() {
+            entry.deliver_overdue_redraw();
+        }
+    }
+
+    /// Routes a native menu activation.
+    ///
+    /// Returns the item id for the app's menu handler, or `None` when the
+    /// platform handled it: the macOS application menu's Quit asks every
+    /// window to close through the regular close path, so the app's close
+    /// handler decides whether the loop exits.
+    fn route_menu_activation(&mut self, id: &str) -> Option<String> {
+        match menu_activation(id) {
+            MenuActivation::App => Some(id.to_owned()),
+            #[cfg(target_os = "macos")]
+            MenuActivation::CloseWindows => {
+                for window in self.window_ids() {
+                    self.queue_close_requested(window);
+                }
+                None
+            }
         }
     }
 
@@ -631,11 +747,17 @@ impl Platform for PlatformState {
     }
 
     fn request_redraw(&mut self, id: WindowId) {
+        let mut held = false;
         if let Some(entry) = self.windows.get_mut(&id) {
-            entry.redraw_requested = true;
-            entry.window.request_redraw();
+            held = !entry.request_redraw();
         } else if let Some(pending) = self.pending.iter_mut().find(|pending| pending.id == id) {
             pending.redraw_requested = true;
+        }
+        if held {
+            // The window waits for the next refresh or is occluded. Without a
+            // refresh, a throttled redraw later keeps apps that rely on
+            // continuous frames making progress.
+            self.held_redraw_at = held_redraw_deadline(self.held_redraw_at, Instant::now());
         }
     }
 
@@ -689,11 +811,11 @@ impl Platform for PlatformState {
     }
 
     fn set_menu(&mut self, menu: Option<MenuSpec>) -> Result<(), PlatformError> {
-        self.menus.set_menu(menu)
+        self.menus.set_menu(menu, self.running)
     }
 
     fn set_tray(&mut self, tray: Option<TraySpec>) -> Result<(), PlatformError> {
-        self.menus.set_tray(tray)
+        self.menus.set_tray(tray, self.running)
     }
 
     fn system_settings(&mut self) -> SystemSettings {
@@ -786,6 +908,12 @@ impl Platform for PlatformState {
             .is_some_and(|entry| entry.window.is_maximized())
     }
 
+    fn window_occluded(&self, id: WindowId) -> bool {
+        self.windows
+            .get(&id)
+            .is_some_and(|entry| entry.occlusion.is_occluded())
+    }
+
     fn open_url(&mut self, url: &str) -> Result<(), PlatformError> {
         open_url::open(url)
     }
@@ -820,6 +948,17 @@ impl<A: AppHandler> Runner<A> {
         self.state.next_wakeup = None;
         self.app.wakeup(&mut self.state);
         self.after_callback(event_loop);
+    }
+
+    fn fire_due_held_redraw(&mut self) {
+        let Some(deadline) = self.state.held_redraw_at else {
+            return;
+        };
+        if deadline > Instant::now() {
+            return;
+        }
+        self.state.held_redraw_at = None;
+        self.state.deliver_held_redraws();
     }
 
     fn access_kit_event(&mut self, event: accesskit_winit::Event) {
@@ -861,7 +1000,10 @@ impl<A: AppHandler> Runner<A> {
         };
         #[cfg(target_os = "linux")]
         let settings = None;
-        match earliest_deadline(self.state.next_wakeup, settings) {
+        match earliest_deadline(
+            earliest_deadline(self.state.next_wakeup, settings),
+            self.state.held_redraw_at,
+        ) {
             Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }
@@ -904,6 +1046,14 @@ impl<A: AppHandler> ApplicationHandler<UserEvent> for Runner<A> {
         self.state.drain_pending(event_loop);
         if !self.started {
             self.started = true;
+            // Attach the menu and tray stored before the loop ran. On macOS
+            // this runs after applicationDidFinishLaunching, so winit's
+            // default menu cannot overwrite the application's own menu.
+            if let Err(error) = self.state.menus.attach_pending() {
+                self.state.fatal_error = Some(error);
+                event_loop.exit();
+                return;
+            }
             self.app.ready(&mut self.state);
         }
         self.after_callback(event_loop);
@@ -925,6 +1075,8 @@ impl<A: AppHandler> ApplicationHandler<UserEvent> for Runner<A> {
             WinitWindowEvent::RedrawRequested => {
                 if let Some(entry) = self.state.windows.get_mut(&rui_id) {
                     entry.apply_titlebar();
+                    entry.sync_occlusion();
+                    entry.frame_drawn();
                     let handle: Arc<dyn WindowHandle> = entry.window.clone();
                     let target = WindowTarget::new(
                         rui_id,
@@ -964,12 +1116,25 @@ impl<A: AppHandler> ApplicationHandler<UserEvent> for Runner<A> {
             UserEvent::AccessKit(event) => self.access_kit_event(event),
             UserEvent::Menu(event) => {
                 let id = event.id.0;
-                self.app.menu_event(&mut self.state, &id);
+                if let Some(id) = self.state.route_menu_activation(&id) {
+                    self.app.menu_event(&mut self.state, &id);
+                }
             }
             UserEvent::Dialog { id, result } => {
                 complete_dialog(&mut self.state.dialog_callbacks, id, result);
             }
             UserEvent::Tray => self.app.wakeup(&mut self.state),
+            #[cfg(target_os = "macos")]
+            UserEvent::FrameTick(id) => {
+                if let Some(entry) = self.state.windows.get_mut(&id) {
+                    entry.frame_tick();
+                }
+                // The redraw came in time; the next one gets a new deadline.
+                if !self.state.windows.values().any(WindowEntry::holds_redraw) {
+                    self.state.held_redraw_at = None;
+                }
+                return;
+            }
         }
         self.after_callback(event_loop);
     }
@@ -978,6 +1143,7 @@ impl<A: AppHandler> ApplicationHandler<UserEvent> for Runner<A> {
         #[cfg(not(target_os = "linux"))]
         self.fire_due_settings_poll(event_loop);
         self.fire_due_wakeup(event_loop);
+        self.fire_due_held_redraw();
         self.update_control_flow(event_loop);
     }
 
@@ -985,6 +1151,7 @@ impl<A: AppHandler> ApplicationHandler<UserEvent> for Runner<A> {
         #[cfg(not(target_os = "linux"))]
         self.fire_due_settings_poll(event_loop);
         self.fire_due_wakeup(event_loop);
+        self.fire_due_held_redraw();
         self.update_control_flow(event_loop);
     }
 
@@ -1024,6 +1191,15 @@ impl WinitPlatform {
     pub fn new() -> Self {
         let mut inner = PlatformState::new();
         let mut builder = EventLoop::<UserEvent>::with_user_event();
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::EventLoopBuilderExtMacOS as _;
+
+            // The platform installs its own application menu (see menus);
+            // winit's default menu would call terminate: on Cmd+Q and skip
+            // the app's close handler.
+            builder.with_default_menu(false);
+        }
         #[cfg(target_os = "windows")]
         {
             use winit::platform::windows::EventLoopBuilderExtWindows as _;
@@ -1274,6 +1450,10 @@ impl Platform for WinitPlatform {
 
     fn window_maximized(&self, id: WindowId) -> bool {
         Platform::window_maximized(&self.inner, id)
+    }
+
+    fn window_occluded(&self, id: WindowId) -> bool {
+        Platform::window_occluded(&self.inner, id)
     }
 
     fn open_url(&mut self, url: &str) -> Result<(), PlatformError> {
@@ -1633,6 +1813,69 @@ mod tests {
         let mut state = PlatformState::new();
         state.running = true;
         assert_eq!(state.loop_action(), LoopDecision::Continue);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn application_menu_quit_queues_close_requested_for_every_window() {
+        let mut state = PlatformState::new();
+        let first = Platform::create_window(&mut state, WindowOptions::default()).unwrap();
+        let second = Platform::create_window(&mut state, WindowOptions::default()).unwrap();
+
+        // The reserved Quit id is handled by the platform: every window gets
+        // a CloseRequested, and the app's close handler decides per window.
+        assert_eq!(
+            state.route_menu_activation(crate::menus::MACOS_QUIT_ID),
+            None
+        );
+        assert_eq!(
+            state.queued_events,
+            vec![
+                (first, InputEvent::Window(CoreWindowEvent::CloseRequested)),
+                (second, InputEvent::Window(CoreWindowEvent::CloseRequested)),
+            ]
+        );
+
+        // Any other id reaches the app handler unchanged.
+        assert_eq!(
+            state.route_menu_activation("file-open"),
+            Some(String::from("file-open"))
+        );
+        assert_eq!(state.queued_events.len(), 2);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn menu_activations_always_reach_the_app_handler() {
+        let mut state = PlatformState::new();
+        assert_eq!(
+            state.route_menu_activation("quit"),
+            Some(String::from("quit"))
+        );
+        assert!(state.queued_events.is_empty());
+    }
+
+    #[test]
+    fn drop_position_prefers_the_os_position_and_keeps_the_tracked_fallback() {
+        let tracked = Point::new(3.0, 4.0);
+        assert_eq!(
+            drop_position(Some(Point::new(1.0, 2.0)), tracked),
+            Point::new(1.0, 2.0)
+        );
+        assert_eq!(drop_position(None, tracked), tracked);
+    }
+
+    #[test]
+    fn held_redraw_deadline_arms_once_and_keeps_the_armed_deadline() {
+        let start = Instant::now();
+        let armed = held_redraw_deadline(None, start);
+        assert_eq!(armed, Some(start + HELD_REDRAW_INTERVAL));
+        // Further held requests keep the armed deadline instead of pushing
+        // it out, so a steady requester cannot starve the delivery.
+        assert_eq!(
+            held_redraw_deadline(armed, start + Duration::from_millis(10)),
+            armed
+        );
     }
 
     #[cfg(not(target_os = "linux"))]

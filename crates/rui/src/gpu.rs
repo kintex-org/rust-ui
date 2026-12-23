@@ -25,9 +25,13 @@
 //! # Formats
 //!
 //! Surface textures must use a filterable float format (for example
-//! `Rgba8Unorm`) and include `TEXTURE_BINDING` in their usage flags. The
-//! renderer creates a non-sRGB view for sRGB formats, matching its sRGB-space
-//! blending convention.
+//! `Rgba8Unorm`), be single-sampled 2D textures with one array layer, and
+//! include `TEXTURE_BINDING` in their usage flags. They must hold
+//! **premultiplied** sRGB values (color channels already multiplied by alpha),
+//! because the image pipeline samples them directly. For sRGB formats the
+//! renderer creates a non-sRGB view, which wgpu only allows when the texture
+//! lists the non-sRGB format in `view_formats`; using the non-sRGB format
+//! directly needs no entry.
 //!
 //! # Example
 //!

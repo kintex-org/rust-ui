@@ -5,7 +5,8 @@
 //!   [`Content`](crate::popover::Content) (role `dialog`, non-modal), and
 //!   [`Close`](crate::popover::Close)
 //! - Keyboard: Escape closes; focus moves into the content on open and
-//!   returns to the trigger on close
+//!   returns to the trigger on close, unless it moved on to an element
+//!   outside (a clicked field, a Tab target)
 //! - Placement: anchored at the trigger through [`Popper`](crate::popper::Popper),
 //!   with side, align, offset, flip, and shift; `data-side` and `data-align`
 //!   mirror the resolved placement
@@ -55,6 +56,7 @@
 //! assert!(tree.node(root).is_some());
 //! ```
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -836,9 +838,20 @@ pub fn Content(props: ContentProps) -> impl View {
                         }
                     }
                 };
+                // Focus returns to the trigger only when it did not move on:
+                // an outside pointer press or focus leaving the content already
+                // put it where the user wants it.
+                let skip_restore = Rc::new(Cell::new(false));
                 let dismiss = {
                     let set_open = Rc::clone(&set_open);
-                    move |_reason: DismissReason| set_open(false)
+                    let skip_restore = Rc::clone(&skip_restore);
+                    move |reason: DismissReason| {
+                        skip_restore.set(matches!(
+                            reason,
+                            DismissReason::OutsidePointer | DismissReason::FocusOutside
+                        ));
+                        set_open(false);
+                    }
                 };
                 let mut props = PopperProps::builder()
                     .anchor(trigger.clone())
@@ -871,7 +884,7 @@ pub fn Content(props: ContentProps) -> impl View {
                         .children(
                             Children::new()
                                 .child(body)
-                                .child(focus_on_cleanup(trigger.clone())),
+                                .child(focus_on_cleanup(trigger.clone(), skip_restore)),
                         )
                         .build(),
                 )

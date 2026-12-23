@@ -22,7 +22,7 @@ use crate::canvas::{CanvasCommand, CanvasContext};
 use crate::events::Event;
 use crate::geom::{Affine, Corners, Insets, Point, Rect, Size};
 use crate::hash::{FastMap, FastSet};
-use crate::reactive::{replace_observer_deps, run_observed_versions, untrack};
+use crate::reactive::{Prop, replace_observer_deps, run_observed_versions, untrack};
 use crate::scene::{
     Blur, Border, Brush, Clip, GlyphRun, Gradient, GradientStop, ImagePrimitive, ImageSource,
     Layer, LayerId, PathCommand, PathPrimitive, Quad, Scene, SceneItem, Shadow, Surface,
@@ -143,18 +143,24 @@ impl PipelineState {
     /// below now: portal layers live in the overlay root, and a detached
     /// subtree has no framed root at all. Node ids are never reused, so asking
     /// every root is safe.
-    pub(crate) fn record_removed(&mut self, root_id: NodeId, subtree: &[NodeId], was_root: bool) {
+    pub(crate) fn record_removed_set(&mut self, subtree: &[NodeId]) {
         for id in subtree {
             self.paint.remove(id);
-        }
-        if was_root && let Some(state) = self.roots.remove(&root_id) {
-            self.orphan_state(state);
         }
         for state in self.roots.values_mut() {
             state.record_removed_nodes(subtree);
         }
         if self.framing {
             self.deferred_removals.extend_from_slice(subtree);
+        }
+    }
+
+    /// Orphans the pipeline state of a removed document root, if it had one.
+    /// Must run before [`PipelineState::record_removed_set`] so the orphaned
+    /// state does not receive the removal pass.
+    pub(crate) fn orphan_removed_root(&mut self, root_id: NodeId) {
+        if let Some(state) = self.roots.remove(&root_id) {
+            self.orphan_state(state);
         }
     }
 
@@ -307,6 +313,8 @@ pub(crate) struct RootState {
     published_scroll_revision: u64,
     /// Selected byte ranges per text layout owner.
     pub(crate) highlights: FastMap<NodeId, Vec<std::ops::Range<usize>>>,
+    /// Paint bounds memoized across frames; see [`PaintBounds`].
+    paint_bounds: PaintBounds,
 }
 
 struct LayoutNodeState {
@@ -634,6 +642,7 @@ fn merge_frame_outputs(main: FrameOutput, overlay: FrameOutput) -> FrameOutput {
         scene.push_layer(layer.clone());
     }
     a11y.nodes.extend(overlay_a11y.nodes);
+    a11y.moved.extend(overlay_a11y.moved);
     a11y.removed.extend(overlay_a11y.removed);
     // One place decides the merged focus: a newly focused node beats a
     // cleared focus, and a clear in either root only wins when neither root
@@ -783,23 +792,21 @@ fn frame_root_inner(
             _ => true,
         }
     });
-    let needs_work = snapshot_changed
+    let changed = snapshot_changed
         || tree.force_frame
         || state.pending_frame
         || any_dirty
-        || animations_running
         || presence_exit_ready
-        // `animations_active` was set by the previous frame's `step_animations`.
-        // When true, this frame must run `step_animations` again to sample the
-        // animations and clean up finished ones; otherwise the flag would stay
-        // stale and `needs_frame()` would never return to idle.
-        || state.animations_active
         || state.scene.is_none()
         || !state.pending_layout_removals.is_empty()
         || !tree.pipeline.orphan_layout_removals.is_empty()
         || !state.access_removed.is_empty()
         || !tree.pipeline.orphan_access_removals.is_empty();
-    if !needs_work {
+    // `animations_active` was set by the previous frame's `step_animations`.
+    // When true, this frame must run `step_animations` again to sample the
+    // animations and clean up finished ones; otherwise the flag would stay
+    // stale and `needs_frame()` would never return to idle.
+    if !changed && !animations_running && !state.animations_active {
         return FrameOutput {
             scene: state.scene.clone().unwrap_or_default(),
             a11y: AccessUpdate::default(),
@@ -809,6 +816,11 @@ fn frame_root_inner(
         };
     }
     state.pending_frame = false;
+    // Without a change the frame only samples running animations. Work that an
+    // idle frame does not do then has nothing to find either, unless the frame
+    // itself changes something along the way.
+    let only_animations = !changed && state.presence_exits.is_empty();
+    let start_scroll_revision = tree.scroll_revision();
 
     // Animation stepping and presence exits run once per frame, after the
     // first style resolution (they detect changed transition targets in the
@@ -839,9 +851,11 @@ fn frame_root_inner(
         // frees their layout nodes as well.
         tree.pipeline.apply_deferred_removals(state);
 
-        state.interaction = InteractionStyle::refresh(tree, &state.interaction, &snapshot);
-        let style_ctx = StyleCtx::new(&state.interaction, &snapshot);
-        resolve_style_tree(tree, root, &root_inherited, false, false, false, &style_ctx);
+        if !only_animations || pass > 1 {
+            state.interaction = InteractionStyle::refresh(tree, &state.interaction, &snapshot);
+            let style_ctx = StyleCtx::new(&state.interaction, &snapshot);
+            resolve_style_tree(tree, root, &root_inherited, false, false, false, &style_ctx);
+        }
         if tree.clear_invalid_focus(&subtree_set) {
             snapshot.focused = tree.focus.focused().filter(|id| subtree_set.contains(id));
             snapshot.focus_visible = tree.focus.focus_visible();
@@ -857,8 +871,24 @@ fn frame_root_inner(
         tree.process_branch_focus_requests(&subtree_set);
         tree.apply_overlay_constraints(size);
 
+        // Overlay content that is currently measured naturally (position
+        // dropped for a re-measure) must not write the unconstrained layout
+        // back into the tree: bounds, clamping, publishing and caret scrolling
+        // keep using the last constrained state until the constrained layout
+        // for the new position has run.
+        let mut natural_skip = FastSet::default();
+        let mut measuring_content = Vec::new();
+        if tree.overlay_root == Some(root) {
+            measuring_content = tree.natural_measuring_content();
+            for content in &measuring_content {
+                let mut ids = Vec::new();
+                tree.collect_subtree(*content, &mut ids);
+                natural_skip.extend(ids);
+            }
+        }
+
         if pass == 1 {
-            anim_wakeup = step_animations(tree, state, &subtree_ids, now);
+            anim_wakeup = step_animations(tree, state, &subtree_ids, only_animations, now);
             presence_warmup_cleared = process_presence_exits(tree, state, now);
         }
 
@@ -986,6 +1016,14 @@ fn frame_root_inner(
                 let Some(node_id) = state.layout_nodes.get(layout_id).copied() else {
                     continue;
                 };
+                if natural_skip.contains(&node_id) {
+                    // Natural measuring pass: keep the last constrained bounds
+                    // and only capture the measured size for placement.
+                    if measuring_content.contains(&node_id) {
+                        tree.note_natural_size(node_id, layout.rect.size);
+                    }
+                    continue;
+                }
                 let mut bounds = false;
                 let mut parts = false;
                 if let Some(node) = tree.node_mut(node_id) {
@@ -1015,10 +1053,13 @@ fn frame_root_inner(
             for id in parts_changed {
                 tree.mark_node_dirty(id, DirtyFlags::PAINT);
             }
-            refresh_text_layouts(tree, state, services.text, &boxes, scale);
+            refresh_text_layouts(tree, state, services.text, &boxes, scale, &natural_skip);
 
             let mut fragment_changes = Vec::new();
             for id in subtree_ids.iter().rev().copied() {
+                if natural_skip.contains(&id) {
+                    continue;
+                }
                 if !tree.node(id).is_some_and(|node| node.is_fragment()) {
                     continue;
                 }
@@ -1079,6 +1120,13 @@ fn frame_root_inner(
             tree.clamp_all_scroll_offsets();
         }
 
+        // A re-measured overlay settles once the constrained layout for its
+        // new position ran: from here clamping, publishing and caret scrolling
+        // see the real constrained geometry again.
+        if tree.overlay_root == Some(root) {
+            tree.settle_overlay_measuring(layout_dirty);
+        }
+
         // Sticky offsets depend on the latest layout and clamped scroll
         // offsets, and are recomputed even when only scrolling changed.
         tree.update_sticky_offsets(root);
@@ -1091,14 +1139,20 @@ fn frame_root_inner(
 
         // Typing or moving the caret scrolls it into view in every scrollable
         // ancestor. Only a caret movement triggers this, so a later wheel
-        // scroll by the user is not undone until the caret moves again.
+        // scroll by the user is not undone until the caret moves again. While
+        // the focused node sits in an overlay that is measured naturally, the
+        // scroll is deferred to the pass after the constrained layout ran.
         if caret_moved {
-            if let Some(focused) = snapshot.focused.filter(|id| tree.node(*id).is_some())
-                && let Some(rect) = caret_window_rect(tree, state, focused)
-            {
-                tree.scroll_rect_into_view(focused, rect);
+            let focused = snapshot.focused.filter(|id| tree.node(*id).is_some());
+            let deferred = focused.is_some_and(|id| tree.in_measuring_subtree(id));
+            if !deferred {
+                if let Some(focused) = focused
+                    && let Some(rect) = caret_window_rect(tree, state, focused)
+                {
+                    tree.scroll_rect_into_view(focused, rect);
+                }
+                caret_moved = false;
             }
-            caret_moved = false;
         }
 
         // Publish bounds and metrics so reactive dependents see fresh values.
@@ -1206,7 +1260,10 @@ fn frame_root_inner(
 
     // Re-run canvas draw closures whose content size or tracked signals
     // changed and rebuild their scene items before the paint phase.
-    let mut paint_bounds = PaintBounds::default();
+    // The bounds memo persists across frames; it is taken out of the state
+    // for the duration of the frame like the paint cache below.
+    let mut paint_bounds = std::mem::take(&mut state.paint_bounds);
+    paint_bounds.epoch = paint_bounds.epoch.wrapping_add(1);
     refresh_canvas_draws(
         tree,
         state,
@@ -1217,7 +1274,9 @@ fn frame_root_inner(
     );
 
     // Notify resize handlers about content-box size or scale changes.
-    dispatch_resize_events(tree, state, scale, &subtree_ids);
+    if !only_animations || layout_ran || pass > 1 {
+        dispatch_resize_events(tree, state, scale, &subtree_ids);
+    }
 
     let paint_dirty = state.scene.is_none()
         || subtree_ids.iter().any(|id| {
@@ -1236,6 +1295,8 @@ fn frame_root_inner(
                 !(node.dirty.intersects(DirtyFlags::PAINT) || node.paint_subtree_dirty)
             })
         });
+        // Drop the memoized bounds of the same nodes for the same reason.
+        paint_bounds.drop_dirty(tree);
         let mut root_layer = Layer::new(LayerId::ROOT);
         if tree.node(root).is_some_and(|node| node.is_fragment()) {
             let mut children: Vec<NodeId> = tree
@@ -1320,6 +1381,11 @@ fn frame_root_inner(
             .paint_bounds_count
             .wrapping_add(paint_bounds.evaluations);
     }
+    // Return the memo to the root state with per-frame counters reset; the
+    // entries themselves persist into the next frame.
+    paint_bounds.painted_nodes = 0;
+    paint_bounds.evaluations = 0;
+    state.paint_bounds = paint_bounds;
 
     let cursor = snapshot
         .hovered
@@ -1344,7 +1410,25 @@ fn frame_root_inner(
     state.ime_area = ime_area;
 
     let final_focused = tree.focus.focused().filter(|id| subtree_set.contains(id));
-    let a11y = update_access(tree, state, &subtree_ids, final_focused, root);
+    let access_unchanged = only_animations
+        && state.presence_exits.is_empty()
+        && pass == 1
+        && !layout_ran
+        && !work_remaining
+        && !tree.force_frame
+        && final_focused == state.last_access_focus
+        && tree.scroll_revision() == start_scroll_revision
+        && state.access_removed.is_empty()
+        && tree.pipeline.orphan_access_removals.is_empty()
+        && !subtree_ids.iter().any(|id| {
+            tree.node(*id)
+                .is_some_and(|node| node.dirty.intersects(DirtyFlags::ACCESS))
+        });
+    let a11y = if access_unchanged {
+        AccessUpdate::default()
+    } else {
+        update_access(tree, state, &subtree_ids, final_focused, root)
+    };
     // Keep force_frame set when the loop hit its pass limit with work left,
     // or when a presence exit warmup was cleared and needs a follow-up frame
     // to check whether the subtree can be removed.
@@ -1373,6 +1457,7 @@ fn step_animations(
     tree: &mut UiTree,
     state: &mut RootState,
     subtree_ids: &[NodeId],
+    only_known: bool,
     now: Instant,
 ) -> Option<Instant> {
     let reduced_motion = tree.reduced_motion;
@@ -1381,6 +1466,11 @@ fn step_animations(
     let mut to_remove = Vec::new();
 
     for &id in subtree_ids {
+        // Every shown node with a transition or an animation got its state in
+        // the frame that resolved its style.
+        if only_known && !state.animations.contains_key(&id) {
+            continue;
+        }
         let Some(node) = tree.node(id) else {
             continue;
         };
@@ -1735,6 +1825,7 @@ fn stale_access_nodes(
     state: &RootState,
     subtree_ids: &[NodeId],
     hidden: &FastSet<NodeId>,
+    suppressed: &FastSet<NodeId>,
     focused: Option<NodeId>,
 ) -> FastSet<NodeId> {
     let mut stale = FastSet::default();
@@ -1743,8 +1834,12 @@ fn stale_access_nodes(
             continue;
         };
         let published = state.access_nodes.contains_key(id);
+        // Hidden and suppressed nodes are never published, so a node whose
+        // publication matches its exclusion is unchanged; comparing only
+        // against `hidden` would mark every suppressed node stale each frame.
+        let excluded = hidden.contains(id) || suppressed.contains(id);
         let changed = node.dirty.intersects(DirtyFlags::ACCESS)
-            || published == hidden.contains(id)
+            || published == excluded
             || focused == Some(*id)
             || state.last_access_focus == Some(*id)
             || node.editor.is_some()
@@ -1778,7 +1873,7 @@ fn update_access(
     let mut update = AccessUpdate::new();
     let hidden = hidden_access_nodes(tree, root);
     let suppressed = suppressed_access_nodes(tree, root, &hidden);
-    let stale = stale_access_nodes(tree, state, subtree_ids, &hidden, focused);
+    let stale = stale_access_nodes(tree, state, subtree_ids, &hidden, &suppressed, focused);
     let mut run_owners = FastSet::default();
     // Ancestors of the current node with the visual offsets accumulated for
     // their children. `subtree_ids` is in document order, so the parent of
@@ -1811,10 +1906,12 @@ fn update_access(
             && let Some(cached) = state.access_nodes.get_mut(id)
         {
             // Nothing the node publishes changed except possibly its
-            // position, for example inside a scrolled container.
+            // position, for example inside a scrolled container. Send a bare
+            // move instead of a full copy; consumers apply it to their
+            // stored node.
             if cached.bounds != bounds {
                 cached.bounds = bounds;
-                update.upsert(cached.clone());
+                update.moved.push((*id, bounds));
             }
             continue;
         }
@@ -2642,6 +2739,12 @@ fn rect_union_opt(rects: &[Rect]) -> Rect {
 #[cfg(test)]
 thread_local! {
     static RICH_GEOMETRY_COMPUTATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Key rebuilds for plain text nodes in `refresh_text_layouts`; the
+    /// static-content fast path must not take this path when nothing changed.
+    static TEXT_KEY_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Access node builds in `build_access_node`; tests use the counter to
+    /// prove suppressed nodes do not stale their ancestors in every frame.
+    static ACCESS_NODE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Lists the inline nodes of a rich text in document order.
@@ -2968,7 +3071,10 @@ fn measure_node(
 ///
 /// Single-line editors (role `TextInput`) never wrap; multi-line editors wrap
 /// at the available width. `MinContent` shapes at width zero, which yields the
-/// longest unbreakable word, mirroring the text-node convention.
+/// longest unbreakable word, mirroring the text-node convention. The
+/// measurement leaves the live editor's own width untouched when the editor
+/// supports non-mutating measurement, so a flex row asking several widths does
+/// not reshape the whole buffer per width.
 fn measure_editor(editor: &EditorHandle, node: &Node, available: AvailableSpace) -> Size {
     let single_line = is_single_line(node);
     let width = match (single_line, available) {
@@ -2985,6 +3091,9 @@ fn measure_editor(editor: &EditorHandle, node: &Node, available: AvailableSpace)
     }
     editor.set_alignment(node.computed_style.text_align);
     editor.set_wrap(!single_line);
+    if let Some(size) = editor.measure(width) {
+        return size;
+    }
     editor.set_width(width);
     editor
         .layout()
@@ -2998,9 +3107,13 @@ fn refresh_text_layouts(
     text: &mut dyn TextSystem,
     boxes: &FastMap<LayoutId, AbsoluteLayout>,
     scale: f32,
+    skip: &FastSet<NodeId>,
 ) {
     let mut targets = Vec::new();
     for (layout_id, node_id) in &state.layout_nodes {
+        if skip.contains(node_id) {
+            continue;
+        }
         if let Some(layout) = boxes.get(layout_id) {
             targets.push((*node_id, *layout));
         }
@@ -3057,9 +3170,32 @@ fn refresh_text_layouts(
             rich_texts.push(node_id);
             continue;
         }
-        let Some((content, text_style, paragraph)) = text_layout_request(node) else {
+        let NodeKind::Text { content } = &node.kind else {
             continue;
         };
+        let (text_style, paragraph) = text_style_request(node);
+        // Static content cannot change between frames, so it is compared
+        // against the cached key by reference: when style, width, and scale
+        // are unchanged too, the content clone and key rebuild are skipped.
+        // Signal, memo, and closure content has no safe cheap change check
+        // and keeps the evaluated path below.
+        if let Prop::Value(static_content) = content
+            && let Some(cached) = state.text_layouts.get(&node_id)
+            && cached.layout.is_some()
+            && let [span] = cached.key.spans.as_slice()
+            && span.text == static_content.as_str()
+            && span.style == text_style_key(&text_style)
+            && span.padding_left == 0.0
+            && span.padding_right == 0.0
+            && cached.key.paragraph == paragraph
+            && cached.key.max_width == max_width
+            && cached.key.scale == scale
+        {
+            continue;
+        }
+        #[cfg(test)]
+        TEXT_KEY_BUILDS.with(|count| count.set(count.get() + 1));
+        let content = untrack(|| content.get());
         let key = text_layout_key(&content, &text_style, &paragraph, max_width, scale);
         if state
             .text_layouts
@@ -3112,14 +3248,11 @@ fn refresh_canvas_draws(
     paint_bounds: &mut PaintBounds,
 ) {
     for id in subtree_ids {
-        let extracted = tree.node(*id).and_then(|node| {
-            if node.computed_style.display == Display::None {
-                return None;
+        let extracted = tree.node(*id).and_then(|node| match &node.kind {
+            NodeKind::Canvas(draw) if node.computed_style.display != Display::None => {
+                Some((draw.clone(), node.layout_content_size))
             }
-            match &node.kind {
-                NodeKind::Canvas(draw) => Some((draw.clone(), node.layout_content_size)),
-                _ => None,
-            }
+            _ => None,
         });
         let Some((draw, size)) = extracted else {
             continue;
@@ -3246,6 +3379,11 @@ fn build_canvas_items(
                     .map(|line| line.baseline)
                     .unwrap_or(0.0);
                 for mut run in layout.glyph_runs() {
+                    // The layout cache keys ignore color, so a run can carry
+                    // the color of an earlier shape; paint the command's
+                    // color. Color emoji runs render from the color atlas,
+                    // whose shader ignores the run color.
+                    run.color = text_command.style.color;
                     for glyph in &mut run.glyphs {
                         glyph.x += text_command.origin.x;
                         glyph.y += text_command.origin.y - baseline;
@@ -3393,12 +3531,12 @@ fn prepare_editors(
         let Some(node) = tree.node(*id) else {
             continue;
         };
-        if node.computed_style.display == Display::None {
-            continue;
-        }
         let Some(editor_handle) = node.editor() else {
             continue;
         };
+        if node.computed_style.display == Display::None {
+            continue;
+        }
         let single_line = is_single_line(node);
         let content_width = (node.bounds.size.width
             - node.layout_padding.horizontal()
@@ -3620,16 +3758,26 @@ fn effective_node_transform(
     style.transform
 }
 
-/// Memoized paint bounds for one frame, plus the counters exposed through
-/// [`TreeHandle::painted_node_count`] and [`TreeHandle::paint_bounds_count`].
+/// Memoized paint bounds, kept across frames in [`RootState`], plus the
+/// counters exposed through [`TreeHandle::painted_node_count`] and
+/// [`TreeHandle::paint_bounds_count`].
 ///
 /// Each node's local bounds are evaluated at most once per frame and reused
-/// for culling, cache decisions and canvas visibility.
+/// for culling, cache decisions and canvas visibility. Entries survive frames
+/// so an unchanged subtree is not measured again; the frame drops the entries
+/// of paint-dirty nodes before painting (mirroring the drop of cached paint
+/// output), and [`paint_local_bounds`] serves an older entry only while the
+/// node is clean.
 #[derive(Default)]
 struct PaintBounds {
-    /// Indexed by the low 32 bits of `NodeId` (node index + 1). The outer
-    /// `None` means not evaluated yet; `Some(None)` means hidden.
-    local: Vec<Option<Option<Rect>>>,
+    /// Indexed by the low 32 bits of `NodeId` (node index + 1). Each entry
+    /// stores the full identifier, because a slot is reused by a later node
+    /// generation, and the frame epoch it was stored in; the outer `None`
+    /// means not evaluated, `Some((_, None, _))` means hidden.
+    local: Vec<Option<(NodeId, Option<Rect>, u64)>>,
+    /// Frame epoch, incremented once per frame; an entry stored in the
+    /// current frame is always fresh.
+    epoch: u64,
     evaluations: u64,
     painted_nodes: u64,
 }
@@ -3639,12 +3787,15 @@ impl PaintBounds {
         (id.0 & 0xFFFF_FFFF) as usize
     }
 
-    fn cached(&self, id: NodeId) -> Option<Option<Rect>> {
+    fn cached(&self, id: NodeId) -> Option<(Option<Rect>, u64)> {
         let slot = Self::slot(id);
         if slot == 0 {
             return None;
         }
-        self.local.get(slot).copied().flatten()
+        match self.local.get(slot) {
+            Some(Some((stored, value, epoch))) if *stored == id => Some((*value, *epoch)),
+            _ => None,
+        }
     }
 
     fn store(&mut self, id: NodeId, value: Option<Rect>) {
@@ -3655,11 +3806,29 @@ impl PaintBounds {
         if slot >= self.local.len() {
             self.local.resize(slot + 1, None);
         }
-        self.local[slot] = Some(value);
+        self.local[slot] = Some((id, value, self.epoch));
     }
 
     fn local_bounds(&mut self, tree: &UiTree, state: &RootState, id: NodeId) -> Option<Rect> {
         paint_local_bounds(tree, state, id, self)
+    }
+
+    /// Drops the cached bounds of every node that is gone or paint-dirty, so
+    /// a stale entry cannot reappear when the node scrolls or switches back
+    /// into view. Mirrors the drop of cached paint output before the paint
+    /// phase and uses the same dirty signal as [`paint_node`].
+    fn drop_dirty(&mut self, tree: &UiTree) {
+        for entry in self.local.iter_mut() {
+            let drop = match entry {
+                Some((id, _, _)) => tree.node(*id).is_none_or(|node| {
+                    node.dirty.intersects(DirtyFlags::PAINT) || node.paint_subtree_dirty
+                }),
+                None => false,
+            };
+            if drop {
+                *entry = None;
+            }
+        }
     }
 
     /// Drops cached bounds for a node and its ancestors after its content
@@ -4034,16 +4203,25 @@ fn compute_paint_local_bounds(
 /// border-box coordinates (before the node's own transform), including outer
 /// shadows, rings, outlines, blur spread, text and canvas content extents,
 /// transformed children and descendants that overflow their parent's box.
-/// Returns `None` for a hidden subtree. Results are memoized in
-/// `paint_bounds` so each node is evaluated at most once per frame.
+/// Returns `None` for a hidden subtree. Results are memoized in `paint_bounds`
+/// across frames: an entry stored earlier in the same frame is always fresh,
+/// and an older entry is served only while the node is clean. The frame drops
+/// the entries of paint-dirty nodes before painting, after every mutation of
+/// the frame, so each node is evaluated at most once per frame that changes
+/// it and a stale entry cannot survive into the next frame.
 fn paint_local_bounds(
     tree: &UiTree,
     state: &RootState,
     id: NodeId,
     paint_bounds: &mut PaintBounds,
 ) -> Option<Rect> {
-    if let Some(cached) = paint_bounds.cached(id) {
-        return cached;
+    if let Some((cached, epoch)) = paint_bounds.cached(id) {
+        let clean = tree.node(id).is_some_and(|node| {
+            !node.dirty.intersects(DirtyFlags::PAINT) && !node.paint_subtree_dirty
+        });
+        if epoch == paint_bounds.epoch || clean {
+            return cached;
+        }
     }
     paint_bounds.evaluations += 1;
     let bounds = compute_paint_local_bounds(tree, state, id, paint_bounds);
@@ -5115,7 +5293,10 @@ fn place_cached(cached: CachedPaint, offset: Point, out: &mut Vec<SceneItem>) {
 
 fn translate_scene_item(item: &mut SceneItem, offset: Point) {
     match item {
-        SceneItem::Quad(quad) => quad.rect = quad.rect.translate(offset),
+        SceneItem::Quad(quad) => {
+            quad.rect = quad.rect.translate(offset);
+            translate_brush(&mut quad.fill, offset);
+        }
         SceneItem::Shadow(shadow) => shadow.rect = shadow.rect.translate(offset),
         SceneItem::GlyphRun(run) => {
             for glyph in &mut run.glyphs {
@@ -5128,6 +5309,9 @@ fn translate_scene_item(item: &mut SceneItem, offset: Point) {
             for command in &mut path.commands {
                 translate_path_command(command, offset);
             }
+            if let Some(fill) = &mut path.fill {
+                translate_brush(fill, offset);
+            }
         }
         SceneItem::Blur(blur) => blur.rect = blur.rect.translate(offset),
         SceneItem::Surface(surface) => surface.rect = surface.rect.translate(offset),
@@ -5137,6 +5321,15 @@ fn translate_scene_item(item: &mut SceneItem, offset: Point) {
                 clip.rect = clip.rect.translate(offset);
             }
         }
+    }
+}
+
+/// Moves a gradient along with the shape it fills; its points share the
+/// coordinate space of the shape.
+fn translate_brush(brush: &mut Brush, offset: Point) {
+    if let Brush::LinearGradient(gradient) = brush {
+        gradient.start = gradient.start + offset;
+        gradient.end = gradient.end + offset;
     }
 }
 
@@ -5254,6 +5447,8 @@ fn build_access_node(
     hidden: &FastSet<NodeId>,
     suppressed: &FastSet<NodeId>,
 ) -> AccessNode {
+    #[cfg(test)]
+    ACCESS_NODE_BUILDS.with(|count| count.set(count.get() + 1));
     let role = node.resolved_role();
     let mut access = AccessNode::new(id, role);
     let attrs = node.attributes();
@@ -6351,6 +6546,65 @@ mod tests {
     }
 
     #[test]
+    fn suppressed_rich_text_nodes_do_not_stale_their_ancestors() {
+        let content = crate::reactive::signal(String::from("wrapped link words"));
+        let link_ref = crate::NodeRef::new();
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(
+            crate::view::rich_text()
+                .child(crate::view::text("Read "))
+                .child(
+                    div()
+                        .role(crate::access::AccessRole::Link)
+                        .node_ref(link_ref.clone())
+                        .child(crate::view::text(move || content.get())),
+                ),
+        );
+        let mut layout = CountingLayout::default();
+        let mut text = MonoText::default();
+        let mut frame = |tree: &mut UiTree| {
+            let before = ACCESS_NODE_BUILDS.with(std::cell::Cell::get);
+            let mut services = FrameServices::new(&mut layout, &mut text);
+            let output = tree.frame(&mut services, Size::new(400.0, 200.0), 1.0, Instant::now());
+            (
+                output,
+                ACCESS_NODE_BUILDS.with(std::cell::Cell::get) - before,
+            )
+        };
+        let (first, _) = frame(&mut tree);
+        // The link publishes with its combined text; the text leaf inside it
+        // is suppressed and never published.
+        let link = link_ref.id().expect("link bound");
+        let published: FastSet<NodeId> = first.a11y.nodes.iter().map(|node| node.id).collect();
+        assert!(published.contains(&link), "the link is published");
+        let link_text = tree.node(link).unwrap().children()[0];
+        assert!(
+            !published.contains(&link_text),
+            "the text leaf inside the link is suppressed"
+        );
+        // A working frame that changes nothing about accessibility must not
+        // rebuild the ancestors of the suppressed leaf.
+        tree.mark_node_dirty(root, DirtyFlags::PAINT);
+        let (second, builds) = frame(&mut tree);
+        assert_eq!(
+            builds, 0,
+            "a suppressed node does not stale its ancestors in a working frame"
+        );
+        assert!(second.a11y.is_empty());
+        // A text change inside the link still republishes the link's label.
+        content.set(String::from("changed words"));
+        let (third, builds) = frame(&mut tree);
+        assert!(builds >= 1, "a text change rebuilds the link");
+        let label = third
+            .a11y
+            .nodes
+            .iter()
+            .find(|node| node.id == link)
+            .and_then(|node| node.label.clone());
+        assert_eq!(label.as_deref(), Some("changed words"));
+    }
+
+    #[test]
     fn span_lookup_equals_a_scan_of_all_ranges() {
         fn scan(ranges: &[std::ops::Range<usize>], byte: usize) -> Option<usize> {
             ranges
@@ -6369,5 +6623,301 @@ mod tests {
             assert_eq!(lookup.find(byte), scan(&ranges, byte), "byte {byte}");
         }
         assert_eq!(SpanLookup::new(&[]).find(0), None);
+    }
+
+    /// Shaped run with the color of the first shape for a given text, like
+    /// the real layout cache whose keys ignore color.
+    struct ColorLayout {
+        text: String,
+        color: Rgba,
+    }
+
+    impl TextLayout for ColorLayout {
+        fn size(&self) -> Size {
+            Size::new(self.text.len() as f32 * 10.0, 20.0)
+        }
+
+        fn glyph_runs(&self) -> Vec<GlyphRun> {
+            vec![GlyphRun {
+                font: crate::traits::FontId(0),
+                font_size: 16.0,
+                color: self.color,
+                glyphs: vec![crate::scene::PositionedGlyph {
+                    glyph_id: 1,
+                    x: 0.0,
+                    y: 0.0,
+                    advance: 10.0,
+                    cluster: 0,
+                }],
+            }]
+        }
+
+        fn hit_test(&self, _point: Point) -> Option<crate::traits::TextHit> {
+            None
+        }
+
+        fn caret_rect(
+            &self,
+            _byte_index: usize,
+            _affinity: crate::traits::Affinity,
+        ) -> Option<Rect> {
+            None
+        }
+
+        fn selection_rects(&self, _range: std::ops::Range<usize>) -> Vec<Rect> {
+            Vec::new()
+        }
+
+        fn lines(&self) -> &[crate::traits::LineMetrics] {
+            &[]
+        }
+    }
+
+    /// Text system whose layout cache keys on the text only, ignoring color.
+    #[derive(Default)]
+    struct ColorCacheText {
+        layouts: Vec<Rc<ColorLayout>>,
+    }
+
+    impl TextSystem for ColorCacheText {
+        fn register_font(
+            &mut self,
+            _name: &str,
+            _data: Vec<u8>,
+        ) -> Result<crate::traits::FontId, crate::traits::TextError> {
+            Err(crate::traits::TextError::Layout(String::new()))
+        }
+
+        fn layout(
+            &mut self,
+            spans: &[TextSpan],
+            _paragraph: &ParagraphStyle,
+            _max_width: Option<f32>,
+            _scale: f32,
+        ) -> Result<Rc<dyn TextLayout>, crate::traits::TextError> {
+            let text = spans[0].text.clone();
+            if let Some(layout) = self.layouts.iter().find(|layout| layout.text == text) {
+                let layout: Rc<dyn TextLayout> = layout.clone();
+                return Ok(layout);
+            }
+            let layout = Rc::new(ColorLayout {
+                text,
+                color: spans[0].style.color,
+            });
+            self.layouts.push(Rc::clone(&layout));
+            Ok(layout)
+        }
+
+        fn rasterize_glyph(
+            &mut self,
+            _request: &crate::traits::GlyphRasterRequest<'_>,
+        ) -> Option<crate::traits::GlyphBitmap> {
+            None
+        }
+
+        fn create_editor(&mut self) -> Box<dyn crate::traits::TextEditor> {
+            unreachable!("these tests have no editors")
+        }
+    }
+
+    #[test]
+    fn canvas_text_paints_the_command_color() {
+        let red = Rgba::new(1.0, 0.0, 0.0, 1.0);
+        let blue = Rgba::new(0.0, 0.0, 1.0, 1.0);
+        let command = |color: Rgba| {
+            CanvasCommand::Text(crate::canvas::CanvasText {
+                text: String::from("hi"),
+                origin: Point::new(4.0, 12.0),
+                style: TextStyle::new(16.0, color),
+            })
+        };
+        let run_color = |items: &[SceneItem]| {
+            items
+                .iter()
+                .find_map(|item| match item {
+                    SceneItem::GlyphRun(run) => Some(run.color),
+                    _ => None,
+                })
+                .expect("glyph run")
+        };
+        let mut text = ColorCacheText::default();
+        // The second command differs only in color, so the color-ignoring
+        // cache returns the first shape; the items must still paint blue.
+        let first = build_canvas_items(&[command(red)], &mut text, 1.0);
+        let second = build_canvas_items(&[command(blue)], &mut text, 1.0);
+        assert_eq!(run_color(&first), red);
+        assert_eq!(
+            run_color(&second),
+            blue,
+            "canvas text kept the color of the first shape"
+        );
+    }
+
+    /// Editor that records how the pipeline measures it.
+    struct MeasureEditor {
+        log: Rc<std::cell::RefCell<MeasureLog>>,
+        style: TextStyle,
+    }
+
+    #[derive(Default)]
+    struct MeasureLog {
+        measured_widths: Vec<Option<f32>>,
+        set_width_calls: usize,
+        layout_calls: usize,
+    }
+
+    impl crate::traits::TextEditor for MeasureEditor {
+        fn text(&self) -> &str {
+            ""
+        }
+
+        fn set_text(&mut self, _text: &str) {}
+
+        fn selection(&self) -> TextSelection {
+            TextSelection::default()
+        }
+
+        fn set_selection(&mut self, _selection: TextSelection) {}
+
+        fn move_cursor(&mut self, _movement: crate::traits::CursorMovement, _extend: bool) {}
+
+        fn insert_text(&mut self, _text: &str) {}
+
+        fn delete_backward(&mut self, _granularity: crate::traits::DeleteGranularity) {}
+
+        fn delete_forward(&mut self, _granularity: crate::traits::DeleteGranularity) {}
+
+        fn set_preedit(&mut self, _preedit: Option<crate::traits::Preedit>) {}
+
+        fn preedit(&self) -> Option<&crate::traits::Preedit> {
+            None
+        }
+
+        fn undo(&mut self) {}
+
+        fn redo(&mut self) {}
+
+        fn select_all(&mut self) {}
+
+        fn set_style(&mut self, style: TextStyle) {
+            self.style = style;
+        }
+
+        fn style(&self) -> &TextStyle {
+            &self.style
+        }
+
+        fn set_width(&mut self, _width: Option<f32>) {
+            self.log.borrow_mut().set_width_calls += 1;
+        }
+
+        fn width(&self) -> Option<f32> {
+            None
+        }
+
+        fn layout(&self) -> Option<Rc<dyn TextLayout>> {
+            self.log.borrow_mut().layout_calls += 1;
+            None
+        }
+
+        fn selected_text(&self) -> String {
+            String::new()
+        }
+
+        fn select_at(&mut self, _point: Point, _mode: crate::traits::SelectionMode) {}
+
+        fn measure(&self, width: Option<f32>) -> Option<Size> {
+            self.log.borrow_mut().measured_widths.push(width);
+            Some(Size::new(42.0, 20.0))
+        }
+    }
+
+    #[test]
+    fn measure_editor_prefers_non_mutating_measurement() {
+        let log = Rc::new(std::cell::RefCell::new(MeasureLog::default()));
+        let handle: EditorHandle = Rc::new(std::cell::RefCell::new(Box::new(MeasureEditor {
+            log: Rc::clone(&log),
+            style: TextStyle::new(16.0, Rgba::BLACK),
+        })));
+        let mut tree = UiTree::new();
+        let id = tree.create_node(NodeKind::Element {
+            tag: Cow::Borrowed("div"),
+        });
+        tree.node_mut(id).unwrap().role = Some(AccessRole::TextInput);
+        tree.set_editor(id, Some(Rc::clone(&handle)));
+        let node = tree.node(id).unwrap();
+        let size = measure_editor(&handle, node, AvailableSpace::MinContent);
+        assert_eq!(size, Size::new(42.0, 20.0));
+        let log = log.borrow();
+        assert_eq!(log.measured_widths, vec![Some(0.0)]);
+        assert_eq!(
+            log.set_width_calls, 0,
+            "measuring moved the live editor's width"
+        );
+        assert_eq!(log.layout_calls, 0, "measuring shaped the live editor");
+    }
+
+    #[test]
+    fn static_text_skips_key_rebuilds_but_relayouts_on_change() {
+        let mut tree = UiTree::new();
+        let id = tree.create_node(NodeKind::Text {
+            content: Prop::value(String::from("hello")),
+        });
+        let mut state = RootState::default();
+        state.layout_nodes.insert(LayoutId(1), id);
+        let mut boxes = FastMap::default();
+        boxes.insert(
+            LayoutId(1),
+            AbsoluteLayout {
+                rect: Rect::new(0.0, 0.0, 100.0, 20.0),
+                content_size: Size::new(100.0, 20.0),
+                padding: Insets::ZERO,
+                border: Insets::ZERO,
+            },
+        );
+        let mut text = MonoText::default();
+        let mut refresh = |tree: &mut UiTree,
+                           state: &mut RootState,
+                           boxes: &FastMap<LayoutId, AbsoluteLayout>,
+                           scale: f32| {
+            let before = TEXT_KEY_BUILDS.with(std::cell::Cell::get);
+            refresh_text_layouts(tree, state, &mut text, boxes, scale, &FastSet::default());
+            TEXT_KEY_BUILDS.with(std::cell::Cell::get) - before
+        };
+        assert_eq!(
+            refresh(&mut tree, &mut state, &boxes, 1.0),
+            1,
+            "the first refresh builds the key"
+        );
+        assert_eq!(
+            refresh(&mut tree, &mut state, &boxes, 1.0),
+            0,
+            "unchanged static text skips the content clone and key rebuild"
+        );
+        // A style change must rebuild the key and re-shape.
+        Rc::make_mut(&mut tree.node_mut(id).unwrap().computed_style).font_size = 20.0;
+        assert_eq!(
+            refresh(&mut tree, &mut state, &boxes, 1.0),
+            1,
+            "a style change rebuilds the key"
+        );
+        // A width change must rebuild the key and re-shape.
+        boxes.get_mut(&LayoutId(1)).unwrap().rect = Rect::new(0.0, 0.0, 50.0, 20.0);
+        assert_eq!(
+            refresh(&mut tree, &mut state, &boxes, 1.0),
+            1,
+            "a width change rebuilds the key"
+        );
+        // A scale change must rebuild the key and re-shape.
+        assert_eq!(
+            refresh(&mut tree, &mut state, &boxes, 2.0),
+            1,
+            "a scale change rebuilds the key"
+        );
+        assert_eq!(
+            refresh(&mut tree, &mut state, &boxes, 2.0),
+            0,
+            "unchanged static text skips the key rebuild again"
+        );
     }
 }

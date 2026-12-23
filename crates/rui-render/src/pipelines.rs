@@ -10,6 +10,17 @@
 //! blending (`One` / `OneMinusSrcAlpha`). Geometry is given in logical pixels and
 //! multiplied by the frame scale; anti-aliasing uses physical pixels.
 //!
+//! # Texture convention
+//!
+//! Image and color glyph textures hold **premultiplied** sRGB values: the
+//! renderer premultiplies straight-alpha pixels when uploading them
+//! (`premultiply_rgba8`), and external surface textures must already contain
+//! premultiplied values. The image and color glyph shaders sample these
+//! textures directly without multiplying by alpha again, so bilinear filtering
+//! blends color and coverage together instead of producing dark fringes at
+//! transparent edges. Grayscale glyph atlases hold single-channel coverage
+//! masks and are tinted by the shader.
+//!
 //! # Instance buffers
 //!
 //! Instances are serialized into packed little-endian byte buffers matching the
@@ -394,8 +405,7 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32, @builtin(instance_index) in
 fn fs_main(in: GlyphVarying) -> @location(0) vec4<f32> {
     let inst = glyphs[in.index];
     let c = textureSample(tex, tex_sampler, in.uv);
-    let out = vec4<f32>(c.rgb * c.a, c.a);
-    return out * clip_coverage(inst.aux.x, in.position.xy);
+    return c * clip_coverage(inst.aux.x, in.position.xy);
 }
 "#;
 
@@ -404,6 +414,7 @@ struct ImageInstance {
     rect: vec4<f32>,
     radii: vec4<f32>,
     image_size: vec4<f32>,
+    // extra.x: object-fit code, extra.y: opacity multiplier.
     extra: vec4<f32>,
     aux: vec4<u32>,
 };
@@ -470,7 +481,7 @@ fn fs_main(in: ImageVarying) -> @location(0) vec4<f32> {
         img_cov = 0.0;
     }
     let c = textureSample(tex, tex_sampler, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)));
-    let out = vec4<f32>(c.rgb * c.a, c.a) * img_cov;
+    let out = c * img_cov * inst.extra.y;
     return out * cov_shape * clip_coverage(inst.aux.x, p_px);
 }
 "#;
@@ -773,6 +784,36 @@ fn create_pipeline(
 pub(crate) struct PersistentBuffer {
     buffer: Option<wgpu::Buffer>,
     capacity: u64,
+    /// Last content written, to upload only what differs from it.
+    content: Vec<u8>,
+}
+
+/// Returns the range in which `new` differs from `old`, aligned for a buffer
+/// write. Bytes past the end of `old` differ.
+fn changed_range(old: &[u8], new: &[u8]) -> std::ops::Range<usize> {
+    const BLOCK: usize = 256;
+    let same = |(old, new): &(&[u8], &[u8])| old == new;
+    let start = old
+        .chunks(BLOCK)
+        .zip(new.chunks(BLOCK))
+        .take_while(same)
+        .count()
+        * BLOCK;
+    if start >= new.len() {
+        return 0..0;
+    }
+    if old.len() < new.len() {
+        return start..new.len();
+    }
+    let tail = new[start..]
+        .chunks(BLOCK)
+        .zip(old[start..].chunks(BLOCK))
+        .enumerate()
+        .rfind(|(_, (new, old))| old[..new.len()] != **new);
+    match tail {
+        Some((index, (block, _))) => start..start + index * BLOCK + block.len(),
+        None => 0..0,
+    }
 }
 
 impl PersistentBuffer {
@@ -798,10 +839,19 @@ impl PersistentBuffer {
                 mapped_at_creation: false,
             }));
             self.capacity = capacity;
+            self.content.clear();
             recreated = true;
         }
-        if let Some(buffer) = &self.buffer {
-            queue.write_buffer(buffer, 0, data);
+        let changed = changed_range(&self.content, data);
+        if let Some(buffer) = &self.buffer
+            && !changed.is_empty()
+        {
+            queue.write_buffer(buffer, changed.start as u64, &data[changed.clone()]);
+            // Bytes past `data` stay in the buffer, so they stay here too.
+            if self.content.len() < data.len() {
+                self.content.resize(data.len(), 0);
+            }
+            self.content[changed.clone()].copy_from_slice(&data[changed]);
         }
         recreated
     }
@@ -883,6 +933,24 @@ pub(crate) const GLYPH_INSTANCE_BYTES: usize = 64;
 pub(crate) const IMAGE_INSTANCE_BYTES: usize = 80;
 /// Encoded size of one [`CompositeInstance`].
 pub(crate) const COMPOSITE_INSTANCE_BYTES: usize = 64;
+
+/// Premultiplies straight-alpha RGBA8 pixels in place.
+///
+/// Image and color glyph textures are uploaded premultiplied so bilinear
+/// filtering blends color and coverage together; the shaders sample them
+/// directly. The multiplication happens in sRGB space, matching the
+/// renderer's blending convention, and rounds like an unorm target write.
+pub(crate) fn premultiply_rgba8(data: &mut [u8]) {
+    for pixel in data.as_chunks_mut::<4>().0 {
+        let alpha = u32::from(pixel[3]);
+        if alpha == 255 {
+            continue;
+        }
+        for value in &mut pixel[..3] {
+            *value = ((u32::from(*value) * alpha + 127) / 255) as u8;
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct QuadInstance {
@@ -968,6 +1036,8 @@ pub(crate) struct ImageInstance {
     pub(crate) radii: [f32; 4],
     pub(crate) image_size: [f32; 4],
     pub(crate) fit_code: f32,
+    /// Opacity multiplier applied to the sampled premultiplied texel.
+    pub(crate) opacity: f32,
     pub(crate) clip_index: u32,
 }
 
@@ -977,7 +1047,7 @@ impl ImageInstance {
         push_f32x4(out, self.rect);
         push_f32x4(out, self.radii);
         push_f32x4(out, self.image_size);
-        push_f32x4(out, [self.fit_code, 0.0, 0.0, 0.0]);
+        push_f32x4(out, [self.fit_code, self.opacity, 0.0, 0.0]);
         push_u32x4(out, [self.clip_index, 0, 0, 0]);
         debug_assert_eq!(out.len() - start, IMAGE_INSTANCE_BYTES);
     }
@@ -1005,6 +1075,24 @@ impl CompositeInstance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_changed_part_of_a_buffer_is_written() {
+        let old = vec![1_u8; 1000];
+        assert_eq!(changed_range(&old, &old), 0..0);
+        assert_eq!(changed_range(&old, &old[..600]), 0..0);
+        assert_eq!(changed_range(&[], &old), 0..1000);
+
+        let mut new = old.clone();
+        new[300] = 2;
+        assert_eq!(changed_range(&old, &new), 256..512);
+        new[999] = 2;
+        assert_eq!(changed_range(&old, &new), 256..1000);
+
+        let mut longer = old.clone();
+        longer.extend([1; 24]);
+        assert_eq!(changed_range(&old, &longer), 768..1024);
+    }
 
     #[test]
     fn instance_encoders_match_declared_sizes() {
@@ -1053,6 +1141,7 @@ mod tests {
             radii: [0.0; 4],
             image_size: [0.0; 4],
             fit_code: 0.0,
+            opacity: 1.0,
             clip_index: 0,
         }
         .encode(&mut bytes);
@@ -1099,5 +1188,30 @@ mod tests {
         assert_eq!(value(0), 640.0);
         assert_eq!(value(4), 480.0);
         assert_eq!(value(8), 2.0);
+    }
+
+    #[test]
+    fn premultiply_scales_color_by_alpha() {
+        let mut data = vec![
+            255, 255, 255, 255, // opaque stays exact
+            255, 255, 255, 128, // half-transparent white
+            200, 100, 50, 128, // half-transparent color
+            12, 34, 56, 0, // fully transparent
+        ];
+        premultiply_rgba8(&mut data);
+        assert_eq!(&data[0..4], &[255, 255, 255, 255]);
+        assert_eq!(&data[4..8], &[128, 128, 128, 128]);
+        assert_eq!(&data[8..12], &[100, 50, 25, 128]);
+        assert_eq!(&data[12..16], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn image_and_color_glyph_shaders_sample_premultiplied_textures() {
+        // The shaders must not multiply by alpha again: textures are uploaded
+        // premultiplied, and a second multiplication would darken translucent
+        // pixels. The image shader scales by the instance opacity instead.
+        assert!(!IMAGE_WGSL.contains("c.rgb * c.a"));
+        assert!(!GLYPH_COLOR_WGSL.contains("c.rgb * c.a"));
+        assert!(IMAGE_WGSL.contains("inst.extra.y"));
     }
 }

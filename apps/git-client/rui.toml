@@ -1,0 +1,15 @@
+# rust-ui project manifest
+
+[project]
+name = "git-client"
+
+[ui]
+dir = "src/ui"
+
+[bundle]
+name = "Git Client"
+identifier = "dev.rustui.git-client"
+icon = "assets/icon.png"
+category = "DeveloperTool"
+description = "A Git client for changes, history and branches."
+license = "MIT OR Apache-2.0"

@@ -40,7 +40,7 @@ use std::rc::Rc;
 use rui_core::access::AccessRole;
 use rui_core::events::{Event, InputEvent, KeyState};
 use rui_core::reactive::{
-    Callback, IntoCallback, IntoProp, Prop, on_cleanup, provide_context, use_context,
+    Callback, IntoCallback, IntoProp, Memo, Prop, memo, on_cleanup, provide_context, use_context,
 };
 use rui_core::view::{Children, NodeRef, SourceLocation, View, component};
 use rui_style::Class;
@@ -56,6 +56,9 @@ pub(crate) struct RadioGroupContext {
     pub(crate) select: Rc<dyn Fn(String)>,
     pub(crate) disabled: Prop<bool>,
     pub(crate) group: RovingGroup,
+    /// The one tab stop of the group, computed once per change in a memo so
+    /// every item binding only compares its value with it.
+    pub(crate) tab_stop: Memo<Option<String>>,
 }
 
 /// Props for [`Root`].
@@ -376,12 +379,38 @@ pub fn Root(props: RootProps) -> impl View {
             let invalid = invalid_attributes();
             // The group is the control of the field, not its first item.
             isolate_field();
+            // Radio groups navigate with all four arrow keys per APG.
+            let group = RovingGroup::with_direction(Orientation::Both, loops, direction);
+            // The tab stop is computed once per change for the whole group:
+            // the selected enabled item, or the first enabled item when the
+            // selection is missing. Every item binding only compares its
+            // value with it, instead of cloning and scanning the group.
+            let tab_stop = {
+                let group = group.clone();
+                let value = control.read.clone();
+                memo(move || {
+                    let current = value.get();
+                    group.with_items(|items| {
+                        let selected_present = items
+                            .iter()
+                            .any(|item| !item.disabled.get() && item.value == current);
+                        if selected_present {
+                            Some(current.clone())
+                        } else {
+                            items
+                                .iter()
+                                .find(|item| !item.disabled.get())
+                                .map(|item| item.value.clone())
+                        }
+                    })
+                })
+            };
             let context = RadioGroupContext {
                 value: control.read.clone(),
                 select: control.write.clone(),
                 disabled: disabled.clone(),
-                // Radio groups navigate with all four arrow keys per APG.
-                group: RovingGroup::with_direction(Orientation::Both, loops, direction),
+                group,
+                tab_stop,
             };
             provide_context(context);
 
@@ -694,20 +723,11 @@ pub fn Item(props: ItemProps) -> impl View {
                     let context = context.clone();
                     let value = value.clone();
                     move || -> String {
-                        let current = context.value.get();
-                        let items = context.group.items();
-                        let enabled: Vec<&RovingItem> =
-                            items.iter().filter(|item| !item.disabled.get()).collect();
                         // The selected item is the tab stop; when it is missing
                         // (no selection or removed from the tree), the first
-                        // enabled item keeps the group reachable.
-                        let selected_present = enabled.iter().any(|item| item.value == current);
-                        let tabbable = if selected_present {
-                            current == value
-                        } else {
-                            enabled.first().is_some_and(|item| item.value == value)
-                        };
-                        if tabbable {
+                        // enabled item keeps the group reachable. The tab stop
+                        // is computed once per group in a memo.
+                        if context.tab_stop.get().as_deref() == Some(value.as_str()) {
                             String::from("0")
                         } else {
                             String::from("-1")

@@ -15,7 +15,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use crate::dev::wire::{self, Connection};
-use crate::dev::{DevChild, DevConnection, DevHost, ProjectInfo};
+use crate::dev::{ChildExit, DevChild, DevConnection, DevHost, ProjectInfo};
 use crate::error::{Error, codes};
 use crate::json::Json;
 
@@ -40,7 +40,7 @@ impl CargoHost {
 
 impl DevHost for CargoHost {
     fn project(&self, root: &Path) -> Result<ProjectInfo, Error> {
-        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let root = crate::paths::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
         let manifest = root.join("Cargo.toml");
         if !manifest.is_file() {
             return Err(Error::new(
@@ -245,8 +245,14 @@ struct RealChild {
 }
 
 impl DevChild for RealChild {
-    fn try_wait(&mut self) -> std::io::Result<Option<i32>> {
-        Ok(self.child.try_wait()?.and_then(|status| status.code()))
+    fn try_wait(&mut self) -> std::io::Result<ChildExit> {
+        Ok(match self.child.try_wait()? {
+            None => ChildExit::Running,
+            Some(status) => match status.code() {
+                Some(code) => ChildExit::Exited(code),
+                None => ChildExit::Signaled,
+            },
+        })
     }
 
     fn kill(&mut self) -> std::io::Result<()> {
@@ -348,7 +354,7 @@ fn find_package<'a>(metadata: &'a Json, root: &Path) -> Result<&'a Json, Error> 
         };
         let manifest = PathBuf::from(manifest);
         let dir = manifest.parent().unwrap_or(&manifest);
-        let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let dir = crate::paths::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
         if dir == root {
             return Ok(package);
         }

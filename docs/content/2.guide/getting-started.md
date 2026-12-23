@@ -17,12 +17,12 @@ what `cargo rui init` creates in the process.
   depends on `rui` as a git dependency with a tag from
   `https://github.com/kintex-org/rust-ui` or as a path or
   workspace dependency; in this repository `rui` is available as a
-  workspace dependency (`apps/hello` uses `rui.workspace = true`).
+  workspace dependency (`fixtures/hello` uses `rui.workspace = true`).
 <!-- x-release-please-start-version -->
 - The `cargo rui ...` commands belong to the binary `cargo-rui` from
   `cli/cargo-rui`. Prebuilt binaries for Linux, macOS and Windows are available in the
   GitHub releases; alternatively you install it from the repository with
-  `cargo install --git https://github.com/kintex-org/rust-ui --tag 0.3.0 --locked cargo-rui`.
+  `cargo install --git https://github.com/kintex-org/rust-ui --tag 0.4.0 --locked cargo-rui`.
   If it is on the `PATH`, `cargo rui init` works directly; in the repository you
   invoke the same via `cargo run -p cargo-rui -- init`.
 <!-- x-release-please-end -->
@@ -64,7 +64,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-rui = { git = "https://github.com/kintex-org/rust-ui", tag = "0.3.0" } # x-release-please-version
+rui = { git = "https://github.com/kintex-org/rust-ui", tag = "0.4.0" } # x-release-please-version
 ```
 
 Instead of the git dependency, a path dependency on a local

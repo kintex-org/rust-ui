@@ -7,13 +7,14 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use rui_core::FrameServices;
-use rui_core::access::AccessRole;
+use rui_core::access::{AccessAction, AccessRole};
 use rui_core::canvas::{CanvasContext, CanvasDraw};
 use rui_core::events::{
-    InputEvent, Key, KeyEvent, KeyState, NamedKey, PointerEvent, PointerPhase, ScrollEvent,
+    Event, InputEvent, Key, KeyEvent, KeyState, NamedKey, PointerEvent, PointerKind, PointerPhase,
+    ScrollEvent,
 };
 use rui_core::geom::{Insets, Point, Rect, Size};
-use rui_core::reactive::signal;
+use rui_core::reactive::{effect, on_cleanup, signal};
 use rui_core::scene::{Brush, GlyphRun, Layer, PositionedGlyph, Scene, SceneItem, SurfaceId};
 use rui_core::traits::{
     Affinity, CursorMovement, DeleteGranularity, EditorHandle, FontId, GlyphBitmap,
@@ -21,7 +22,7 @@ use rui_core::traits::{
     NodeLayout, ParagraphStyle, Preedit, SelectionMode, TextDecorationLine, TextEditor, TextError,
     TextHit, TextLayout, TextSelection, TextSpan, TextStyle, TextSystem,
 };
-use rui_core::tree::UiTree;
+use rui_core::tree::{NodeId, UiTree};
 use rui_core::view::{AnyView, Children, For, Show, canvas, div, surface, svg, text};
 use rui_style::{Class, ComputedStyle, Position, Rgba, TextAlign, Theme, parse_class};
 
@@ -674,6 +675,129 @@ fn for_list_focus_retained_on_reorder() {
 }
 
 #[test]
+fn for_row_effects_stop_when_row_is_removed() {
+    let items = signal(vec![1_u32, 2, 3]);
+    let trigger = signal(0_u32);
+    let runs = Rc::new(Cell::new(0_u32));
+    let runs_for_row = runs.clone();
+    let mut tree = UiTree::new();
+    let _root = tree.mount_view(For::new(
+        items,
+        |item| *item,
+        move |item| {
+            let runs = runs_for_row.clone();
+            let _effect = effect(move || {
+                let _ = trigger.get();
+                runs.set(runs.get() + 1);
+            });
+            text(format!("#{item}"))
+        },
+    ));
+    let mut layout = TestLayout::new();
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    assert_eq!(runs.get(), 3);
+    trigger.set(1);
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    assert_eq!(runs.get(), 6);
+
+    // Remove rows 2 and 3; only row 1 keeps its effect.
+    items.set(vec![1]);
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    let after_removal = runs.get();
+    trigger.set(2);
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    assert_eq!(
+        runs.get() - after_removal,
+        1,
+        "effects of removed rows must not run again"
+    );
+}
+
+#[test]
+fn for_row_cleanups_run_exactly_once() {
+    let items = signal(vec![1_u32, 2, 3]);
+    let cleaned = Rc::new(RefCell::new(Vec::<u32>::new()));
+    let cleaned_for_row = cleaned.clone();
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(For::new(
+        items,
+        |item| *item,
+        move |item| {
+            let key = *item;
+            let cleaned = cleaned_for_row.clone();
+            on_cleanup(move || cleaned.borrow_mut().push(key));
+            text(format!("#{key}"))
+        },
+    ));
+    let mut layout = TestLayout::new();
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    assert!(cleaned.borrow().is_empty());
+
+    // Removing row 2 runs its cleanup exactly once.
+    items.set(vec![1, 3]);
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    assert_eq!(cleaned.borrow().as_slice(), &[2]);
+
+    // Clearing the list runs the remaining cleanups in row order.
+    items.set(vec![]);
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    assert_eq!(cleaned.borrow().as_slice(), &[2, 1, 3]);
+
+    // Disposing the whole list must not run any cleanup a second time.
+    tree.remove_subtree(root);
+    assert_eq!(cleaned.borrow().as_slice(), &[2, 1, 3]);
+}
+
+#[test]
+fn for_reused_rows_keep_their_owner_across_reorder() {
+    let items = signal(vec![1_u32, 2, 3]);
+    let trigger = signal(0_u32);
+    let runs = Rc::new(RefCell::new(HashMap::<u32, u32>::new()));
+    let cleaned = Rc::new(RefCell::new(Vec::<u32>::new()));
+    let runs_for_row = runs.clone();
+    let cleaned_for_row = cleaned.clone();
+    let mut tree = UiTree::new();
+    let _root = tree.mount_view(For::new(
+        items,
+        |item| *item,
+        move |item| {
+            let key = *item;
+            let runs = runs_for_row.clone();
+            let cleaned = cleaned_for_row.clone();
+            let _effect = effect(move || {
+                let _ = trigger.get();
+                *runs.borrow_mut().entry(key).or_insert(0) += 1;
+            });
+            on_cleanup(move || cleaned.borrow_mut().push(key));
+            text(format!("#{key}"))
+        },
+    ));
+    let mut layout = TestLayout::new();
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    assert_eq!(runs.borrow().len(), 3);
+
+    // Reorder: [1,2,3] -> [3,1,2]. Reused rows keep their owner and state.
+    items.set(vec![3, 1, 2]);
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    assert!(cleaned.borrow().is_empty());
+    trigger.set(1);
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    for key in [1, 2, 3] {
+        assert_eq!(runs.borrow().get(&key), Some(&2), "row {key}");
+    }
+
+    // Remove row 1; rows 3 and 2 keep working, row 1 is cleaned up once.
+    items.set(vec![3, 2]);
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    assert_eq!(cleaned.borrow().as_slice(), &[1]);
+    trigger.set(2);
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    assert_eq!(runs.borrow().get(&1), Some(&2), "removed row must not run");
+    assert_eq!(runs.borrow().get(&3), Some(&3));
+    assert_eq!(runs.borrow().get(&2), Some(&3));
+}
+
+#[test]
 fn scroll_offset_does_not_trigger_layout() {
     let mut tree = UiTree::new();
     let root = tree.mount_view(
@@ -853,6 +977,50 @@ fn scroll_offset_clamped_when_content_shrinks() {
     items.set(vec![1, 2]);
     frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
     assert_eq!(tree.scroll_offset(root).y, 0.0);
+}
+
+/// An app loads the next page from an effect on the scroll metrics. Appending
+/// below the viewport must neither move the offset nor load a second time.
+#[test]
+fn appending_at_the_scrolled_end_keeps_the_offset() {
+    let items = signal((1..=4_u32).collect::<Vec<_>>());
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(
+        div()
+            .class(cls("w-[200px] h-[100px] overflow-y-auto"))
+            .child(For::new(
+                items,
+                |item| *item,
+                |item| {
+                    div()
+                        .class(cls("w-[200px] h-[50px]"))
+                        .child(text(format!("{item}")))
+                },
+            )),
+    );
+    let metrics = tree.handle().scroll_metrics(root);
+    let loads = Rc::new(Cell::new(0_u32));
+    let counted = Rc::clone(&loads);
+    let _load_more = effect(move || {
+        let metrics = metrics.get();
+        let near_end = metrics.offset.y + metrics.viewport.height + 20.0 >= metrics.content.height;
+        if metrics.offset.y > 0.0 && near_end {
+            counted.set(counted.get() + 1);
+            items.update(|items| items.extend(5..=8));
+        }
+    });
+    let mut layout = TestLayout::new();
+    let size = Size::new(800.0, 600.0);
+    frame(&mut tree, &mut layout, size);
+    assert_eq!(loads.get(), 0, "nothing loads before the user scrolls");
+
+    tree.handle_event(scroll_event(1000.0));
+    frame(&mut tree, &mut layout, size);
+    frame(&mut tree, &mut layout, size);
+
+    assert_eq!(loads.get(), 1);
+    assert_eq!(tree.scroll_offset(root).y, 100.0);
+    assert_eq!(metrics.get().content.height, 400.0);
 }
 
 #[test]
@@ -3896,4 +4064,296 @@ fn backdrop_blur_cached_under_clip_matches_uncached_scene() {
         "the clipped backdrop-blur element is served from the cache"
     );
     assert_eq!(count_scene_blurs(&cached_scene, true), 1);
+}
+
+fn touch(phase: PointerPhase, x: f32, y: f32, delta: Point) -> InputEvent {
+    let mut event = PointerEvent::new(phase, Point::new(x, y));
+    event.kind = PointerKind::Touch;
+    event.delta = delta;
+    InputEvent::Pointer(event)
+}
+
+/// Mounts a scroll container with 200px of content in a 100px viewport and
+/// frames it once so the scroll metrics are computed.
+fn touch_scroll_container(
+    configure: impl FnOnce(rui_core::view::Element) -> rui_core::view::Element,
+) -> (UiTree, NodeId, TestLayout) {
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(configure(
+        div()
+            .class(cls("w-[200px] h-[100px] overflow-y-auto"))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("a")))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("b")))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("c")))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("d"))),
+    ));
+    let mut layout = TestLayout::new();
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    (tree, root, layout)
+}
+
+#[test]
+fn scroll_moves_publish_bare_moves_instead_of_full_access_nodes() {
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(
+        div()
+            .class(cls("w-[200px] h-[100px] overflow-y-auto"))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("a")))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("b")))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("c")))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("d"))),
+    );
+    let mut layout = TestLayout::new();
+    let mut frame = |tree: &mut UiTree| {
+        let mut text = NoText;
+        let mut services = FrameServices::new(&mut layout, &mut text);
+        tree.frame(&mut services, Size::new(800.0, 600.0), 1.0, Instant::now())
+    };
+    let first = frame(&mut tree);
+    assert!(!first.a11y.nodes.is_empty());
+    assert!(first.a11y.moved.is_empty());
+
+    tree.handle_event(scroll_event(40.0));
+    let second = frame(&mut tree);
+    // A pure scroll moves the published nodes below the container; none of
+    // them is cloned into the update.
+    assert!(
+        second.a11y.nodes.is_empty(),
+        "a pure scroll clones no access nodes"
+    );
+    assert!(
+        !second.a11y.moved.is_empty(),
+        "the scrolled nodes are reported as moves"
+    );
+    for (id, bounds) in &second.a11y.moved {
+        assert_eq!(
+            tree.visual_bounds(*id),
+            Some(*bounds),
+            "the move carries the node's new window bounds"
+        );
+    }
+    // The scrolled container itself did not move.
+    assert!(!second.a11y.moved.iter().any(|(id, _)| *id == root));
+}
+
+#[test]
+fn scroll_reuses_cached_paint_bounds_of_unchanged_rows() {
+    let red = color_of_bg("bg-red-500");
+    let mut tree = UiTree::new();
+    tree.mount_view(
+        div()
+            .class(cls("w-[200px] h-[100px] overflow-y-auto"))
+            .children((0..20).map(|index| {
+                div()
+                    .class(cls("w-[200px] h-[50px] bg-red-500"))
+                    .child(text(format!("row {index}")))
+            })),
+    );
+    let mut layout = TestLayout::new();
+    let size = Size::new(200.0, 100.0);
+    let mut frame = |tree: &mut UiTree| {
+        let mut text = NoText;
+        let mut services = FrameServices::new(&mut layout, &mut text);
+        tree.frame(&mut services, size, 1.0, Instant::now())
+    };
+    let handle = tree.handle();
+    let first = frame(&mut tree);
+    let first_evaluations = handle.paint_bounds_count();
+    let node_count = tree.nodes().count() as u64;
+    assert!(
+        first_evaluations > node_count / 2,
+        "the first frame evaluates the rows: {first_evaluations} for {node_count} nodes"
+    );
+    assert_eq!(count_quad_fill(&first.scene, red), 2, "two rows fit");
+
+    tree.handle_event(scroll_event(40.0));
+    let before = handle.paint_bounds_count();
+    let second = frame(&mut tree);
+    let evaluations = handle.paint_bounds_count() - before;
+    assert!(
+        evaluations * 8 < first_evaluations,
+        "a scroll re-evaluates only what changed, not every row: {evaluations} evaluations against {first_evaluations} in the first frame"
+    );
+    assert_eq!(count_quad_fill(&second.scene, red), 3, "three rows show");
+
+    // Scrolling back reproduces the first scene exactly, so the reused
+    // bounds never culled a visible row or kept a hidden one.
+    tree.handle_event(scroll_event(-40.0));
+    let third = frame(&mut tree);
+    assert_eq!(third.scene, first.scene);
+}
+
+#[test]
+fn touch_drag_scrolls_an_unclaimed_container_without_click() {
+    let clicks = Rc::new(Cell::new(0_u32));
+    let clicks_clone = clicks.clone();
+    let (mut tree, root, _layout) = touch_scroll_container(|div| {
+        div.on(Event::Click, move |_cx| {
+            clicks_clone.set(clicks_clone.get() + 1)
+        })
+    });
+
+    // Finger down inside the container, then a drag upward beyond the slop.
+    tree.handle_event(touch(PointerPhase::Down, 100.0, 80.0, Point::ZERO));
+    tree.handle_event(touch(
+        PointerPhase::Move,
+        100.0,
+        70.0,
+        Point::new(0.0, -10.0),
+    ));
+    tree.handle_event(touch(
+        PointerPhase::Move,
+        100.0,
+        50.0,
+        Point::new(0.0, -20.0),
+    ));
+    assert_eq!(
+        tree.scroll_offset(root).y,
+        30.0,
+        "the content follows the finger: dragging up scrolls toward the end"
+    );
+
+    // The release ends the scroll gesture without a click.
+    tree.handle_event(touch(PointerPhase::Up, 100.0, 50.0, Point::ZERO));
+    assert_eq!(clicks.get(), 0, "a touch scroll must not end in a click");
+}
+
+#[test]
+fn touch_tap_and_small_move_still_click() {
+    let clicks = Rc::new(Cell::new(0_u32));
+    let clicks_clone = clicks.clone();
+    let (mut tree, root, _layout) = touch_scroll_container(|div| {
+        div.on(Event::Click, move |_cx| {
+            clicks_clone.set(clicks_clone.get() + 1)
+        })
+    });
+
+    // A tap without movement clicks.
+    tree.handle_event(touch(PointerPhase::Down, 100.0, 25.0, Point::ZERO));
+    tree.handle_event(touch(PointerPhase::Up, 100.0, 25.0, Point::ZERO));
+    assert_eq!(clicks.get(), 1, "a tap still clicks");
+
+    // A move below the touch slop still counts as a tap and does not scroll.
+    tree.handle_event(touch(PointerPhase::Down, 100.0, 25.0, Point::ZERO));
+    tree.handle_event(touch(
+        PointerPhase::Move,
+        100.0,
+        20.0,
+        Point::new(0.0, -5.0),
+    ));
+    tree.handle_event(touch(PointerPhase::Up, 100.0, 20.0, Point::ZERO));
+    assert_eq!(clicks.get(), 2, "a move below the touch slop still clicks");
+    assert_eq!(tree.scroll_offset(root).y, 0.0);
+}
+
+#[test]
+fn touch_drag_on_a_claimed_press_does_not_scroll() {
+    // A default-prevented press claims the touch.
+    let (mut tree, root, _layout) =
+        touch_scroll_container(|div| div.on(Event::Press, |cx| cx.prevent_default()));
+    tree.handle_event(touch(PointerPhase::Down, 100.0, 80.0, Point::ZERO));
+    tree.handle_event(touch(
+        PointerPhase::Move,
+        100.0,
+        40.0,
+        Point::new(0.0, -40.0),
+    ));
+    assert_eq!(
+        tree.scroll_offset(root),
+        Point::ZERO,
+        "a default-prevented press claims the touch"
+    );
+
+    // A press that captures the pointer claims the touch.
+    let (mut tree, root, _layout) =
+        touch_scroll_container(|div| div.on(Event::Press, |cx| cx.capture_pointer()));
+    tree.handle_event(touch(PointerPhase::Down, 100.0, 80.0, Point::ZERO));
+    tree.handle_event(touch(
+        PointerPhase::Move,
+        100.0,
+        40.0,
+        Point::new(0.0, -40.0),
+    ));
+    assert_eq!(
+        tree.scroll_offset(root),
+        Point::ZERO,
+        "a captured press claims the touch"
+    );
+
+    // A drag handler claims the touch.
+    let (mut tree, root, _layout) =
+        touch_scroll_container(|div| div.on(Event::DragStart, |_cx| {}));
+    tree.handle_event(touch(PointerPhase::Down, 100.0, 80.0, Point::ZERO));
+    tree.handle_event(touch(
+        PointerPhase::Move,
+        100.0,
+        40.0,
+        Point::new(0.0, -40.0),
+    ));
+    assert_eq!(
+        tree.scroll_offset(root),
+        Point::ZERO,
+        "a running drag handler claims the touch"
+    );
+}
+
+#[test]
+fn access_scroll_actions_run_the_scroll_chain() {
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(
+        div()
+            .class(cls("w-[200px] h-[100px] overflow-y-auto"))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("a")))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("b")))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("c")))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("d"))),
+    );
+    let mut layout = TestLayout::new();
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    assert_eq!(tree.scroll_offset(root), Point::ZERO);
+
+    // ScrollDown scrolls like a wheel event, without any pointer input.
+    assert!(tree.access_action(root, AccessAction::ScrollDown));
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    assert_eq!(tree.scroll_offset(root).y, 40.0);
+
+    assert!(tree.access_action(root, AccessAction::ScrollDown));
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    assert_eq!(tree.scroll_offset(root).y, 80.0);
+
+    assert!(tree.access_action(root, AccessAction::ScrollUp));
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    assert_eq!(tree.scroll_offset(root).y, 40.0);
+}
+
+#[test]
+fn access_scroll_action_respects_prevent_default() {
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(
+        div()
+            .class(cls("w-[200px] h-[100px] overflow-y-auto"))
+            .on(Event::Scroll, |cx| cx.prevent_default())
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("a")))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("b")))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("c"))),
+    );
+    let mut layout = TestLayout::new();
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+
+    // The handler ran, so the action reports handled, but nothing scrolled.
+    assert!(tree.access_action(root, AccessAction::ScrollDown));
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    assert_eq!(tree.scroll_offset(root), Point::ZERO);
+}
+
+#[test]
+fn access_scroll_action_reports_false_when_nothing_scrolls() {
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(div().class(cls("w-[200px] h-[100px]")));
+    let mut layout = TestLayout::new();
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+
+    // No scrollable container and no handler: the action was not handled.
+    assert!(!tree.access_action(root, AccessAction::ScrollDown));
+    assert_eq!(tree.scroll_offset(root), Point::ZERO);
 }

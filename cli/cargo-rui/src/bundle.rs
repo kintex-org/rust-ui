@@ -177,7 +177,7 @@ pub fn bundle(ctx: &Context, args: &[String]) -> Result<CommandOutput, Error> {
         None
     };
 
-    let root = std::fs::canonicalize(ctx.root()).map_err(|error| {
+    let root = crate::paths::canonicalize(ctx.root()).map_err(|error| {
         Error::new(
             codes::NOT_INITIALIZED,
             format!(
@@ -713,7 +713,7 @@ fn command_json(command: &CommandSpec) -> Json {
 }
 
 fn display_path(root: &Path, path: &Path) -> String {
-    let root_abs = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let root_abs = crate::paths::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     if let Ok(relative) = path.strip_prefix(&root_abs) {
         let rendered = project::slash_path(relative);
         return if rendered.is_empty() {

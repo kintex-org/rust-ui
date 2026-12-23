@@ -48,14 +48,14 @@ Add the framework to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-rui = { git = "https://github.com/kintex-org/rust-ui", tag = "0.3.0" }
+rui = { git = "https://github.com/kintex-org/rust-ui", tag = "0.4.0" }
 ```
 
 Install the CLI, or download a binary from the
 [releases](https://github.com/kintex-org/rust-ui/releases):
 
 ```bash
-cargo install --git https://github.com/kintex-org/rust-ui --tag 0.3.0 --locked cargo-rui
+cargo install --git https://github.com/kintex-org/rust-ui --tag 0.4.0 --locked cargo-rui
 ```
 
 <!-- x-release-please-end -->
@@ -87,14 +87,27 @@ and ibus have not been tested by hand on any platform. The
 [acceptance record](docs/content/5.reference/acceptance.md) lists every check and
 its evidence.
 
-## Reference apps
+## Apps
 
-| Agent desktop | Editor shell |
+| [git-client](apps/README.md#git-client) | [notes](apps/README.md#notes) |
 | --- | --- |
-| ![Chat app with projects, threads and a code block](apps/agent-desktop/tests/snapshots/agent-desktop/dark.png) | ![Editor with a 3D viewport, hierarchy and inspector](apps/editor-shell/tests/snapshots/editor-shell/dark.png) |
+| ![Git client with staged and unstaged files and a highlighted diff](apps/git-client/tests/snapshots/changes-dark.png) | ![Markdown notes with a folder tree, tabs, the source and its preview](apps/notes/tests/snapshots/split-light.png) |
 
-Run one from a checkout with `cargo run -p showcase`, `agent-desktop` or
-`editor-shell`. [apps/README.md](apps/README.md) describes all of them, and
+| [system-monitor](apps/README.md#system-monitor) | [showcase](apps/README.md#showcase) |
+| --- | --- |
+| ![System monitor with CPU, memory and load charts, a process table and details](apps/system-monitor/tests/snapshots/system-monitor/dark.png) | ![Component gallery in the dark theme](apps/showcase/tests/snapshots/dark.png) |
+
+The pictures are the snapshot goldens of the apps, rendered from test data. Run
+an app from a checkout:
+
+```bash
+cargo run --release -p git-client -- /path/to/repo
+cargo run --release -p notes -- /path/to/folder
+cargo run --release -p system-monitor
+cargo run -p showcase
+```
+
+[apps/README.md](apps/README.md) says what each one does and where it stops, and
 [registry/](registry/README.md) holds the copy-paste components and blocks.
 
 ## Crates

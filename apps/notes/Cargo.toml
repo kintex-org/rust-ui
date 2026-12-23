@@ -1,0 +1,15 @@
+[package]
+name = "notes"
+description = "A Markdown notes app that works directly on a folder of .md files"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rui = { workspace = true, features = ["icons", "code", "code-all", "markdown"] }

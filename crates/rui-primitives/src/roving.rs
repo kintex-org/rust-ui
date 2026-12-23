@@ -26,13 +26,14 @@
 //! assert_eq!(group.navigate("one", &arrow), Some(String::from("two")));
 //! ```
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
 use rui_core::events::{Key, KeyEvent, KeyState, NamedKey};
-use rui_core::reactive::{IntoProp, Prop, Signal, signal};
+use rui_core::reactive::{IntoProp, Prop, Signal, signal, use_context};
+use rui_core::tree::BoundsVersion;
 use rui_core::view::NodeRef;
 
 /// Unique token source for item registrations.
@@ -210,6 +211,61 @@ struct RovingGroupInner {
     direction: Direction,
     loops: bool,
     search: RefCell<SearchState>,
+    /// Bumped on every registration change; keys the ordered cache.
+    revision: Cell<u64>,
+    /// Publish version of the tree, captured from the context at creation.
+    /// Without a tree context no version exists and the ordered snapshot is
+    /// rebuilt on every call.
+    bounds_version: Option<Signal<u64>>,
+    /// Document-ordered snapshot, rebuilt when the revision or the publish
+    /// version changes.
+    cache: RefCell<Option<ItemsCache>>,
+}
+
+/// Document-ordered snapshot of the registered items.
+struct ItemsCache {
+    revision: u64,
+    version: u64,
+    ordered: Vec<RovingItem>,
+}
+
+/// Counters for the cost of group scans, asserted by the performance
+/// regression tests instead of wall-clock time.
+#[cfg(test)]
+pub(crate) mod test_counters {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CALLS: Cell<usize> = const { Cell::new(0) };
+        static ITEM_CLONES: Cell<usize> = const { Cell::new(0) };
+        static SORT_RUNS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn add_call() {
+        CALLS.with(|value| value.set(value.get() + 1));
+    }
+
+    pub(crate) fn add_item_clones(count: usize) {
+        ITEM_CLONES.with(|value| value.set(value.get() + count));
+    }
+
+    pub(crate) fn add_sort_run() {
+        SORT_RUNS.with(|value| value.set(value.get() + 1));
+    }
+
+    pub(crate) fn snapshot() -> (usize, usize, usize) {
+        (
+            CALLS.with(Cell::get),
+            ITEM_CLONES.with(Cell::get),
+            SORT_RUNS.with(Cell::get),
+        )
+    }
+
+    pub(crate) fn reset() {
+        CALLS.with(|value| value.set(0));
+        ITEM_CLONES.with(|value| value.set(0));
+        SORT_RUNS.with(|value| value.set(0));
+    }
 }
 
 /// Accumulated type-ahead query and the time it was last extended.
@@ -275,6 +331,9 @@ impl RovingGroup {
                     query: String::new(),
                     at: None,
                 }),
+                revision: Cell::new(0),
+                bounds_version: use_context::<BoundsVersion>().map(|version| version.0),
+                cache: RefCell::new(None),
             }),
         }
     }
@@ -324,6 +383,9 @@ impl RovingGroup {
     /// assert!(group.contains("a"));
     /// ```
     pub fn register(&self, item: RovingItem) {
+        self.inner
+            .revision
+            .set(self.inner.revision.get().wrapping_add(1));
         self.inner.items.update(|items| {
             match items
                 .iter()
@@ -354,6 +416,9 @@ impl RovingGroup {
     /// ```
     pub fn unregister(&self, token: u64) {
         self.inner
+            .revision
+            .set(self.inner.revision.get().wrapping_add(1));
+        self.inner
             .items
             .update(|items| items.retain(|item| item.token != token));
     }
@@ -383,19 +448,85 @@ impl RovingGroup {
     /// mounting and the next frame some references have none, and sorting
     /// that partial order can panic. Until all positions are known, the
     /// registration order decides.
+    ///
+    /// The snapshot is served from a cache that is rebuilt only when the
+    /// registrations or the published positions change, so calling this per
+    /// item stays cheap. See [`RovingGroup::with_items`] for the lending
+    /// variant.
     pub(crate) fn items(&self) -> Vec<RovingItem> {
-        let mut items = self.inner.items.get();
-        let all_positioned = items
-            .iter()
-            .all(|item| item.node.document_order(&item.node).is_some());
-        if all_positioned {
-            items.sort_by(|a, b| {
-                a.node
-                    .document_order(&b.node)
-                    .unwrap_or(std::cmp::Ordering::Equal)
+        self.with_items(|items| items.to_vec())
+    }
+
+    /// Runs `f` with the registered items in document order, lending the
+    /// cached snapshot instead of cloning it.
+    ///
+    /// The snapshot is rebuilt when the registrations change or the tree
+    /// republishes bounds and document order (read through the
+    /// [`BoundsVersion`] context, which also keeps reactive readers fresh
+    /// when keyed lists move nodes without any signal changing). Until the
+    /// first frame has published positions, the registration order is lent
+    /// directly. Without a tree context no publish version exists and the
+    /// snapshot is rebuilt on every call.
+    pub(crate) fn with_items<R>(&self, f: impl FnOnce(&[RovingItem]) -> R) -> R {
+        #[cfg(test)]
+        test_counters::add_call();
+        let Some(version_signal) = self.inner.bounds_version else {
+            // No tree context, so no publish version exists: rebuild on every
+            // call, exactly like before the cache existed.
+            let mut items = self.inner.items.get();
+            #[cfg(test)]
+            test_counters::add_item_clones(items.len());
+            let all_positioned = items
+                .iter()
+                .all(|item| item.node.document_order(&item.node).is_some());
+            if all_positioned {
+                #[cfg(test)]
+                test_counters::add_sort_run();
+                items.sort_by(|a, b| {
+                    a.node
+                        .document_order(&b.node)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            }
+            return f(&items);
+        };
+        let version = version_signal.get();
+        if version == 0 {
+            // No frame has published positions yet: the registration order is
+            // the document order, so lend the registered items directly.
+            return self.inner.items.with(|items| f(items));
+        }
+        let revision = self.inner.revision.get();
+        let valid = self
+            .inner
+            .cache
+            .borrow()
+            .as_ref()
+            .is_some_and(|cache| cache.revision == revision && cache.version == version);
+        if !valid {
+            let mut items = self.inner.items.get();
+            #[cfg(test)]
+            test_counters::add_item_clones(items.len());
+            let all_positioned = items
+                .iter()
+                .all(|item| item.node.document_order(&item.node).is_some());
+            if all_positioned {
+                #[cfg(test)]
+                test_counters::add_sort_run();
+                items.sort_by(|a, b| {
+                    a.node
+                        .document_order(&b.node)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            }
+            *self.inner.cache.borrow_mut() = Some(ItemsCache {
+                revision,
+                version,
+                ordered: items,
             });
         }
-        items
+        let cache = self.inner.cache.borrow();
+        f(&cache.as_ref().expect("cache filled above").ordered)
     }
 
     /// Focuses the item with the given value when it exists and is enabled.
@@ -632,10 +763,47 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use rui_core::events::{InputEvent, Key, KeyEvent, KeyState, Modifiers, NamedKey, WindowEvent};
-    use rui_core::view::{NodeRef, div};
+    use rui_core::view::{Children, NodeRef, div};
     use rui_test::Harness;
 
     use super::*;
+
+    #[test]
+    fn attribute_reads_share_one_group_scan() {
+        // Reading the attributes of every item, like the style and
+        // accessibility pipeline does each frame, must not scan the group
+        // once per item: the tab stop is computed once per group in a memo
+        // and the ordered snapshot is cached.
+        const ITEMS: usize = 64;
+        let mut harness = Harness::new();
+        let mut items = Children::new();
+        for index in 0..ITEMS {
+            items = items.child(crate::menu::Item(
+                crate::menu::ItemProps::builder()
+                    .value(format!("item-{index}"))
+                    .label(format!("Item {index}"))
+                    .test_id(format!("item-{index}"))
+                    .build(),
+            ));
+        }
+        harness.mount(crate::menu::Root(
+            crate::menu::RootProps::builder()
+                .children(Children::new().child(crate::menu::Content(
+                    crate::menu::ContentProps::builder().children(items).build(),
+                )))
+                .build(),
+        ));
+        test_counters::reset();
+        for node in harness.tree().nodes() {
+            let _ = node.attributes();
+        }
+        let (calls, clones, sorts) = test_counters::snapshot();
+        assert!(
+            calls <= 4,
+            "reading every item's attributes scans the group at most a few times, \
+             got {calls} calls, {clones} clones, {sorts} sorts"
+        );
+    }
 
     fn pressed(key: Key) -> KeyEvent {
         KeyEvent::new(key, KeyState::Pressed)

@@ -293,6 +293,17 @@ impl AccessTree {
             }
         }
 
+        for (id, bounds) in update.moved {
+            self.visit();
+            // A pure move changes no structure, only the stored bounds; the
+            // node is re-emitted with them. The core only moves nodes it
+            // published before, so a missing node is ignored.
+            if let Some(node) = self.nodes.get_mut(&id) {
+                node.bounds = bounds;
+                self.dirty.insert(id);
+            }
+        }
+
         // A set focus wins over a clear when updates from two roots are merged.
         if update.focus_cleared {
             self.focus = None;
@@ -950,6 +961,7 @@ mod tests {
         let mut root = AccessNode::new(NodeId(1), AccessRole::Window);
         root.children = vec![NodeId(7)];
         tree.apply(AccessUpdate {
+            moved: Vec::new(),
             nodes: vec![root, AccessNode::new(NodeId(7), AccessRole::TextInput)],
             removed: Vec::new(),
             focus: None,
@@ -970,6 +982,7 @@ mod tests {
         let mut invalid_field = AccessNode::new(NodeId(7), AccessRole::TextInput);
         invalid_field.invalid = Some(AccessInvalid::True);
         tree.apply(AccessUpdate {
+            moved: Vec::new(),
             nodes: vec![invalid_field],
             removed: Vec::new(),
             focus: None,
@@ -986,6 +999,61 @@ mod tests {
                 .invalid(),
             Some(Invalid::True)
         );
+    }
+
+    #[test]
+    fn apply_moves_updates_stored_bounds_and_reemits_the_node() {
+        let mut tree = AccessTree::new(1.0);
+        let mut root = AccessNode::new(NodeId(1), AccessRole::Window);
+        root.children = vec![NodeId(2)];
+        let mut child = AccessNode::new(NodeId(2), AccessRole::Button).with_label("Move");
+        child.bounds = CoreRect::new(0.0, 0.0, 10.0, 10.0);
+        tree.apply(AccessUpdate {
+            moved: Vec::new(),
+            nodes: vec![root, child],
+            removed: Vec::new(),
+            focus: None,
+            focus_cleared: false,
+        });
+        let _ = tree.full_update(AccessKitNodeId(1));
+
+        tree.apply(AccessUpdate {
+            moved: vec![(NodeId(2), CoreRect::new(0.0, 40.0, 10.0, 10.0))],
+            nodes: Vec::new(),
+            removed: Vec::new(),
+            focus: None,
+            focus_cleared: false,
+        });
+        // The stored node keeps its data and takes the new bounds.
+        let stored = tree.nodes.get(&NodeId(2)).expect("stored child");
+        assert_eq!(stored.bounds, CoreRect::new(0.0, 40.0, 10.0, 10.0));
+        assert_eq!(stored.label.as_deref(), Some("Move"));
+        // The move re-emits the node with the new bounds.
+        let updated = tree.incremental_update(AccessKitNodeId(1));
+        let emitted = updated
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == AccessKitNodeId(2))
+            .expect("the moved node is re-emitted");
+        assert_eq!(
+            emitted.1.bounds(),
+            Some(Rect {
+                x0: 0.0,
+                y0: 40.0,
+                x1: 10.0,
+                y1: 50.0
+            })
+        );
+        assert_eq!(emitted.1.label(), Some("Move"));
+        // A move for a node the tree does not hold is ignored.
+        tree.apply(AccessUpdate {
+            moved: vec![(NodeId(9), CoreRect::new(0.0, 0.0, 1.0, 1.0))],
+            nodes: Vec::new(),
+            removed: Vec::new(),
+            focus: None,
+            focus_cleared: false,
+        });
+        assert!(!tree.nodes.contains_key(&NodeId(9)));
     }
 
     #[test]
@@ -1048,6 +1116,7 @@ mod tests {
         let mut root = AccessNode::new(NodeId(1), AccessRole::Window);
         root.children = vec![NodeId(7)];
         tree.apply(AccessUpdate {
+            moved: Vec::new(),
             nodes: vec![root, field, run.clone()],
             ..AccessUpdate::default()
         });
@@ -1152,6 +1221,7 @@ mod tests {
         root.children = vec![NodeId(2)];
         let child = AccessNode::new(NodeId(2), AccessRole::Button);
         tree.apply(AccessUpdate {
+            moved: Vec::new(),
             nodes: vec![root, child],
             removed: Vec::new(),
             focus: Some(NodeId(2)),
@@ -1162,6 +1232,7 @@ mod tests {
         assert_eq!(initial.focus, AccessKitNodeId(2));
 
         tree.apply(AccessUpdate {
+            moved: Vec::new(),
             nodes: Vec::new(),
             removed: vec![NodeId(2)],
             focus: None,
@@ -1180,6 +1251,7 @@ mod tests {
         let mut root = AccessNode::new(NodeId(1), AccessRole::Window);
         root.children = vec![NodeId(2)];
         tree.apply(AccessUpdate {
+            moved: Vec::new(),
             nodes: vec![root, AccessNode::new(NodeId(2), AccessRole::Button)],
             removed: Vec::new(),
             focus: Some(NodeId(2)),
@@ -1189,6 +1261,7 @@ mod tests {
 
         // This is the merged shape when the main root clears and the overlay is idle.
         tree.apply(AccessUpdate {
+            moved: Vec::new(),
             nodes: Vec::new(),
             removed: Vec::new(),
             focus: None,
@@ -1198,6 +1271,7 @@ mod tests {
         assert_eq!(update.focus, AccessKitNodeId(1));
 
         tree.apply(AccessUpdate {
+            moved: Vec::new(),
             nodes: Vec::new(),
             removed: Vec::new(),
             focus: Some(NodeId(2)),
@@ -1231,6 +1305,7 @@ mod tests {
         let mut root = AccessNode::new(NodeId(1), AccessRole::Window);
         root.children = vec![NodeId(2), NodeId(3)];
         tree.apply(AccessUpdate {
+            moved: Vec::new(),
             nodes: vec![
                 root,
                 AccessNode::new(NodeId(2), AccessRole::Button),
@@ -1246,6 +1321,7 @@ mod tests {
         let mut root = AccessNode::new(NodeId(1), AccessRole::Window).with_label("current");
         root.children = vec![NodeId(3), NodeId(4)];
         tree.apply(AccessUpdate {
+            moved: Vec::new(),
             nodes: vec![root, AccessNode::new(NodeId(4), AccessRole::Button)],
             removed: vec![NodeId(2)],
             focus: None,
@@ -1271,6 +1347,7 @@ mod tests {
     fn multiple_roots_get_a_synthetic_window() {
         let mut tree = AccessTree::new(1.0);
         tree.apply(AccessUpdate {
+            moved: Vec::new(),
             nodes: vec![
                 AccessNode::new(NodeId(1), AccessRole::Document),
                 AccessNode::new(NodeId(2), AccessRole::Document),
@@ -1375,6 +1452,7 @@ mod tests {
             nodes.push(node);
         }
         tree.apply(AccessUpdate {
+            moved: Vec::new(),
             nodes,
             removed: Vec::new(),
             focus: None,
@@ -1390,6 +1468,7 @@ mod tests {
         // reader is active; no full reconcile runs.
         let leaf = AccessNode::new(NodeId(N), AccessRole::Generic).with_label("leaf");
         tree.apply(AccessUpdate {
+            moved: Vec::new(),
             nodes: vec![leaf],
             removed: Vec::new(),
             focus: None,
@@ -1402,6 +1481,7 @@ mod tests {
         // Adding a second root updates the root metadata incrementally.
         tree.visits.set(0);
         tree.apply(AccessUpdate {
+            moved: Vec::new(),
             nodes: vec![AccessNode::new(NodeId(N + 1), AccessRole::Generic)],
             removed: Vec::new(),
             focus: None,
@@ -1416,6 +1496,7 @@ mod tests {
         // Removing it again stays proportional as well.
         tree.visits.set(0);
         tree.apply(AccessUpdate {
+            moved: Vec::new(),
             nodes: Vec::new(),
             removed: vec![NodeId(N + 1)],
             focus: None,
@@ -1440,6 +1521,7 @@ mod tests {
         tree.visits.set(0);
         let leaf = AccessNode::new(NodeId(N), AccessRole::Generic).with_label("again");
         tree.apply(AccessUpdate {
+            moved: Vec::new(),
             nodes: vec![leaf],
             removed: Vec::new(),
             focus: None,
@@ -1455,6 +1537,7 @@ mod tests {
         let mut root = AccessNode::new(NodeId(1), AccessRole::Generic);
         root.children = vec![NodeId(2), NodeId(N)];
         tree.apply(AccessUpdate {
+            moved: Vec::new(),
             nodes: vec![root],
             removed: Vec::new(),
             focus: None,
@@ -1477,6 +1560,7 @@ mod tests {
             node
         };
         tree.apply(AccessUpdate {
+            moved: Vec::new(),
             nodes: vec![node(1, &[2, 4]), node(2, &[3]), node(3, &[]), node(4, &[])],
             removed: Vec::new(),
             focus: None,
@@ -1486,6 +1570,7 @@ mod tests {
         tree.visits.set(0);
 
         tree.apply(AccessUpdate {
+            moved: Vec::new(),
             nodes: vec![node(4, &[3])],
             removed: Vec::new(),
             focus: None,
@@ -1514,6 +1599,7 @@ mod tests {
         };
         let mut dangling = AccessTree::new(1.0);
         dangling.apply(AccessUpdate {
+            moved: Vec::new(),
             nodes: vec![node(1, &[2, 99]), node(2, &[])],
             removed: Vec::new(),
             focus: None,
@@ -1526,6 +1612,7 @@ mod tests {
 
         let mut cycle = AccessTree::new(1.0);
         cycle.apply(AccessUpdate {
+            moved: Vec::new(),
             nodes: vec![node(1, &[2]), node(2, &[1])],
             removed: Vec::new(),
             focus: None,
@@ -1544,6 +1631,7 @@ mod tests {
         let mut tree = AccessTree::new(1.0);
         assert_eq!(tree.root, None, "an initial empty tree has no root");
         tree.apply(AccessUpdate {
+            moved: Vec::new(),
             nodes: vec![AccessNode::new(NodeId(1), AccessRole::Generic)],
             removed: Vec::new(),
             focus: None,
@@ -1552,6 +1640,7 @@ mod tests {
         assert_eq!(tree.pending_update(AccessKitNodeId(1)).nodes.len(), 1);
 
         tree.apply(AccessUpdate {
+            moved: Vec::new(),
             nodes: Vec::new(),
             removed: vec![NodeId(1)],
             focus: None,
@@ -1575,6 +1664,7 @@ mod tests {
         let mut root = AccessNode::new(NodeId(1), AccessRole::Generic);
         root.children = vec![NodeId(2)];
         tree.apply(AccessUpdate {
+            moved: Vec::new(),
             nodes: vec![root, AccessNode::new(NodeId(2), AccessRole::Generic)],
             removed: Vec::new(),
             focus: None,
@@ -1583,6 +1673,7 @@ mod tests {
         tree.pending_update(AccessKitNodeId(1));
 
         tree.apply(AccessUpdate {
+            moved: Vec::new(),
             nodes: Vec::new(),
             removed: vec![NodeId(2)],
             focus: Some(NodeId(2)),
@@ -1601,6 +1692,7 @@ mod tests {
         let mut root = AccessNode::new(NodeId(1), AccessRole::Generic);
         root.children = vec![NodeId(2), NodeId(2)];
         tree.apply(AccessUpdate {
+            moved: Vec::new(),
             nodes: vec![root, AccessNode::new(NodeId(2), AccessRole::Generic)],
             removed: Vec::new(),
             focus: None,
@@ -1708,6 +1800,7 @@ mod tests {
                         .map(|&node| model_node(node, &alive, &parent, &labels))
                         .collect();
                     tree.apply(AccessUpdate {
+                        moved: Vec::new(),
                         nodes,
                         removed: Vec::new(),
                         focus: None,
@@ -1749,6 +1842,7 @@ mod tests {
                         focus_cleared = true;
                     }
                     tree.apply(AccessUpdate {
+                        moved: Vec::new(),
                         nodes,
                         removed: subtree.iter().map(|&node| NodeId(node)).collect(),
                         focus: None,
@@ -1767,6 +1861,7 @@ mod tests {
                         Some(target) => {
                             model_focus = Some(target);
                             tree.apply(AccessUpdate {
+                                moved: Vec::new(),
                                 nodes: Vec::new(),
                                 removed: Vec::new(),
                                 focus: Some(NodeId(target)),
@@ -1776,6 +1871,7 @@ mod tests {
                         None => {
                             model_focus = None;
                             tree.apply(AccessUpdate {
+                                moved: Vec::new(),
                                 nodes: Vec::new(),
                                 removed: Vec::new(),
                                 focus: None,
@@ -1793,6 +1889,7 @@ mod tests {
                 .map(|node| model_node(node, &alive, &parent, &labels))
                 .collect();
             rebuild.apply(AccessUpdate {
+                moved: Vec::new(),
                 nodes: all,
                 removed: Vec::new(),
                 focus: model_focus.map(NodeId),
@@ -1825,6 +1922,7 @@ mod tests {
             .map(|node| model_node(node, &alive, &parent, &labels))
             .collect();
         rebuild.apply(AccessUpdate {
+            moved: Vec::new(),
             nodes: all,
             removed: Vec::new(),
             focus: model_focus.map(NodeId),

@@ -122,9 +122,13 @@ an id is either paint-managed or set manually via
 
 `Viewport` shows a texture that was created with the same wgpu device and
 registered via `WgpuRenderer::register_surface(SurfaceId, Arc<wgpu::Texture>)`.
-The texture must have `TEXTURE_BINDING` in its usage flags and use a
-filterable format; the renderer holds it until it is replaced or
-`remove_surface` is called. Colors are written as straight-alpha sRGB.
+The texture must have `TEXTURE_BINDING` in its usage flags, use a
+filterable format, and be a single-sampled 2D texture with one array layer;
+the renderer holds it until it is replaced or
+`remove_surface` is called. Colors are written as premultiplied sRGB (color
+channels already multiplied by alpha), because the image pipeline samples the
+texture directly. For sRGB texture formats the non-sRGB format must be listed
+in the texture's `view_formats`, or the non-sRGB format is used directly.
 The application must submit its rendering to the shared queue before the
 UI frame; wgpu executes submissions in order. Upon new texture content
 the application calls `TreeHandle::request_frame` (or
@@ -176,8 +180,8 @@ fn main() -> Result<(), rui::PlatformError> {
 }
 ```
 
-A complete, runnable example is [apps/cube](https://github.com/kintex-org/rust-ui/blob/main/apps/cube/src/lib.rs)
-with the entry point [apps/cube/src/main.rs](https://github.com/kintex-org/rust-ui/blob/main/apps/cube/src/main.rs):
+A complete, runnable example is [fixtures/cube](https://github.com/kintex-org/rust-ui/blob/main/fixtures/cube/src/lib.rs)
+with the entry point [fixtures/cube/src/main.rs](https://github.com/kintex-org/rust-ui/blob/main/fixtures/cube/src/main.rs):
 `main` opens a `GpuContext`, passes it to `App` with `with_gpu_context`
 and calls `Cube::render_frame` in `on_frame`, which uses
 `renderer.device()`/`renderer.queue()` to render a cube with depth test

@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.4.0](https://github.com/kintex-org/rust-ui/compare/0.3.0...0.4.0) (2026-12-23)
+
+
+### ⚠ BREAKING CHANGES
+
+* redraw only what changed and fix rendering, input, and tooling ([#24](https://github.com/kintex-org/rust-ui/issues/24))
+
+### Features
+
+* **apps:** add git-client, notes and system-monitor reference apps ([#20](https://github.com/kintex-org/rust-ui/issues/20)) ([5c9deb3](https://github.com/kintex-org/rust-ui/commit/5c9deb3c559602ec2f0d7575855a8259877afb00))
+
+
+### Performance Improvements
+
+* redraw only what changed and fix rendering, input, and tooling ([#24](https://github.com/kintex-org/rust-ui/issues/24)) ([32a2b54](https://github.com/kintex-org/rust-ui/commit/32a2b54b461d3d62b2c5f7848ecdfeaa499baaed))
+
 ## [0.3.0](https://github.com/kintex-org/rust-ui/compare/0.2.0...0.3.0) (2026-12-23)
 
 

@@ -1,0 +1,318 @@
+//! Compares partial frames of random scenes with full redraws.
+//!
+//! The scenes come from a fixed seed. Every step changes a few items the way
+//! an application does: colors, positions, transforms, new and removed items.
+
+mod common;
+
+use std::sync::Arc;
+
+use common::{DummyText, border, expect_ok, horizontal_gradient, quad, renderer, rounded_quad};
+use rui_core::geom::{Affine, Corners, Insets, Point, Rect, Size};
+use rui_core::scene::{
+    Blur, Clip, GlyphRun, Image, ImagePrimitive, ImageSource, Layer, LayerId, LineCap, LineJoin,
+    PathCommand, PathPrimitive, PositionedGlyph, Scene, SceneItem, Shadow, Stroke,
+};
+use rui_core::traits::{FontId, GlyphBitmap, GlyphFormat, WindowId};
+use rui_render::wgpu::{
+    BufferDescriptor, BufferUsages, CommandEncoderDescriptor, Extent3d, MapMode, PollType,
+    TexelCopyBufferInfo, TexelCopyBufferLayout, TextureDescriptor, TextureDimension, TextureFormat,
+    TextureUsages, TextureViewDescriptor,
+};
+use rui_render::{ExternalTarget, WgpuRenderer};
+use rui_style::Rgba;
+
+const SIZE: f32 = 160.0;
+
+/// Small generator (xorshift), so that runs repeat exactly.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, limit: u64) -> u64 {
+        (self.next() >> 16) % limit
+    }
+
+    fn range(&mut self, from: f32, to: f32) -> f32 {
+        from + (to - from) * (self.below(1000) as f32 / 1000.0)
+    }
+
+    fn color(&mut self) -> Rgba {
+        let alpha = if self.below(2) == 0 { 1.0 } else { 0.5 };
+        let mut channel = || self.range(0.0, 1.0);
+        Rgba::new(channel(), channel(), channel(), alpha)
+    }
+
+    fn place(&mut self) -> (f32, f32, f32, f32) {
+        (
+            self.range(-10.0, SIZE - 20.0),
+            self.range(-10.0, SIZE - 20.0),
+            self.range(4.0, 40.0),
+            self.range(4.0, 40.0),
+        )
+    }
+
+    fn item(&mut self, depth: u32, image: &Arc<Image>) -> SceneItem {
+        let (x, y, w, h) = self.place();
+        let color = self.color();
+        let radii = Corners::all(self.range(0.0, 8.0));
+        match self.below(if depth == 0 { 8 } else { 14 }) {
+            0 => SceneItem::Quad(quad(x, y, w, h, color)),
+            1 => {
+                let mut quad = rounded_quad(x, y, w, h, radii, color);
+                quad.border = Some(border(Insets::all(1.5), Rgba::BLACK));
+                SceneItem::Quad(quad)
+            }
+            2 => SceneItem::Quad(horizontal_gradient(x, y, w, h, color, Rgba::BLACK)),
+            3 | 4 => SceneItem::Shadow(Shadow {
+                rect: Rect::new(x, y, w, h),
+                radii,
+                offset: Point::new(self.range(-4.0, 4.0), self.range(-4.0, 8.0)),
+                blur: self.range(0.0, 16.0),
+                spread: self.range(-2.0, 4.0),
+                color,
+                inset: self.below(4) == 0,
+            }),
+            5 => SceneItem::GlyphRun(GlyphRun {
+                font: FontId(0),
+                font_size: 12.0,
+                color,
+                glyphs: (0..4)
+                    .map(|index| PositionedGlyph {
+                        glyph_id: 1,
+                        x: x + index as f32 * 8.0,
+                        y,
+                        advance: 8.0,
+                        cluster: index,
+                    })
+                    .collect(),
+            }),
+            6 => SceneItem::Path(PathPrimitive {
+                commands: vec![
+                    PathCommand::MoveTo(Point::new(x, y)),
+                    PathCommand::LineTo(Point::new(x + w, y + h)),
+                    PathCommand::LineTo(Point::new(x, y + h)),
+                ],
+                fill: None,
+                stroke: Some(Stroke {
+                    width: 2.0,
+                    color,
+                    line_cap: LineCap::Butt,
+                    line_join: LineJoin::Miter,
+                }),
+            }),
+            7 => SceneItem::Image(ImagePrimitive {
+                rect: Rect::new(x, y, w, h),
+                radii,
+                source: ImageSource::Rgba(Arc::clone(image)),
+                fit: rui_style::ObjectFit::Fill,
+                tint: None,
+            }),
+            _ => SceneItem::Layer(self.layer(depth - 1, image)),
+        }
+    }
+
+    fn layer(&mut self, depth: u32, image: &Arc<Image>) -> Layer {
+        let mut layer = Layer::new(LayerId(self.next()));
+        let (x, y, w, h) = self.place();
+        match self.below(6) {
+            0 => layer.opacity = 0.5,
+            1 => {
+                layer.transform = Affine::translate(-SIZE / 2.0, -SIZE / 2.0)
+                    .then(Affine::rotate(self.range(0.0, 6.0)))
+                    .then(Affine::translate(SIZE / 2.0, SIZE / 2.0));
+            }
+            2 => {
+                layer.transform = Affine::translate(self.range(-9.0, 9.0), self.range(-9.0, 9.0));
+            }
+            3 => layer.clips.push(Clip {
+                rect: Rect::new(x, y, w * 2.0, h * 2.0),
+                radii: Corners::all(self.range(0.0, 12.0)),
+            }),
+            effect => layer.items.push(SceneItem::Blur(Blur {
+                rect: Rect::new(x, y, w, h),
+                radii: Corners::all(4.0),
+                radius: self.range(1.0, 5.0),
+                backdrop: effect == 4,
+            })),
+        }
+        for _ in 0..1 + self.below(4) {
+            layer.items.push(self.item(depth, image));
+        }
+        layer
+    }
+
+    /// Changes one item somewhere below `layer`.
+    fn mutate(&mut self, layer: &mut Layer, depth: u32, image: &Arc<Image>) {
+        let index = self.below(layer.items.len().max(1) as u64) as usize;
+        match self.below(8) {
+            0 => layer.items.insert(index, self.item(depth, image)),
+            1 if layer.items.len() > 1 => {
+                layer.items.remove(index);
+            }
+            2 if layer.id != LayerId::ROOT => {
+                let step = Affine::translate(self.range(-3.0, 3.0), 1.5);
+                layer.transform = layer.transform.then(step);
+            }
+            3 if layer.id != LayerId::ROOT => layer.opacity = self.range(0.0, 1.0),
+            _ => match layer.items.get_mut(index) {
+                Some(SceneItem::Layer(child)) => self.mutate(child, depth.max(1) - 1, image),
+                Some(SceneItem::Quad(quad)) => quad.rect.origin.x += self.range(-3.0, 3.0),
+                Some(item) => *item = self.item(0, image),
+                None => {}
+            },
+        }
+    }
+}
+
+fn draw(
+    renderer: &mut WgpuRenderer,
+    window: WindowId,
+    scene: &Scene,
+    scale: f32,
+    copy_src: bool,
+    text: &mut DummyText,
+) -> Vec<u8> {
+    let pixels = (SIZE * scale).round() as u32;
+    let extent = Extent3d {
+        width: pixels,
+        height: pixels,
+        depth_or_array_layers: 1,
+    };
+    let device = renderer.device().clone();
+    let format = TextureFormat::Rgba8Unorm;
+    let texture = device.create_texture(&TextureDescriptor {
+        label: None,
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format,
+        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = texture.create_view(&TextureViewDescriptor::default());
+    let target = ExternalTarget {
+        texture: &texture,
+        view: &view,
+        format,
+        copy_src,
+    };
+    let size = Size::new(SIZE, SIZE);
+    expect_ok(renderer.render_window_to_texture(window, scene, &target, size, scale, text));
+    let stride = (pixels * 4).next_multiple_of(256);
+    let buffer = device.create_buffer(&BufferDescriptor {
+        label: None,
+        size: u64::from(stride) * u64::from(pixels),
+        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(stride),
+                rows_per_image: None,
+            },
+        },
+        extent,
+    );
+    renderer.queue().submit([encoder.finish()]);
+    buffer.slice(..).map_async(MapMode::Read, |result| {
+        result.expect("map readback");
+    });
+    device
+        .poll(PollType::wait_indefinitely())
+        .expect("poll readback");
+    let mapped = buffer.slice(..).get_mapped_range().expect("mapped range");
+    mapped
+        .chunks(stride as usize)
+        .flat_map(|row| row[..pixels as usize * 4].iter().copied())
+        .collect()
+}
+
+#[test]
+fn random_changes_match_full_redraws() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let mut text = DummyText::new().with_glyph(
+        1,
+        GlyphBitmap {
+            width: 7,
+            height: 9,
+            left: 0,
+            top: -9,
+            data: (0..63).map(|value| value * 4).collect(),
+            advance: 8.0,
+            format: GlyphFormat::Grayscale,
+        },
+    );
+    let image = Arc::new(Image::new(
+        4,
+        4,
+        (0..64).map(|value| (value * 3) | 1).collect(),
+    ));
+    let seeds = std::env::var("RUI_PARTIAL_SEEDS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(24_u64);
+    let (mut frames, mut partial_frames) = (0, 0);
+    for seed in 1..=seeds {
+        let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let scale = [1.0, 1.25, 1.5, 2.0][(seed % 4) as usize];
+        let copy_src = seed % 3 != 0;
+        let mut root = Layer::new(LayerId::ROOT);
+        if seed % 5 != 0 {
+            root.items
+                .push(SceneItem::Quad(quad(0.0, 0.0, SIZE, SIZE, Rgba::WHITE)));
+        }
+        for _ in 0..14 {
+            root.items.push(random.item(3, &image));
+        }
+        for step in 0..14 {
+            if step > 3 {
+                random.mutate(&mut root, 3, &image);
+            }
+            let mut scene = Scene::new();
+            scene.push_layer(root.clone());
+            let window = WindowId(seed);
+            let partial = draw(&mut renderer, window, &scene, scale, copy_src, &mut text);
+            let share = renderer.redrawn_share();
+            let fresh = WindowId(1000 + frames);
+            let full = draw(&mut renderer, fresh, &scene, scale, copy_src, &mut text);
+            rui_core::traits::Renderer::window_closed(&mut renderer, fresh);
+            frames += 1;
+            partial_frames += u64::from(share < 1.0);
+            let differs = full
+                .chunks(4)
+                .zip(partial.chunks(4))
+                .position(|(full, partial)| full != partial);
+            if let Some(index) = differs {
+                let width = (SIZE * scale).round() as usize;
+                panic!(
+                    "seed {seed}, step {step}, scale {scale}, share {share}: pixel ({}, {}) is {:?} instead of {:?}",
+                    index % width,
+                    index / width,
+                    &partial[index * 4..][..4],
+                    &full[index * 4..][..4],
+                );
+            }
+        }
+        rui_core::traits::Renderer::window_closed(&mut renderer, WindowId(seed));
+    }
+    assert!(
+        partial_frames * 5 > frames,
+        "only {partial_frames} of {frames} frames were partial"
+    );
+}
