@@ -3861,6 +3861,7 @@ fn image_instance(
         radii: clamp_radii(image.radii, image.rect.size.width, image.rect.size.height),
         image_size: [source.width as f32, source.height as f32, 0.0, 0.0],
         fit_code,
+        opacity: 1.0,
         clip_index,
     }
 }
@@ -3873,6 +3874,9 @@ fn surface_instance(
     clip_index: u32,
     offset: (f32, f32),
 ) -> ImageInstance {
+    // Like layer opacity, an invalid (NaN) opacity draws nothing.
+    let opacity = surface.opacity.clamp(0.0, 1.0);
+    let opacity = if opacity.is_nan() { 0.0 } else { opacity };
     ImageInstance {
         rect: [
             surface.rect.origin.x + offset.0,
@@ -3887,6 +3891,7 @@ fn surface_instance(
         ),
         image_size: [tex_width as f32, tex_height as f32, 0.0, 0.0],
         fit_code: 0.0,
+        opacity,
         clip_index,
     }
 }
@@ -3896,6 +3901,28 @@ mod tests {
     use super::*;
     use rui_core::scene::LayerId;
     use std::sync::Arc;
+
+    #[test]
+    fn surface_instance_passes_opacity_through() {
+        let surface = Surface {
+            id: rui_core::scene::SurfaceId(1),
+            rect: Rect::new(0.0, 0.0, 4.0, 4.0),
+            radii: rui_core::geom::Corners::ZERO,
+            opacity: 0.25,
+        };
+        let instance = surface_instance(&surface, 4, 4, 0, (0.0, 0.0));
+        assert_eq!(instance.opacity, 0.25);
+        let clamped = Surface {
+            opacity: 2.0,
+            ..surface
+        };
+        assert_eq!(surface_instance(&clamped, 4, 4, 0, (0.0, 0.0)).opacity, 1.0);
+        let nan = Surface {
+            opacity: f32::NAN,
+            ..surface
+        };
+        assert_eq!(surface_instance(&nan, 4, 4, 0, (0.0, 0.0)).opacity, 0.0);
+    }
 
     #[test]
     fn preload_scene_images_caches_inline_svg_rasterization() {

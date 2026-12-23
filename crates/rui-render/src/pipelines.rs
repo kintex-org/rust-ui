@@ -414,6 +414,7 @@ struct ImageInstance {
     rect: vec4<f32>,
     radii: vec4<f32>,
     image_size: vec4<f32>,
+    // extra.x: object-fit code, extra.y: opacity multiplier.
     extra: vec4<f32>,
     aux: vec4<u32>,
 };
@@ -480,7 +481,7 @@ fn fs_main(in: ImageVarying) -> @location(0) vec4<f32> {
         img_cov = 0.0;
     }
     let c = textureSample(tex, tex_sampler, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)));
-    let out = c * img_cov;
+    let out = c * img_cov * inst.extra.y;
     return out * cov_shape * clip_coverage(inst.aux.x, p_px);
 }
 "#;
@@ -996,6 +997,8 @@ pub(crate) struct ImageInstance {
     pub(crate) radii: [f32; 4],
     pub(crate) image_size: [f32; 4],
     pub(crate) fit_code: f32,
+    /// Opacity multiplier applied to the sampled premultiplied texel.
+    pub(crate) opacity: f32,
     pub(crate) clip_index: u32,
 }
 
@@ -1005,7 +1008,7 @@ impl ImageInstance {
         push_f32x4(out, self.rect);
         push_f32x4(out, self.radii);
         push_f32x4(out, self.image_size);
-        push_f32x4(out, [self.fit_code, 0.0, 0.0, 0.0]);
+        push_f32x4(out, [self.fit_code, self.opacity, 0.0, 0.0]);
         push_u32x4(out, [self.clip_index, 0, 0, 0]);
         debug_assert_eq!(out.len() - start, IMAGE_INSTANCE_BYTES);
     }
@@ -1081,6 +1084,7 @@ mod tests {
             radii: [0.0; 4],
             image_size: [0.0; 4],
             fit_code: 0.0,
+            opacity: 1.0,
             clip_index: 0,
         }
         .encode(&mut bytes);
@@ -1148,8 +1152,9 @@ mod tests {
     fn image_and_color_glyph_shaders_sample_premultiplied_textures() {
         // The shaders must not multiply by alpha again: textures are uploaded
         // premultiplied, and a second multiplication would darken translucent
-        // pixels.
+        // pixels. The image shader scales by the instance opacity instead.
         assert!(!IMAGE_WGSL.contains("c.rgb * c.a"));
         assert!(!GLYPH_COLOR_WGSL.contains("c.rgb * c.a"));
+        assert!(IMAGE_WGSL.contains("inst.extra.y"));
     }
 }

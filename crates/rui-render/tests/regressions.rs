@@ -1085,6 +1085,43 @@ fn surface_texture(
     })
 }
 
+fn register_solid_surface(renderer: &mut WgpuRenderer, id: SurfaceId, rgba: [u8; 4]) {
+    let texture = surface_texture(
+        renderer,
+        "regression surface",
+        wgpu::TextureFormat::Rgba8Unorm,
+        &[],
+        1,
+        1,
+    );
+    let mut data = Vec::with_capacity(4 * 4 * 4);
+    for _ in 0..4 * 4 {
+        data.extend_from_slice(&rgba);
+    }
+    renderer.queue().write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4 * 4),
+            rows_per_image: Some(4),
+        },
+        wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+    );
+    renderer
+        .register_surface(id, Arc::new(texture))
+        .expect("register surface");
+}
+
 #[test]
 fn surface_rejects_multisampled_texture_with_error() {
     let Some(mut renderer) = renderer() else {
@@ -1332,3 +1369,38 @@ fn solid_images_keep_exact_colors_with_premultiplied_upload() {
     );
 }
 
+#[test]
+fn surface_opacity_scales_the_drawn_texture() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let mut text = DummyText::new();
+    register_solid_surface(&mut renderer, SurfaceId(9020), [255, 0, 0, 255]);
+    let surface_scene = |opacity: f32| {
+        let mut scene = full_background(8.0, 8.0);
+        let mut layer = Layer::new(LayerId(1));
+        layer.items.push(SceneItem::Surface(Surface {
+            id: SurfaceId(9020),
+            rect: Rect::new(0.0, 0.0, 8.0, 8.0),
+            radii: Corners::ZERO,
+            opacity,
+        }));
+        scene.push_layer(layer);
+        scene
+    };
+    // 0.25 * opaque red over white: r = 0.25 + 0.75 = 1.0, g/b = 0.75 * 255.
+    let faded = capture(&mut renderer, &mut text, &surface_scene(0.25), 8.0, 8.0);
+    assert_pixel(
+        pixel(&faded, 4, 4),
+        [255, 191, 191, 255],
+        2,
+        "surface drawn at 0.25 opacity",
+    );
+    let solid = capture(&mut renderer, &mut text, &surface_scene(1.0), 8.0, 8.0);
+    assert_pixel(
+        pixel(&solid, 4, 4),
+        OPAQUE_RED,
+        2,
+        "surface drawn at full opacity",
+    );
+}

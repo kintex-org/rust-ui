@@ -862,7 +862,8 @@ textures (unfilterable format, missing `TEXTURE_BINDING`, multisampled, array,
 or an sRGB format whose non-sRGB view format is not listed in `view_formats`)
 are rejected with a `RenderError` instead of a wgpu validation panic, and paint
 targets larger than the device texture limit are scaled down uniformly while
-the drawn rectangle stays the logical rect.
+the drawn rectangle stays the logical rect. `Surface.opacity` scales the drawn
+texture through the image instance.
 
 ## Contract 8 — Platform, Inputs and Event Loop (`rui_core::traits`, `rui_core::events`, `rui_core::access`)
 
