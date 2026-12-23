@@ -2374,6 +2374,73 @@ mod tests {
         assert_eq!(platform.redraws, vec![window]);
     }
 
+    #[test]
+    fn an_occluded_window_counts_no_animation_frames() {
+        let window = WindowId(1);
+        let state = rui_core::reactive::signal(0_u32);
+        let pressed = rui_core::reactive::signal(0_u32);
+        let mut tree = UiTree::new();
+        let label = NodeRef::new();
+        tree.mount_view(
+            div()
+                .class(parse_class("size-40", &Theme::default()).unwrap())
+                .on(rui_core::events::Event::Press, move |_| {
+                    pressed.update(|count| *count += 1);
+                })
+                .child(div().class(parse_class("size-4 animate-spin", &Theme::default()).unwrap()))
+                .child(
+                    div()
+                        .node_ref(label.clone())
+                        .label(move || state.get().to_string()),
+                ),
+        );
+        let mut runner = test_runner(tree);
+        let mut platform = DeadlinePlatform::default();
+        let mut now = Instant::now();
+        // Runs the loop for 120 display refreshes and counts the frames.
+        let run = |runner: &mut AppRunner, platform: &mut DeadlinePlatform, now: &mut Instant| {
+            let mut frames = 0;
+            for _ in 0..120 {
+                *now += Duration::from_micros(8_333);
+                runner.wakeup(platform);
+                if !platform.redraws.is_empty() {
+                    platform.redraws.clear();
+                    runner.update_tree(platform, window, *now);
+                    frames += 1;
+                }
+            }
+            frames
+        };
+        for _ in 0..3 {
+            runner.update_tree(&mut platform, window, now);
+        }
+        assert_eq!(run(&mut runner, &mut platform, &mut now), 120);
+
+        platform.occluded = true;
+        assert_eq!(run(&mut runner, &mut platform, &mut now), 0);
+
+        // A state change updates the tree once, input is handled at once, and
+        // the animation still asks for nothing.
+        state.set(7);
+        assert_eq!(run(&mut runner, &mut platform, &mut now), 1);
+        let id = label.id().expect("bound label");
+        let node = runner.tree.node(id).expect("mounted label");
+        assert_eq!(node.label().as_deref(), Some("7"));
+        runner
+            .tree
+            .handle_event(InputEvent::Pointer(PointerEvent::new(
+                PointerPhase::Down,
+                Point::new(100.0, 100.0),
+            )));
+        assert_eq!(pressed.get_untracked(), 1);
+        run(&mut runner, &mut platform, &mut now);
+        assert_eq!(run(&mut runner, &mut platform, &mut now), 0);
+
+        // Shown again, every refresh has its frame.
+        platform.occluded = false;
+        assert_eq!(run(&mut runner, &mut platform, &mut now), 120);
+    }
+
     fn frame_focus(
         tree: &mut UiTree,
         layout: &mut TaffyLayoutEngine,
