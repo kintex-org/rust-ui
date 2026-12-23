@@ -1,4 +1,12 @@
 //! What the app remembers between runs, in the OS config directory.
+//!
+//! # Example
+//!
+//! ```rust
+//! use git_client::config::ConfigStore;
+//!
+//! assert!(ConfigStore::in_memory().load().recent.is_empty());
+//! ```
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

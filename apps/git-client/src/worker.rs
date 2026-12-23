@@ -1,4 +1,15 @@
 //! Running blocking work away from the UI thread.
+//!
+//! # Example
+//!
+//! ```rust
+//! use git_client::worker::thread_runner;
+//! use std::sync::mpsc;
+//!
+//! let (sender, receiver) = mpsc::channel();
+//! thread_runner()(Box::new(move || sender.send(1).unwrap()));
+//! assert_eq!(receiver.recv(), Ok(1));
+//! ```
 
 use std::rc::Rc;
 

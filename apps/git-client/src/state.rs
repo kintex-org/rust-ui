@@ -138,7 +138,7 @@ enum Message {
     Done(u64, Action, Result<(), GitError>),
     Log(u64, usize, usize, Result<Vec<CommitSummary>, GitError>),
     Detail(u64, Result<CommitDetail, GitError>),
-    HeadMessage(u64, Result<String, GitError>),
+    Amending(u64, Result<String, GitError>),
 }
 
 /// Bookkeeping that no view reads.
@@ -927,7 +927,7 @@ impl AppState {
                 ));
                 next(&mut work.head_message)
             };
-            self.spawn(move || Message::HeadMessage(generation, repository.head_message()));
+            self.spawn(move || Message::Amending(generation, repository.head_message()));
         } else {
             let draft = {
                 let mut work = self.work.borrow_mut();
@@ -1268,7 +1268,7 @@ impl AppState {
                     Err(error) => self.ui.detail.set(DetailState::Failed(error.stderr())),
                 }
             }
-            Message::HeadMessage(generation, result) => {
+            Message::Amending(generation, result) => {
                 if generation != self.work.borrow().head_message {
                     return;
                 }

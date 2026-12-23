@@ -1,4 +1,7 @@
 //! Temporary real repositories with the user's git configuration switched off.
+//!
+//! Each test target uses a different part of it.
+#![allow(dead_code)]
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};

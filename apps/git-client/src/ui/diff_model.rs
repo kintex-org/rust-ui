@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use rui::code::Language;
+use rui::code::{Language, TokenKind};
 use rui::code_view::{CodeModel, CodeSpan};
 
 use crate::git::{DiffBody, DiffLine, DiffTarget, FileDiff, LineKind};
@@ -86,7 +86,7 @@ impl DiffDoc {
                         old_no: line.old_no,
                         new_no: line.new_no,
                         text,
-                        spans: spans.unwrap_or_default(),
+                        spans: colored(spans.unwrap_or_default()),
                     }));
                 }
             }
@@ -99,6 +99,18 @@ impl DiffDoc {
             hunk_rows,
         }
     }
+}
+
+/// Keeps the spans that stand out. Every span is a text node of its own, and
+/// punctuation in a shade of the text color is not worth that while scrolling.
+fn colored(mut spans: Vec<CodeSpan>) -> Vec<CodeSpan> {
+    spans.retain(|span| {
+        !matches!(
+            span.kind,
+            TokenKind::Plain | TokenKind::Punctuation | TokenKind::Operator
+        )
+    });
+    spans
 }
 
 /// The text of a line as shown: tabs expanded, control characters visible and
