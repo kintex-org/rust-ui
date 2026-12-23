@@ -7,6 +7,8 @@
 //! identical changes collapse, and overlapping different changes become
 //! conflict markers.
 
+use std::collections::HashMap;
+
 /// One changed region in base coordinates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Hunk {
@@ -37,19 +39,45 @@ pub(crate) fn split_lines(content: &str) -> Vec<&str> {
 }
 
 /// Computes the changed regions that turn `base` into `new`.
+///
+/// The common prefix and suffix are stripped first, so the quadratic LCS
+/// table only covers the changed middle. A middle above [`MAX_LCS_CELLS`]
+/// cells is diffed in linear space ([`large_diff_hunks`]) instead of
+/// falling back to one whole-file hunk.
 pub(crate) fn diff_hunks(base: &[&str], new: &[&str]) -> Vec<Hunk> {
     if base == new {
         return Vec::new();
     }
-    if base.len().saturating_mul(new.len()) > MAX_LCS_CELLS {
-        return vec![Hunk {
-            base_start: 0,
-            base_end: base.len(),
-            lines: new.iter().map(|line| (*line).to_string()).collect(),
-        }];
+    let (prefix, suffix) = common_prefix_suffix(base, new);
+    let middle_base = &base[prefix..base.len() - suffix];
+    let middle_new = &new[prefix..new.len() - suffix];
+    let mut hunks = if middle_base.len().saturating_mul(middle_new.len()) > MAX_LCS_CELLS {
+        large_diff_hunks(middle_base, middle_new)
+    } else {
+        hunks_from_ops(&diff_ops(middle_base, middle_new))
+    };
+    for hunk in &mut hunks {
+        hunk.base_start += prefix;
+        hunk.base_end += prefix;
     }
-    let ops = diff_ops(base, new);
-    hunks_from_ops(&ops)
+    hunks
+}
+
+/// Length of the common prefix and suffix of `base` and `new`; the two
+/// regions never overlap.
+fn common_prefix_suffix(base: &[&str], new: &[&str]) -> (usize, usize) {
+    let mut prefix = 0;
+    while prefix < base.len() && prefix < new.len() && base[prefix] == new[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < base.len() - prefix
+        && suffix < new.len() - prefix
+        && base[base.len() - 1 - suffix] == new[new.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    (prefix, suffix)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,23 +160,166 @@ fn hunks_from_ops(ops: &[Op]) -> Vec<Hunk> {
     hunks
 }
 
+/// Ops turning `base` into `new` with bounded memory: the common prefix
+/// and suffix become `Equal` runs, and a middle too large for the LCS
+/// table is diffed in linear space.
+fn diff_ops_bounded(base: &[&str], new: &[&str]) -> Vec<Op> {
+    let (prefix, suffix) = common_prefix_suffix(base, new);
+    let middle_base = &base[prefix..base.len() - suffix];
+    let middle_new = &new[prefix..new.len() - suffix];
+    let mut ops: Vec<Op> = Vec::with_capacity(base.len() + new.len());
+    ops.extend(std::iter::repeat_n(Op::Equal, prefix));
+    if middle_base.len().saturating_mul(middle_new.len()) > MAX_LCS_CELLS {
+        let hunks = large_diff_hunks(middle_base, middle_new);
+        ops.extend(ops_from_hunks(middle_base, &hunks));
+    } else {
+        ops.extend(diff_ops(middle_base, middle_new));
+    }
+    ops.extend(std::iter::repeat_n(Op::Equal, suffix));
+    ops
+}
+
+/// Rebuilds the op sequence that applies `hunks` (sorted, in `base`
+/// coordinates) to `base`.
+fn ops_from_hunks(base: &[&str], hunks: &[Hunk]) -> Vec<Op> {
+    let mut ops = Vec::new();
+    let mut pos = 0_usize;
+    for hunk in hunks {
+        ops.extend(std::iter::repeat_n(Op::Equal, hunk.base_start - pos));
+        ops.extend(std::iter::repeat_n(
+            Op::Delete,
+            hunk.base_end - hunk.base_start,
+        ));
+        ops.extend(hunk.lines.iter().map(|line| Op::Insert(line.clone())));
+        pos = hunk.base_end;
+    }
+    ops.extend(std::iter::repeat_n(Op::Equal, base.len() - pos));
+    ops
+}
+
+/// Computes hunks for a middle too large for the LCS table, in linear
+/// space.
+///
+/// Lines that occur exactly once in both inputs anchor the diff; the
+/// segments between the anchors are processed the same way, and a segment
+/// without anchors becomes one replacement hunk. Memory stays O(n + m)
+/// where the quadratic table would not fit.
+fn large_diff_hunks(base: &[&str], new: &[&str]) -> Vec<Hunk> {
+    let mut hunks: Vec<Hunk> = Vec::new();
+    // Pending segments as (base start, base end, new start, new end).
+    let mut stack: Vec<(usize, usize, usize, usize)> = vec![(0, base.len(), 0, new.len())];
+    while let Some((b_start, b_end, n_start, n_end)) = stack.pop() {
+        let b = &base[b_start..b_end];
+        let n = &new[n_start..n_end];
+        if b == n {
+            continue;
+        }
+        if b.is_empty() || n.is_empty() {
+            hunks.push(Hunk {
+                base_start: b_start,
+                base_end: b_end,
+                lines: n.iter().map(|line| (*line).to_string()).collect(),
+            });
+            continue;
+        }
+        if b.len().saturating_mul(n.len()) <= MAX_LCS_CELLS {
+            let mut segment = hunks_from_ops(&diff_ops(b, n));
+            for hunk in &mut segment {
+                hunk.base_start += b_start;
+                hunk.base_end += b_start;
+            }
+            hunks.append(&mut segment);
+            continue;
+        }
+        // Count line occurrences to find the lines unique in both inputs.
+        let mut b_counts: HashMap<&str, usize> = HashMap::new();
+        for &line in b {
+            *b_counts.entry(line).or_default() += 1;
+        }
+        let mut n_counts: HashMap<&str, usize> = HashMap::new();
+        for &line in n {
+            *n_counts.entry(line).or_default() += 1;
+        }
+        let mut n_positions: HashMap<&str, usize> = HashMap::new();
+        for (index, &line) in n.iter().enumerate() {
+            n_positions.entry(line).or_insert(index);
+        }
+        // Anchor candidates in base order as (base index, new index).
+        let mut candidates: Vec<(usize, usize)> = Vec::new();
+        for (index, &line) in b.iter().enumerate() {
+            if b_counts.get(line) == Some(&1) && n_counts.get(line) == Some(&1) {
+                candidates.push((index, n_positions[line]));
+            }
+        }
+        // The longest increasing subsequence of the new indices keeps the
+        // anchors consistent in both orders.
+        let anchors = increasing_subsequence(&candidates);
+        if anchors.is_empty() {
+            hunks.push(Hunk {
+                base_start: b_start,
+                base_end: b_end,
+                lines: n.iter().map(|line| (*line).to_string()).collect(),
+            });
+            continue;
+        }
+        // Queue the segments around the anchors, last first so the stack
+        // processes them in file order.
+        let mut segments = Vec::with_capacity(anchors.len() + 1);
+        let (mut prev_b, mut prev_n) = (b_start, n_start);
+        for &(b_index, n_index) in &anchors {
+            segments.push((prev_b, b_start + b_index, prev_n, n_start + n_index));
+            prev_b = b_start + b_index + 1;
+            prev_n = n_start + n_index + 1;
+        }
+        segments.push((prev_b, b_end, prev_n, n_end));
+        stack.extend(segments.into_iter().rev());
+    }
+    hunks.sort_by_key(|hunk| (hunk.base_start, hunk.base_end));
+    hunks
+}
+
+/// Returns the longest subsequence of `candidates` whose second components
+/// are strictly increasing (patience sorting); the first components are
+/// already in increasing order.
+fn increasing_subsequence(candidates: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    // tails[len - 1] = (smallest tail value, candidate index) of an
+    // increasing subsequence of that length.
+    let mut tails: Vec<(usize, usize)> = Vec::new();
+    let mut prev: Vec<Option<usize>> = vec![None; candidates.len()];
+    for (index, &(_, value)) in candidates.iter().enumerate() {
+        let pos = tails.partition_point(|&(tail, _)| tail < value);
+        if pos > 0 {
+            prev[index] = Some(tails[pos - 1].1);
+        }
+        if pos == tails.len() {
+            tails.push((value, index));
+        } else {
+            tails[pos] = (value, index);
+        }
+    }
+    let mut result = Vec::new();
+    let mut current = tails.last().map(|&(_, index)| index);
+    while let Some(index) = current {
+        result.push(candidates[index]);
+        current = prev[index];
+    }
+    result.reverse();
+    result
+}
+
 /// Renders a unified diff (context 3) between `base` and `new`.
 ///
 /// Returns an empty string when the inputs are equal. Like [`diff_hunks`],
-/// the LCS table is capped at [`MAX_LCS_CELLS`] cells (overflow-safe); above
-/// the cap a single whole-file hunk is rendered instead of computing a
-/// line-level diff, so a near-limit input cannot allocate hundreds of
-/// megabytes.
+/// the common prefix and suffix are stripped first, and a middle above
+/// [`MAX_LCS_CELLS`] cells is diffed in linear space, so a near-limit input
+/// cannot allocate hundreds of megabytes.
 pub(crate) fn unified_diff(base: &str, new: &str, from_label: &str, to_label: &str) -> String {
     let base_lines = split_lines(base);
     let new_lines = split_lines(new);
     if base_lines == new_lines {
         return String::new();
     }
-    if base_lines.len().saturating_mul(new_lines.len()) > MAX_LCS_CELLS {
-        return whole_file_diff(&base_lines, &new_lines, from_label, to_label);
-    }
-    let ops = diff_ops(&base_lines, &new_lines);
+    let ops = diff_ops_bounded(&base_lines, &new_lines);
     const CONTEXT: usize = 3;
 
     // Each op produces exactly one output line, so op indices are line
@@ -235,25 +406,6 @@ fn format_range(start: usize, count: usize) -> String {
     } else {
         format!("{start},{count}")
     }
-}
-
-/// Renders a whole-file replacement diff, used when the LCS table would
-/// exceed [`MAX_LCS_CELLS`].
-fn whole_file_diff(base: &[&str], new: &[&str], from_label: &str, to_label: &str) -> String {
-    let mut out = String::new();
-    out.push_str(&format!("--- {from_label}\n+++ {to_label}\n"));
-    out.push_str(&format!(
-        "@@ -{} +{} @@\n",
-        format_range(0, base.len()),
-        format_range(0, new.len())
-    ));
-    for line in base {
-        out.push_str(&format!("-{line}\n"));
-    }
-    for line in new {
-        out.push_str(&format!("+{line}\n"));
-    }
-    out
 }
 
 /// Whether `text` still contains merge conflict markers (`<<<<<<<`,
@@ -629,7 +781,7 @@ mod tests {
             // The merge result must be stable when fed back in.
             let _ = merge3(&base, &merged.text, &remote, "local", "registry");
             if round % 500 == 0 {
-                // Occasionally exercise the whole-file fallback path.
+                // Occasionally exercise the large-input path.
                 let big = "x\n".repeat(3000);
                 let _ = diff_hunks(&split_lines(&big), &split_lines(&local));
             }
@@ -676,6 +828,34 @@ mod tests {
         let diff = unified_diff(&small_base, &small_new, "a", "b");
         assert!(diff.contains("-line-50\n+changed\n"), "{diff}");
         assert!(diff.contains(" line-49\n"), "context missing: {diff}");
+    }
+
+    #[test]
+    fn large_merge_strips_common_regions_and_stays_clean() {
+        // 1900 base lines with 220 local lines added at the top exceed
+        // MAX_LCS_CELLS (1900 * 2120 > 4_000_000). The merge must strip the
+        // common suffix and diff the rest in linear space instead of
+        // falling back to one whole-file hunk, which would conflict with
+        // the remote change at the bottom.
+        let base_lines: Vec<String> = (0..1900).map(|i| format!("line-{i}")).collect();
+        let base = base_lines.join("\n");
+        let mut local_lines: Vec<String> = (0..220).map(|i| format!("added-{i}")).collect();
+        local_lines.extend(base_lines.iter().cloned());
+        let local = local_lines.join("\n");
+        let mut remote_lines = base_lines.clone();
+        remote_lines[1899] = "line-1899-changed".to_string();
+        let remote = remote_lines.join("\n");
+
+        let merged = merge3(&base, &local, &remote, "local", "registry");
+        assert_eq!(merged.conflicts, 0);
+        let mut expected = local_lines.clone();
+        expected[2119] = "line-1899-changed".to_string();
+        assert_eq!(merged.text, expected.join("\n"));
+
+        // The unified diff shows the addition, not a whole-file swap.
+        let diff = unified_diff(&base, &local, "a", "b");
+        assert!(diff.contains("+added-0\n"), "{diff:.200}");
+        assert!(!diff.contains("-line-0\n"), "{diff:.200}");
     }
 
     #[test]
