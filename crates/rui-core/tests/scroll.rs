@@ -3926,6 +3926,97 @@ fn touch_scroll_container(
 }
 
 #[test]
+fn scroll_moves_publish_bare_moves_instead_of_full_access_nodes() {
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(
+        div()
+            .class(cls("w-[200px] h-[100px] overflow-y-auto"))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("a")))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("b")))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("c")))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("d"))),
+    );
+    let mut layout = TestLayout::new();
+    let mut frame = |tree: &mut UiTree| {
+        let mut text = NoText;
+        let mut services = FrameServices::new(&mut layout, &mut text);
+        tree.frame(&mut services, Size::new(800.0, 600.0), 1.0, Instant::now())
+    };
+    let first = frame(&mut tree);
+    assert!(!first.a11y.nodes.is_empty());
+    assert!(first.a11y.moved.is_empty());
+
+    tree.handle_event(scroll_event(40.0));
+    let second = frame(&mut tree);
+    // A pure scroll moves the published nodes below the container; none of
+    // them is cloned into the update.
+    assert!(
+        second.a11y.nodes.is_empty(),
+        "a pure scroll clones no access nodes"
+    );
+    assert!(
+        !second.a11y.moved.is_empty(),
+        "the scrolled nodes are reported as moves"
+    );
+    for (id, bounds) in &second.a11y.moved {
+        assert_eq!(
+            tree.visual_bounds(*id),
+            Some(*bounds),
+            "the move carries the node's new window bounds"
+        );
+    }
+    // The scrolled container itself did not move.
+    assert!(!second.a11y.moved.iter().any(|(id, _)| *id == root));
+}
+
+#[test]
+fn scroll_reuses_cached_paint_bounds_of_unchanged_rows() {
+    let red = color_of_bg("bg-red-500");
+    let mut tree = UiTree::new();
+    tree.mount_view(
+        div()
+            .class(cls("w-[200px] h-[100px] overflow-y-auto"))
+            .children((0..20).map(|index| {
+                div()
+                    .class(cls("w-[200px] h-[50px] bg-red-500"))
+                    .child(text(format!("row {index}")))
+            })),
+    );
+    let mut layout = TestLayout::new();
+    let size = Size::new(200.0, 100.0);
+    let mut frame = |tree: &mut UiTree| {
+        let mut text = NoText;
+        let mut services = FrameServices::new(&mut layout, &mut text);
+        tree.frame(&mut services, size, 1.0, Instant::now())
+    };
+    let handle = tree.handle();
+    let first = frame(&mut tree);
+    let first_evaluations = handle.paint_bounds_count();
+    let node_count = tree.nodes().count() as u64;
+    assert!(
+        first_evaluations > node_count / 2,
+        "the first frame evaluates the rows: {first_evaluations} for {node_count} nodes"
+    );
+    assert_eq!(count_quad_fill(&first.scene, red), 2, "two rows fit");
+
+    tree.handle_event(scroll_event(40.0));
+    let before = handle.paint_bounds_count();
+    let second = frame(&mut tree);
+    let evaluations = handle.paint_bounds_count() - before;
+    assert!(
+        evaluations * 8 < first_evaluations,
+        "a scroll re-evaluates only what changed, not every row: {evaluations} evaluations against {first_evaluations} in the first frame"
+    );
+    assert_eq!(count_quad_fill(&second.scene, red), 3, "three rows show");
+
+    // Scrolling back reproduces the first scene exactly, so the reused
+    // bounds never culled a visible row or kept a hidden one.
+    tree.handle_event(scroll_event(-40.0));
+    let third = frame(&mut tree);
+    assert_eq!(third.scene, first.scene);
+}
+
+#[test]
 fn touch_drag_scrolls_an_unclaimed_container_without_click() {
     let clicks = Rc::new(Cell::new(0_u32));
     let clicks_clone = clicks.clone();
