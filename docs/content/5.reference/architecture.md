@@ -2947,6 +2947,9 @@ HTTP worker thread repeats the check via the channel (default interval 10 ms) an
 ends the call at `timeout_ms` with `RUI9010`. `InspectLimits::max_wait_timeout_ms`
 (default 60,000 ms) limits the argument: the tool schema names it as `maximum`;
 larger values are rejected with JSON-RPC error `-32602` (Invalid Params).
+The `steps` argument of `drag` is limited to 1000 (`MAX_DRAG_STEPS`) so a
+hostile value cannot freeze the UI thread: the tool schema names `minimum` 0
+and `maximum` 1000, and larger values are rejected with `-32602`.
 If the client closes the connection, the worker ends the wait loop instead of further
 waking the UI thread.
 
@@ -2983,7 +2986,10 @@ JSON schemas for all twelve tools (`tree`, `query`, `click`, `type`, `key`,
 use the standard codes `-32700` (Parse Error), `-32600` (Invalid Request), `-32601`
 (Method Not Found), `-32602` (Invalid Params) and `-32603` (Internal Error).
 Invalid JSON yields HTTP 400 with `-32700`; unknown methods/arguments yield
-HTTP 200 with JSON-RPC error. Backend errors are reported as MCP tool result with
+HTTP 200 with JSON-RPC error. Tool arguments are decoded strictly
+(`deny_unknown_fields`): an unknown field, also nested inside `query`,
+`target` or `modifiers`, is rejected with `-32602` instead of being ignored.
+Backend errors are reported as MCP tool result with
 `isError: true` and `{code, message}` in the text content; `wait_for` timeout with
 `RUI9010`.
 
