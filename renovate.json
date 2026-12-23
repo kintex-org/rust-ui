@@ -9,6 +9,12 @@
       "matchManagers": ["cargo"],
       "matchPackageNames": ["smithay-client-toolkit"],
       "allowedVersions": "<0.20"
+    },
+    {
+      "description": "accesskit, atspi and ksni depend on zbus 5; zbus 6 here would be built twice on Linux. Lift this once they move to zbus 6.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["zbus"],
+      "allowedVersions": "<6"
     }
   ]
 }
