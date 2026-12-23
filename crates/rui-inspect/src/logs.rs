@@ -127,6 +127,7 @@ impl LogCursor {
 /// assert_eq!(request.limit, Some(10));
 /// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LogsRequest {
     /// Cursor returned by a previous call; `None` reads all retained entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]

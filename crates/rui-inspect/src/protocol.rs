@@ -477,6 +477,7 @@ pub(crate) fn parse_tool_call(
         }
         "click" => {
             #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
             struct Args {
                 target: Target,
             }
@@ -486,6 +487,7 @@ pub(crate) fn parse_tool_call(
         }
         "type" => {
             #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
             struct Args {
                 text: String,
             }
@@ -494,6 +496,7 @@ pub(crate) fn parse_tool_call(
         }
         "key" => {
             #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
             struct Args {
                 key: String,
                 #[serde(default)]
@@ -507,6 +510,7 @@ pub(crate) fn parse_tool_call(
         }
         "scroll" => {
             #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
             struct Args {
                 target: Target,
                 dx: f32,
@@ -525,6 +529,7 @@ pub(crate) fn parse_tool_call(
                 4
             }
             #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
             struct Args {
                 from: Target,
                 to: Target,
@@ -558,6 +563,7 @@ pub(crate) fn parse_tool_call(
         }
         "wait_for" => {
             #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
             struct Args {
                 query: Query,
                 timeout_ms: u64,

@@ -2970,7 +2970,10 @@ JSON schemas for all twelve tools (`tree`, `query`, `click`, `type`, `key`,
 use the standard codes `-32700` (Parse Error), `-32600` (Invalid Request), `-32601`
 (Method Not Found), `-32602` (Invalid Params) and `-32603` (Internal Error).
 Invalid JSON yields HTTP 400 with `-32700`; unknown methods/arguments yield
-HTTP 200 with JSON-RPC error. Backend errors are reported as MCP tool result with
+HTTP 200 with JSON-RPC error. Tool arguments are decoded strictly
+(`deny_unknown_fields`): an unknown field, also nested inside `query`,
+`target` or `modifiers`, is rejected with `-32602` instead of being ignored.
+Backend errors are reported as MCP tool result with
 `isError: true` and `{code, message}` in the text content; `wait_for` timeout with
 `RUI9010`.
 

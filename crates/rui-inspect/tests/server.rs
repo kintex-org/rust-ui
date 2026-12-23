@@ -916,6 +916,119 @@ fn drag_default_steps_and_backend_error_mapping() {
 }
 
 #[test]
+fn unknown_tool_arguments_are_rejected() {
+    let harness = Harness::start(InspectLimits::default());
+    let point = json!({ "kind": "point", "x": 1.0, "y": 2.0 });
+    let top_level = [
+        ("tree", json!({ "max_depth": 1, "max_dept": 2 })),
+        ("query", json!({ "test_id": "save", "testid": "save" })),
+        (
+            "click",
+            json!({ "target": point.clone(), "targets": point.clone() }),
+        ),
+        ("type", json!({ "text": "hi", "txt": "hi" })),
+        ("key", json!({ "key": "Enter", "keys": "Enter" })),
+        (
+            "scroll",
+            json!({ "target": point.clone(), "dx": 1.0, "dy": 2.0, "delta": 1.0 }),
+        ),
+        (
+            "drag",
+            json!({ "from": point.clone(), "to": point.clone(), "step": 4 }),
+        ),
+        (
+            "screenshot",
+            json!({ "element": { "test_id": "card" }, "elements": {} }),
+        ),
+        (
+            "state",
+            json!({ "path": "Counter.count", "paths": "Counter.count" }),
+        ),
+        (
+            "set_class",
+            json!({ "target": { "test_id": "card" }, "class": "p-4", "classes": "p-4" }),
+        ),
+        (
+            "wait_for",
+            json!({ "query": { "test_id": "card" }, "timeout_ms": 10, "timeout": 10 }),
+        ),
+        ("logs", json!({ "cursor": 1, "limit": 1, "curser": 1 })),
+    ];
+    for (name, arguments) in &top_level {
+        let response = harness.rpc(
+            "tools/call",
+            Some(json!({ "name": name, "arguments": arguments })),
+        );
+        assert_eq!(response.status, 200, "tool {name} HTTP status");
+        let body = response.json();
+        assert_eq!(
+            body["error"]["code"], -32602,
+            "tool {name} accepted an unknown top-level field: {body}"
+        );
+    }
+    let nested = [
+        ("query", json!({ "testid": "save" })),
+        (
+            "click",
+            json!({ "target": { "kind": "query", "query": { "testid": "save" } } }),
+        ),
+        (
+            "click",
+            json!({ "target": { "kind": "point", "x": 1.0, "y": 2.0, "z": 3.0 } }),
+        ),
+        (
+            "key",
+            json!({ "key": "Enter", "modifiers": { "shift": true, "shfit": true } }),
+        ),
+        (
+            "scroll",
+            json!({
+                "target": { "kind": "query", "query": { "testid": "save" } },
+                "dx": 1.0,
+                "dy": 2.0
+            }),
+        ),
+        (
+            "drag",
+            json!({
+                "from": { "kind": "query", "query": { "testid": "save" } },
+                "to": point.clone()
+            }),
+        ),
+        ("screenshot", json!({ "element": { "testid": "card" } })),
+        (
+            "set_class",
+            json!({ "target": { "testid": "card" }, "class": "p-4" }),
+        ),
+        (
+            "wait_for",
+            json!({ "query": { "testid": "card" }, "timeout_ms": 10 }),
+        ),
+    ];
+    for (name, arguments) in &nested {
+        let response = harness.rpc(
+            "tools/call",
+            Some(json!({ "name": name, "arguments": arguments })),
+        );
+        assert_eq!(response.status, 200, "tool {name} HTTP status");
+        let body = response.json();
+        assert_eq!(
+            body["error"]["code"], -32602,
+            "tool {name} accepted an unknown nested field: {body}"
+        );
+        let message = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("unknown field"),
+            "tool {name} error message was {message}"
+        );
+    }
+    assert!(
+        harness.shared.lock().calls.is_empty(),
+        "a rejected tool call reached the backend"
+    );
+}
+
+#[test]
 fn wait_for_retries_without_blocking_ui_thread_and_times_out() {
     let harness = Harness::start(InspectLimits::default());
     let addr = harness.addr;
