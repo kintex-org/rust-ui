@@ -2480,20 +2480,18 @@ fn removing_the_hovered_node_keeps_the_hover_on_the_surviving_ancestor() {
     let inner_ref = NodeRef::new();
     let mut tree = UiTree::new();
     tree.mount_view(
-        div()
-            .class(cls("w-[200px] h-[200px]"))
-            .child(
-                div()
-                    .class(cls("w-[200px] h-[200px]"))
-                    .on(Event::PointerEnter, push(&log, "enter:outer"))
-                    .on(Event::PointerLeave, push(&log, "leave:outer"))
-                    .child(
-                        abs_box(0.0, 0.0, 100.0, 100.0, "")
-                            .node_ref(inner_ref.clone())
-                            .on(Event::PointerEnter, push(&log, "enter:inner"))
-                            .on(Event::PointerLeave, push(&log, "leave:inner")),
-                    ),
-            ),
+        div().class(cls("w-[200px] h-[200px]")).child(
+            div()
+                .class(cls("w-[200px] h-[200px]"))
+                .on(Event::PointerEnter, push(&log, "enter:outer"))
+                .on(Event::PointerLeave, push(&log, "leave:outer"))
+                .child(
+                    abs_box(0.0, 0.0, 100.0, 100.0, "")
+                        .node_ref(inner_ref.clone())
+                        .on(Event::PointerEnter, push(&log, "enter:inner"))
+                        .on(Event::PointerLeave, push(&log, "leave:inner")),
+                ),
+        ),
     );
     let mut layout = StubLayout::new();
     let mut text = FakeText::default();
@@ -4970,9 +4968,7 @@ fn blur_handler_moving_focus_suppresses_the_old_targets_focus_event() {
                     .attr("tabindex", "0")
                     .node_ref(second_ref.clone())
                     .on(Event::Focus, move |_cx| {
-                        second_focus
-                            .borrow_mut()
-                            .push(String::from("focus:second"));
+                        second_focus.borrow_mut().push(String::from("focus:second"));
                     })
                     .on(Event::Blur, move |_cx| {
                         second_blur.borrow_mut().push(String::from("blur:second"));
