@@ -532,3 +532,68 @@ pub enum DiffOutcome {
     /// The baseline or edited file has a syntax error and cannot be compared.
     SyntaxError(SyntaxError),
 }
+
+/// Implicit accessibility roles of intrinsic tags as (tag, role variant) pairs.
+///
+/// `view!` gives an intrinsic element without an explicit `role` attribute the
+/// role of its tag, and the hot-reload runtime applies the same table to
+/// inserted subtrees. `rui-core` mirrors this table (it cannot depend on
+/// `rui-template`); a test in the `rui` facade compares both tables.
+///
+/// # Example
+///
+/// ```
+/// use rui_template::TAG_ROLES;
+/// assert!(TAG_ROLES.contains(&("button", "Button")));
+/// assert!(!TAG_ROLES.iter().any(|(tag, _)| *tag == "div"));
+/// ```
+pub const TAG_ROLES: &[(&str, &str)] = &[
+    ("button", "Button"),
+    ("a", "Link"),
+    ("h1", "Heading"),
+    ("h2", "Heading"),
+    ("h3", "Heading"),
+    ("h4", "Heading"),
+    ("h5", "Heading"),
+    ("h6", "Heading"),
+    ("p", "Paragraph"),
+    ("nav", "Region"),
+    ("main", "Region"),
+    ("section", "Region"),
+    ("article", "Region"),
+    ("header", "Region"),
+    ("footer", "Region"),
+    ("aside", "Region"),
+    ("form", "Region"),
+    ("ul", "List"),
+    ("ol", "List"),
+    ("li", "ListItem"),
+    ("table", "Table"),
+    ("tr", "Row"),
+    ("td", "Cell"),
+    ("th", "ColumnHeader"),
+    ("input", "TextInput"),
+    ("textarea", "MultilineTextInput"),
+    ("select", "ComboBox"),
+    ("dialog", "Dialog"),
+    ("progress", "ProgressIndicator"),
+    ("hr", "Separator"),
+    ("output", "Status"),
+];
+
+/// Returns the implicit accessibility role variant of an intrinsic tag.
+///
+/// # Example
+///
+/// ```
+/// use rui_template::tag_role;
+/// assert_eq!(tag_role("button"), Some("Button"));
+/// assert_eq!(tag_role("h1"), Some("Heading"));
+/// assert_eq!(tag_role("div"), None);
+/// ```
+pub fn tag_role(tag: &str) -> Option<&'static str> {
+    TAG_ROLES
+        .iter()
+        .find(|(candidate, _)| *candidate == tag)
+        .map(|(_, role)| *role)
+}

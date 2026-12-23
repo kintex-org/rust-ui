@@ -50,6 +50,17 @@ fn to_upper_snake(input: &str) -> String {
         .collect()
 }
 
+/// Returns the identifier name without a raw-ident prefix, so names derived
+/// from it (PascalCase variants, const names) stay valid identifiers. The raw
+/// identifier itself is kept wherever a field or parameter is named.
+fn ident_name(ident: &Ident) -> String {
+    let name = ident.to_string();
+    match name.strip_prefix("r#") {
+        Some(stripped) => String::from(stripped),
+        None => name,
+    }
+}
+
 struct VariantEntry {
     ident: Ident,
     pascal: String,
@@ -128,7 +139,7 @@ fn parse_entries(tokens: TokenStream, outer_span: Span) -> Result<Vec<VariantEnt
             }
         }
         let lit = parse_string_literal(&mut tokens, span)?;
-        let pascal = to_pascal_case(&ident.to_string());
+        let pascal = to_pascal_case(&ident_name(&ident));
         entries.push(VariantEntry {
             ident,
             pascal,
@@ -246,7 +257,7 @@ fn parse_styles(input: TokenStream) -> Result<Vec<StyleDef>, syn::Error> {
 
 fn expand_style(style: &StyleDef, diagnostics: &mut Diagnostics) -> TokenStream {
     let name = &style.name;
-    let type_upper = to_upper_snake(&name.to_string());
+    let type_upper = to_upper_snake(&ident_name(name));
     let base_const = Ident::new(&format!("__RUI_VARIANTS_{type_upper}_BASE"), style.span);
     let base_tokens = match &style.base {
         Some(lit) => match checked_class_source(&lit.value(), lit.span()) {
@@ -270,9 +281,9 @@ fn expand_style(style: &StyleDef, diagnostics: &mut Diagnostics) -> TokenStream 
 
     for axis in &style.axes {
         let axis_name = &axis.ident;
-        let axis_pascal = to_pascal_case(&axis_name.to_string());
+        let axis_pascal = to_pascal_case(&ident_name(axis_name));
         let enum_ident = Ident::new(&axis_pascal, axis.span);
-        let axis_upper = to_upper_snake(&axis_name.to_string());
+        let axis_upper = to_upper_snake(&ident_name(axis_name));
         let mut variants = Vec::new();
         let mut default_variant = None;
         let mut match_arms = TokenStream::new();
@@ -281,7 +292,7 @@ fn expand_style(style: &StyleDef, diagnostics: &mut Diagnostics) -> TokenStream 
             let const_ident = Ident::new(
                 &format!(
                     "__RUI_VARIANTS_{type_upper}_{axis_upper}_{}",
-                    to_upper_snake(&entry.ident.to_string())
+                    to_upper_snake(&ident_name(&entry.ident))
                 ),
                 entry.span,
             );
@@ -295,7 +306,7 @@ fn expand_style(style: &StyleDef, diagnostics: &mut Diagnostics) -> TokenStream 
             consts.push(quote!(
                 const #const_ident: ::rui::__rt::style::Class = #class_tokens;
             ));
-            let variant_ident = Ident::new(&to_pascal_case(&entry.ident.to_string()), entry.span);
+            let variant_ident = Ident::new(&to_pascal_case(&ident_name(&entry.ident)), entry.span);
             let variant_doc = format!("The `{}` variant.", entry.ident);
             variants.push(quote!(
                 #[doc = #variant_doc]

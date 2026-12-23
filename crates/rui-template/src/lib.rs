@@ -32,7 +32,7 @@ pub use parser::{
 pub use types::{
     ChildAddress, ChildList, ClassLiteral, ClassMacroKind, ClassMacroModel, DiffOutcome, MacroKind,
     ParentAnchor, Patch, RebuildReason, SourceLocation, SourcePosition, StaticAttr,
-    StaticAttrValue, StaticChildSpec, StaticElementSpec, SyntaxError,
+    StaticAttrValue, StaticChildSpec, StaticElementSpec, SyntaxError, TAG_ROLES, tag_role,
 };
 
 mod types;

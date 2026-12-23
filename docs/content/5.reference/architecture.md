@@ -1873,7 +1873,12 @@ snapshots.
   publishes bounds, content and padding boxes as well as the document order only
   when layout, scroll offset (scroll revision) or structure have changed; pure
   paint changes like a color do not trigger republishing
-  (`TreeHandle::bounds_publish_count` counts the rounds). Accessibility bounds and
+  (`TreeHandle::bounds_publish_count` counts the rounds). Every round also
+  increments the `BoundsVersion` context signal (readable via
+  `TreeHandle::bounds_version` as well), which composite widgets read to
+  recompute document-order dependent state, such as a roving group's tab
+  stop, when positions move without any other signal changing. The version
+  is set outside the shared borrow like the metrics signals. Accessibility bounds and
   `FrameOutput::ime_area` remain bound to the respective current box.
 - **Layout loop:** `frame_root_inner` runs through style resolution, layout,
   publishing and requests in a loop with at most `MAX_LAYOUT_PASSES = 4`
@@ -2122,7 +2127,12 @@ Syntax:
 - Intrinsic tags (`div`, `text`, `rich_text`, `img`, `svg`) become builders from
   `::rui::__rt::view::…`. Further HTML-like tags map to `div` with
   matching attributes/roles for now (`<a>` gets role `Link`, `<span>` is a plain
-  `div`, and inside `<rich_text>` both act as inline elements).
+  `div`, and inside `<rich_text>` both act as inline elements). The implicit
+  tag roles come from `rui_template::TAG_ROLES`. An explicit `role` attribute
+  replaces the tag role: a known string literal becomes the explicit role, an
+  unknown string literal is a compile error (`RUI3007`), and a dynamic value
+  resolves at runtime — a known role name wins, any other value falls back to
+  the tag role (emitted as `.role_fallback(…)`).
 - `class="…"` is parsed at compile time, checked against utility table and theme
   and becomes `Class::from_static(source, &[…])` with static `StyleDecl`s. Unknown
   classes, missing tokens and wrong variants are compile errors with suggestion.
@@ -2602,17 +2612,39 @@ and holds an override table per `UiTree` (`HotOverrides`).
 - **`tw!`/`variants!`:** their result is a `Class` value without runtime position.
   `HotPatch::ClassText` therefore replaces the literal text as a whole token in the
   class bindings of the nodes (`p-4` does not hit `p-4x`); per binding, the first
-  occurrence is replaced.
+  occurrence is replaced. Static bindings are replaced by the parsed value;
+  reactive bindings keep their binding — a wrapper substitutes the text each
+  time the binding is evaluated, and repeated patches update the substitution
+  list of the existing wrapper instead of growing a chain of wrappers. A patch
+  whose exact inverse is already in the substitution list cancels the last such
+  entry, whatever the binding currently evaluates to — this is how
+  `replace_hot_overrides_for_file` reverts a recorded patch — and an emptied
+  list restores the original binding and drops the wrapper. Wrappers of removed
+  nodes are dropped when the tree frees the node, and every binding of a node
+  is checked and parsed before any of them changes.
 - **Attributes:** `label`, `test_id`, `role` and free attributes are set,
-  overwritten or removed (`Bool(false)` removes, like with the macro). Role names
+  overwritten or removed (`Bool(false)` removes, like with the macro). `src`,
+  `alt` and `markup` are routed to the node kind that consumes them (the `src`
+  and `alt` properties of an `Image` node, the `markup` of an `Svg` node)
+  instead of becoming generic attributes; on every other node kind they stay
+  generic attributes, exactly like the baseline macro expansion. Removing
+  `src`, `alt` or `markup` from such a node yields "not applicable", because a
+  rebuild is required. Role names
   come from the same table as the inspect query. An unknown role or the
   removal of a role yields "not applicable", because the implicit tag role cannot be
   reconstructed without rebuild.
 - **Text and children:** `HotPatch::Text` replaces, inserts or removes a text child at
   an index of the child list (replace only if the old or already the new
-  text stands there). `InsertSubtree`, `RemoveSubtree` and `MoveSubtree` change existing
-  children; inserted static subtrees mount like compiled templates as
-  `div`/text nodes.
+  text stands there). When the parent anchor is a `<text>` or `<svg>` node, the
+  content lives in the anchor itself: a patch at index 0 replaces, fills or
+  empties that content, and any other index yields "not applicable".
+  `InsertSubtree`, `RemoveSubtree` and `MoveSubtree` change existing
+  children; inserted static subtrees mount with the same builders as the
+  compiled baseline: `<text>`, `<img>` and `<svg>` become text, image and SVG
+  nodes, and every other tag becomes a `div` with the implicit role of its
+  tag. The tag-to-role table lives in `rui-template` (`TAG_ROLES`, next to the
+  parser) and is mirrored in `rui-core` (`tree::TAG_ROLES`), which cannot
+  depend on `rui-template`; a test in the `rui` facade compares both tables.
 - **Nodes mounted later:** value patches (class, conditional class, attribute,
   text replacement, `ClassText`) remain in the table, and `Element::mount` reads them
   via `apply_hot_mount_overrides` / `apply_hot_mount_child_overrides`. Nodes from
