@@ -62,14 +62,14 @@ pub(crate) fn changes_view(state: AppState) -> impl View {
     let diff = state;
     view! {
         <ResizablePanelGroup class="min-h-0 flex-1" label="Changed files and diff">
-            <ResizablePanel default_size={Some(32.0)} min_size={22.0} max_size={55.0}>
+            <ResizablePanel default_size={Some(34.0)} min_size={28.0} max_size={55.0}>
                 <div class="flex h-full w-full min-w-0 flex-col">
                     {file_list(files.clone(), diff_focus.clone())}
                     {commit_box(files.clone())}
                 </div>
             </ResizablePanel>
             <ResizableHandle label="Resize the file list"/>
-            <ResizablePanel default_size={Some(68.0)}>
+            <ResizablePanel default_size={Some(66.0)}>
                 {changes_diff(diff.clone(), diff_focus.clone())}
             </ResizablePanel>
         </ResizablePanelGroup>
@@ -271,9 +271,9 @@ fn section_header(state: AppState, section: Section, count: usize) -> impl View 
         row_button(
             "Discard all changes",
             String::from("discard-all"),
-            tw!("text-muted-foreground"),
+            tw!("w-6 px-0 text-muted-foreground"),
             move || state.command("discard-all"),
-            text("Discard all"),
+            view! { <svg src={icons::UNDO_2.svg()} class="size-3.5"/> },
         )
     });
     let all = row_button(
@@ -285,7 +285,7 @@ fn section_header(state: AppState, section: Section, count: usize) -> impl View 
     );
     view! {
         <div class="flex h-7 w-full items-center gap-1 pl-3 pr-1" test_id={format!("header-{test_id}")}>
-            <span class="text-xs font-semibold text-muted-foreground">{format!("{title} · {count}")}</span>
+            <span class="whitespace-nowrap text-xs font-semibold text-muted-foreground">{format!("{title} · {count}")}</span>
             <div class="flex-1"/>
             {discard}
             {all}
@@ -363,8 +363,8 @@ fn file_row(state: AppState, section: Section, file: FileChange, focus: NodeRef)
             }}
         >
             {kind_mark(file.kind)}
-            <span class="shrink-0 whitespace-nowrap">{name}</span>
-            <span class="min-w-0 flex-1 truncate text-xs text-muted-foreground">{folder(&file)}</span>
+            {text(name).class(tw!("min-w-0 truncate"))}
+            {text(folder(&file)).class(tw!("min-w-0 flex-1 truncate text-xs text-muted-foreground"))}
             {button}
         </div>
     }
@@ -452,7 +452,7 @@ fn commit_box(state: AppState) -> impl View {
                 on_press={move |()| commit.command("commit")}
             >
                 <svg src={icons::GIT_COMMIT_HORIZONTAL.svg()} class="size-4"/>
-                <span class="min-w-0 truncate">{label}</span>
+                {text(label).class(tw!("min-w-0 truncate"))}
             </Button>
         </div>
     }

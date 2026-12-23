@@ -82,7 +82,7 @@ fn recent_list(state: &AppState, recent: Vec<PathBuf>) -> Option<impl View + use
                 >
                     <svg src={icons::FOLDER.svg()} class="size-4 shrink-0 text-muted-foreground"/>
                     <span class="shrink-0 font-medium">{name}</span>
-                    <span class="min-w-0 truncate text-xs font-normal text-muted-foreground">{parent}</span>
+                    {text(parent).class(tw!("min-w-0 truncate text-xs font-normal text-muted-foreground"))}
                 </Button>
             }
         })

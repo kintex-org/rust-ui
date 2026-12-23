@@ -186,6 +186,7 @@ fn repository(state: AppState) -> impl View {
     view! {
         <SidebarProvider
             class="h-full min-h-0 w-full"
+            width={220.0}
             open={sidebar_open}
             on_open_change={move |open: bool| sidebar_open.set(open)}
         >

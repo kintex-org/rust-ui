@@ -282,7 +282,7 @@ fn header(state: AppState, doc: &DiffDoc, interactive: bool) -> impl View + use<
     view! {
         <div class="flex h-10 w-full shrink-0 items-center gap-2 border-b border-border px-3" test_id="diff-header">
             {kind_mark(file.kind)}
-            <span class="min-w-0 truncate font-mono text-xs">{path}</span>
+            {text(path).class(tw!("min-w-0 truncate font-mono text-xs"))}
             <span class="shrink-0 font-mono text-xs text-added">{added.unwrap_or_default()}</span>
             <span class="shrink-0 font-mono text-xs text-removed">{removed.unwrap_or_default()}</span>
             <div class="min-w-0 flex-1"/>

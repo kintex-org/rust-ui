@@ -60,17 +60,17 @@ pub(crate) fn toolbar(state: AppState) -> impl View {
         <div class="flex h-12 shrink-0 items-center gap-2 border-b border-border px-3" test_id="toolbar">
             <SidebarTrigger/>
             <svg src={icons::GIT_BRANCH.svg()} class="size-4 shrink-0 text-muted-foreground"/>
-            <span class="min-w-0 truncate font-semibold" test_id="head-name">{move || head.get().name()}</span>
+            {text(move || head.get().name()).class(tw!("min-w-0 truncate font-semibold")).test_id("head-name")}
             <span class="shrink-0 font-mono text-xs text-foreground" test_id="head-counts">{counts}</span>
-            <span class="min-w-0 truncate text-xs text-muted-foreground" test_id="head-upstream">{upstream}</span>
+            {text(upstream).class(tw!("min-w-0 truncate text-xs text-muted-foreground")).test_id("head-upstream")}
             <Show when={merging}>
                 <span class="shrink-0 rounded-sm bg-secondary px-1.5 py-0.5 text-xs font-medium">"Merging"</span>
             </Show>
             <div class="min-w-0 flex-1"/>
-            {move || status_error.get().map(|error| view! {
-                <span class="min-w-0 max-w-[280px] truncate text-xs text-destructive-text" role="alert">
-                    {format!("Status failed: {error}")}
-                </span>
+            {move || status_error.get().map(|error| {
+                text(format!("Status failed: {error}"))
+                    .class(tw!("min-w-0 max-w-[280px] truncate text-xs text-destructive-text"))
+                    .role(rui::AccessRole::Alert)
             })}
             {move || busy.get().map(|running| {
                 let cancel = cancel.clone();

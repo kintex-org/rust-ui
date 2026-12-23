@@ -229,7 +229,7 @@ fn ref_badge(name: &RefName) -> impl View + use<> {
     view! {
         <span class={tw!("flex max-w-[140px] shrink-0 items-center gap-1 rounded-sm px-1 text-[11px] leading-4").merge(class)}>
             {glyph}
-            <span class="truncate">{label}</span>
+            {text(label).class(tw!("truncate"))}
         </span>
     }
 }
@@ -260,11 +260,11 @@ fn commit_row(state: AppState, commit: Arc<CommitSummary>) -> impl View {
             on:press={move |_: &mut EventCtx<'_>| click.0.select_commit(click.1.clone())}
         >
             <div class="flex w-full min-w-0 items-center gap-1.5">
-                <span class="min-w-0 flex-1 truncate">{commit.subject.clone()}</span>
+                {text(commit.subject.clone()).class(tw!("min-w-0 flex-1 truncate"))}
                 {badges}
             </div>
             <div class="flex w-full min-w-0 items-center gap-2 text-xs text-muted-foreground">
-                <span class="min-w-0 flex-1 truncate">{when}</span>
+                {text(when).class(tw!("min-w-0 flex-1 truncate"))}
                 <span class="shrink-0 font-mono">{commit.short.clone()}</span>
             </div>
         </div>
@@ -338,7 +338,7 @@ fn commit_detail(state: AppState, commit: &CommitDetail) -> impl View + use<> {
                 <span class="text-base font-semibold" test_id="detail-subject">{summary.subject.clone()}</span>
                 {body}
                 <div class="flex w-full min-w-0 items-center gap-3 text-xs text-muted-foreground">
-                    <span class="min-w-0 truncate">{author}</span>
+                    {text(author).class(tw!("min-w-0 truncate"))}
                     <span class="shrink-0">{date}</span>
                     <span class="shrink-0 font-mono">{parents}</span>
                     <div class="flex-1"/>
@@ -446,7 +446,7 @@ fn file_row(state: AppState, file: FileChange) -> impl View {
             on:press={move |_: &mut EventCtx<'_>| click.0.select_commit_file(click.1.clone())}
         >
             {kind_mark(file.kind)}
-            <span class="min-w-0 truncate font-mono text-xs">{name}</span>
+            {text(name).class(tw!("min-w-0 truncate font-mono text-xs"))}
         </div>
     }
 }

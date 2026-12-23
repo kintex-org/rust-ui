@@ -143,7 +143,7 @@ fn repository_menu(state: AppState) -> impl View {
             <DropdownMenuTrigger as_child>
                 <Button variant={Variant::Ghost} class="w-full justify-start gap-2 px-2" test_id="repository-menu">
                     <svg src={icons::FOLDER_GIT_2.svg()} class="size-4 shrink-0 text-muted-foreground"/>
-                    <span class="min-w-0 flex-1 truncate text-left font-semibold">{name}</span>
+                    {text(name).class(tw!("min-w-0 flex-1 truncate text-left font-semibold"))}
                     <svg src={icons::CHEVRON_DOWN.svg()} class="size-4 shrink-0 text-muted-foreground"/>
                 </Button>
             </DropdownMenuTrigger>
@@ -225,7 +225,7 @@ fn branch_row(state: AppState, branch: Branch) -> impl View {
                         label={label}
                         on_press={move |()| press.0.switch_to(&press.1)}
                     >
-                        {name.clone()}
+                        {text(name.clone()).class(tw!("min-w-0 truncate"))}
                     </SidebarMenuButton>
                 </ContextMenuTrigger>
                 <ContextMenuContent>
@@ -264,7 +264,7 @@ fn remote_row(state: AppState, branch: Branch) -> impl View {
                 label={format!("Check out {name}")}
                 on_press={move |()| state.switch_to(&target)}
             >
-                {name.clone()}
+                {text(name.clone()).class(tw!("min-w-0 truncate"))}
             </SidebarMenuButton>
         </SidebarMenuItem>
     }

@@ -237,7 +237,7 @@ fn palette_entries(state: &AppState) -> impl View + use<> {
                         state.switch_to(&name);
                     }}
                 >
-                    <span class="truncate">{title}</span>
+                    {text(title).class(tw!("truncate"))}
                 </CommandItem>
             }
         })
@@ -261,7 +261,7 @@ fn palette_entries(state: &AppState) -> impl View + use<> {
                         state.open(path.clone());
                     }}
                 >
-                    <span class="truncate">{title}</span>
+                    {text(title).class(tw!("truncate"))}
                 </CommandItem>
             }
         })
