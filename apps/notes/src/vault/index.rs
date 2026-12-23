@@ -147,6 +147,60 @@ impl Index {
         index
     }
 
+    /// A copy with one more folder, after it was created.
+    pub(crate) fn with_folder(&self, path: &NotePath) -> Self {
+        let mut index = self.rebuilt(|found| Some(found.clone()));
+        index.folders.insert(path.clone());
+        index
+    }
+
+    /// A copy without the note or folder at `path` and everything inside.
+    pub(crate) fn without(&self, path: &NotePath) -> Self {
+        self.rebuilt(|found| (!found.is_within(path)).then(|| found.clone()))
+    }
+
+    /// A copy in which `from` and everything inside lives at `to`.
+    pub(crate) fn moved(&self, from: &NotePath, to: &NotePath) -> Self {
+        self.rebuilt(|found| {
+            Some(if found.is_within(from) {
+                found.moved(from, to)
+            } else {
+                found.clone()
+            })
+        })
+    }
+
+    /// A copy with every path passed through `map`, which may drop it.
+    fn rebuilt(&self, map: impl Fn(&NotePath) -> Option<NotePath>) -> Self {
+        let notes = self
+            .notes
+            .iter()
+            .filter_map(|(path, note)| {
+                let target = map(path)?;
+                let note = if target == *path {
+                    Arc::clone(note)
+                } else {
+                    Arc::new(Note {
+                        path: target.clone(),
+                        stamp: note.stamp,
+                        text: note.text.clone(),
+                        folded: note.folded.clone(),
+                        links: note.links.clone(),
+                    })
+                };
+                Some((target, note))
+            })
+            .collect();
+        let mut index = Self {
+            notes,
+            folders: self.folders.iter().filter_map(&map).collect(),
+            stems: HashMap::new(),
+            truncated: self.truncated,
+        };
+        index.collect_stems();
+        index
+    }
+
     /// The note a link target in `from` names: by name, or by the end of its
     /// path when the target has folders. A note in the same folder wins, then
     /// the one closest to the notes folder.

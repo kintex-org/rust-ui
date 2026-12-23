@@ -14,7 +14,7 @@ pub(crate) mod text;
 pub use disk::DiskFs;
 pub use fs::{DirEntry, EntryKind, FileSystem, FsError, SaveError, Stamp};
 pub use memory::MemoryFs;
-pub(crate) use path::is_markdown_name;
+
 pub use path::{NameError, NotePath, check_name};
 
 #[cfg(test)]
