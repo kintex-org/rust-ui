@@ -3072,10 +3072,17 @@ fn access_update_is_incremental_and_actions_translate_to_events() {
                     .node_ref(input_ref.clone())
                     .on(Event::TextInput, {
                         let typed = typed.clone();
-                        move |cx| {
-                            if let InputEvent::Ime(ImeEvent::Commit(text)) = cx.input() {
+                        move |cx| match cx.input() {
+                            InputEvent::Ime(ImeEvent::Commit(text)) => {
                                 typed.borrow_mut().push(text.clone());
                             }
+                            InputEvent::Access(AccessEvent {
+                                action: AccessAction::SetValue(text),
+                                ..
+                            }) => {
+                                typed.borrow_mut().push(text.clone());
+                            }
+                            _ => {}
                         }
                     }),
             )

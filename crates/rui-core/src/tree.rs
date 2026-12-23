@@ -7947,8 +7947,11 @@ impl UiTree {
                     self.dispatch_event(Event::KeyDown, &input, node, true)
                         .handled
                 }
-                AccessAction::SetValue(value) => {
-                    let input = InputEvent::Ime(ImeEvent::Commit(value));
+                action @ AccessAction::SetValue(_) => {
+                    // Passed as an access event like ReplaceSelectedText, so
+                    // editable consumers can replace the whole value instead
+                    // of inserting at the caret.
+                    let input = InputEvent::Access(AccessEvent::new(node, action));
                     self.dispatch_event(Event::TextInput, &input, node, true)
                         .handled
                 }

@@ -1429,8 +1429,11 @@ other modules use safe wrappers.
      `AccessAction`s; `access_action(node, action)` translates them into synthetic
      events (`Click`/`Toggle`/`Expand`/`Collapse` → `Click`,
      `Increment`/`Decrement` → `KeyDown`, `SetValue` → `TextInput` with
-     IME commit, `SetNumericValue` → `Change` with `InputEvent::Access`,
-     `ScrollUp`/`ScrollDown` → `Scroll`, `Focus`/`Blur` → focus;
+     `InputEvent::Access` so editable consumers replace the whole value
+     (respecting read-only, disabled and `max_length`, as one undo step with
+     the caret at the end), `SetNumericValue` → `Change` with `InputEvent::Access`,
+     `ScrollUp`/`ScrollDown` → `Scroll` followed by the wheel scroll chain
+     unless default-prevented, `Focus`/`Blur` → focus;
      text selection actions also reach handlers as `InputEvent::Access`).
 - Editor nodes (`Node.editor` via `UiTree::set_editor`, factory via
   `UiTree::set_editor_factory`) measure, lay out and draw the pipeline

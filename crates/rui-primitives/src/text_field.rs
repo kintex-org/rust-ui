@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
-use rui_core::access::AccessRole;
+use rui_core::access::{AccessAction, AccessRole};
 use rui_core::events::{
     Event, EventCtx, ImeEvent, InputEvent, Key, KeyState, Modifiers, MouseButton, NamedKey,
 };
@@ -1722,6 +1722,14 @@ impl FieldCx {
             }
             InputEvent::Ime(ImeEvent::Disabled) if self.editor.borrow().preedit().is_some() => {
                 self.clear_preedit(node);
+            }
+            InputEvent::Access(access) => {
+                // Assistive technology replaces the whole value; unlike an
+                // IME commit this must not insert at the caret.
+                if let AccessAction::SetValue(value) = &access.action {
+                    let len = self.editor.borrow().text().len();
+                    self.replace(node, Some(0..len), value);
+                }
             }
             _ => {}
         }
