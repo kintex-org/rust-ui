@@ -586,8 +586,9 @@ min and max content differ and text can shrink in flex lines.
   stored axes, `synthetic_oblique: Some(_)` overrides the stored
   slant. Artificial bold draws an additionally horizontally shifted contour.
 - `GlyphBitmap.format`: `Grayscale` is an 8-bit coverage mask (row by row);
-  `Color` is straight-alpha RGBA8 because the shader multiplies alpha itself and
-  the atlas expects straight alpha. COLR layers are composited with their own pixmap and
+  `Color` is straight-alpha RGBA8 from the backend; the renderer premultiplies
+  color bitmaps when caching them in the atlas and the color shader blends them
+  directly. COLR layers are composited with their own pixmap and
   matching blend mode; palette index `0xFFFF` (foreground color) is drawn
   as black times alpha for lack of a color in the contract.
 - `TextLayout`: `size()`, `glyph_runs()`, `hit_test(Point)`, `caret_rect(byte_index,
@@ -779,7 +780,8 @@ are rasterized by the text backend. `window_closed` frees surface resources.
 `capture` renders offscreen and yields an RGBA8 `Image`. `rui-render` implements
 `Renderer` with `WgpuRenderer`: window surface via `raw-window-handle` with resize and
 recovery (`Outdated` reconfigures, `Lost` discards the old surface before
-recreating it), headless capture to RGBA8 and PNG, instancing pipelines for quad, shadow,
+recreating it), device-lost detection through wgpu's device-lost callback
+(rendering on a lost device returns `RenderError::DeviceLost`), headless capture to RGBA8 and PNG, instancing pipelines for quad, shadow,
 glyph, image and composite, scissor and SDF clipping (more than eight round clips are
 resolved via an offscreen chain), nested layers via `SceneItem::Layer` and
 offscreen layers only for group opacity below 1, non-translation transforms or
@@ -794,6 +796,10 @@ straight-alpha sRGB; mixing happens browser-style in sRGB space, premultiplied i
 unorm targets (`Rgba8Unorm`; windows prefer a non-sRGB format from the capabilities
 or use a non-sRGB `view_formats` view, otherwise sRGB fallback); `scale` maps
 logical to physical pixels, and `capture` again yields straight-alpha RGBA8.
+Image and color glyph textures are uploaded premultiplied (straight-alpha
+`scene::Image` pixels and backend color bitmaps are converted at upload) and
+sampled directly, so bilinear filtering blends color and coverage together
+instead of producing dark fringes at transparent edges.
 Glyph atlases grow up to `max_texture_dimension_2d` and then add further pages;
 before growing a page beyond 2048 pixels or adding a new page, they remove
 glyphs that have been unused for at least 120 frames, repack the page and also limit
@@ -883,7 +889,14 @@ rules. `Surface` items draw their texture from the
 `SurfaceRegistry`; a thread-local paint registration in `rui-render` lets the
 renderer paint into its own texture in physical element size before the UI pass (device,
 queue, encoder including target, format and size), again only on new size, changed
-read signals or explicit request.
+read signals or explicit request. Registered textures must be single-sampled 2D
+textures with one array layer and hold premultiplied sRGB values; unusable
+textures (unfilterable format, missing `TEXTURE_BINDING`, multisampled, array,
+or an sRGB format whose non-sRGB view format is not listed in `view_formats`)
+are rejected with a `RenderError` instead of a wgpu validation panic, and paint
+targets larger than the device texture limit are scaled down uniformly while
+the drawn rectangle stays the logical rect. `Surface.opacity` scales the drawn
+texture through the image instance.
 
 ## Contract 8 — Platform, Inputs and Event Loop (`rui_core::traits`, `rui_core::events`, `rui_core::access`)
 
@@ -1419,8 +1432,13 @@ other modules use safe wrappers.
      subtrees use the paint cache. Without changes to snapshot, dirty flags, removals or
      frame request, neither layout nor text nor paint is executed; the frame
      yields the cached scene and an empty `AccessUpdate`.
-  5. Accessibility: `AccessUpdate` contains only changed or removed nodes as well as
-     a changed focus; `AccessNode` carries role, name, description, value,
+  5. Accessibility: `AccessUpdate` contains only changed, moved, or removed nodes as well as
+     a changed focus; a node that only moved (for example inside a scrolled container)
+     is reported as a bare `(NodeId, Rect)` entry in `moved` instead of a full copy, and
+     consumers apply it to their stored node. Consumers apply `nodes`, then `moved`, then
+     `removed`; when updates from several frames are merged, a later full node supersedes
+     earlier moves and removals of the same id, and a later removal supersedes earlier
+     nodes and moves. `AccessNode` carries role, name, description, value,
      states, bounds and children. `active_descendant` resolves `aria-activedescendant`
      via the `id` attribute to the referenced node so that composite
      widgets (select, combobox) can keep focus on the container and still point to the
@@ -1477,7 +1495,7 @@ other modules use safe wrappers.
   min_numeric_value, max_numeric_value, numeric_value_step, numeric_value_jump,
   bounds, checked, disabled, focused, expanded, selected, orientation, live, modal,
   children, test_id, actions, text_selection, editor_selection, character_lengths, … }`
-  and `AccessUpdate { nodes, removed, focus, focus_cleared }` are own,
+  and `AccessUpdate { nodes, moved, removed, focus, focus_cleared }` are own,
   platform-neutral types; the platform adapter translates them into AccessKit.
   The semantic roles include `Table`, `Row`, `Cell`, `ColumnHeader`, `RowHeader`,
   `Tree`, `TreeItem`, `Separator` and `Splitter` (written in `view!` as
@@ -1874,7 +1892,12 @@ snapshots.
   publishes bounds, content and padding boxes as well as the document order only
   when layout, scroll offset (scroll revision) or structure have changed; pure
   paint changes like a color do not trigger republishing
-  (`TreeHandle::bounds_publish_count` counts the rounds). Accessibility bounds and
+  (`TreeHandle::bounds_publish_count` counts the rounds). Every round also
+  increments the `BoundsVersion` context signal (readable via
+  `TreeHandle::bounds_version` as well), which composite widgets read to
+  recompute document-order dependent state, such as a roving group's tab
+  stop, when positions move without any other signal changing. The version
+  is set outside the shared borrow like the metrics signals. Accessibility bounds and
   `FrameOutput::ime_area` remain bound to the respective current box.
 - **Layout loop:** `frame_root_inner` runs through style resolution, layout,
   publishing and requests in a loop with at most `MAX_LAYOUT_PASSES = 4`
@@ -1937,6 +1960,9 @@ snapshots.
   outside the clip continues to be drawn because of a visible descendant.
   If this bound does not overlap the clip, the node yields no scene items and
   does not descend into children; on uncertainty or mere edge contact, it is painted.
+  The bounds are memoized across frames in the root state: the frame drops the
+  entries of paint-dirty nodes before painting (the same signal that drops cached
+  paint output), and an older entry is served only while the node is clean.
   The children's clip is the intersection of ancestor clip and own clip, mapped
   through the inverse of the child transform into child space (singular transform → paint unclipped).
   Only unclipped nodes read and write the paint cache; clipped
@@ -2063,6 +2089,34 @@ The gate is complete; the points are secured by tests:
   to 1 s, driven by a platform wakeup instead of an immediate redraw request,
   so a recovering surface never spins in a tight loop. A persisting render
   error is printed to stderr only once.
+- **Device-lost recovery:** `GpuContext` registers wgpu's device-lost callback
+  and sets a thread-safe flag shared across clones. Rendering on a lost device
+  returns `RenderError::DeviceLost` instead of panicking. The app runner drives
+  recovery through a `DeviceRecovery` state machine that decides whether to
+  notify the app, rebuild now, wait until a deadline, or stop. When the
+  renderer owns its device (`WgpuRenderer::try_new`), the runner drops the
+  renderer, builds a new one through the same creation path, and repaints
+  fully; all caches, atlases, pools, and pipelines are rebuilt with the
+  renderer, and the image waker is reinstalled. Painted surfaces repaint on
+  the next frame because the paint registry is thread-local. Textures
+  registered through `WgpuRenderer::register_surface` belong to the old device
+  and are lost; the app is notified through `App::on_device_lost` and must
+  re-register them. The handler runs exactly once per loss episode; a new loss
+  after a presented frame notifies again. The first rebuild attempt is
+  immediate; failed rebuilds are retried after a backoff that doubles from
+  50 ms up to 1 s, up to 10 attempts per episode, so a driver reset that takes
+  seconds can recover and a permanently broken GPU does not loop. A rebuild
+  that succeeded but was lost again before any presented frame counts against
+  the same budget; a presented frame resets it. After the last attempt the
+  runner prints one message, schedules no more wakeups, and keeps the window
+  and the event loop alive so the app can still save and close normally.
+  When the application shares its own GPU context (`App::with_gpu_context`),
+  the runner notifies once through `App::on_device_lost`, prints once, and
+  never rebuilds or retries the application-owned device. Note that
+  `GpuContext::from_parts` installs a device-lost callback on the device,
+  replacing any callback the application registered itself (wgpu keeps only
+  one); `GpuContext::is_device_lost` and `App::on_device_lost` are the
+  supported way to observe the loss.
 
 ## Contract 10 — Macro Paths (`::rui::__rt::…`)
 
@@ -2092,7 +2146,12 @@ Syntax:
 - Intrinsic tags (`div`, `text`, `rich_text`, `img`, `svg`) become builders from
   `::rui::__rt::view::…`. Further HTML-like tags map to `div` with
   matching attributes/roles for now (`<a>` gets role `Link`, `<span>` is a plain
-  `div`, and inside `<rich_text>` both act as inline elements).
+  `div`, and inside `<rich_text>` both act as inline elements). The implicit
+  tag roles come from `rui_template::TAG_ROLES`. An explicit `role` attribute
+  replaces the tag role: a known string literal becomes the explicit role, an
+  unknown string literal is a compile error (`RUI3007`), and a dynamic value
+  resolves at runtime — a known role name wins, any other value falls back to
+  the tag role (emitted as `.role_fallback(…)`).
 - `class="…"` is parsed at compile time, checked against utility table and theme
   and becomes `Class::from_static(source, &[…])` with static `StyleDecl`s. Unknown
   classes, missing tokens and wrong variants are compile errors with suggestion.
@@ -2572,17 +2631,39 @@ and holds an override table per `UiTree` (`HotOverrides`).
 - **`tw!`/`variants!`:** their result is a `Class` value without runtime position.
   `HotPatch::ClassText` therefore replaces the literal text as a whole token in the
   class bindings of the nodes (`p-4` does not hit `p-4x`); per binding, the first
-  occurrence is replaced.
+  occurrence is replaced. Static bindings are replaced by the parsed value;
+  reactive bindings keep their binding — a wrapper substitutes the text each
+  time the binding is evaluated, and repeated patches update the substitution
+  list of the existing wrapper instead of growing a chain of wrappers. A patch
+  whose exact inverse is already in the substitution list cancels the last such
+  entry, whatever the binding currently evaluates to — this is how
+  `replace_hot_overrides_for_file` reverts a recorded patch — and an emptied
+  list restores the original binding and drops the wrapper. Wrappers of removed
+  nodes are dropped when the tree frees the node, and every binding of a node
+  is checked and parsed before any of them changes.
 - **Attributes:** `label`, `test_id`, `role` and free attributes are set,
-  overwritten or removed (`Bool(false)` removes, like with the macro). Role names
+  overwritten or removed (`Bool(false)` removes, like with the macro). `src`,
+  `alt` and `markup` are routed to the node kind that consumes them (the `src`
+  and `alt` properties of an `Image` node, the `markup` of an `Svg` node)
+  instead of becoming generic attributes; on every other node kind they stay
+  generic attributes, exactly like the baseline macro expansion. Removing
+  `src`, `alt` or `markup` from such a node yields "not applicable", because a
+  rebuild is required. Role names
   come from the same table as the inspect query. An unknown role or the
   removal of a role yields "not applicable", because the implicit tag role cannot be
   reconstructed without rebuild.
 - **Text and children:** `HotPatch::Text` replaces, inserts or removes a text child at
   an index of the child list (replace only if the old or already the new
-  text stands there). `InsertSubtree`, `RemoveSubtree` and `MoveSubtree` change existing
-  children; inserted static subtrees mount like compiled templates as
-  `div`/text nodes.
+  text stands there). When the parent anchor is a `<text>` or `<svg>` node, the
+  content lives in the anchor itself: a patch at index 0 replaces, fills or
+  empties that content, and any other index yields "not applicable".
+  `InsertSubtree`, `RemoveSubtree` and `MoveSubtree` change existing
+  children; inserted static subtrees mount with the same builders as the
+  compiled baseline: `<text>`, `<img>` and `<svg>` become text, image and SVG
+  nodes, and every other tag becomes a `div` with the implicit role of its
+  tag. The tag-to-role table lives in `rui-template` (`TAG_ROLES`, next to the
+  parser) and is mirrored in `rui-core` (`tree::TAG_ROLES`), which cannot
+  depend on `rui-template`; a test in the `rui` facade compares both tables.
 - **Nodes mounted later:** value patches (class, conditional class, attribute,
   text replacement, `ClassText`) remain in the table, and `Element::mount` reads them
   via `apply_hot_mount_overrides` / `apply_hot_mount_child_overrides`. Nodes from

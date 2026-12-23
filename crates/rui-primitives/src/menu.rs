@@ -51,7 +51,7 @@
 //! assert!(tree.node(root).is_some());
 //! ```
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -59,9 +59,10 @@ use rui_core::access::AccessRole;
 use rui_core::events::{Event, EventCtx, InputEvent, Key, KeyState, NamedKey, TimerId};
 use rui_core::geom::{Point, Rect};
 use rui_core::reactive::{
-    Callback, IntoCallback, IntoProp, Prop, Signal, effect, on_cleanup, provide_context, signal,
-    use_context,
+    Callback, IntoCallback, IntoProp, Memo, Prop, Signal, effect, memo, on_cleanup,
+    provide_context, signal, use_context,
 };
+use rui_core::tree::{BuildCx, NodeId, TreeHandle};
 use rui_core::view::{AnyView, Children, NodeRef, SourceLocation, View, component};
 use rui_style::Class;
 
@@ -111,6 +112,11 @@ pub(crate) struct MenuContext {
     pub(crate) typeahead: Typeahead,
     pub(crate) parent: Option<Rc<MenuContext>>,
     pub(crate) hover: HoverTimers,
+    /// The one tab stop of the level, computed once per change in a memo so
+    /// every item binding only compares its identity with it.
+    pub(crate) tab_stop: Memo<Option<String>>,
+    /// Tree handle captured at mount, so cleanups can cancel pending timers.
+    pub(crate) tree: Rc<RefCell<Option<TreeHandle>>>,
     /// Pointer path from this level toward an open submenu, if any.
     grace: Rc<RefCell<Option<SubmenuGrace>>>,
 }
@@ -136,10 +142,14 @@ impl HoverBehavior {
 }
 
 /// Pending hover timers of a submenu level.
+///
+/// Plain cells instead of signals: the timer callbacks run on the tree clock
+/// and must stay writable when a level unmounts, where a signal write would
+/// panic. The level cancels the timers in its cleanup instead.
 #[derive(Clone)]
 pub(crate) struct HoverTimers {
-    opening: Signal<Option<TimerId>>,
-    closing: Signal<Option<TimerId>>,
+    opening: Rc<Cell<Option<TimerId>>>,
+    closing: Rc<Cell<Option<TimerId>>>,
 }
 
 /// Triangle between the point where the pointer left a submenu trigger and the
@@ -314,12 +324,38 @@ pub(crate) fn level_context(
         Some(parent) => Rc::clone(&parent.close_all),
         None => Rc::clone(&close_self),
     };
+    let group = RovingGroup::new(Orientation::Vertical, true);
+    // The tab stop is computed once per change for the whole level: the
+    // highlighted enabled item, or the first enabled item when nothing is
+    // highlighted. Every item binding only compares its identity with it,
+    // instead of cloning and scanning the group per item.
+    let tab_stop = {
+        let group = group.clone();
+        memo(move || {
+            let current = highlight.get();
+            group.with_items(|items| {
+                let highlighted_present = current.as_deref().is_some_and(|value| {
+                    items
+                        .iter()
+                        .any(|item| !item.disabled.get() && item.value == value)
+                });
+                if highlighted_present {
+                    current.clone()
+                } else {
+                    items
+                        .iter()
+                        .find(|item| !item.disabled.get())
+                        .map(|item| item.value.clone())
+                }
+            })
+        })
+    };
     MenuContext {
         open,
         set_open,
         close_self,
         close_all,
-        group: RovingGroup::new(Orientation::Vertical, true),
+        group,
         highlight,
         trigger,
         content: NodeRef::new(),
@@ -328,9 +364,11 @@ pub(crate) fn level_context(
         typeahead: Typeahead::new(),
         parent,
         hover: HoverTimers {
-            opening: signal(None),
-            closing: signal(None),
+            opening: Rc::new(Cell::new(None)),
+            closing: Rc::new(Cell::new(None)),
         },
+        tab_stop,
+        tree: Rc::new(RefCell::new(None)),
         grace: Rc::new(RefCell::new(None)),
     }
 }
@@ -1389,19 +1427,10 @@ fn render_item(spec: ItemSpec) -> AnyView {
 
 /// Returns the `tabindex` of an item: the highlighted item is the tab stop,
 /// and when nothing is highlighted the first enabled item keeps the level
-/// reachable.
+/// reachable. The tab stop is computed once per level in a memo; the item
+/// only compares its identity with it.
 fn item_tabindex(context: &MenuContext, identity: &str) -> String {
-    let items = context.group.items();
-    let enabled: Vec<&RovingItem> = items.iter().filter(|item| !item.disabled.get()).collect();
-    let current = context.highlight.get();
-    let highlighted_present = current
-        .as_deref()
-        .is_some_and(|value| enabled.iter().any(|item| item.value == value));
-    let tabbable = if highlighted_present {
-        current.as_deref() == Some(identity)
-    } else {
-        enabled.first().is_some_and(|item| item.value == identity)
-    };
+    let tabbable = context.tab_stop.get().as_deref() == Some(identity);
     String::from(if tabbable { "0" } else { "-1" })
 }
 
@@ -1723,13 +1752,23 @@ pub fn Item(props: ItemProps) -> impl View {
             } = props;
             let context =
                 use_context::<MenuContext>().expect("Menu.Item must be placed inside Menu.Root");
-            let identity = value.unwrap_or_else(|| label_text(&label));
+            // The value the public callbacks receive: the given value or the
+            // label text.
+            let value = value.unwrap_or_else(|| label_text(&label));
+            // Items without value and label would all share the empty identity
+            // and collapse into one registration; they get a unique internal
+            // identity that never reaches the public callbacks.
+            let identity = if value.is_empty() {
+                next_id_prefix("menu-item")
+            } else {
+                value.clone()
+            };
             let activate: Rc<dyn Fn()> = {
                 let on_select = on_select.clone();
                 let context = context.clone();
-                let identity = identity.clone();
+                let value = value.clone();
                 Rc::new(move || {
-                    on_select.call(identity.clone());
+                    on_select.call(value.clone());
                     if close_on_select {
                         context.close_all();
                     }
@@ -2094,18 +2133,28 @@ pub fn CheckboxItem(props: CheckboxItemProps) -> impl View {
             } = props;
             let context = use_context::<MenuContext>()
                 .expect("Menu.CheckboxItem must be placed inside Menu.Root");
-            let identity = value.unwrap_or_else(|| label_text(&label));
+            // The value the public callbacks receive: the given value or the
+            // label text.
+            let value = value.unwrap_or_else(|| label_text(&label));
+            // Items without value and label would all share the empty identity
+            // and collapse into one registration; they get a unique internal
+            // identity that never reaches the public callbacks.
+            let identity = if value.is_empty() {
+                next_id_prefix("menu-item")
+            } else {
+                value.clone()
+            };
             let control = controllable(checked, default_checked, on_checked_change);
             let state = control.read.clone();
             let activate: Rc<dyn Fn()> = {
                 let control = control.clone();
                 let on_select = on_select.clone();
-                let identity = identity.clone();
+                let value = value.clone();
                 let context = context.clone();
                 Rc::new(move || {
                     let next = !control.read.get();
                     (control.write)(next);
-                    on_select.call(identity.clone());
+                    on_select.call(value.clone());
                     if close_on_select {
                         context.close_all();
                     }
@@ -3478,19 +3527,26 @@ pub fn Sub(props: SubProps) -> impl View {
                     }
                 });
             }
-            provide_context(context);
-            PartRoot::new(as_child)
-                .class(class)
-                .test_id(test_id)
-                .attr("data-state", {
-                    let open = control.read.clone();
-                    move || if open.get() { "open" } else { "closed" }
-                })
-                .attr("data-disabled", {
-                    let disabled = disabled.clone();
-                    move || disabled.get()
-                })
-                .finish(children)
+            provide_context(context.clone());
+            on_cleanup({
+                let context = context.clone();
+                move || cancel_hover_timers(&context)
+            });
+            CaptureHandle {
+                child: PartRoot::new(as_child)
+                    .class(class)
+                    .test_id(test_id)
+                    .attr("data-state", {
+                        let open = control.read.clone();
+                        move || if open.get() { "open" } else { "closed" }
+                    })
+                    .attr("data-disabled", {
+                        let disabled = disabled.clone();
+                        move || disabled.get()
+                    })
+                    .finish(children),
+                tree: Rc::clone(&context.tree),
+            }
         },
     )
 }
@@ -3728,6 +3784,10 @@ pub fn SubTrigger(props: SubTriggerProps) -> impl View {
                 let group = parent.group.clone();
                 move || group.unregister(token)
             });
+            on_cleanup({
+                let context = context.clone();
+                move || cancel_hover_timers(&context)
+            });
             let open = context.open.clone();
             let parent_for_press = parent.clone();
             let context_for_press = context.clone();
@@ -3915,7 +3975,7 @@ fn schedule_hover_open(cx: &mut EventCtx<'_>, context: &MenuContext) {
     if context.open.get() || context.hover.opening.get().is_some() {
         return;
     }
-    let opening = context.hover.opening;
+    let opening = Rc::clone(&context.hover.opening);
     let set_open = Rc::clone(&context.set_open);
     let parent = context.parent.clone();
     let timer = cx.schedule_at(cx.now() + HOVER_OPEN_DELAY, move || {
@@ -3924,7 +3984,7 @@ fn schedule_hover_open(cx: &mut EventCtx<'_>, context: &MenuContext) {
             set_open(true);
         }
     });
-    opening.set(Some(timer));
+    context.hover.opening.set(Some(timer));
 }
 
 /// Cancels a pending hover open.
@@ -3940,7 +4000,7 @@ fn schedule_hover_close(cx: &mut EventCtx<'_>, context: &MenuContext) {
     if !context.open.get() {
         return;
     }
-    let closing = context.hover.closing;
+    let closing = Rc::clone(&context.hover.closing);
     let submenu = context.clone();
     let timer = cx.schedule_at(cx.now() + HOVER_CLOSE_DELAY, move || {
         closing.set(None);
@@ -3962,7 +4022,7 @@ fn schedule_hover_close(cx: &mut EventCtx<'_>, context: &MenuContext) {
             }
         }
     });
-    closing.set(Some(timer));
+    context.hover.closing.set(Some(timer));
 }
 
 /// Cancels a pending hover close; entering the submenu content keeps it open.
@@ -3970,6 +4030,36 @@ fn cancel_hover_close(cx: &mut EventCtx<'_>, context: &MenuContext) {
     if let Some(timer) = context.hover.closing.get() {
         cx.cancel_timer(timer);
         context.hover.closing.set(None);
+    }
+}
+
+/// Cancels the pending hover timers of a level when the level or one of its
+/// parts unmounts. A timer callback that ran afterwards would write the
+/// disposed signals of the removed submenu and panic.
+fn cancel_hover_timers(context: &MenuContext) {
+    let Some(handle) = context.tree.borrow().clone() else {
+        return;
+    };
+    if let Some(timer) = context.hover.opening.take() {
+        handle.cancel_timer(timer);
+    }
+    if let Some(timer) = context.hover.closing.take() {
+        handle.cancel_timer(timer);
+    }
+}
+
+/// Captures the tree handle at mount into `tree`, so the cleanup of a part
+/// can cancel timers that are still pending when the part unmounts.
+pub(crate) struct CaptureHandle<V> {
+    pub(crate) child: V,
+    pub(crate) tree: Rc<RefCell<Option<TreeHandle>>>,
+}
+
+impl<V: View> View for CaptureHandle<V> {
+    fn mount(self, cx: &mut BuildCx<'_>) -> NodeId {
+        let id = self.child.mount(cx);
+        *self.tree.borrow_mut() = Some(cx.handle());
+        id
     }
 }
 

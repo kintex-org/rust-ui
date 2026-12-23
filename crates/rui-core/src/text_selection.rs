@@ -606,6 +606,8 @@ impl UiTree {
     /// During a frame the state of the framed root is taken out of the tree and
     /// passed as `framing`.
     fn text_segments(&self, scope: NodeId, framing: Option<&RootState>) -> Vec<Segment> {
+        #[cfg(test)]
+        SEGMENT_BUILDS.with(|count| count.set(count.get() + 1));
         let mut segments = Vec::new();
         let state = match framing {
             Some(state) => state,
@@ -1551,6 +1553,24 @@ pub(crate) fn sync_selection(
     if tree.text_selection.selection.is_none() && state.highlights.is_empty() {
         return;
     }
+    // A collapsed selection publishes no highlights, so rebuilding the
+    // scope's segments only pays off after a change. Every store or clear
+    // marks the selection stale and a layout run refreshes the stored ends,
+    // so while none of that happened the rebuild would reproduce the same
+    // state; skip it. Shift+click, drag and keyboard extension locate the
+    // stored ends in freshly built segments themselves.
+    if let Some(selection) = &tree.text_selection.selection
+        && selection.collapsed
+        && !tree.text_selection.stale
+        && !layout_changed
+        && state.highlights.is_empty()
+        && tree.node(selection.scope).is_some()
+        && !tree.is_gone(&selection.anchor)
+        && !tree.is_gone(&selection.focus)
+        && tree.root_ancestor(selection.scope) == root
+    {
+        return;
+    }
     let mut highlights = FastMap::default();
     if let Some(mut selection) = tree.text_selection.selection.take() {
         let alive = tree.node(selection.scope).is_some()
@@ -1670,6 +1690,14 @@ impl TreeHandle {
             self.request_frame();
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Segment list rebuilds in `text_segments`; tests use the counter to
+    /// prove a collapsed selection does not rebuild its scope in every
+    /// working frame.
+    pub(crate) static SEGMENT_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -1967,5 +1995,61 @@ mod tests {
         assert_eq!(row_part(text(), None, Some(&split)), "bold");
         let whole = at("bold text", "");
         assert_eq!(row_part(text(), None, Some(&whole)), "**bold** text");
+    }
+
+    #[test]
+    fn collapsed_selection_skips_segment_rebuilds_until_something_changes() {
+        let class = parse_class("select-text", &Theme::default()).expect("class");
+        let content = signal(String::from("Hello world"));
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div().class(class).children([
+            text(move || content.get()),
+            text(String::from("Second line")),
+        ]));
+        let mut layout = Rows::default();
+        let mut text_system = Lines;
+        // Frames with persistent services, returning the segment rebuilds of
+        // the frame.
+        let mut frame = |tree: &mut UiTree| {
+            let before = SEGMENT_BUILDS.with(std::cell::Cell::get);
+            tree.frame(
+                &mut FrameServices::new(&mut layout, &mut text_system),
+                Size::new(400.0, 400.0),
+                1.0,
+                Instant::now(),
+            );
+            SEGMENT_BUILDS.with(std::cell::Cell::get) - before
+        };
+        frame(&mut tree);
+        // A single click stores a collapsed selection at byte 5.
+        pointer(&mut tree, PointerPhase::Down, 50.0, 10.0);
+        pointer(&mut tree, PointerPhase::Up, 50.0, 10.0);
+        assert!(
+            frame(&mut tree) >= 1,
+            "the frame after the click syncs the stored ends once"
+        );
+        // A working frame that changes neither text nor selection must not
+        // rebuild the scope's segments for the collapsed selection.
+        tree.mark_node_dirty(root, DirtyFlags::PAINT);
+        assert_eq!(
+            frame(&mut tree),
+            0,
+            "a collapsed selection skips the segment rebuild in a working frame"
+        );
+        // A text change refreshes the stored ends in the next frame.
+        content.set(String::from("Hello brave world"));
+        assert!(
+            frame(&mut tree) >= 1,
+            "a text change rebuilds the segments once"
+        );
+        // Shift+click still extends the collapsed selection from its stored
+        // end after the text changed.
+        let mut event = PointerEvent::new(PointerPhase::Down, Point::new(120.0, 10.0));
+        event.button = Some(MouseButton::Left);
+        event.buttons.left = true;
+        event.modifiers = Modifiers::new(true, false, false, false);
+        tree.handle_event(InputEvent::Pointer(event));
+        pointer(&mut tree, PointerPhase::Up, 120.0, 10.0);
+        assert_eq!(tree.selected_text().as_deref(), Some(" brave "));
     }
 }

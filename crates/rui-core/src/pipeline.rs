@@ -307,6 +307,8 @@ pub(crate) struct RootState {
     published_scroll_revision: u64,
     /// Selected byte ranges per text layout owner.
     pub(crate) highlights: FastMap<NodeId, Vec<std::ops::Range<usize>>>,
+    /// Paint bounds memoized across frames; see [`PaintBounds`].
+    paint_bounds: PaintBounds,
 }
 
 struct LayoutNodeState {
@@ -634,6 +636,7 @@ fn merge_frame_outputs(main: FrameOutput, overlay: FrameOutput) -> FrameOutput {
         scene.push_layer(layer.clone());
     }
     a11y.nodes.extend(overlay_a11y.nodes);
+    a11y.moved.extend(overlay_a11y.moved);
     a11y.removed.extend(overlay_a11y.removed);
     // One place decides the merged focus: a newly focused node beats a
     // cleared focus, and a clear in either root only wins when neither root
@@ -1246,7 +1249,10 @@ fn frame_root_inner(
 
     // Re-run canvas draw closures whose content size or tracked signals
     // changed and rebuild their scene items before the paint phase.
-    let mut paint_bounds = PaintBounds::default();
+    // The bounds memo persists across frames; it is taken out of the state
+    // for the duration of the frame like the paint cache below.
+    let mut paint_bounds = std::mem::take(&mut state.paint_bounds);
+    paint_bounds.epoch = paint_bounds.epoch.wrapping_add(1);
     refresh_canvas_draws(
         tree,
         state,
@@ -1276,6 +1282,8 @@ fn frame_root_inner(
                 !(node.dirty.intersects(DirtyFlags::PAINT) || node.paint_subtree_dirty)
             })
         });
+        // Drop the memoized bounds of the same nodes for the same reason.
+        paint_bounds.drop_dirty(tree);
         let mut root_layer = Layer::new(LayerId::ROOT);
         if tree.node(root).is_some_and(|node| node.is_fragment()) {
             let mut children: Vec<NodeId> = tree
@@ -1360,6 +1368,11 @@ fn frame_root_inner(
             .paint_bounds_count
             .wrapping_add(paint_bounds.evaluations);
     }
+    // Return the memo to the root state with per-frame counters reset; the
+    // entries themselves persist into the next frame.
+    paint_bounds.painted_nodes = 0;
+    paint_bounds.evaluations = 0;
+    state.paint_bounds = paint_bounds;
 
     let cursor = snapshot
         .hovered
@@ -1775,6 +1788,7 @@ fn stale_access_nodes(
     state: &RootState,
     subtree_ids: &[NodeId],
     hidden: &FastSet<NodeId>,
+    suppressed: &FastSet<NodeId>,
     focused: Option<NodeId>,
 ) -> FastSet<NodeId> {
     let mut stale = FastSet::default();
@@ -1783,8 +1797,12 @@ fn stale_access_nodes(
             continue;
         };
         let published = state.access_nodes.contains_key(id);
+        // Hidden and suppressed nodes are never published, so a node whose
+        // publication matches its exclusion is unchanged; comparing only
+        // against `hidden` would mark every suppressed node stale each frame.
+        let excluded = hidden.contains(id) || suppressed.contains(id);
         let changed = node.dirty.intersects(DirtyFlags::ACCESS)
-            || published == hidden.contains(id)
+            || published == excluded
             || focused == Some(*id)
             || state.last_access_focus == Some(*id)
             || node.editor.is_some()
@@ -1818,7 +1836,7 @@ fn update_access(
     let mut update = AccessUpdate::new();
     let hidden = hidden_access_nodes(tree, root);
     let suppressed = suppressed_access_nodes(tree, root, &hidden);
-    let stale = stale_access_nodes(tree, state, subtree_ids, &hidden, focused);
+    let stale = stale_access_nodes(tree, state, subtree_ids, &hidden, &suppressed, focused);
     let mut run_owners = FastSet::default();
     // Ancestors of the current node with the visual offsets accumulated for
     // their children. `subtree_ids` is in document order, so the parent of
@@ -1851,10 +1869,12 @@ fn update_access(
             && let Some(cached) = state.access_nodes.get_mut(id)
         {
             // Nothing the node publishes changed except possibly its
-            // position, for example inside a scrolled container.
+            // position, for example inside a scrolled container. Send a bare
+            // move instead of a full copy; consumers apply it to their
+            // stored node.
             if cached.bounds != bounds {
                 cached.bounds = bounds;
-                update.upsert(cached.clone());
+                update.moved.push((*id, bounds));
             }
             continue;
         }
@@ -2685,6 +2705,9 @@ thread_local! {
     /// Key rebuilds for plain text nodes in `refresh_text_layouts`; the
     /// static-content fast path must not take this path when nothing changed.
     static TEXT_KEY_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Access node builds in `build_access_node`; tests use the counter to
+    /// prove suppressed nodes do not stale their ancestors in every frame.
+    static ACCESS_NODE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Lists the inline nodes of a rich text in document order.
@@ -3701,16 +3724,26 @@ fn effective_node_transform(
     style.transform
 }
 
-/// Memoized paint bounds for one frame, plus the counters exposed through
-/// [`TreeHandle::painted_node_count`] and [`TreeHandle::paint_bounds_count`].
+/// Memoized paint bounds, kept across frames in [`RootState`], plus the
+/// counters exposed through [`TreeHandle::painted_node_count`] and
+/// [`TreeHandle::paint_bounds_count`].
 ///
 /// Each node's local bounds are evaluated at most once per frame and reused
-/// for culling, cache decisions and canvas visibility.
+/// for culling, cache decisions and canvas visibility. Entries survive frames
+/// so an unchanged subtree is not measured again; the frame drops the entries
+/// of paint-dirty nodes before painting (mirroring the drop of cached paint
+/// output), and [`paint_local_bounds`] serves an older entry only while the
+/// node is clean.
 #[derive(Default)]
 struct PaintBounds {
-    /// Indexed by the low 32 bits of `NodeId` (node index + 1). The outer
-    /// `None` means not evaluated yet; `Some(None)` means hidden.
-    local: Vec<Option<Option<Rect>>>,
+    /// Indexed by the low 32 bits of `NodeId` (node index + 1). Each entry
+    /// stores the full identifier, because a slot is reused by a later node
+    /// generation, and the frame epoch it was stored in; the outer `None`
+    /// means not evaluated, `Some((_, None, _))` means hidden.
+    local: Vec<Option<(NodeId, Option<Rect>, u64)>>,
+    /// Frame epoch, incremented once per frame; an entry stored in the
+    /// current frame is always fresh.
+    epoch: u64,
     evaluations: u64,
     painted_nodes: u64,
 }
@@ -3720,12 +3753,15 @@ impl PaintBounds {
         (id.0 & 0xFFFF_FFFF) as usize
     }
 
-    fn cached(&self, id: NodeId) -> Option<Option<Rect>> {
+    fn cached(&self, id: NodeId) -> Option<(Option<Rect>, u64)> {
         let slot = Self::slot(id);
         if slot == 0 {
             return None;
         }
-        self.local.get(slot).copied().flatten()
+        match self.local.get(slot) {
+            Some(Some((stored, value, epoch))) if *stored == id => Some((*value, *epoch)),
+            _ => None,
+        }
     }
 
     fn store(&mut self, id: NodeId, value: Option<Rect>) {
@@ -3736,11 +3772,29 @@ impl PaintBounds {
         if slot >= self.local.len() {
             self.local.resize(slot + 1, None);
         }
-        self.local[slot] = Some(value);
+        self.local[slot] = Some((id, value, self.epoch));
     }
 
     fn local_bounds(&mut self, tree: &UiTree, state: &RootState, id: NodeId) -> Option<Rect> {
         paint_local_bounds(tree, state, id, self)
+    }
+
+    /// Drops the cached bounds of every node that is gone or paint-dirty, so
+    /// a stale entry cannot reappear when the node scrolls or switches back
+    /// into view. Mirrors the drop of cached paint output before the paint
+    /// phase and uses the same dirty signal as [`paint_node`].
+    fn drop_dirty(&mut self, tree: &UiTree) {
+        for entry in self.local.iter_mut() {
+            let drop = match entry {
+                Some((id, _, _)) => tree.node(*id).is_none_or(|node| {
+                    node.dirty.intersects(DirtyFlags::PAINT) || node.paint_subtree_dirty
+                }),
+                None => false,
+            };
+            if drop {
+                *entry = None;
+            }
+        }
     }
 
     /// Drops cached bounds for a node and its ancestors after its content
@@ -4115,16 +4169,25 @@ fn compute_paint_local_bounds(
 /// border-box coordinates (before the node's own transform), including outer
 /// shadows, rings, outlines, blur spread, text and canvas content extents,
 /// transformed children and descendants that overflow their parent's box.
-/// Returns `None` for a hidden subtree. Results are memoized in
-/// `paint_bounds` so each node is evaluated at most once per frame.
+/// Returns `None` for a hidden subtree. Results are memoized in `paint_bounds`
+/// across frames: an entry stored earlier in the same frame is always fresh,
+/// and an older entry is served only while the node is clean. The frame drops
+/// the entries of paint-dirty nodes before painting, after every mutation of
+/// the frame, so each node is evaluated at most once per frame that changes
+/// it and a stale entry cannot survive into the next frame.
 fn paint_local_bounds(
     tree: &UiTree,
     state: &RootState,
     id: NodeId,
     paint_bounds: &mut PaintBounds,
 ) -> Option<Rect> {
-    if let Some(cached) = paint_bounds.cached(id) {
-        return cached;
+    if let Some((cached, epoch)) = paint_bounds.cached(id) {
+        let clean = tree.node(id).is_some_and(|node| {
+            !node.dirty.intersects(DirtyFlags::PAINT) && !node.paint_subtree_dirty
+        });
+        if epoch == paint_bounds.epoch || clean {
+            return cached;
+        }
     }
     paint_bounds.evaluations += 1;
     let bounds = compute_paint_local_bounds(tree, state, id, paint_bounds);
@@ -5335,6 +5398,8 @@ fn build_access_node(
     hidden: &FastSet<NodeId>,
     suppressed: &FastSet<NodeId>,
 ) -> AccessNode {
+    #[cfg(test)]
+    ACCESS_NODE_BUILDS.with(|count| count.set(count.get() + 1));
     let role = node.resolved_role();
     let mut access = AccessNode::new(id, role);
     let attrs = node.attributes();
@@ -6429,6 +6494,65 @@ mod tests {
         content.set(String::from("abc"));
         assert_eq!(frame(&mut tree), 1, "a new text computes once");
         assert_eq!(tree.node(run).unwrap().bounds.origin.x, 30.0);
+    }
+
+    #[test]
+    fn suppressed_rich_text_nodes_do_not_stale_their_ancestors() {
+        let content = crate::reactive::signal(String::from("wrapped link words"));
+        let link_ref = crate::NodeRef::new();
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(
+            crate::view::rich_text()
+                .child(crate::view::text("Read "))
+                .child(
+                    div()
+                        .role(crate::access::AccessRole::Link)
+                        .node_ref(link_ref.clone())
+                        .child(crate::view::text(move || content.get())),
+                ),
+        );
+        let mut layout = CountingLayout::default();
+        let mut text = MonoText::default();
+        let mut frame = |tree: &mut UiTree| {
+            let before = ACCESS_NODE_BUILDS.with(std::cell::Cell::get);
+            let mut services = FrameServices::new(&mut layout, &mut text);
+            let output = tree.frame(&mut services, Size::new(400.0, 200.0), 1.0, Instant::now());
+            (
+                output,
+                ACCESS_NODE_BUILDS.with(std::cell::Cell::get) - before,
+            )
+        };
+        let (first, _) = frame(&mut tree);
+        // The link publishes with its combined text; the text leaf inside it
+        // is suppressed and never published.
+        let link = link_ref.id().expect("link bound");
+        let published: FastSet<NodeId> = first.a11y.nodes.iter().map(|node| node.id).collect();
+        assert!(published.contains(&link), "the link is published");
+        let link_text = tree.node(link).unwrap().children()[0];
+        assert!(
+            !published.contains(&link_text),
+            "the text leaf inside the link is suppressed"
+        );
+        // A working frame that changes nothing about accessibility must not
+        // rebuild the ancestors of the suppressed leaf.
+        tree.mark_node_dirty(root, DirtyFlags::PAINT);
+        let (second, builds) = frame(&mut tree);
+        assert_eq!(
+            builds, 0,
+            "a suppressed node does not stale its ancestors in a working frame"
+        );
+        assert!(second.a11y.is_empty());
+        // A text change inside the link still republishes the link's label.
+        content.set(String::from("changed words"));
+        let (third, builds) = frame(&mut tree);
+        assert!(builds >= 1, "a text change rebuilds the link");
+        let label = third
+            .a11y
+            .nodes
+            .iter()
+            .find(|node| node.id == link)
+            .and_then(|node| node.label.clone());
+        assert_eq!(label.as_deref(), Some("changed words"));
     }
 
     #[test]

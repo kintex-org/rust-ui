@@ -56,3 +56,14 @@ You can import CSS custom properties from an existing Tailwind/shadcn theme:
 ::callout{type="tip" title="Automatic token additions"}
 When `cargo rui add` copies a component that requires extra tokens (such as `card`, `popover`, `destructive`, or `overlay`), it automatically adds missing light and dark entries to `theme.toml`.
 ::
+
+## Adding a theme.toml After the First Build
+
+The macros track `theme.toml` through an `include_bytes!` dependency, but they emit it only when the file exists at compile time — a macro cannot watch a file that was missing. A `theme.toml` added after the first build therefore does not trigger a rebuild on its own, and classes keep being checked against the default theme until the crate rebuilds for another reason.
+
+After adding the file, force one rebuild of the crate:
+
+- touch a source file (for example `src/main.rs`), or
+- run `cargo clean -p <package>` and rebuild.
+
+From then on the dependency is tracked and every later edit to `theme.toml` rebuilds automatically.

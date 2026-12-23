@@ -39,15 +39,20 @@
 //! ```
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::fmt;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use rui_style::{Class, Theme, parse_class};
 
 use crate::reactive::Prop;
+use crate::scene::ImageSrc;
 use crate::tree::{
     AttributeBinding, ClassBinding, DirtyFlags, Node, NodeId, NodeKind, UiTree, role_from_name,
+    tag_access_role,
 };
-use crate::view::{AnyView, SourceLocation, div, rich_text, text};
+use crate::view::{AnyView, SourceLocation, div, img, rich_text, svg, text};
 
 /// A baseline source position together with the file name it came from.
 ///
@@ -352,10 +357,10 @@ pub enum HotStaticChild {
 
 /// Complete description of a static intrinsic subtree to build at runtime.
 ///
-/// Every element mounts as a plain element node with the given class,
-/// attributes, and children. The tag name is informational: compiled templates
-/// build every intrinsic element the same way, so an inserted subtree does not
-/// reintroduce tag information the baseline build dropped.
+/// The subtree mounts with the same builders the baseline macro expansion
+/// uses: `<text>`, `<img>` and `<svg>` become text, image and SVG nodes with
+/// their content from the children or attributes, and every other tag becomes
+/// a `div` node with the implicit role of its tag ([`TAG_ROLES`](crate::tree::TAG_ROLES)).
 ///
 /// # Example
 ///
@@ -1383,6 +1388,9 @@ impl UiTree {
 
     fn hot_attribute(&mut self, id: NodeId, name: &str, value: Option<&HotAttrValue>) -> Outcome {
         let text = value.and_then(HotAttrValue::as_attribute_value);
+        if let Some(outcome) = self.hot_kind_attribute(id, name, text.as_deref()) {
+            return outcome;
+        }
         match name {
             "label" => {
                 let Some(node) = self.node_mut(id) else {
@@ -1436,36 +1444,216 @@ impl UiTree {
         Outcome::Applied
     }
 
+    /// Routes `src`, `alt` and `markup` patches to the node kind that consumes
+    /// them, instead of adding a generic attribute that nothing reads.
+    ///
+    /// Returns `None` when the attribute belongs to a node kind that keeps it
+    /// as a generic attribute, exactly like the baseline macro expansion.
+    fn hot_kind_attribute(
+        &mut self,
+        id: NodeId,
+        name: &str,
+        text: Option<&str>,
+    ) -> Option<Outcome> {
+        enum KindAttr {
+            ImageSrc,
+            ImageAlt,
+            SvgMarkup,
+        }
+        let target = match self.node(id).map(Node::kind) {
+            Some(NodeKind::Image { .. }) if name == "src" => Some(KindAttr::ImageSrc),
+            Some(NodeKind::Image { .. }) if name == "alt" => Some(KindAttr::ImageAlt),
+            Some(NodeKind::Svg { .. }) if name == "src" || name == "markup" => {
+                Some(KindAttr::SvgMarkup)
+            }
+            _ => None,
+        }?;
+        let Some(text) = text else {
+            return Some(Outcome::Unsupported(format!(
+                "removing `{name}` from the node kind cannot be expressed; a rebuild is required"
+            )));
+        };
+        let Some(node) = self.node_mut(id) else {
+            return Some(Outcome::Missing);
+        };
+        match (&mut node.kind, target) {
+            (NodeKind::Image { src, .. }, KindAttr::ImageSrc) => {
+                *src = Prop::value(ImageSrc::from(text))
+            }
+            (NodeKind::Image { alt, .. }, KindAttr::ImageAlt) => {
+                *alt = Prop::value(String::from(text))
+            }
+            (NodeKind::Svg { markup }, KindAttr::SvgMarkup) => {
+                *markup = Prop::value(String::from(text))
+            }
+            _ => return Some(Outcome::Missing),
+        }
+        self.hot_mark(
+            id,
+            DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::ACCESS,
+        );
+        Some(Outcome::Applied)
+    }
+
     /// Replaces a `tw!` or `variants!` literal inside the class bindings of one node.
+    ///
+    /// Static bindings are replaced by the parsed value. Reactive bindings keep
+    /// their binding: a wrapper substitutes the text each time the binding is
+    /// evaluated, and repeated patches update the substitution list of the
+    /// existing wrapper instead of growing a chain of wrappers. A patch whose
+    /// exact inverse is already in the substitution list cancels the last such
+    /// entry — this is how `replace_hot_overrides_for_file` reverts a recorded
+    /// patch — and an emptied list restores the original binding. Every binding
+    /// is checked and parsed before any of them changes.
     fn hot_class_text(&mut self, id: NodeId, old: &str, new: &str) -> Outcome {
+        /// One planned change to a class binding, decided before any mutation.
+        enum Plan {
+            /// Drop the last substitution equal to the patch inverse.
+            Cancel,
+            /// Replace a static binding with the parsed class.
+            Replace(Class),
+            /// Push the substitution onto the binding's wrapper.
+            Push,
+        }
         let Some(node) = self.node(id) else {
             return Outcome::Missing;
         };
-        let mut updates = Vec::new();
+        let mut plans: Vec<(usize, Plan)> = Vec::new();
         for (index, binding) in node.classes.iter().enumerate() {
+            if self.hot_class_text_cancels(id, index, old, new) {
+                plans.push((index, Plan::Cancel));
+                continue;
+            }
             let source = binding.class.get();
             let Some(replaced) = replace_class_segment(source.source(), old, new) else {
                 continue;
             };
-            match parse_hot_class(&replaced) {
-                Ok(class) => updates.push((index, class)),
+            let class = match parse_hot_class(&replaced) {
+                Ok(class) => class,
                 Err(reason) => return Outcome::Unsupported(reason),
+            };
+            if binding.class.is_value() {
+                plans.push((index, Plan::Replace(class)));
+            } else {
+                plans.push((index, Plan::Push));
             }
         }
-        if updates.is_empty() {
+        if plans.is_empty() {
             return Outcome::Missing;
         }
-        let Some(node) = self.node_mut(id) else {
-            return Outcome::Missing;
-        };
-        for (index, class) in updates {
-            node.classes[index].class = Prop::value(class);
+        for (index, plan) in plans {
+            match plan {
+                Plan::Cancel => self.hot_class_text_cancel(id, index, old, new),
+                Plan::Replace(class) => {
+                    if let Some(node) = self.node_mut(id) {
+                        node.classes[index].class = Prop::value(class);
+                    }
+                }
+                Plan::Push => self.hot_wrap_class_text(id, index, old, new),
+            }
         }
         self.hot_mark(
             id,
             DirtyFlags::STYLE | DirtyFlags::PAINT | DirtyFlags::ACCESS,
         );
         Outcome::Applied
+    }
+
+    /// Returns whether the patch reverts a recorded substitution of this
+    /// binding: the binding still has its wrapper and the exact inverse of the
+    /// patch is in the substitution list, whatever the binding evaluates to.
+    fn hot_class_text_cancels(&self, id: NodeId, index: usize, old: &str, new: &str) -> bool {
+        let Some(existing) = self.hot_class_text_wraps.get(&(id, index)) else {
+            return false;
+        };
+        let still_wrapped = match (self.node(id), &existing.wrapper) {
+            (Some(node), Prop::Closure(wrapper)) => match &node.classes[index].class {
+                Prop::Closure(current) => Arc::ptr_eq(current, wrapper),
+                _ => false,
+            },
+            _ => false,
+        };
+        if !still_wrapped {
+            return false;
+        }
+        existing
+            .state
+            .borrow()
+            .substitutions
+            .iter()
+            .any(|(from, to)| from.as_str() == new && to.as_str() == old)
+    }
+
+    /// Removes the last substitution equal to the patch inverse from the
+    /// binding's wrapper. An emptied list restores the original binding and
+    /// drops the side table entry.
+    fn hot_class_text_cancel(&mut self, id: NodeId, index: usize, old: &str, new: &str) {
+        let Some(existing) = self.hot_class_text_wraps.get(&(id, index)) else {
+            return;
+        };
+        let (emptied, inner) = {
+            let mut state = existing.state.borrow_mut();
+            let Some(position) = state
+                .substitutions
+                .iter()
+                .rposition(|(from, to)| from.as_str() == new && to.as_str() == old)
+            else {
+                return;
+            };
+            state.substitutions.remove(position);
+            (state.substitutions.is_empty(), state.inner.clone())
+        };
+        if emptied {
+            if let Some(node) = self.node_mut(id) {
+                node.classes[index].class = inner;
+            }
+            self.hot_class_text_wraps.remove(&(id, index));
+        }
+    }
+
+    /// Installs or updates the class-text wrapper of one reactive binding.
+    fn hot_wrap_class_text(&mut self, id: NodeId, index: usize, old: &str, new: &str) {
+        if let Some(existing) = self.hot_class_text_wraps.get(&(id, index)) {
+            let still_wrapped = match (self.node(id), &existing.wrapper) {
+                (Some(node), Prop::Closure(wrapper)) => match &node.classes[index].class {
+                    Prop::Closure(current) => Arc::ptr_eq(current, wrapper),
+                    _ => false,
+                },
+                _ => false,
+            };
+            if still_wrapped {
+                existing
+                    .state
+                    .borrow_mut()
+                    .substitutions
+                    .push((String::from(old), String::from(new)));
+                return;
+            }
+        }
+        let Some(node) = self.node(id) else {
+            return;
+        };
+        let state = Rc::new(RefCell::new(ClassTextState {
+            inner: node.classes[index].class.clone(),
+            substitutions: vec![(String::from(old), String::from(new))],
+        }));
+        let wrapper_state = Rc::clone(&state);
+        let wrapper = Prop::closure(move || {
+            let state = wrapper_state.borrow();
+            let class = state.inner.get();
+            let mut source = String::from(class.source());
+            for (old, new) in &state.substitutions {
+                if let Some(replaced) = replace_class_segment(&source, old, new) {
+                    source = replaced;
+                }
+            }
+            parse_hot_class(&source).unwrap_or(class)
+        });
+        if let Some(node) = self.node_mut(id) {
+            node.classes[index].class = wrapper.clone();
+        }
+        self.hot_class_text_wraps
+            .insert((id, index), ClassTextWrap { state, wrapper });
     }
 
     fn hot_text(
@@ -1475,6 +1663,70 @@ impl UiTree {
         old: Option<&str>,
         new: Option<&str>,
     ) -> Outcome {
+        // `<text>` and `<svg>` carry their content in the anchor node itself,
+        // so the diff addresses that content as child 0 of the element.
+        enum Anchor {
+            Text,
+            Svg,
+        }
+        let anchor = match self.node(parent).map(Node::kind) {
+            Some(NodeKind::Text { .. }) => Some(Anchor::Text),
+            Some(NodeKind::Svg { .. }) => Some(Anchor::Svg),
+            _ => None,
+        };
+        if let Some(anchor) = anchor {
+            if index != 0 {
+                return Outcome::Unsupported(format!(
+                    "text patch at index {index} of a text or SVG anchor cannot be applied; a rebuild is required"
+                ));
+            }
+            let current = match self.node(parent).map(Node::kind) {
+                Some(NodeKind::Text { content }) => content.get(),
+                Some(NodeKind::Svg { markup }) => markup.get(),
+                _ => return Outcome::Missing,
+            };
+            let new_text = match (old, new) {
+                (Some(old), Some(new)) => {
+                    if current != old && current != new {
+                        return Outcome::Missing;
+                    }
+                    new
+                }
+                (None, Some(new)) => {
+                    if !current.is_empty() {
+                        return Outcome::Missing;
+                    }
+                    new
+                }
+                (Some(old), None) => {
+                    if current != old {
+                        return Outcome::Missing;
+                    }
+                    ""
+                }
+                (None, None) => {
+                    return Outcome::Unsupported(String::from(
+                        "text patch without an old and a new value cannot be applied",
+                    ));
+                }
+            };
+            if let Some(node) = self.node_mut(parent) {
+                match (&mut node.kind, anchor) {
+                    (NodeKind::Text { content }, Anchor::Text) => {
+                        *content = Prop::value(String::from(new_text))
+                    }
+                    (NodeKind::Svg { markup }, Anchor::Svg) => {
+                        *markup = Prop::value(String::from(new_text))
+                    }
+                    _ => return Outcome::Missing,
+                }
+            }
+            self.hot_mark(
+                parent,
+                DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::ACCESS,
+            );
+            return Outcome::Applied;
+        }
         let child = self
             .node(parent)
             .and_then(|node| node.children.get(index as usize).copied());
@@ -1637,17 +1889,112 @@ fn replace_class_segment(source: &str, old: &str, new: &str) -> Option<String> {
     None
 }
 
+/// One installed class-text wrapper of a reactive class binding.
+///
+/// The wrapper substitutes the recorded texts each time the binding is
+/// evaluated; repeated patches push onto the same substitution list instead
+/// of wrapping the wrapper again. The tree keeps one entry per node and
+/// binding index so the wrapper can be recognized by pointer.
+pub(crate) struct ClassTextWrap {
+    /// Shared substitution state, also captured by the wrapper closure.
+    state: Rc<RefCell<ClassTextState>>,
+    /// The installed property, compared by pointer to recognize the wrapper.
+    wrapper: Prop<Class>,
+}
+
+/// Substitution state captured by a class-text wrapper closure.
+struct ClassTextState {
+    /// The original binding before any patch.
+    inner: Prop<Class>,
+    /// Applied (old, new) text substitutions in application order.
+    substitutions: Vec<(String, String)>,
+}
+
 /// Builds a mountable view from a static subtree description.
+///
+/// The element is built with the same builder the baseline macro expansion
+/// uses: `<text>`, `<img>` and `<svg>` become text, image and SVG nodes, and
+/// every other intrinsic tag becomes a `div` with the implicit role of its
+/// tag. What the description cannot express returns an error, so the caller
+/// reports the patch as unsupported and a rebuild follows.
 fn hot_static_view(spec: &HotStaticElement) -> Result<AnyView, String> {
-    let mut element = if spec.tag == "rich_text" {
-        rich_text()
-    } else {
-        div()
+    let mut element = match spec.tag.as_str() {
+        "text" => {
+            let content = match spec.children.as_slice() {
+                [] => String::new(),
+                [HotStaticChild::Text(content)] => content.clone(),
+                _ => {
+                    return Err(String::from(
+                        "<text> expects exactly one text child; a rebuild is required",
+                    ));
+                }
+            };
+            text(content)
+        }
+        "img" => {
+            let mut src = None;
+            let mut alt = None;
+            for attr in &spec.attributes {
+                match attr.name.as_str() {
+                    "src" => src = attr.value.as_attribute_value(),
+                    "alt" => alt = attr.value.as_attribute_value(),
+                    _ => {}
+                }
+            }
+            let (Some(src), Some(alt)) = (src, alt) else {
+                return Err(String::from(
+                    "<img> requires `src` and `alt` attributes; a rebuild is required",
+                ));
+            };
+            if !spec.children.is_empty() {
+                return Err(String::from(
+                    "<img> does not accept children; a rebuild is required",
+                ));
+            }
+            img(src, alt)
+        }
+        "svg" => {
+            let mut markup = None;
+            for attr in &spec.attributes {
+                if attr.name == "src" || attr.name == "markup" {
+                    markup = attr.value.as_attribute_value();
+                }
+            }
+            let markup = match markup {
+                Some(markup) => markup,
+                None => match spec.children.as_slice() {
+                    [] => String::new(),
+                    [HotStaticChild::Text(content)] => content.clone(),
+                    _ => {
+                        return Err(String::from(
+                            "<svg> expects a single markup child or `src` attribute; a rebuild is required",
+                        ));
+                    }
+                },
+            };
+            svg(markup)
+        }
+        "rich_text" => rich_text(),
+        tag => {
+            let element = div();
+            match tag_access_role(tag) {
+                Some(role) => element.role(role),
+                None => element,
+            }
+        }
     };
     if let Some(class) = &spec.class {
         element = element.class(parse_hot_class(class)?);
     }
     for attr in &spec.attributes {
+        let consumed = match spec.tag.as_str() {
+            "img" => matches!(attr.name.as_str(), "src" | "alt"),
+            "svg" => matches!(attr.name.as_str(), "src" | "markup"),
+            _ => false,
+        };
+        if consumed {
+            continue;
+        }
         let Some(value) = attr.value.as_attribute_value() else {
             continue;
         };
@@ -1661,11 +2008,13 @@ fn hot_static_view(spec: &HotStaticElement) -> Result<AnyView, String> {
             name => element.attr(name.to_string(), value),
         };
     }
-    for child in &spec.children {
-        element = match child {
-            HotStaticChild::Text(content) => element.child(text(content.clone())),
-            HotStaticChild::Element(spec) => element.child(hot_static_view(spec)?),
-        };
+    if !matches!(spec.tag.as_str(), "text" | "img" | "svg") {
+        for child in &spec.children {
+            element = match child {
+                HotStaticChild::Text(content) => element.child(text(content.clone())),
+                HotStaticChild::Element(spec) => element.child(hot_static_view(spec)?),
+            };
+        }
     }
     Ok(AnyView::new(element))
 }
@@ -1874,6 +2223,153 @@ mod tests {
     }
 
     #[test]
+    fn text_patch_applies_to_text_and_svg_anchors() {
+        use crate::view::svg;
+
+        let text_location = SourceLocation::new("app.rs", 2, 5);
+        let svg_location = SourceLocation::new("app.rs", 3, 5);
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div());
+        let text_id = tree.mount_child(root, text("Old").source_location(text_location));
+        let svg_id = tree.mount_child(root, svg("<svg>old</svg>").source_location(svg_location));
+        let patch = |location: SourceLocation, old: &str, new: &str| HotPatch::Text {
+            target: HotChildAddress {
+                parent: HotChildList::new(HotParent::Element {
+                    location: class_target(location),
+                }),
+                index: 0,
+            },
+            old: Some(String::from(old)),
+            new: Some(String::from(new)),
+        };
+        let report = tree.apply_hot_patches([
+            patch(text_location, "Old", "New"),
+            patch(svg_location, "<svg>old</svg>", "<svg>new</svg>"),
+        ]);
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(text_content(&tree, text_id).as_deref(), Some("New"));
+        match tree.node(svg_id).unwrap().kind() {
+            NodeKind::Svg { markup } => assert_eq!(markup.get(), "<svg>new</svg>"),
+            other => panic!("expected an SVG node, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn text_patch_beyond_the_anchor_content_is_unsupported() {
+        let location = SourceLocation::new("app.rs", 2, 5);
+        let mut tree = UiTree::new();
+        tree.mount_view(text("Old").source_location(location));
+        let report = tree.apply_hot_patches([HotPatch::Text {
+            target: HotChildAddress {
+                parent: HotChildList::new(HotParent::Element {
+                    location: class_target(location),
+                }),
+                index: 1,
+            },
+            old: None,
+            new: Some(String::from("Extra")),
+        }]);
+        assert_eq!(report.applied().len(), 0);
+        assert_eq!(report.unsupported().len(), 1);
+    }
+
+    #[test]
+    fn attribute_patch_routes_src_and_alt_to_the_image_kind() {
+        use crate::view::img;
+
+        let location = SourceLocation::new("app.rs", 2, 5);
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div());
+        let image = tree.mount_child(root, img("old.png", "Old").source_location(location));
+        let report = tree.apply_hot_patches([
+            HotPatch::Attribute {
+                target: class_target(location),
+                name: String::from("src"),
+                old: Some(HotAttrValue::Text(String::from("old.png"))),
+                new: Some(HotAttrValue::Text(String::from("new.png"))),
+            },
+            HotPatch::Attribute {
+                target: class_target(location),
+                name: String::from("alt"),
+                old: Some(HotAttrValue::Text(String::from("Old"))),
+                new: Some(HotAttrValue::Text(String::from("New"))),
+            },
+        ]);
+        assert!(report.is_complete(), "{report:?}");
+        let node = tree.node(image).unwrap();
+        match node.kind() {
+            NodeKind::Image { src, alt } => {
+                assert_eq!(src.get(), ImageSrc::from("new.png"));
+                assert_eq!(alt.get(), "New");
+            }
+            other => panic!("expected an image node, got {other:?}"),
+        }
+        assert!(
+            node.attributes().is_empty(),
+            "no generic attribute may be added"
+        );
+    }
+
+    #[test]
+    fn attribute_patch_routes_src_to_the_svg_markup() {
+        use crate::view::svg;
+
+        let location = SourceLocation::new("app.rs", 2, 5);
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div());
+        let svg_id = tree.mount_child(root, svg("<svg>old</svg>").source_location(location));
+        let report = tree.apply_hot_patches([HotPatch::Attribute {
+            target: class_target(location),
+            name: String::from("src"),
+            old: Some(HotAttrValue::Text(String::from("old.svg"))),
+            new: Some(HotAttrValue::Text(String::from("<svg>new</svg>"))),
+        }]);
+        assert!(report.is_complete(), "{report:?}");
+        match tree.node(svg_id).unwrap().kind() {
+            NodeKind::Svg { markup } => assert_eq!(markup.get(), "<svg>new</svg>"),
+            other => panic!("expected an SVG node, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn removing_src_from_an_image_is_unsupported() {
+        use crate::view::img;
+
+        let location = SourceLocation::new("app.rs", 2, 5);
+        let mut tree = UiTree::new();
+        tree.mount_view(img("old.png", "Old").source_location(location));
+        let report = tree.apply_hot_patches([HotPatch::Attribute {
+            target: class_target(location),
+            name: String::from("src"),
+            old: Some(HotAttrValue::Text(String::from("old.png"))),
+            new: None,
+        }]);
+        assert_eq!(report.applied().len(), 0);
+        assert_eq!(report.unsupported().len(), 1);
+    }
+
+    #[test]
+    fn src_patch_on_a_plain_element_stays_a_generic_attribute() {
+        let location = SourceLocation::new("app.rs", 2, 5);
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(element(location, "flex"));
+        let report = tree.apply_hot_patches([HotPatch::Attribute {
+            target: class_target(location),
+            name: String::from("src"),
+            old: None,
+            new: Some(HotAttrValue::Text(String::from("data.bin"))),
+        }]);
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(
+            tree.node(root).unwrap().attributes(),
+            vec![(
+                std::borrow::Cow::Borrowed("src"),
+                std::borrow::Cow::Borrowed("data.bin")
+            )]
+        );
+    }
+
+    #[test]
     fn text_patch_inserts_and_removes_children() {
         let location = SourceLocation::new("app.rs", 2, 5);
         let mut tree = UiTree::new();
@@ -1932,6 +2428,168 @@ mod tests {
         }]);
         assert!(report.is_complete(), "{report:?}");
         assert_eq!(tree.node(root).unwrap().classes()[0].source(), "flex p-8");
+    }
+
+    #[test]
+    fn class_text_patch_wraps_reactive_bindings_without_killing_reactivity() {
+        use crate::reactive::signal;
+
+        let location = SourceLocation::new("app.rs", 2, 5);
+        let classes = signal(class("flex p-4"));
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div().class(classes).source_location(location));
+        let patch = |old: &str, new: &str| HotPatch::ClassText {
+            kind: HotClassMacro::Tw,
+            invocation: HotLocation::new("app.rs", 2, 12),
+            literal_index: 0,
+            old: String::from(old),
+            new: String::from(new),
+        };
+        let report = tree.apply_hot_patches([patch("p-4", "p-8")]);
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(tree.node(root).unwrap().classes()[0].source(), "flex p-8");
+
+        // The binding stays reactive: a new signal value is substituted too.
+        classes.set(class("grid p-4"));
+        assert_eq!(tree.node(root).unwrap().classes()[0].source(), "grid p-8");
+
+        // A repeated patch updates the same wrapper instead of chaining one.
+        let report = tree.apply_hot_patches([patch("p-8", "p-2")]);
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(tree.node(root).unwrap().classes()[0].source(), "grid p-2");
+        assert_eq!(
+            tree.hot_class_text_wraps.len(),
+            1,
+            "repeated patches must not grow a chain of wrappers"
+        );
+        classes.set(class("flex p-4"));
+        assert_eq!(tree.node(root).unwrap().classes()[0].source(), "flex p-2");
+    }
+
+    /// Builds a class-text patch for the file the replace path works on.
+    fn class_text_patch(file: &str, old: &str, new: &str) -> HotPatch {
+        HotPatch::ClassText {
+            kind: HotClassMacro::Tw,
+            invocation: HotLocation::new(String::from(file), 2, 12),
+            literal_index: 0,
+            old: String::from(old),
+            new: String::from(new),
+        }
+    }
+
+    #[test]
+    fn class_text_revert_cancels_the_substitution_when_the_branch_changed() {
+        use crate::reactive::signal;
+
+        let file = "app.rs";
+        let location = SourceLocation::new(file, 2, 5);
+        let on = signal(true);
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(
+            div()
+                .class(move || if on.get() { class("p-4") } else { class("m-2") })
+                .source_location(location),
+        );
+        let report =
+            tree.replace_hot_overrides_for_file(file, vec![class_text_patch(file, "p-4", "p-8")]);
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(tree.node(root).unwrap().classes()[0].source(), "p-8");
+
+        // The other branch is active now; the wrapper evaluates to m-2.
+        on.set(false);
+        assert_eq!(tree.node(root).unwrap().classes()[0].source(), "m-2");
+
+        // The revert applies the inverse p-8 -> p-4, which does not match m-2,
+        // but it must still cancel the recorded substitution.
+        let report = tree.replace_hot_overrides_for_file(file, Vec::new());
+        assert!(report.is_complete(), "{report:?}");
+        assert!(
+            tree.hot_class_text_wraps.is_empty(),
+            "a full revert drops the wrapper"
+        );
+        on.set(true);
+        assert_eq!(
+            tree.node(root).unwrap().classes()[0].source(),
+            "p-4",
+            "the reverted node shows the baseline text again"
+        );
+
+        // A following edit applies to the restored binding.
+        let report =
+            tree.replace_hot_overrides_for_file(file, vec![class_text_patch(file, "p-4", "p-6")]);
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(tree.node(root).unwrap().classes()[0].source(), "p-6");
+    }
+
+    #[test]
+    fn class_text_revert_does_not_rewrite_the_other_branch() {
+        use crate::reactive::signal;
+
+        let file = "app.rs";
+        let location = SourceLocation::new(file, 2, 5);
+        let on = signal(true);
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(
+            div()
+                .class(move || if on.get() { class("p-4") } else { class("p-8") })
+                .source_location(location),
+        );
+        let report =
+            tree.replace_hot_overrides_for_file(file, vec![class_text_patch(file, "p-4", "p-8")]);
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(tree.node(root).unwrap().classes()[0].source(), "p-8");
+
+        let report = tree.replace_hot_overrides_for_file(file, Vec::new());
+        assert!(report.is_complete(), "{report:?}");
+        assert!(tree.hot_class_text_wraps.is_empty());
+        assert_eq!(tree.node(root).unwrap().classes()[0].source(), "p-4");
+        on.set(false);
+        assert_eq!(
+            tree.node(root).unwrap().classes()[0].source(),
+            "p-8",
+            "the other branch keeps its own baseline text"
+        );
+    }
+
+    #[test]
+    fn removing_a_patched_node_drops_its_class_text_wrappers() {
+        use crate::reactive::signal;
+
+        let file = "app.rs";
+        let location = SourceLocation::new(file, 2, 5);
+        let classes = signal(class("flex p-4"));
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div());
+        let child = tree.mount_child(root, div().class(classes).source_location(location));
+        let report = tree.apply_hot_patches([class_text_patch(file, "p-4", "p-8")]);
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(tree.hot_class_text_wraps.len(), 1);
+
+        tree.remove_subtree(child);
+        assert!(
+            tree.hot_class_text_wraps.is_empty(),
+            "removed nodes drop their wrappers and signals"
+        );
+    }
+
+    #[test]
+    fn class_text_patch_parses_all_bindings_before_changing_any() {
+        let file = "app.rs";
+        let location = SourceLocation::new(file, 2, 5);
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(
+            div()
+                .class(class("flex p-4"))
+                .class(class("p-4"))
+                .source_location(location),
+        );
+        // Removing the literal leaves the second binding empty, which does not
+        // parse; the first binding must stay untouched.
+        let report = tree.apply_hot_patches([class_text_patch(file, "p-4", "")]);
+        assert_eq!(report.unsupported().len(), 1, "{report:?}");
+        let classes = tree.node(root).unwrap().classes();
+        assert_eq!(classes[0].source(), "flex p-4", "no binding may change");
+        assert_eq!(classes[1].source(), "p-4");
     }
 
     #[test]
@@ -2013,6 +2671,101 @@ mod tests {
         assert!(report.is_complete(), "{report:?}");
         assert_eq!(tree.node(root).unwrap().children().len(), 1);
         assert!(tree.node(children[1]).is_none());
+    }
+
+    #[test]
+    fn inserted_subtrees_keep_their_tag_roles_and_node_kinds() {
+        let location = SourceLocation::new("app.rs", 2, 5);
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(element(location, "flex"));
+        let list = HotChildList::new(HotParent::Element {
+            location: class_target(location),
+        });
+        let leaf = |tag: &str, attributes: Vec<HotStaticAttr>, children: Vec<HotStaticChild>| {
+            HotStaticElement {
+                tag: String::from(tag),
+                class: None,
+                attributes,
+                children,
+            }
+        };
+        let text_child = |content: &str| HotStaticChild::Text(String::from(content));
+        let subtrees = vec![
+            leaf("button", Vec::new(), vec![text_child("Save")]),
+            leaf("h1", Vec::new(), vec![text_child("Title")]),
+            leaf(
+                "img",
+                vec![
+                    HotStaticAttr {
+                        name: String::from("alt"),
+                        value: HotAttrValue::Text(String::from("A")),
+                    },
+                    HotStaticAttr {
+                        name: String::from("src"),
+                        value: HotAttrValue::Text(String::from("a.png")),
+                    },
+                ],
+                Vec::new(),
+            ),
+            leaf("svg", Vec::new(), vec![text_child("<svg/>")]),
+            leaf("text", Vec::new(), vec![text_child("Hello")]),
+        ];
+        let patches: Vec<HotPatch> = subtrees
+            .into_iter()
+            .enumerate()
+            .map(|(index, subtree)| HotPatch::InsertSubtree {
+                parent: list.clone(),
+                index: index as u32,
+                subtree,
+            })
+            .collect();
+        let report = tree.apply_hot_patches(patches);
+        assert!(report.is_complete(), "{report:?}");
+        let children = tree.node(root).unwrap().children().to_vec();
+        assert_eq!(children.len(), 5);
+        assert_eq!(
+            tree.node(children[0]).unwrap().role(),
+            Some(AccessRole::Button),
+            "an inserted <button> keeps its implicit role"
+        );
+        assert_eq!(
+            tree.node(children[1]).unwrap().role(),
+            Some(AccessRole::Heading)
+        );
+        assert!(
+            matches!(
+                tree.node(children[2]).unwrap().kind(),
+                NodeKind::Image { .. }
+            ),
+            "an inserted <img> mounts as an image node"
+        );
+        match tree.node(children[3]).unwrap().kind() {
+            NodeKind::Svg { markup } => assert_eq!(markup.get(), "<svg/>"),
+            other => panic!("expected an SVG node, got {other:?}"),
+        }
+        assert_eq!(text_content(&tree, children[4]).as_deref(), Some("Hello"));
+    }
+
+    #[test]
+    fn inserted_img_without_src_is_unsupported() {
+        let location = SourceLocation::new("app.rs", 2, 5);
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(element(location, "flex"));
+        let report = tree.apply_hot_patches([HotPatch::InsertSubtree {
+            parent: HotChildList::new(HotParent::Element {
+                location: class_target(location),
+            }),
+            index: 0,
+            subtree: HotStaticElement {
+                tag: String::from("img"),
+                class: None,
+                attributes: Vec::new(),
+                children: Vec::new(),
+            },
+        }]);
+        assert_eq!(report.applied().len(), 0);
+        assert_eq!(report.unsupported().len(), 1);
+        assert_eq!(tree.node(root).unwrap().children().len(), 0);
     }
 
     #[test]
