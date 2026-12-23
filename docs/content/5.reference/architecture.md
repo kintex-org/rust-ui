@@ -1158,6 +1158,10 @@ other modules use safe wrappers.
   sibling list contains a sticky node, stable child order), transform inverse,
   overflow clips including radii,
   `display: none` and `pointer-events-none` (children are checked before the self test;
+  sibling lists without fragment children or a z-order effect between the
+  siblings iterate the stored child order directly instead of allocating and
+  sorting a copy — the results are identical, and a point outside a clipped
+  node's clip skips its whole subtree;
   multiple roots in reverse mount order). Inline descendants of a rich text node
   are hit-tested against their stored line fragments instead of their union
   `bounds`: a link wrapped over two lines is hittable on both line fragments and

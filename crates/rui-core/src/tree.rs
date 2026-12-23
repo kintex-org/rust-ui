@@ -867,6 +867,37 @@ pub(crate) fn root_visual_offset(node: &Node) -> Point {
     visual_offset_from_parent_origin(node, Point::ZERO)
 }
 
+/// Returns whether any child of the sibling list is sticky; sticky lists
+/// move positioned children after static siblings at the same z-index.
+fn has_sticky_child(tree: &UiTree, children: &[NodeId]) -> bool {
+    children.iter().any(|child| {
+        tree.node(*child)
+            .is_some_and(|node| node.computed_style.position == Position::Sticky)
+    })
+}
+
+/// Sort key of a child in paint and hit-test order.
+fn paint_order_key(tree: &UiTree, child: NodeId, has_sticky: bool) -> (i32, u8) {
+    tree.node(child).map_or((0, 0), |node| {
+        let rank = u8::from(has_sticky && node.computed_style.position != Position::Static);
+        (node.computed_style.z_index, rank)
+    })
+}
+
+/// Returns whether sorting `children` with [`sort_paint_order`] would change
+/// their order. Sibling lists where no child has a z-order effect over the
+/// others keep their document order and can skip the sort.
+fn paint_order_changes(tree: &UiTree, children: &[NodeId]) -> bool {
+    let has_sticky = has_sticky_child(tree, children);
+    let mut keys = children
+        .iter()
+        .map(|child| paint_order_key(tree, *child, has_sticky));
+    let Some(first) = keys.next() else {
+        return false;
+    };
+    keys.any(|key| key != first)
+}
+
 /// Sorts a sibling list into paint and hit-test order.
 ///
 /// `z-index` remains the primary key and the sort is stable, so document order
@@ -875,16 +906,8 @@ pub(crate) fn root_visual_offset(node: &Node) -> Point {
 /// the same z-index while keeping their relative document order. Sibling lists
 /// without a sticky child keep the existing z-index-only order unchanged.
 pub(crate) fn sort_paint_order(tree: &UiTree, children: &mut [NodeId]) {
-    let has_sticky = children.iter().any(|child| {
-        tree.node(*child)
-            .is_some_and(|node| node.computed_style.position == Position::Sticky)
-    });
-    children.sort_by_key(|child| {
-        tree.node(*child).map_or((0, 0), |node| {
-            let rank = u8::from(has_sticky && node.computed_style.position != Position::Static);
-            (node.computed_style.z_index, rank)
-        })
-    });
+    let has_sticky = has_sticky_child(tree, children);
+    children.sort_by_key(|child| paint_order_key(tree, *child, has_sticky));
 }
 
 /// Dirty categories reported to a tree when a node changes.
@@ -2047,6 +2070,13 @@ pub struct UiTree {
     /// Number of nodes whose computed position is `sticky`. Zero lets the
     /// frame pipeline skip the sticky positioning pass entirely.
     sticky_node_count: usize,
+    /// Node visits during hit testing; a counter for tests that measure the
+    /// hit-test cost, not part of the behavior.
+    hit_test_visits: Cell<u64>,
+    /// Child lists that took the allocating hit-test path (fragment children
+    /// or a z-order effect among the siblings); plainer lists iterate the
+    /// stored children directly.
+    hit_test_slow_paths: Cell<u64>,
     /// Timestamp of the input event currently being dispatched; handed to
     /// every `EventCtx` built while dispatching it.
     pub(crate) event_now: Instant,
@@ -2127,6 +2157,8 @@ impl UiTree {
             scroll_lock_count: 0,
             scroll_revision: 0,
             sticky_node_count: 0,
+            hit_test_visits: Cell::new(0),
+            hit_test_slow_paths: Cell::new(0),
             event_now: Instant::now(),
             overlay_root: None,
             overlay_entries: Vec::new(),
@@ -7395,12 +7427,8 @@ impl UiTree {
                 continue;
             };
             if node.is_fragment() {
-                let mut children = self.effective_children(root);
-                sort_paint_order(self, &mut children);
-                for child in children.into_iter().rev() {
-                    if let Some(hit) = self.hit_test_node(child, point, Point::ZERO, false) {
-                        return Some(hit);
-                    }
+                if let Some(hit) = self.hit_test_children(node, point, Point::ZERO, false) {
+                    return Some(hit);
                 }
             } else if let Some(hit) = self.hit_test_node(root, point, Point::ZERO, false) {
                 return Some(hit);
@@ -7440,6 +7468,47 @@ impl UiTree {
         *fallback
     }
 
+    /// Hit-tests the children of `node` in reverse paint order and returns
+    /// the first hit. Without fragment children or a z-order effect among
+    /// the siblings, the stored child order already is the paint order and
+    /// is iterated directly; otherwise a flattened copy is allocated and
+    /// sorted when the order actually changes.
+    fn hit_test_children(
+        &self,
+        node: &Node,
+        point_parent: Point,
+        child_parent_origin: Point,
+        exiting: bool,
+    ) -> Option<NodeId> {
+        let fragment_child = node
+            .children
+            .iter()
+            .any(|child| self.node(*child).is_some_and(|node| node.is_fragment()));
+        if !fragment_child && !paint_order_changes(self, &node.children) {
+            for child in node.children.iter().rev() {
+                if let Some(hit) =
+                    self.hit_test_node(*child, point_parent, child_parent_origin, exiting)
+                {
+                    return Some(hit);
+                }
+            }
+            return None;
+        }
+        self.hit_test_slow_paths
+            .set(self.hit_test_slow_paths.get().wrapping_add(1));
+        let mut children = self.effective_children(node.id);
+        if paint_order_changes(self, &children) {
+            sort_paint_order(self, &mut children);
+        }
+        for child in children.into_iter().rev() {
+            if let Some(hit) = self.hit_test_node(child, point_parent, child_parent_origin, exiting)
+            {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
     fn hit_test_node(
         &self,
         id: NodeId,
@@ -7448,6 +7517,8 @@ impl UiTree {
         exiting: bool,
     ) -> Option<NodeId> {
         let node = self.node(id)?;
+        self.hit_test_visits
+            .set(self.hit_test_visits.get().wrapping_add(1));
         let style = &node.computed_style;
         // Nodes mounted into an exiting subtree after the exit began inherit
         // the flag from their ancestors.
@@ -7484,15 +7555,11 @@ impl UiTree {
             true
         };
         if children_visible {
-            let mut children = self.effective_children(id);
-            sort_paint_order(self, &mut children);
             // Children are visually shifted by the scroll offset; adjust the
             // parent origin so child hit-testing uses scrolled positions.
             let child_parent_origin = node.bounds.origin + node.scroll_offset;
-            for child in children.into_iter().rev() {
-                if let Some(hit) = self.hit_test_node(child, local, child_parent_origin, exiting) {
-                    return Some(hit);
-                }
+            if let Some(hit) = self.hit_test_children(node, local, child_parent_origin, exiting) {
+                return Some(hit);
             }
         }
         if style.pointer_events == PointerEvents::None {
@@ -8464,7 +8531,7 @@ fn rounded_rect_contains(size: Size, radii: Corners, point: Point) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::view::div;
+    use crate::view::{Children, Fragment, div};
 
     fn set_test_node(tree: &mut UiTree, id: NodeId, bounds: Rect, style: ComputedStyle) {
         let was_sticky = tree
@@ -8769,6 +8836,568 @@ mod tests {
             tree.nodes.len() <= 2,
             "node slot storage must reuse removed slots, got {} slots",
             tree.nodes.len()
+        );
+    }
+
+    /// Reference implementation of the hit test before the fast path: every
+    /// child list is flattened into an allocated copy and sorted
+    /// unconditionally. The optimized hit test must agree with it on every
+    /// tree, which the comparison test below checks over varied trees.
+    fn reference_hit_test(tree: &UiTree, point: Point) -> Option<NodeId> {
+        for priority in [OverlayPriority::Notification, OverlayPriority::Normal] {
+            for (index, entry) in tree.overlay_entries.iter().enumerate().rev() {
+                if entry.priority != priority || tree.entry_inactive(index) {
+                    continue;
+                }
+                let layer = entry.layer;
+                if tree.node(layer).is_none() {
+                    continue;
+                }
+                if let Some(hit) = reference_hit_test_node(tree, layer, point, Point::ZERO, false) {
+                    return Some(hit);
+                }
+                if entry.modal && priority == OverlayPriority::Normal {
+                    return Some(layer);
+                }
+            }
+        }
+        for root in tree.roots.iter().rev().copied() {
+            let Some(node) = tree.node(root) else {
+                continue;
+            };
+            if node.is_fragment() {
+                let mut children = tree.effective_children(root);
+                sort_paint_order(tree, &mut children);
+                for child in children.into_iter().rev() {
+                    if let Some(hit) =
+                        reference_hit_test_node(tree, child, point, Point::ZERO, false)
+                    {
+                        return Some(hit);
+                    }
+                }
+            } else if let Some(hit) = reference_hit_test_node(tree, root, point, Point::ZERO, false)
+            {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
+    fn reference_hit_test_node(
+        tree: &UiTree,
+        id: NodeId,
+        point_parent: Point,
+        parent_origin: Point,
+        exiting: bool,
+    ) -> Option<NodeId> {
+        let node = tree.node(id)?;
+        let style = &node.computed_style;
+        let exiting = exiting || node.presence_exiting;
+        if style.display == Display::None || exiting {
+            return None;
+        }
+        let size = node.bounds.size;
+        let offset = visual_offset_from_parent_origin(node, parent_origin);
+        let transform = tree.effective_transform(id, &style.transform, size, None);
+        let needs_transform = !transform_is_identity(&transform);
+        let needs_clip = style_has_clip(style);
+        let map = if needs_transform {
+            transform_to_affine(&transform, size).then(Affine::translate(offset.x, offset.y))
+        } else {
+            Affine::translate(offset.x, offset.y)
+        };
+        let inverse = map.inverse()?;
+        let local = inverse.transform_point(point_parent);
+        let radii = style_clip_corners(style, size);
+        let border = node.layout_border;
+        let children_visible = if needs_clip {
+            let clip_size = Size::new(
+                (size.width - border.horizontal()).max(0.0),
+                (size.height - border.vertical()).max(0.0),
+            );
+            let clip_radii = shrink_corners(radii, border);
+            rounded_rect_contains(
+                clip_size,
+                clip_radii,
+                Point::new(local.x - border.left, local.y - border.top),
+            )
+        } else {
+            true
+        };
+        if children_visible {
+            let mut children = tree.effective_children(id);
+            sort_paint_order(tree, &mut children);
+            let child_parent_origin = node.bounds.origin + node.scroll_offset;
+            for child in children.into_iter().rev() {
+                if let Some(hit) =
+                    reference_hit_test_node(tree, child, local, child_parent_origin, exiting)
+                {
+                    return Some(hit);
+                }
+            }
+        }
+        if style.pointer_events == PointerEvents::None {
+            return None;
+        }
+        if !node.inline_fragments.is_empty() {
+            return node
+                .inline_fragments
+                .iter()
+                .any(|fragment| fragment.contains(local))
+                .then_some(id);
+        }
+        if size.width > 0.0 && size.height > 0.0 && rounded_rect_contains(size, radii, local) {
+            Some(id)
+        } else {
+            None
+        }
+    }
+
+    /// Compares the optimized hit test with the reference over a grid of
+    /// points covering the tree and its surroundings.
+    fn assert_hit_test_matches_reference(tree: &UiTree, width: f32, height: f32) {
+        let mut x = -20.0;
+        while x <= width + 20.0 {
+            let mut y = -20.0;
+            while y <= height + 20.0 {
+                let point = Point::new(x, y);
+                assert_eq!(
+                    tree.hit_test(point),
+                    reference_hit_test(tree, point),
+                    "hit test disagrees with the reference at {point:?}"
+                );
+                y += 17.0;
+            }
+            x += 17.0;
+        }
+    }
+
+    #[test]
+    fn hit_test_fast_path_matches_the_reference_on_varied_trees() {
+        // Plain tree without z-order effects: sibling lists iterate the
+        // stored children directly without allocating or sorting.
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div().child(div()).child(div()).child(div()));
+        let first = tree.node(root).unwrap().children()[0];
+        let second = tree.node(root).unwrap().children()[1];
+        let third = tree.node(root).unwrap().children()[2];
+        set_test_node(
+            &mut tree,
+            root,
+            Rect::new(0.0, 0.0, 200.0, 200.0),
+            ComputedStyle::default(),
+        );
+        set_test_node(
+            &mut tree,
+            first,
+            Rect::new(0.0, 0.0, 200.0, 50.0),
+            ComputedStyle::default(),
+        );
+        set_test_node(
+            &mut tree,
+            second,
+            Rect::new(0.0, 50.0, 200.0, 50.0),
+            ComputedStyle::default(),
+        );
+        set_test_node(
+            &mut tree,
+            third,
+            Rect::new(0.0, 100.0, 200.0, 100.0),
+            ComputedStyle::default(),
+        );
+        assert_hit_test_matches_reference(&tree, 200.0, 200.0);
+        assert_eq!(tree.hit_test(Point::new(50.0, 75.0)), Some(second));
+        assert_eq!(
+            tree.hit_test_slow_paths.get(),
+            0,
+            "plain sibling lists skip the allocating path"
+        );
+        assert!(tree.hit_test_visits.get() > 0);
+
+        // Overlapping siblings with z-index: the sort changes the order.
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div().child(div()).child(div()).child(div()));
+        let low = tree.node(root).unwrap().children()[0];
+        let high = tree.node(root).unwrap().children()[1];
+        let mid = tree.node(root).unwrap().children()[2];
+        set_test_node(
+            &mut tree,
+            root,
+            Rect::new(0.0, 0.0, 200.0, 200.0),
+            ComputedStyle::default(),
+        );
+        set_test_node(
+            &mut tree,
+            low,
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+            ComputedStyle::default(),
+        );
+        set_test_node(
+            &mut tree,
+            high,
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+            ComputedStyle {
+                z_index: 2,
+                ..ComputedStyle::default()
+            },
+        );
+        set_test_node(
+            &mut tree,
+            mid,
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+            ComputedStyle {
+                z_index: 1,
+                ..ComputedStyle::default()
+            },
+        );
+        assert_hit_test_matches_reference(&tree, 200.0, 200.0);
+        assert_eq!(tree.hit_test(Point::new(50.0, 50.0)), Some(high));
+        assert!(
+            tree.hit_test_slow_paths.get() > 0,
+            "z-index siblings take the sorting path"
+        );
+
+        // A sticky child moves positioned siblings after static ones at the
+        // same z-index.
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div().child(div()).child(div()).child(div()));
+        let static_child = tree.node(root).unwrap().children()[0];
+        let sticky_child = tree.node(root).unwrap().children()[1];
+        let positioned = tree.node(root).unwrap().children()[2];
+        set_test_node(
+            &mut tree,
+            root,
+            Rect::new(0.0, 0.0, 200.0, 200.0),
+            ComputedStyle::default(),
+        );
+        for child in [static_child, sticky_child, positioned] {
+            set_test_node(
+                &mut tree,
+                child,
+                Rect::new(0.0, 0.0, 100.0, 100.0),
+                ComputedStyle::default(),
+            );
+        }
+        set_test_node(
+            &mut tree,
+            sticky_child,
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+            ComputedStyle {
+                position: Position::Sticky,
+                ..ComputedStyle::default()
+            },
+        );
+        set_test_node(
+            &mut tree,
+            positioned,
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+            ComputedStyle {
+                position: Position::Absolute,
+                ..ComputedStyle::default()
+            },
+        );
+        assert_hit_test_matches_reference(&tree, 200.0, 200.0);
+        assert_eq!(
+            tree.hit_test(Point::new(50.0, 50.0)),
+            Some(positioned),
+            "positioned siblings paint above static ones in a sticky list"
+        );
+
+        // Transformed children: hits follow the inverse-transformed point.
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div().child(div()).child(div()));
+        let translated = tree.node(root).unwrap().children()[0];
+        let rotated = tree.node(root).unwrap().children()[1];
+        set_test_node(
+            &mut tree,
+            root,
+            Rect::new(0.0, 0.0, 300.0, 300.0),
+            ComputedStyle::default(),
+        );
+        set_test_node(
+            &mut tree,
+            translated,
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+            ComputedStyle {
+                transform: Transform {
+                    translate_x: Length::Px(150.0),
+                    ..Transform::IDENTITY
+                },
+                ..ComputedStyle::default()
+            },
+        );
+        set_test_node(
+            &mut tree,
+            rotated,
+            Rect::new(200.0, 0.0, 100.0, 100.0),
+            ComputedStyle {
+                transform: Transform {
+                    rotate_deg: 45.0,
+                    ..Transform::IDENTITY
+                },
+                ..ComputedStyle::default()
+            },
+        );
+        assert_hit_test_matches_reference(&tree, 300.0, 300.0);
+
+        // A clipped parent: children outside the clip are not hit, and a
+        // point outside the clip skips the whole subtree.
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div().child(div().child(div()).child(div())));
+        let parent = tree.node(root).unwrap().children()[0];
+        let inside = tree.node(parent).unwrap().children()[0];
+        let outside = tree.node(parent).unwrap().children()[1];
+        set_test_node(
+            &mut tree,
+            root,
+            Rect::new(0.0, 0.0, 300.0, 300.0),
+            ComputedStyle::default(),
+        );
+        set_test_node(
+            &mut tree,
+            parent,
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+            ComputedStyle {
+                overflow_x: Overflow::Hidden,
+                overflow_y: Overflow::Hidden,
+                ..ComputedStyle::default()
+            },
+        );
+        set_test_node(
+            &mut tree,
+            inside,
+            Rect::new(10.0, 10.0, 50.0, 50.0),
+            ComputedStyle::default(),
+        );
+        set_test_node(
+            &mut tree,
+            outside,
+            Rect::new(150.0, 150.0, 50.0, 50.0),
+            ComputedStyle::default(),
+        );
+        assert_hit_test_matches_reference(&tree, 300.0, 300.0);
+        assert_eq!(tree.hit_test(Point::new(30.0, 30.0)), Some(inside));
+        assert_eq!(
+            tree.hit_test(Point::new(175.0, 175.0)),
+            Some(root),
+            "the clipped-away child is not hit"
+        );
+
+        // A point outside the clip visits only the root and the clipped
+        // parent; the clipped-away subtree is skipped entirely.
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div().child(div().child(div()).child(div())));
+        let parent = tree.node(root).unwrap().children()[0];
+        let inside = tree.node(parent).unwrap().children()[0];
+        let outside = tree.node(parent).unwrap().children()[1];
+        set_test_node(
+            &mut tree,
+            root,
+            Rect::new(0.0, 0.0, 300.0, 300.0),
+            ComputedStyle::default(),
+        );
+        set_test_node(
+            &mut tree,
+            parent,
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+            ComputedStyle {
+                overflow_x: Overflow::Hidden,
+                overflow_y: Overflow::Hidden,
+                ..ComputedStyle::default()
+            },
+        );
+        set_test_node(
+            &mut tree,
+            inside,
+            Rect::new(10.0, 10.0, 50.0, 50.0),
+            ComputedStyle::default(),
+        );
+        set_test_node(
+            &mut tree,
+            outside,
+            Rect::new(150.0, 150.0, 50.0, 50.0),
+            ComputedStyle::default(),
+        );
+        let visits_before = tree.hit_test_visits.get();
+        assert_eq!(tree.hit_test(Point::new(175.0, 175.0)), Some(root));
+        assert_eq!(
+            tree.hit_test_visits.get() - visits_before,
+            2,
+            "the point outside the clip skips the clipped subtree"
+        );
+
+        // Overflow visible: children remain hittable outside the parent.
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div().child(div().child(div())));
+        let parent = tree.node(root).unwrap().children()[0];
+        let child = tree.node(parent).unwrap().children()[0];
+        set_test_node(
+            &mut tree,
+            root,
+            Rect::new(0.0, 0.0, 300.0, 300.0),
+            ComputedStyle::default(),
+        );
+        set_test_node(
+            &mut tree,
+            parent,
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+            ComputedStyle::default(),
+        );
+        set_test_node(
+            &mut tree,
+            child,
+            Rect::new(150.0, 150.0, 50.0, 50.0),
+            ComputedStyle::default(),
+        );
+        assert_hit_test_matches_reference(&tree, 300.0, 300.0);
+        assert_eq!(tree.hit_test(Point::new(175.0, 175.0)), Some(child));
+
+        // pointer-events none: the node itself is skipped, its children not.
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div().child(div().child(div())));
+        let parent = tree.node(root).unwrap().children()[0];
+        let child = tree.node(parent).unwrap().children()[0];
+        set_test_node(
+            &mut tree,
+            root,
+            Rect::new(0.0, 0.0, 200.0, 200.0),
+            ComputedStyle::default(),
+        );
+        set_test_node(
+            &mut tree,
+            parent,
+            Rect::new(0.0, 0.0, 200.0, 200.0),
+            ComputedStyle {
+                pointer_events: PointerEvents::None,
+                ..ComputedStyle::default()
+            },
+        );
+        set_test_node(
+            &mut tree,
+            child,
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+            ComputedStyle::default(),
+        );
+        assert_hit_test_matches_reference(&tree, 200.0, 200.0);
+        assert_eq!(tree.hit_test(Point::new(50.0, 50.0)), Some(child));
+        assert_eq!(tree.hit_test(Point::new(150.0, 150.0)), Some(root));
+
+        // Fragment children are flattened through the allocating path.
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(
+            div().child(Fragment::new(Children::new().child(div()).child(div()))),
+        );
+        let fragment = tree.node(root).unwrap().children()[0];
+        let first = tree.node(fragment).unwrap().children()[0];
+        let second = tree.node(fragment).unwrap().children()[1];
+        set_test_node(
+            &mut tree,
+            root,
+            Rect::new(0.0, 0.0, 200.0, 200.0),
+            ComputedStyle::default(),
+        );
+        set_test_node(
+            &mut tree,
+            first,
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+            ComputedStyle::default(),
+        );
+        set_test_node(
+            &mut tree,
+            second,
+            Rect::new(100.0, 0.0, 100.0, 100.0),
+            ComputedStyle::default(),
+        );
+        assert_hit_test_matches_reference(&tree, 200.0, 200.0);
+        assert_eq!(tree.hit_test(Point::new(50.0, 50.0)), Some(first));
+        assert_eq!(tree.hit_test(Point::new(150.0, 50.0)), Some(second));
+        assert!(
+            tree.hit_test_slow_paths.get() > 0,
+            "fragment children take the allocating path"
+        );
+
+        // A fragment root flattens its children at the root level.
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(Fragment::new(Children::new().child(div()).child(div())));
+        let first = tree.node(root).unwrap().children()[0];
+        let second = tree.node(root).unwrap().children()[1];
+        set_test_node(
+            &mut tree,
+            first,
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+            ComputedStyle::default(),
+        );
+        set_test_node(
+            &mut tree,
+            second,
+            Rect::new(100.0, 0.0, 100.0, 100.0),
+            ComputedStyle::default(),
+        );
+        assert_hit_test_matches_reference(&tree, 200.0, 200.0);
+        assert_eq!(tree.hit_test(Point::new(50.0, 50.0)), Some(first));
+        assert_eq!(tree.hit_test(Point::new(150.0, 50.0)), Some(second));
+
+        // Overlays: layers hit-test before the main roots, and a modal layer
+        // swallows points outside its content.
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div().child(div()).child(div().child(div())));
+        let main = tree.node(root).unwrap().children()[0];
+        let layer = tree.node(root).unwrap().children()[1];
+        let content = tree.node(layer).unwrap().children()[0];
+        set_test_node(
+            &mut tree,
+            root,
+            Rect::new(0.0, 0.0, 300.0, 300.0),
+            ComputedStyle::default(),
+        );
+        set_test_node(
+            &mut tree,
+            main,
+            Rect::new(0.0, 0.0, 300.0, 300.0),
+            ComputedStyle::default(),
+        );
+        set_test_node(
+            &mut tree,
+            layer,
+            Rect::new(0.0, 0.0, 150.0, 150.0),
+            ComputedStyle::default(),
+        );
+        set_test_node(
+            &mut tree,
+            content,
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+            ComputedStyle::default(),
+        );
+        let position_signal: Signal<Option<PositionResult>> = crate::reactive::signal(None);
+        tree.overlay_entries.push(OverlayEntry {
+            id: OverlayId(1),
+            placeholder: main,
+            layer,
+            content,
+            modal: false,
+            priority: OverlayPriority::Normal,
+            anchor: AnchorSource::None,
+            options: PositionOptions::default(),
+            position: None,
+            position_signal,
+            dismiss: DismissConfig::default(),
+            trap_focus: false,
+            restore_focus: false,
+            auto_focus: false,
+            scope_active: true,
+            scroll_locked: false,
+            last_anchor: None,
+            last_viewport: None,
+        });
+        assert_hit_test_matches_reference(&tree, 300.0, 300.0);
+        assert_eq!(tree.hit_test(Point::new(50.0, 50.0)), Some(content));
+        assert_eq!(tree.hit_test(Point::new(200.0, 200.0)), Some(main));
+        tree.overlay_entries[0].modal = true;
+        assert_hit_test_matches_reference(&tree, 300.0, 300.0);
+        assert_eq!(
+            tree.hit_test(Point::new(200.0, 200.0)),
+            Some(layer),
+            "a modal layer swallows points outside its content"
         );
     }
 }
