@@ -9106,6 +9106,84 @@ mod tests {
     }
 
     #[test]
+    fn registry_markdown_task_toggle_keeps_the_keyboard_focus() {
+        // The application owns the task state and applies toggles to the
+        // source, which remounts the changed list block.
+        let states = Rc::new(RefCell::new(vec![false, false]));
+        let source = signal(String::from("- [ ] First\n- [ ] Second"));
+        let on_task = {
+            let states = Rc::clone(&states);
+            move |(index, checked): (usize, bool)| {
+                states.borrow_mut()[index] = checked;
+                let names = ["First", "Second"];
+                let text = states
+                    .borrow()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, done)| {
+                        format!("- [{}] {}\n", if *done { "x" } else { " " }, names[i])
+                    })
+                    .collect::<String>();
+                source.set(text);
+            }
+        };
+        let Some(mut app) = headless_app(view! {
+            <div class="w-full max-w-xl bg-background p-6 text-foreground">
+                <markdown::Markdown source={source} on_task_toggle={on_task} />
+            </div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("settle");
+        app.key("Tab").expect("tab to the first task");
+        let focused_el = focused(&mut app).expect("focused task");
+        assert_eq!(focused_el.role, AccessRole::Checkbox);
+        assert_eq!(focused_el.name.as_deref(), Some("First"));
+
+        // Toggling with Space remounts the list block; the remounted checkbox
+        // of the same task takes the focus back.
+        app.key("Space").expect("toggle the first task");
+        let mut refocused = false;
+        for _ in 0..8 {
+            app.advance_time(Duration::ZERO).expect("frame");
+            if let Some(focused) = focused(&mut app)
+                && focused.role == AccessRole::Checkbox
+                && focused.name.as_deref() == Some("First")
+            {
+                refocused = true;
+                break;
+            }
+        }
+        assert!(refocused, "the toggled task keeps the keyboard focus");
+        let first = app
+            .query_one(&Query::by_role(AccessRole::Checkbox).name("First"))
+            .expect("first checkbox");
+        assert_eq!(
+            attr(&app, first.node_id(), "aria-checked").as_deref(),
+            Some("true"),
+            "the application applied the toggle"
+        );
+
+        // The next task behaves the same.
+        app.key("Tab").expect("tab to the second task");
+        let focused_el = focused(&mut app).expect("focused task");
+        assert_eq!(focused_el.name.as_deref(), Some("Second"));
+        app.key("Space").expect("toggle the second task");
+        let mut refocused = false;
+        for _ in 0..8 {
+            app.advance_time(Duration::ZERO).expect("frame");
+            if let Some(focused) = focused(&mut app)
+                && focused.role == AccessRole::Checkbox
+                && focused.name.as_deref() == Some("Second")
+            {
+                refocused = true;
+                break;
+            }
+        }
+        assert!(refocused, "the second toggled task keeps the focus");
+    }
+
+    #[test]
     fn registry_markdown_supplied_images_render_and_remote_alts_do_not_fetch() {
         let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 20 10\"><rect width=\"20\" height=\"10\" fill=\"#2255aa\"/></svg>";
         let mut images = std::collections::HashMap::new();
