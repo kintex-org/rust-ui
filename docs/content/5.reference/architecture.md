@@ -1204,6 +1204,10 @@ other modules use safe wrappers.
   File drop yields `DragStart`/`Drag`/`DragEnd` and `Drop`.
 - Focus: tab order sorts positive `tabindex` ascending before `0` in
   document order; negative, `disabled` and `display: none` are skipped.
+  Tab from a focused node that is no tab candidate (for example
+  `tabindex=-1`) continues from that node's position in document order in
+  both directions, also inside focus traps, instead of jumping to the
+  start or end.
   `focus_visible` follows `:focus-visible` in the browser: set after keyboard focus
   (`Tab`), not after pointer focus. Programmatic focus (`NodeRef::focus`,
   `EventCtx::focus`, initial focus of scopes and overlays) sets it as long as the

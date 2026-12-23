@@ -3407,7 +3407,7 @@ impl UiTree {
         let mut collected = Vec::new();
         let mut order = 0_usize;
         let mut visited = FastSet::default();
-        self.collect_tabbables_in(root, &mut collected, &mut order, &mut visited);
+        self.collect_tabbables_in(root, &mut collected, &mut order, &mut visited, &mut None);
         collected.sort_by_key(|(tab_index, document_order, _)| {
             let positive = *tab_index > 0;
             (
@@ -6299,7 +6299,7 @@ impl UiTree {
                     return None;
                 }
                 let mut stops = Vec::new();
-                self.collect_tabbables(control, &mut stops, &mut 0);
+                self.collect_tabbables(control, &mut stops, &mut 0, &mut None);
                 return stops.first().map(|(_, _, stop)| (*stop, false));
             }
             current = node.logical_parent.or(node.parent);
@@ -6335,9 +6335,10 @@ impl UiTree {
         id: NodeId,
         out: &mut Vec<(i32, usize, NodeId)>,
         order: &mut usize,
+        track: &mut Option<(NodeId, Option<usize>)>,
     ) {
         let mut visited = FastSet::default();
-        self.collect_tabbables_in(id, out, order, &mut visited);
+        self.collect_tabbables_in(id, out, order, &mut visited, track);
     }
 
     fn collect_tabbables_in(
@@ -6346,6 +6347,7 @@ impl UiTree {
         out: &mut Vec<(i32, usize, NodeId)>,
         order: &mut usize,
         visited: &mut FastSet<NodeId>,
+        track: &mut Option<(NodeId, Option<usize>)>,
     ) {
         if !visited.insert(id) {
             return;
@@ -6364,9 +6366,15 @@ impl UiTree {
                 out.push((tab_index, *order, id));
             }
         }
+        if let Some((target, found)) = track
+            && id == *target
+            && found.is_none()
+        {
+            *found = Some(*order);
+        }
         *order += 1;
         for child in node.children.iter().copied() {
-            self.collect_tabbables_in(child, out, order, visited);
+            self.collect_tabbables_in(child, out, order, visited, track);
         }
         if let Some(overlay_id) = node.overlay
             && let Some(entry) = self
@@ -6375,7 +6383,7 @@ impl UiTree {
                 .find(|entry| entry.id == overlay_id)
         {
             let content = entry.content;
-            self.collect_tabbables_in(content, out, order, visited);
+            self.collect_tabbables_in(content, out, order, visited, track);
         }
     }
 
@@ -6399,11 +6407,14 @@ impl UiTree {
         };
         let mut collected = Vec::new();
         let mut order = 0_usize;
+        let current = self.focus.focused();
+        let mut track: Option<(NodeId, Option<usize>)> = current.map(|id| (id, None));
         for root in roots {
             if self.node(root).is_some() {
-                self.collect_tabbables(root, &mut collected, &mut order);
+                self.collect_tabbables(root, &mut collected, &mut order, &mut track);
             }
         }
+        let focused_order = track.and_then(|(_, found)| found);
         collected.sort_by_key(|(tab_index, document_order, _)| {
             let positive = *tab_index > 0;
             (
@@ -6412,18 +6423,51 @@ impl UiTree {
                 *document_order,
             )
         });
-        let candidates: Vec<NodeId> = collected.into_iter().map(|(_, _, id)| id).collect();
+        let candidates: Vec<NodeId> = collected.iter().map(|(_, _, id)| *id).collect();
         if candidates.is_empty() {
             return false;
         }
-        let current = self.focus.focused();
         let index = current.and_then(|focused| candidates.iter().position(|id| *id == focused));
-        let next = match (reverse, index) {
-            (false, Some(i)) => candidates[(i + 1) % candidates.len()],
-            (false, None) => candidates[0],
-            (true, Some(0)) => candidates[candidates.len() - 1],
-            (true, Some(i)) => candidates[i - 1],
-            (true, None) => candidates[candidates.len() - 1],
+        let next = match index {
+            Some(i) if reverse => candidates[if i == 0 { candidates.len() - 1 } else { i - 1 }],
+            Some(i) => candidates[(i + 1) % candidates.len()],
+            None => match current.zip(focused_order) {
+                // The focused node is no tab candidate (for example
+                // tabindex=-1): continue from its position in document
+                // order instead of jumping to the start or end. It takes
+                // the place of a zero-tabindex entry at its document order.
+                Some((focused, document_order)) => {
+                    let tab_index = self
+                        .node(focused)
+                        .and_then(|node| node.tab_index())
+                        .unwrap_or(0)
+                        .max(0);
+                    let key = (u8::from(tab_index == 0), tab_index, document_order);
+                    let position = collected.partition_point(|(ti, order, _)| {
+                        (u8::from(*ti == 0), *ti, *order) < key
+                    });
+                    if reverse {
+                        if position == 0 {
+                            candidates[candidates.len() - 1]
+                        } else {
+                            collected[position - 1].2
+                        }
+                    } else if position < collected.len() {
+                        collected[position].2
+                    } else {
+                        candidates[0]
+                    }
+                }
+                // No focused node, or the focused node lies outside the
+                // collected roots: keep the previous wrap-around behavior.
+                None => {
+                    if reverse {
+                        candidates[candidates.len() - 1]
+                    } else {
+                        candidates[0]
+                    }
+                }
+            },
         };
         let input = synthetic_input();
         self.set_focus(Some(next), true, &input)

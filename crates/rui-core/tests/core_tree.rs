@@ -2746,6 +2746,117 @@ fn tab_order_focus_visible_and_scope_restore() {
 }
 
 #[test]
+fn tab_from_a_non_candidate_continues_from_its_document_position() {
+    let first_ref = NodeRef::new();
+    let middle_ref = NodeRef::new();
+    let last_ref = NodeRef::new();
+    let mut tree = UiTree::new();
+    tree.mount_view(
+        div()
+            .class(cls("w-[200px] h-[100px]"))
+            .child(
+                abs_box(0.0, 0.0, 100.0, 20.0, "")
+                    .attr("tabindex", "0")
+                    .node_ref(first_ref.clone()),
+            )
+            .child(
+                abs_box(0.0, 20.0, 100.0, 20.0, "")
+                    .attr("tabindex", "-1")
+                    .node_ref(middle_ref.clone()),
+            )
+            .child(
+                abs_box(0.0, 40.0, 100.0, 20.0, "")
+                    .attr("tabindex", "0")
+                    .node_ref(last_ref.clone()),
+            ),
+    );
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    frame_size(&mut tree, &mut layout, &mut text, Size::new(200.0, 100.0));
+    let first = first_ref.id().unwrap();
+    let middle = middle_ref.id().unwrap();
+    let last = last_ref.id().unwrap();
+
+    // Tab from the tabindex=-1 node continues forward from its document
+    // position instead of jumping to the first candidate.
+    tree.focus_mut().focus(middle, false);
+    tree.handle_event(tab_event(false));
+    assert_eq!(tree.focus().focused(), Some(last));
+    tree.handle_event(tab_event(false));
+    assert_eq!(tree.focus().focused(), Some(first));
+
+    // Shift+Tab continues backward from its document position.
+    tree.focus_mut().focus(middle, false);
+    tree.handle_event(tab_event(true));
+    assert_eq!(tree.focus().focused(), Some(first));
+    tree.handle_event(tab_event(true));
+    assert_eq!(tree.focus().focused(), Some(last));
+}
+
+#[test]
+fn tab_from_a_non_candidate_continues_inside_a_focus_trap() {
+    let panel_ref = NodeRef::new();
+    let first_ref = NodeRef::new();
+    let middle_ref = NodeRef::new();
+    let last_ref = NodeRef::new();
+    let outside_ref = NodeRef::new();
+    let mut tree = UiTree::new();
+    tree.mount_view(
+        div()
+            .class(cls("w-[400px] h-[400px] relative"))
+            .child(
+                abs_box(0.0, 0.0, 200.0, 200.0, "")
+                    .node_ref(panel_ref.clone())
+                    .child(
+                        abs_box(0.0, 0.0, 100.0, 20.0, "")
+                            .attr("tabindex", "0")
+                            .node_ref(first_ref.clone()),
+                    )
+                    .child(
+                        abs_box(0.0, 20.0, 100.0, 20.0, "")
+                            .attr("tabindex", "-1")
+                            .node_ref(middle_ref.clone()),
+                    )
+                    .child(
+                        abs_box(0.0, 40.0, 100.0, 20.0, "")
+                            .attr("tabindex", "0")
+                            .node_ref(last_ref.clone()),
+                    ),
+            )
+            .child(
+                abs_box(250.0, 0.0, 100.0, 20.0, "")
+                    .attr("tabindex", "0")
+                    .node_ref(outside_ref.clone()),
+            ),
+    );
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    frame_size(&mut tree, &mut layout, &mut text, Size::new(400.0, 400.0));
+    let panel = panel_ref.id().unwrap();
+    let first = first_ref.id().unwrap();
+    let middle = middle_ref.id().unwrap();
+    let last = last_ref.id().unwrap();
+    let outside = outside_ref.id().unwrap();
+
+    tree.focus_mut().focus(outside, false);
+    tree.focus_mut()
+        .push_scope_for(FocusScope::new(7).trapping().restoring(), panel);
+    assert!(tree.focus().is_trapped());
+
+    // Within the trap, Tab from the tabindex=-1 node continues from its
+    // document position and wraps inside the trap.
+    tree.focus_mut().focus(middle, false);
+    tree.handle_event(tab_event(false));
+    assert_eq!(tree.focus().focused(), Some(last));
+    tree.handle_event(tab_event(false));
+    assert_eq!(tree.focus().focused(), Some(first));
+
+    tree.focus_mut().focus(middle, false);
+    tree.handle_event(tab_event(true));
+    assert_eq!(tree.focus().focused(), Some(first));
+}
+
+#[test]
 fn access_update_is_incremental_and_actions_translate_to_events() {
     let label = signal(String::from("Save"));
     let mut tree = UiTree::new();
