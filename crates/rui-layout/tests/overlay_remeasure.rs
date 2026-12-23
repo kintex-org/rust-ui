@@ -501,6 +501,24 @@ fn removable_anchor_popover(
         )
 }
 
+/// Every published (viewport height, offset y) pair of a content node.
+type SeenMetrics = Rc<std::cell::RefCell<Vec<(f32, f32)>>>;
+
+/// Logs every published (viewport height, offset y) pair of the content node.
+fn metrics_log(
+    tree: &UiTree,
+    content: rui_core::tree::NodeId,
+) -> (SeenMetrics, rui_core::reactive::Effect) {
+    let metrics = tree.handle().scroll_metrics(content);
+    let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let log = Rc::clone(&seen);
+    let effect = rui_core::reactive::effect(move || {
+        let m = metrics.get();
+        log.borrow_mut().push((m.viewport.height, m.offset.y));
+    });
+    (seen, effect)
+}
+
 #[test]
 fn removed_anchor_keeps_last_position_and_content_keeps_updating() {
     let mut tree = UiTree::new();
@@ -570,5 +588,60 @@ fn removed_anchor_keeps_last_position_and_content_keeps_updating() {
         tree.scroll_offset(content).y,
         80.0,
         "the scroll offset survives"
+    );
+}
+
+#[test]
+fn resize_keeps_scroll_offset_and_never_publishes_uncapped_metrics() {
+    let mut tree = UiTree::new();
+    let height = signal(700.0_f32);
+    let anchor_top = signal(300.0_f32);
+    tree.mount_view(scroll_popover(height, anchor_top));
+    let mut layout = TaffyLayoutEngine::new();
+    frame(&mut tree, &mut layout, viewport());
+    frame(&mut tree, &mut layout, viewport());
+    let content = content_id(&tree);
+    // Above the anchor 296px are free, below 264px: the larger side above
+    // caps the 700px content at 296.
+    assert_eq!(content_bounds(&tree).size.height, 296.0);
+    assert_eq!(content_bounds(&tree).origin.y, 0.0);
+    assert!(tree.access_action(content, rui_core::access::AccessAction::ScrollDown));
+    assert!(tree.access_action(content, rui_core::access::AccessAction::ScrollDown));
+    frame(&mut tree, &mut layout, viewport());
+    assert_eq!(tree.scroll_offset(content).y, 80.0);
+
+    let (seen, _effect) = metrics_log(&tree, content);
+    frame(&mut tree, &mut layout, viewport());
+
+    // Growing the window to 800px frees 464px below the anchor: the
+    // popover flips below and caps at 464. The re-measure must run inside
+    // the measuring window, so the offset is clamped only against the
+    // constrained range and no uncapped viewport is published.
+    frame(&mut tree, &mut layout, Size::new(800.0, 800.0));
+
+    let bounds = content_bounds(&tree);
+    assert_eq!(
+        bounds.origin.y, 336.0,
+        "flipped below the anchor (300 + 32 + 4)"
+    );
+    assert_eq!(
+        bounds.size.height, 464.0,
+        "capped to the roomier side below"
+    );
+    assert_eq!(
+        tree.scroll_offset(content).y,
+        80.0,
+        "the resize must not reset the scroll offset"
+    );
+    for (viewport_h, _) in seen.borrow().iter() {
+        assert!(
+            *viewport_h <= 464.0,
+            "uncapped viewport {viewport_h} was published during the resize"
+        );
+    }
+    assert_eq!(
+        seen.borrow().last(),
+        Some(&(464.0, 80.0)),
+        "the constrained values are published once the constrained layout ran"
     );
 }

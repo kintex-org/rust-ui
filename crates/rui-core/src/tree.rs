@@ -3807,16 +3807,34 @@ impl UiTree {
             if entry.last_anchor != Some(anchor) || entry.last_viewport != Some(viewport) {
                 // The size limit of the old viewport must not shape the size
                 // that decides about the side in the new one.
-                if entry.last_viewport != Some(viewport) {
+                let viewport_changed = entry.last_viewport != Some(viewport);
+                let remeasure = viewport_changed && entry.position.is_some();
+                if remeasure {
+                    // Drop the position inside the measuring window, so the
+                    // natural pass neither writes the uncapped layout back,
+                    // publishes uncapped metrics, nor clamps scroll offsets
+                    // against the uncapped viewport.
+                    entry.position = None;
+                    entry.awaiting_natural_measure = true;
+                    entry.measuring = true;
+                    entry.natural_size = None;
+                } else if viewport_changed {
                     entry.position = None;
                 }
                 entry.last_anchor = Some(anchor);
                 entry.last_viewport = Some(viewport);
-                marks.push(entry.content);
+                marks.push((entry.content, remeasure));
             }
         }
-        for node in marks {
-            self.mark_node_dirty(node, DirtyFlags::STYLE | DirtyFlags::PAINT);
+        for (node, remeasure) in marks {
+            self.mark_node_dirty(
+                node,
+                if remeasure {
+                    DirtyFlags::STYLE | DirtyFlags::LAYOUT
+                } else {
+                    DirtyFlags::STYLE | DirtyFlags::PAINT
+                },
+            );
         }
     }
 
