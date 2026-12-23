@@ -864,7 +864,11 @@ Platform-neutral input types:
   `DeleteSurrounding { before, after }`.
 - `WindowEvent`: `Focused`, `Resized`, `ScaleFactorChanged`, `CloseRequested`,
   `CreateFailed(String)`, `ThemeChanged`, `SettingsChanged(SystemSettings)`.
-  `FileDropEvent`: `Hovered`, `Dropped`, `Left`.
+  `FileDropEvent`: `Hovered`, `Dropped`, `Left`. Hovered and dropped positions
+  come from the OS on macOS (`NSWindow.mouseLocationOutsideOfEventStream`,
+  converted to top-left logical coordinates) and Windows (`GetCursorPos` plus
+  `ScreenToClient`), because no cursor-move events reach the window during a
+  native file drag; other systems keep the last tracked pointer position.
 - `Event` (semantic handlers: `Press`, `Release`, `Click`, `DoubleClick`,
   `PointerEnter`, `PointerLeave`, `Move`, `KeyDown`, `KeyUp`, `TextInput`, `Input`,
   `Change`, `Submit`, `Focus`, `Blur`, `Scroll`, `DragStart`, `Drag`, `DragEnd`,
@@ -880,6 +884,11 @@ Platform-neutral input types:
 - Windows: `create_window(WindowOptions)`, `close_window(WindowId)`,
   `window_ids()`, `window_size(WindowId)`, `scale_factor(WindowId)`,
   `request_redraw(WindowId)` and `window_command(WindowId, WindowCommand)`.
+  Redraw requests of an occluded window are held back: one redraw is
+  delivered when the window becomes visible again (`Occluded(false)`), and a
+  throttled redraw every 250 ms while it stays occluded, so occluded windows
+  stop drawing while frame-driven runs (such as `RUI_SMOKE_FRAMES`) still
+  terminate.
 - `WindowCommand`: `StartDrag`, `Resize(ResizeEdge)` with the eight directions
   `Top`, `TopRight`, `Right`, `BottomRight`, `Bottom`, `BottomLeft`, `Left`,
   `TopLeft`, `Minimize`, `ToggleMaximize`, `Close`, `SetTitle(String)`,
@@ -978,7 +987,11 @@ Platform-neutral input types:
   `set_menu(Some(_))` reports `Unsupported`. Tray uses the ksni backend on Linux.
   The high-level `rui::app::App` facade installs its menu via
   `App::on_menu(MenuSpec, handler)` and optionally a tray icon via
-  `App::tray(TraySpec)` before the event loop starts; `Unsupported` (such as the
+  `App::tray(TraySpec)` before the event loop starts; the specs are validated
+  immediately (so `App::run` still returns spec errors) and the native menu
+  and tray icon are attached when the event loop resumes, before `ready`, so
+  winit's `applicationDidFinishLaunching` cannot overwrite the menu with its
+  default menu. `Unsupported` (such as the
   menu bar on Linux/BSD) is printed exactly once as a warning to stderr
   and startup continues; all other installation errors
   still come back from `App::run`. Tray context menu activations
@@ -986,6 +999,16 @@ Platform-neutral input types:
   ID namespace). The handler receives the item ID and, on
   `true`, requests the same `CloseRequested`/`close_window` path as the native
   close button; the close handler can still veto closing.
+  On macOS the event loop is built with `with_default_menu(false)` and the
+  platform installs its own application menu (About, Services, Hide, Hide
+  Others, Show All, Quit) in front of the app's entries, also when the app
+  sets no menu. Its Quit item is a regular menu item whose reserved ID the
+  platform routes to `CloseRequested` on every window, so quitting runs
+  through the close handler instead of calling `terminate:` (muda's predefined
+  quit item and winit's default menu both call `terminate:` and skip the close
+  handler). Quitting from the Dock or on logout still bypasses the close
+  handler: winit owns the application delegate, so there is no safe hook for
+  `applicationShouldTerminate:`.
 - System settings: `system_settings() -> SystemSettings` as well as
   `WindowEvent::SettingsChanged` for dark mode, reduced motion and
   font scaling, as far as the operating system exposes the values.
@@ -1941,6 +1964,12 @@ The gate is complete; the points are secured by tests:
   as `PlatformError::Other`. Prerequisite: `FontStore` and
   `WgpuRenderer` are `Send` (checked by compiling); window creation
   remains in the UI thread in the event loop.
+- **Frame retry:** when `WgpuRenderer::render` acquired no surface texture
+  (reported through `WgpuRenderer::take_frame_skipped`) or returned an error,
+  the app runner retries the frame after a delay that doubles from 50 ms up
+  to 1 s, driven by a platform wakeup instead of an immediate redraw request,
+  so a recovering surface never spins in a tight loop. A persisting render
+  error is printed to stderr only once.
 
 ## Contract 10 — Macro Paths (`::rui::__rt::…`)
 
