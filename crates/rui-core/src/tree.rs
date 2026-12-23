@@ -1033,6 +1033,30 @@ impl BitOr for DirtyFlags {
     }
 }
 
+/// Reactive version of the published bounds snapshot.
+///
+/// Every tree provides this as a context (read it with
+/// [`use_context`](crate::reactive::use_context)). The version increments
+/// whenever the frame pipeline republishes bounds and document order, which
+/// happens on layout, scroll, and structure changes. Composite widgets read
+/// it to recompute document-order dependent state, such as the tab stop of a
+/// roving group, when positions move without any other signal changing.
+///
+/// # Example
+///
+/// ```rust
+/// use rui_core::tree::UiTree;
+///
+/// let tree = UiTree::new();
+/// let version = tree.handle().bounds_version();
+/// assert_eq!(version.get(), 0);
+/// ```
+#[derive(Clone, Copy)]
+pub struct BoundsVersion(
+    /// The version signal, incremented on every bounds republish.
+    pub crate::reactive::Signal<u64>,
+);
+
 /// Cloneable handle for changing the tree from effects, callbacks, or node refs.
 ///
 /// The handle holds a weak reference to the tree's shared request queue so it can
@@ -1501,6 +1525,28 @@ impl TreeHandle {
             .unwrap_or(0)
     }
 
+    /// Returns the reactive version of the published bounds snapshot.
+    ///
+    /// The signal increments whenever the frame pipeline republishes bounds
+    /// and document order (layout, scroll, or structure changes). It is the
+    /// same signal the tree provides as the [`BoundsVersion`] context.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::tree::UiTree;
+    ///
+    /// let tree = UiTree::new();
+    /// let version = tree.handle().bounds_version();
+    /// assert_eq!(version.get(), 0);
+    /// ```
+    pub fn bounds_version(&self) -> crate::reactive::Signal<u64> {
+        self.shared
+            .upgrade()
+            .and_then(|shared| shared.borrow().bounds_version_signal)
+            .unwrap_or_else(|| crate::reactive::signal(0))
+    }
+
     /// Returns how many nodes the paint phase has rebuilt without a paint
     /// cache hit, accumulated over all frames.
     ///
@@ -1720,6 +1766,10 @@ pub(crate) struct TreeShared {
     pub(crate) boxes: FastMap<NodeId, PublishedBoxes>,
     /// Count of `publish_bounds` runs, exposed for diagnostics and tests.
     pub(crate) bounds_publish_count: u64,
+    /// Reactive mirror of `bounds_publish_count`, provided as the
+    /// [`BoundsVersion`] context and set outside the shared borrow like the
+    /// other publish signals.
+    pub(crate) bounds_version_signal: Option<crate::reactive::Signal<u64>>,
     /// Count of nodes painted without a cache hit, exposed for diagnostics
     /// and tests.
     pub(crate) painted_node_count: u64,
@@ -2121,10 +2171,13 @@ impl UiTree {
         let shared = Rc::new(RefCell::new(TreeShared::default()));
         shared.borrow_mut().owner = Some(owner.clone());
         let shortcut_registry = Rc::new(RefCell::new(crate::shortcut::ShortcutRegistry::default()));
+        let bounds_version = owner.with(|| crate::reactive::signal(0u64));
+        shared.borrow_mut().bounds_version_signal = Some(bounds_version);
         owner.with(|| {
             crate::reactive::provide_context(crate::shortcut::ShortcutHost::new(Rc::clone(
                 &shortcut_registry,
             )));
+            crate::reactive::provide_context(BoundsVersion(bounds_version));
         });
         Self {
             nodes: Vec::new(),
@@ -7391,10 +7444,19 @@ impl UiTree {
         // At each node: visual_origin = layout_origin - accumulated_offset,
         // where accumulated_offset includes all ancestor scroll offsets.
         // This is O(n) instead of O(n*depth) from per-node ancestor walks.
-        let mut shared = self.shared.borrow_mut();
-        shared.bounds_publish_count = shared.bounds_publish_count.wrapping_add(1);
-        let mut order = 0;
-        self.publish_node_boxes(root, VisualAccum::default(), &mut order, &mut shared.boxes);
+        let (version_signal, version) = {
+            let mut shared = self.shared.borrow_mut();
+            shared.bounds_publish_count = shared.bounds_publish_count.wrapping_add(1);
+            let mut order = 0;
+            self.publish_node_boxes(root, VisualAccum::default(), &mut order, &mut shared.boxes);
+            (shared.bounds_version_signal, shared.bounds_publish_count)
+        };
+        // Set the version outside the shared borrow: the write notifies
+        // dependents, which may read the tree (same pattern as
+        // `publish_metrics`).
+        if let Some(signal) = version_signal {
+            signal.set(version);
+        }
     }
 
     /// Publishes a subtree in document order. `offsets` holds the accumulated

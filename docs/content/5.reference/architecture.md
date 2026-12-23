@@ -1872,7 +1872,12 @@ snapshots.
   publishes bounds, content and padding boxes as well as the document order only
   when layout, scroll offset (scroll revision) or structure have changed; pure
   paint changes like a color do not trigger republishing
-  (`TreeHandle::bounds_publish_count` counts the rounds). Accessibility bounds and
+  (`TreeHandle::bounds_publish_count` counts the rounds). Every round also
+  increments the `BoundsVersion` context signal (readable via
+  `TreeHandle::bounds_version` as well), which composite widgets read to
+  recompute document-order dependent state, such as a roving group's tab
+  stop, when positions move without any other signal changing. The version
+  is set outside the shared borrow like the metrics signals. Accessibility bounds and
   `FrameOutput::ime_area` remain bound to the respective current box.
 - **Layout loop:** `frame_root_inner` runs through style resolution, layout,
   publishing and requests in a loop with at most `MAX_LAYOUT_PASSES = 4`
