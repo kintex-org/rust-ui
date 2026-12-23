@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use rui_core::FrameServices;
-use rui_core::access::AccessRole;
+use rui_core::access::{AccessAction, AccessRole};
 use rui_core::canvas::{CanvasContext, CanvasDraw};
 use rui_core::events::{
     Event, InputEvent, Key, KeyEvent, KeyState, NamedKey, PointerEvent, PointerKind, PointerPhase,
@@ -4037,4 +4037,65 @@ fn touch_drag_on_a_claimed_press_does_not_scroll() {
         Point::ZERO,
         "a running drag handler claims the touch"
     );
+}
+
+#[test]
+fn access_scroll_actions_run_the_scroll_chain() {
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(
+        div()
+            .class(cls("w-[200px] h-[100px] overflow-y-auto"))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("a")))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("b")))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("c")))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("d"))),
+    );
+    let mut layout = TestLayout::new();
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    assert_eq!(tree.scroll_offset(root), Point::ZERO);
+
+    // ScrollDown scrolls like a wheel event, without any pointer input.
+    assert!(tree.access_action(root, AccessAction::ScrollDown));
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    assert_eq!(tree.scroll_offset(root).y, 40.0);
+
+    assert!(tree.access_action(root, AccessAction::ScrollDown));
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    assert_eq!(tree.scroll_offset(root).y, 80.0);
+
+    assert!(tree.access_action(root, AccessAction::ScrollUp));
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    assert_eq!(tree.scroll_offset(root).y, 40.0);
+}
+
+#[test]
+fn access_scroll_action_respects_prevent_default() {
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(
+        div()
+            .class(cls("w-[200px] h-[100px] overflow-y-auto"))
+            .on(Event::Scroll, |cx| cx.prevent_default())
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("a")))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("b")))
+            .child(div().class(cls("w-[200px] h-[50px]")).child(text("c"))),
+    );
+    let mut layout = TestLayout::new();
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+
+    // The handler ran, so the action reports handled, but nothing scrolled.
+    assert!(tree.access_action(root, AccessAction::ScrollDown));
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    assert_eq!(tree.scroll_offset(root), Point::ZERO);
+}
+
+#[test]
+fn access_scroll_action_reports_false_when_nothing_scrolls() {
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(div().class(cls("w-[200px] h-[100px]")));
+    let mut layout = TestLayout::new();
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+
+    // No scrollable container and no handler: the action was not handled.
+    assert!(!tree.access_action(root, AccessAction::ScrollDown));
+    assert_eq!(tree.scroll_offset(root), Point::ZERO);
 }

@@ -7971,8 +7971,15 @@ impl UiTree {
                     };
                     let input = InputEvent::Scroll(ScrollEvent::new(center, delta));
                     self.last_pointer = Some(center);
-                    self.dispatch_event(Event::Scroll, &input, node, true)
-                        .handled
+                    // Like wheel input: dispatch the semantic event first,
+                    // then run the scroll chain unless it was prevented.
+                    let result = self.dispatch_event(Event::Scroll, &input, node, true);
+                    if result.default_prevented || !self.scroll_allowed_for(Some(node)) {
+                        result.handled
+                    } else {
+                        let consumed = self.apply_scroll_chain(node, delta);
+                        result.handled || consumed != Point::ZERO
+                    }
                 }
             }
         });
