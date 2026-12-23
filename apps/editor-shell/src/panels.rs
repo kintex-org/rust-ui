@@ -639,8 +639,8 @@ fn search_panel(state: Rc<EditorState>) -> impl View {
                 .objects()
                 .iter()
                 .filter(|object| object.name.to_lowercase().contains(&needle))
-                .map(|object| (object.id, object.name.clone()))
-                .collect::<Vec<(ObjectId, String)>>()
+                .map(|object| object.id)
+                .collect::<Vec<ObjectId>>()
         })
     };
     let on_query = move |text: String| query.set(text);
@@ -661,8 +661,8 @@ fn search_panel(state: Rc<EditorState>) -> impl View {
                 label="Search results"
                 test_id="search-results"
             >
-                <For each={results} key=|entry| entry.0>
-                    {search_row(Rc::clone(&rows_state), item.0, item.1.clone())}
+                <For each={results} key=|id| *id>
+                    {search_row(Rc::clone(&rows_state), *item)}
                 </For>
             </div>
         </div>
@@ -670,13 +670,26 @@ fn search_panel(state: Rc<EditorState>) -> impl View {
 }
 
 /// A search result that selects the object on click.
-fn search_row(state: Rc<EditorState>, id: ObjectId, name: String) -> impl View {
+///
+/// The row reads the name reactively from the scene, so a renamed object
+/// shows its new name in place while the row keeps its node.
+fn search_row(state: Rc<EditorState>, id: ObjectId) -> impl View {
+    let name = {
+        let state = Rc::clone(&state);
+        memo(move || {
+            state
+                .scene
+                .get()
+                .object(id)
+                .map(|object| object.name.clone())
+                .unwrap_or_default()
+        })
+    };
     let on_click = move |_cx: &mut EventCtx<'_>| state.select(Some(id));
-    let label = name.clone();
     view! {
         <button
             role="listitem"
-            label={label}
+            label={name}
             test_id={format!("search-result-{id}")}
             class="cursor-pointer rounded-lg px-2.5 py-1.5 text-left text-sm outline-none hover:bg-zinc-100 focus:bg-zinc-100 dark:hover:bg-zinc-800 dark:focus:bg-zinc-800"
             on:click={on_click}
@@ -687,16 +700,12 @@ fn search_row(state: Rc<EditorState>, id: ObjectId, name: String) -> impl View {
 }
 
 /// Console panel: logged actions.
+///
+/// The lines are keyed by their running number, not by their index: the log
+/// keeps only the last 200 lines, so index keys would repeat and the list
+/// would stop showing new lines once the limit is reached.
 fn console_panel(state: Rc<EditorState>) -> impl View {
-    let lines = move || {
-        state
-            .console
-            .get()
-            .iter()
-            .enumerate()
-            .map(|(index, line)| (index, line.clone()))
-            .collect::<Vec<(usize, String)>>()
-    };
+    let lines = state.console;
     view! {
         <div
             class="flex h-full flex-col gap-0.5 overflow-y-auto p-2 font-mono text-xs"
@@ -704,19 +713,19 @@ fn console_panel(state: Rc<EditorState>) -> impl View {
             label="Console"
             test_id="console-list"
         >
-            <For each={lines} key=|entry| entry.0>
-                {console_line(item.0, item.1.clone())}
+            <For each={lines} key=|line| line.number>
+                {console_line(item.number, item.text.clone())}
             </For>
         </div>
     }
 }
 
 /// A console line.
-fn console_line(index: usize, line: String) -> impl View {
+fn console_line(number: u64, line: String) -> impl View {
     view! {
         <div
             class="whitespace-pre-wrap text-zinc-700 dark:text-zinc-300"
-            test_id={format!("console-line-{index}")}
+            test_id={format!("console-line-{number}")}
         >
             {line}
         </div>

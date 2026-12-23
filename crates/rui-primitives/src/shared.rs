@@ -7,7 +7,7 @@
 //! type-ahead buffer with its timer-driven reset, and the index arithmetic the
 //! list-based primitives share with the roving navigation.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -339,6 +339,7 @@ impl SpacePress {
 /// `read` evaluates the current value (the external binding when controlled,
 /// the internal signal otherwise). `write` is called on user interaction: it
 /// notifies `on_change` and, when uncontrolled, updates the internal signal.
+/// A write that does not change the value does neither.
 pub(crate) struct Control<T: Clone + 'static> {
     pub(crate) read: Prop<T>,
     pub(crate) write: Rc<dyn Fn(T)>,
@@ -354,22 +355,37 @@ impl<T: Clone + 'static> Clone for Control<T> {
 }
 
 /// Resolves a controlled/`default_*` pair into a [`Control`].
-pub(crate) fn controllable<T: Clone + 'static>(
+///
+/// `write` compares the new value with the current one, read untracked, and
+/// does nothing when they are equal: an unchanged value triggers no
+/// `on_change` notification and no internal write.
+pub(crate) fn controllable<T: Clone + PartialEq + 'static>(
     controlled: Option<Prop<T>>,
     default: T,
     on_change: Callback<T>,
 ) -> Control<T> {
     match controlled {
-        Some(read) => Control {
-            read,
-            write: Rc::new(move |value| on_change.call(value)),
-        },
+        Some(read) => {
+            let compare = read.clone();
+            Control {
+                read,
+                write: Rc::new(move |value| {
+                    if compare.with_untracked(|current| *current == value) {
+                        return;
+                    }
+                    on_change.call(value);
+                }),
+            }
+        }
         None => {
             let internal = signal(default);
             let notify = on_change;
             Control {
                 read: Prop::Signal(internal),
                 write: Rc::new(move |value| {
+                    if internal.with_untracked(|current| *current == value) {
+                        return;
+                    }
                     notify.call(value.clone());
                     internal.set(value);
                 }),
@@ -577,13 +593,23 @@ pub(crate) fn part_button(root: PartRoot, children: Children, activate: Rc<dyn F
 }
 
 /// Mounts a marker that requests focus for `target` when its owner is
-/// disposed.
-pub(crate) fn focus_on_cleanup(target: NodeRef) -> impl View {
+/// disposed, unless `skip` flags that the focus already moved on.
+///
+/// Overlays that dismiss on an outside pointer press or on focus leaving the
+/// content set `skip`: the focus then sits on the element the user interacted
+/// with, and pulling it back to the trigger would steal it from a clicked
+/// text field or a Tab target. Escape, a close button, and a toggle by the
+/// trigger leave `skip` clear, so the focus returns to the trigger.
+pub(crate) fn focus_on_cleanup(target: NodeRef, skip: Rc<Cell<bool>>) -> impl View {
     component(
         "overlay.FocusOnCleanup",
         SourceLocation::new(file!(), line!(), column!()),
         move || {
-            on_cleanup(move || target.focus());
+            on_cleanup(move || {
+                if !skip.get() {
+                    target.focus();
+                }
+            });
         },
     )
 }

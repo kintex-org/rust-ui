@@ -1,6 +1,7 @@
 //! Incremental stream over Markdown source.
 
 use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
 
 use crate::model::{Block, TopBlock};
 use crate::parser::{DefValue, ParsedBlock, parse_block_slice, repair_open_source, scan_slice};
@@ -65,6 +66,7 @@ pub struct StreamDelta {
 #[derive(Clone, Default)]
 struct BlockMeta {
     ref_labels: BTreeSet<String>,
+    parse_start: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -148,6 +150,46 @@ struct Prepared {
     effective: HashMap<String, DefValue>,
     raw_blocks: Vec<ParsedBlock>,
     displayed_last: Option<Option<Block>>,
+}
+
+/// Returns the parse slice start for a block beginning at `start`.
+///
+/// When a reference definition directly precedes the block, the slice starts
+/// at the definition so the block keeps the paragraph context of a
+/// full-document parse. Parsed from its own slice alone, the same text can
+/// change block type: an indented line becomes a code block and a lone list
+/// marker a list, while a full parse continues the paragraph the definition
+/// started.
+fn slice_start(source: &str, defs: &[(String, DefValue, Range<usize>)], start: usize) -> usize {
+    let mut result = start;
+    for (_, _, span) in defs {
+        if span.start < result && span.end <= result && directly_above(source, span.end, result) {
+            result = span.start;
+        }
+    }
+    result
+}
+
+/// Returns whether only whitespace with at most one newline lies between
+/// `def_end` and `block_start`, so no blank line separates them.
+fn directly_above(source: &str, def_end: usize, block_start: usize) -> bool {
+    let Some(gap) = source.get(def_end..block_start) else {
+        return false;
+    };
+    let mut newlines = 0usize;
+    for byte in gap.bytes() {
+        match byte {
+            b'\n' => {
+                newlines += 1;
+                if newlines > 1 {
+                    return false;
+                }
+            }
+            b'\r' | b' ' | b'\t' => {}
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Incremental Markdown parser for streamed answers.
@@ -490,13 +532,12 @@ impl MarkdownStream {
         }
         let mut raw_blocks = Vec::new();
         for range in &scan.ranges {
-            let Some(slice) = self.source.get(range.clone()) else {
+            let start = slice_start(&self.source, &scan.defs, range.start);
+            let Some(slice) = self.source.get(start..range.end) else {
                 continue;
             };
             *stats += slice.len();
-            if let Some(block) =
-                parse_block_slice(slice, range.start, &effective, Some(range.clone()))
-            {
+            if let Some(block) = parse_block_slice(slice, start, &effective, Some(range.clone())) {
                 raw_blocks.push(block);
             }
         }
@@ -528,9 +569,12 @@ impl MarkdownStream {
                         Some(repaired) if repaired.is_empty() => Some(None),
                         Some(repaired) => {
                             *stats += repaired.len();
+                            let start = slice_start(&self.source, &scan.defs, last.range.start);
+                            let head = &self.source[start..last.range.start];
+                            let extended = format!("{head}{repaired}");
                             let parsed = parse_block_slice(
-                                &repaired,
-                                last.range.start,
+                                &extended,
+                                start,
                                 &effective,
                                 Some(last.range.clone()),
                             );
@@ -584,13 +628,13 @@ impl MarkdownStream {
             let Some(index) = self.blocks.iter().position(|block| block.id == id) else {
                 continue;
             };
+            let start = self.metas[index].parse_start;
             let range = self.blocks[index].source_range.clone();
-            let Some(slice) = self.source.get(range.clone()) else {
+            let Some(slice) = self.source.get(start..range.end) else {
                 continue;
             };
             stats += slice.len();
-            let Some(parsed) =
-                parse_block_slice(slice, range.start, &prepared.effective, Some(range))
+            let Some(parsed) = parse_block_slice(slice, start, &prepared.effective, Some(range))
             else {
                 continue;
             };
@@ -605,6 +649,7 @@ impl MarkdownStream {
             }
             self.metas[index] = BlockMeta {
                 ref_labels: parsed.ref_labels,
+                parse_start: start,
             };
             if self.blocks[index].block != parsed.block {
                 self.blocks[index].block = parsed.block;
@@ -661,8 +706,11 @@ impl MarkdownStream {
             let meta = if is_open {
                 BlockMeta::default()
             } else {
+                let parse_start =
+                    slice_start(&self.source, &prepared.scan.defs, parsed.range.start);
                 BlockMeta {
                     ref_labels: parsed.ref_labels,
+                    parse_start,
                 }
             };
             let (top, meta, added) = if index == 0 {
@@ -735,7 +783,8 @@ impl MarkdownStream {
             self.pending_start = self.source.len();
             self.open_id = None;
         } else if raw_len > 0 {
-            self.pending_start = last_raw_start.unwrap_or(self.pending_start);
+            let start = last_raw_start.unwrap_or(self.pending_start);
+            self.pending_start = slice_start(&self.source, &prepared.scan.defs, start);
             for (label, value, span) in prepared.scan.defs {
                 if span.end <= self.pending_start {
                     self.frozen_defs.entry(label).or_insert(value);
@@ -844,5 +893,26 @@ mod tests {
         );
         stream.finish();
         assert_eq!(stream.blocks().len(), 180 + 180 / 3 + 180 / 5);
+    }
+
+    #[test]
+    fn link_definition_slice_cost_stays_bounded() {
+        for source in [
+            "[x]: http://e.co\n    indented\n",
+            "[x]: /u\n*",
+            "[x]: /u\n    see [y]\n\nmid\n\n[y]: /vw",
+        ] {
+            let mut stream = MarkdownStream::new();
+            for index in 0..source.len() {
+                stream.append(&source[index..index + 1]);
+            }
+            stream.finish();
+            let parsed = stream.parsed_bytes;
+            assert!(
+                parsed <= source.len() * 64,
+                "parsed {parsed} bytes for a {}-byte source",
+                source.len()
+            );
+        }
     }
 }

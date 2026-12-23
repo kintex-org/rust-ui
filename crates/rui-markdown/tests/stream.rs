@@ -98,6 +98,8 @@ const DOCUMENTS: &[&str] = &[
     "1. first\n\n   second paragraph\n\n   ```\n   code\n   ```\n\n2. last\n",
     "\n\n\n",
     "",
+    "[x]: http://e.co\n    indented\n",
+    "[x]: /u\n*",
 ];
 
 #[test]

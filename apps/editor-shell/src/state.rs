@@ -20,6 +20,32 @@ pub const EDITOR_SURFACE: SurfaceId = SurfaceId(1);
 /// Maximum number of console lines kept.
 const CONSOLE_LIMIT: usize = 200;
 
+/// One line of the console log with its running number.
+///
+/// The number counts up from the app start and never repeats, so it stays a
+/// stable list key even when old lines fall out of the limited log.
+///
+/// # Example
+///
+/// ```rust
+/// use editor_shell::EditorState;
+///
+/// let state = EditorState::new();
+/// state.log("Hello");
+/// let lines = state.console.get();
+/// let line = lines.last().unwrap();
+/// assert_eq!(line.number, 1);
+/// assert_eq!(line.text, "Hello");
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsoleLine {
+    /// Running number of the line; the first logged line after the start
+    /// message is 1.
+    pub number: u64,
+    /// The logged message.
+    pub text: String,
+}
+
 /// A panel that lies in a dock as a tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PanelId {
@@ -321,8 +347,8 @@ pub struct EditorState {
     pub right_visible: Signal<bool>,
     /// Visibility of the bottom dock.
     pub bottom_visible: Signal<bool>,
-    /// Console lines, oldest first.
-    pub console: Signal<Vec<String>>,
+    /// Console lines with their running numbers, oldest first.
+    pub console: Signal<Vec<ConsoleLine>>,
     /// Object that is currently being renamed inline.
     pub renaming: Signal<Option<ObjectId>>,
     /// Search text of the search panel.
@@ -332,6 +358,7 @@ pub struct EditorState {
     renderer: RefCell<Option<SceneRenderer>>,
     viewport_size: Cell<(u32, u32)>,
     dirty: Cell<bool>,
+    next_console_number: Cell<u64>,
 }
 
 impl Default for EditorState {
@@ -369,6 +396,7 @@ impl EditorState {
             renderer: RefCell::new(None),
             viewport_size: Cell::new((0, 0)),
             dirty: Cell::new(true),
+            next_console_number: Cell::new(0),
         };
         state.log("Editor-Shell ready");
         state
@@ -701,11 +729,16 @@ impl EditorState {
     ///
     /// let state = EditorState::new();
     /// state.log("Hello");
-    /// assert!(state.console.get().iter().any(|line| line == "Hello"));
+    /// assert!(state.console.get().iter().any(|line| line.text == "Hello"));
     /// ```
     pub fn log(&self, message: &str) {
+        let number = self.next_console_number.get();
+        self.next_console_number.set(number + 1);
         self.console.update(|lines| {
-            lines.push(message.to_string());
+            lines.push(ConsoleLine {
+                number,
+                text: message.to_string(),
+            });
             if lines.len() > CONSOLE_LIMIT {
                 let excess = lines.len() - CONSOLE_LIMIT;
                 lines.drain(0..excess);

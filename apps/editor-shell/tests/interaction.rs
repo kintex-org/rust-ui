@@ -3,6 +3,8 @@
 
 mod support;
 
+use std::time::Duration;
+
 use editor_shell::Dock;
 use rui::events::{MouseButton, PointerKind, PointerPhase};
 use rui::prelude::*;
@@ -310,5 +312,89 @@ fn tab_context_menu_moves_a_panel_to_another_dock() {
             .panels(Dock::Left)
             .contains(&editor_shell::PanelId::Assets),
         "assets panel should now live in the left dock"
+    );
+}
+
+/// The console keeps showing new lines after the 200-line limit: the rows
+/// are keyed by a running line number, so dropped lines free their keys
+/// instead of freezing the list.
+#[test]
+fn console_shows_new_lines_beyond_the_limit() {
+    let Some(mut fx) = support::app() else {
+        return;
+    };
+    // Fill the console exactly to its limit (the start message plus 199).
+    for index in 0..199 {
+        fx.state.log(&format!("line {index}"));
+    }
+    fx.app.advance_time(Duration::ZERO).expect("frame");
+    assert_eq!(
+        fx.app
+            .query(&Query::by_text("line 198"))
+            .expect("query console")
+            .len(),
+        1,
+        "the console is full"
+    );
+
+    // Five more lines push the oldest ones out; the new lines must show.
+    for index in 199..204 {
+        fx.state.log(&format!("line {index}"));
+    }
+    fx.app.advance_time(Duration::ZERO).expect("frame");
+    assert_eq!(
+        fx.app
+            .query(&Query::by_text("line 0"))
+            .expect("query console")
+            .len(),
+        0,
+        "the oldest line fell out of the window"
+    );
+    assert_eq!(
+        fx.app
+            .query(&Query::by_text("line 4"))
+            .expect("query console")
+            .len(),
+        1,
+        "the oldest kept line shows"
+    );
+    assert_eq!(
+        fx.app
+            .query(&Query::by_text("line 203"))
+            .expect("query console")
+            .len(),
+        1,
+        "the newest line shows"
+    );
+}
+
+/// A renamed object shows its new name in the search results while the row
+/// keeps its node: the row reads the name reactively from the scene.
+#[test]
+fn search_results_follow_a_rename() {
+    let Some(mut fx) = support::app() else {
+        return;
+    };
+    let id = fx.state.scene.get().objects()[0].id;
+    fx.state.set_active_by_id(Dock::Left, "search");
+    fx.app.advance_time(Duration::ZERO).expect("frame");
+    let row = fx
+        .app
+        .query_one(&Query::by_test_id(format!("search-result-{id}")))
+        .expect("search row");
+    let node = row.node_id();
+    assert_eq!(row.name.as_deref(), Some("Cube"));
+
+    fx.state.finish_rename(id, "Renamed");
+    fx.app.advance_time(Duration::ZERO).expect("frame");
+    let row = fx
+        .app
+        .query_one(&Query::by_test_id(format!("search-result-{id}")))
+        .expect("search row after rename");
+    assert_eq!(row.node_id(), node, "the row keeps its node");
+    assert_eq!(
+        row.name.as_deref(),
+        Some("Renamed"),
+        "the row shows the new name"
     );
 }

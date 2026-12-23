@@ -1,11 +1,14 @@
 //! The list panel: search field, note rows, and the loading, empty, and
 //! error states.
 //!
-//! The scroll area and the footer are built by one dynamic content closure
-//! ([`list_content`]): `view!` evaluates `Show` and `For` bodies as `FnMut`
-//! closures, so everything they return must be constructed fresh inside the
-//! body from cloned handles — the builder functions below take the state by
-//! value and clone what they need.
+//! The scroll area content is built by one dynamic content closure that
+//! depends only on a memo of the content kind (skeleton, error, empty, rows):
+//! data changes such as loading a page, saving, creating, or deleting a note
+//! leave the kind unchanged, so the closure does not re-run and the `For`
+//! keys reconcile the rows in place. `view!` evaluates `Show` and `For`
+//! bodies as `FnMut` closures, so everything they return must be constructed
+//! fresh inside the body from cloned handles — the builder functions below
+//! take the state by value and clone what they need.
 
 use rui::events::{InputEvent, Key, KeyState, NamedKey};
 use rui::prelude::*;
@@ -53,12 +56,23 @@ fn row_key(cx: &mut EventCtx<'_>, activate: impl FnOnce()) {
 }
 
 /// Builds one note row.
-fn note_row(state: AppState, note: Note) -> impl View {
-    let id = note.id;
-    let title = note.title.clone();
-    let done = note.done;
+///
+/// The row reads the title, preview, and done flag reactively from the notes
+/// signal, so a saved note updates in place while the row keeps its node.
+fn note_row(state: AppState, id: u64) -> impl View {
     let selected = state.selected;
     let dark = state.dark;
+    let note = {
+        let state = state.clone();
+        memo(move || state.notes.get().iter().find(|note| note.id == id).cloned())
+    };
+    let title = memo(move || note.get().map(|note| note.title).unwrap_or_default());
+    let preview = memo(move || {
+        note.get()
+            .map(|note| note.body.lines().next().unwrap_or_default().to_string())
+            .unwrap_or_default()
+    });
+    let done = memo(move || note.get().is_some_and(|note| note.done));
     let class = move || {
         let is_dark = dark.get();
         let base = ROW
@@ -79,24 +93,36 @@ fn note_row(state: AppState, note: Note) -> impl View {
         let state = state.clone();
         move |cx: &mut EventCtx<'_>| row_key(cx, || state.select(id))
     };
-    let preview = note.body.lines().next().unwrap_or_default().to_string();
-    let (marker_icon, marker_class) = if done {
-        (icons::CIRCLE_CHECK, theme::ROW_ICON_DONE)
-    } else {
-        (icons::CIRCLE, theme::ROW_ICON_OPEN)
+    let marker_class = move || {
+        let pair = if done.get() {
+            theme::ROW_ICON_DONE
+        } else {
+            theme::ROW_ICON_OPEN
+        };
+        tw!("shrink-0").merge(pair.get(dark.get()))
+    };
+    let marker_icon = move || {
+        icon(
+            if done.get() {
+                icons::CIRCLE_CHECK
+            } else {
+                icons::CIRCLE
+            },
+            tw!("h-4 w-4"),
+        )
     };
     view! {
         <div
             class={class}
             role="button"
             tabindex="0"
-            label={title.clone()}
+            label={title}
             test_id={format!("note-row-{id}")}
             on:click={on_click}
             on:key-down={on_key}
         >
-            <span class={marker_class.merged(dark, tw!("shrink-0"))}>
-                {icon(marker_icon, tw!("h-4 w-4"))}
+            <span class={marker_class}>
+                {marker_icon}
             </span>
             <div class="flex min-w-0 flex-col">
                 <span class="truncate text-sm font-medium">{title}</span>
@@ -169,22 +195,28 @@ fn rows_state(state: AppState) -> impl View {
     view! {
         <div class="flex flex-col gap-0.5 p-2">
             <For each={notes} key={|note: &Note| note.id}>
-                {note_row(state.clone(), item.clone())}
+                {note_row(state.clone(), item.id)}
             </For>
         </div>
     }
 }
 
-/// The scroll area content for the current list state.
-fn list_content(state: &AppState) -> AnyView {
-    let dark = state.dark;
-    let notes = state.notes;
-    match state.list_state.get() {
-        ListState::Loading if notes.get().is_empty() => AnyView::new(skeleton(dark)),
-        ListState::Error(message) => AnyView::new(error_state(state.clone(), message)),
-        ListState::Ready if notes.get().is_empty() => AnyView::new(empty_state(state.clone())),
-        _ => AnyView::new(rows_state(state.clone())),
-    }
+/// Which content the list shows.
+///
+/// The dynamic content closure depends only on a memo of this enum, and the
+/// memo notifies only when the kind changes. Loading a page, saving,
+/// creating, or deleting a note changes the notes signal but not the kind,
+/// so the rows keep their nodes and the `For` keys reconcile them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ListContent {
+    /// The skeleton while the first page loads.
+    Skeleton,
+    /// The error state with its message.
+    Error(String),
+    /// The empty state when no note matches the query.
+    Empty,
+    /// The loaded note rows.
+    Rows,
 }
 
 /// The footer with the loaded count and the load-more button.
@@ -254,8 +286,25 @@ pub fn ListPanel(state: AppState) -> impl View {
         let state = state.clone();
         move || state.search_text.get()
     };
+    let content_kind = {
+        let state = state.clone();
+        memo(move || {
+            let empty = state.notes.get().is_empty();
+            match state.list_state.get() {
+                ListState::Loading if empty => ListContent::Skeleton,
+                ListState::Error(message) => ListContent::Error(message),
+                ListState::Ready if empty => ListContent::Empty,
+                _ => ListContent::Rows,
+            }
+        })
+    };
     let content_state = state.clone();
-    let content = move || list_content(&content_state);
+    let content = move || match content_kind.get() {
+        ListContent::Skeleton => AnyView::new(skeleton(dark)),
+        ListContent::Error(message) => AnyView::new(error_state(content_state.clone(), message)),
+        ListContent::Empty => AnyView::new(empty_state(content_state.clone())),
+        ListContent::Rows => AnyView::new(rows_state(content_state.clone())),
+    };
     let footer_state = state.clone();
     view! {
         <div

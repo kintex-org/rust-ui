@@ -21,3 +21,8 @@ order: 4
 | `cargo rui dev` | Hot-reloads class strings and `view!` templates in a running app without recompiling |
 | `cargo rui bundle` | Builds native packages (`.app`/DMG, AppImage, Flatpak, MSI) using platform tools |
 | `cargo rui explain <code>` | Prints explanation and example for a `RUIxxxx` error code |
+
+## Add and update semantics
+
+- `cargo rui add <name>` also copies recursive registry dependencies. A dependency that is only pulled in recursively and is already locked from the same source is reported as `kept`: its files, lock entry, and stored originals stay untouched, so local edits to it neither block the add nor are overwritten, and a later `cargo rui update <name>` still merges against the right base. Its tokens, crates, and features are still ensured. Explicitly named items with local changes still refuse to overwrite (RUI0007) unless `--force` is passed.
+- `cargo rui update <name>` merges on LF-normalized text, so files with CRLF line endings merge cleanly and are written back with the local file's line ending. New upstream files are copied and wired into their directory's `mod.rs` with `pub mod` lines, and facade features the new registry version requests are added to the `rui` dependency in `Cargo.toml` — or printed as a manual instruction when the dependency form cannot be edited. Large files are diffed in linear space after stripping common regions, so a few hundred added lines never turn an update into a whole-file conflict.

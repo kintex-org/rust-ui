@@ -74,8 +74,11 @@ its content at the trigger via `Popper`:
   The trigger is exempted from "outside" via `outside_ignore`, so that
   toggling closes exactly once.
 - **Focus:** On opening, focus moves into the content; on closing, back to
-  the trigger. Since the popover is not modal, Tab leaves it again; the
-  focus-outside dismiss then closes it.
+  the trigger — but only when the focus did not move on. An outside press or
+  focus leaving the content keeps the focus on the element the user reached
+  (a clicked field, a Tab target); Escape, the close button, and a toggle by
+  the trigger return it to the trigger. Since the popover is not modal, Tab
+  leaves it again; the focus-outside dismiss then closes it.
 
 ## Tooltip
 
