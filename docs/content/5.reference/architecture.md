@@ -816,7 +816,13 @@ within a stage rasterizes nothing anew.
 Paths are rasterized by tiny-skia, SVG by resvg (with
 `currentColor` tint from `ImagePrimitive::tint`, hardened against external references,
 blocked image href resolvers, depth limits and size limits capped to the image
-limits), both in bounded caches; inline SVG validation reuses the SVG cache.
+limits), both in bounded caches; inline SVG validation reuses the SVG cache. Path
+bitmaps are cached by content relative to their padded bounds origin, quantized to a
+sixteenth of a physical pixel, so scrolling by whole pixels reuses the cached bitmap
+and only subpixel drift across a quantization step rasterizes anew; a path whose
+padded bounds exceed 4096 physical pixels is cropped to the visible region plus one
+pixel of margin and clamped to that maximum, so memory stays bounded and the visible
+part is still drawn, and the crop window is part of the cache key.
 `ImageSource::File` and `ImageSource::Encoded` detect the format by content (PNG
 via tiny-skia, JPEG and WebP via the `image` crate with default features off and
 only `jpeg`/`webp` enabled, SVG as text) and decode on a bounded worker pool

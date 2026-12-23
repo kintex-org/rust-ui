@@ -125,7 +125,9 @@ use crate::layers::{
     BlurAttachment, FramePlan, Kind, OffscreenPlan, OffscreenPool, Run, SceneBindGroups,
     TextureRef, clamp_radii, clip_limit, push_run_barrier, rounded_offscreen_size,
 };
-use crate::path::{PathCache, path_cache_key, rasterize_path};
+use crate::path::{
+    PathCache, command_bounds, pad_bounds, plan_path_raster, rasterize_path, stroke_pad,
+};
 use crate::pipelines::{
     ClipBlock, ClipShape, CompositeInstance, GlyphInstance, GpuLayouts, ImageInstance, MAX_STOPS,
     PersistentBuffer, Pipelines, QuadInstance, ShadowInstance, encode_frame_uniform,
@@ -2018,48 +2020,45 @@ impl WgpuRenderer {
                     );
                 }
                 SceneItem::Path(path) => {
-                    let key = path_cache_key(path, scale);
-                    let entry = match self.path_cache.get(key, frame) {
-                        Some(entry) => {
-                            let image = Arc::clone(&entry.image);
-                            let origin_x = entry.origin_x;
-                            let origin_y = entry.origin_y;
-                            let logical_width = entry.logical_width;
-                            let logical_height = entry.logical_height;
-                            (image, origin_x, origin_y, logical_width, logical_height)
-                        }
+                    // Visible region in path pixel space (commands times
+                    // `scale`): the pass scissor minus the snapped offset.
+                    let visible = [
+                        clip.scissor[0] as f32 - snapped.0,
+                        clip.scissor[1] as f32 - snapped.1,
+                        (clip.scissor[0] + clip.scissor[2]) as f32 - snapped.0,
+                        (clip.scissor[1] + clip.scissor[3]) as f32 - snapped.1,
+                    ];
+                    let Some(raster) = plan_path_raster(path, scale, visible) else {
+                        continue;
+                    };
+                    let image = match self.path_cache.get(raster.key, frame) {
+                        Some(entry) => Arc::clone(&entry.image),
                         None => {
-                            let Some(entry) = rasterize_path(path, scale) else {
+                            let Some(entry) = rasterize_path(path, &raster) else {
                                 continue;
                             };
                             let image = Arc::clone(&entry.image);
-                            let origin_x = entry.origin_x;
-                            let origin_y = entry.origin_y;
-                            let logical_width = entry.logical_width;
-                            let logical_height = entry.logical_height;
-                            self.path_cache.insert(key, entry, frame);
-                            (image, origin_x, origin_y, logical_width, logical_height)
+                            self.path_cache.insert(raster.key, entry, frame);
+                            image
                         }
                     };
-                    let (source, origin_x, origin_y, logical_width, logical_height) = entry;
-                    let Some(tex_key) = self.ensure_image(&source, frame)? else {
+                    let Some(tex_key) = self.ensure_image(&image, frame)? else {
                         continue;
                     };
                     // Draw the rasterized path at its bounds origin.
                     let path_image = ImagePrimitive {
                         rect: Rect::new(
-                            origin_x + offset.0,
-                            origin_y + offset.1,
-                            logical_width,
-                            logical_height,
+                            raster.origin_x + offset.0,
+                            raster.origin_y + offset.1,
+                            image.width as f32 / scale,
+                            image.height as f32 / scale,
                         ),
                         radii: rui_core::geom::Corners::ZERO,
-                        source: ImageSource::Rgba(Arc::clone(&source)),
+                        source: ImageSource::Rgba(Arc::clone(&image)),
                         fit: rui_style::ObjectFit::Fill,
                         tint: None,
                     };
-                    let instance =
-                        image_instance(&path_image, &source, clip.clip_index, (0.0, 0.0));
+                    let instance = image_instance(&path_image, &image, clip.clip_index, (0.0, 0.0));
                     let start = plan.image_count;
                     instance.encode(&mut plan.images);
                     plan.image_count += 1;
@@ -2397,32 +2396,13 @@ impl WgpuRenderer {
                     }
                 }
                 SceneItem::Path(path) => {
-                    // Use the path's command bounds as a conservative estimate.
-                    let mut min_x = f32::INFINITY;
-                    let mut min_y = f32::INFINITY;
-                    let mut max_x = f32::NEG_INFINITY;
-                    let mut max_y = f32::NEG_INFINITY;
-                    for command in &path.commands {
-                        let points: &[Point] = match command {
-                            rui_core::scene::PathCommand::MoveTo(p) => std::slice::from_ref(p),
-                            rui_core::scene::PathCommand::LineTo(p) => std::slice::from_ref(p),
-                            rui_core::scene::PathCommand::QuadTo(c, p) => &[*c, *p],
-                            rui_core::scene::PathCommand::CubicTo(c0, c1, p) => &[*c0, *c1, *p],
-                            rui_core::scene::PathCommand::Close => &[],
-                        };
-                        for point in points {
-                            min_x = min_x.min(point.x);
-                            min_y = min_y.min(point.y);
-                            max_x = max_x.max(point.x);
-                            max_y = max_y.max(point.y);
-                        }
-                    }
-                    if min_x.is_finite() && min_y.is_finite() && max_x > min_x && max_y > min_y {
-                        let pad = path.stroke.as_ref().map(|s| s.width * 0.5).unwrap_or(0.0);
-                        Some([min_x - pad, min_y - pad, max_x + pad, max_y + pad])
-                    } else {
-                        None
-                    }
+                    // Command bounds padded for the stroke; the padding is
+                    // added before the emptiness check so a lone horizontal
+                    // or vertical line with a stroke still has bounds.
+                    command_bounds(&path.commands).and_then(|raw| {
+                        let pad = path.stroke.as_ref().map(stroke_pad).unwrap_or(0.0);
+                        pad_bounds(raw, pad)
+                    })
                 }
                 SceneItem::Surface(surface) => rect_bounds(
                     surface.rect.origin.x,
