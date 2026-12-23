@@ -752,7 +752,7 @@ fn runner_manifest(setup: &RunnerSetup) -> Result<String, Error> {
     let mut bin = toml::Table::new();
     bin.insert(
         "name".to_string(),
-        toml::Value::String(RUNNER_NAME.to_string()),
+        toml::Value::String(runner_binary_name(&setup.root)),
     );
     bin.insert(
         "path".to_string(),
@@ -857,8 +857,22 @@ fn runner_folder_name(package_name: &str, project_root: &Path) -> String {
     } else {
         sanitized
     };
-    let digest = crate::hash::sha256_hex(path_string(project_root).as_bytes());
-    format!("{base}-{}", &digest[..12])
+    format!("{base}-{}", project_digest(project_root))
+}
+
+/// Returns the name of the runner binary of a project.
+///
+/// Cargo puts the binaries of all projects that share a target directory into
+/// one folder. With one name for all, a second run could replace the binary
+/// between the build and the start of the first and answer with its stories.
+fn runner_binary_name(project_root: &Path) -> String {
+    format!("{RUNNER_NAME}-{}", project_digest(project_root))
+}
+
+fn project_digest(project_root: &Path) -> String {
+    let mut digest = crate::hash::sha256_hex(path_string(project_root).as_bytes());
+    digest.truncate(12);
+    digest
 }
 
 fn rendered_diagnostics(stdout: &str) -> String {
@@ -887,6 +901,7 @@ fn rendered_diagnostics(stdout: &str) -> String {
 fn run_cargo_build(
     manifest_path: &Path,
     project_root: &Path,
+    binary_name: &str,
     locked: bool,
     offline: bool,
 ) -> Result<String, Error> {
@@ -896,7 +911,7 @@ fn run_cargo_build(
         .arg("--manifest-path")
         .arg(manifest_path)
         .arg("--bin")
-        .arg(RUNNER_NAME)
+        .arg(binary_name)
         .arg("--message-format=json-render-diagnostics");
     if locked {
         command.arg("--locked");
@@ -1059,7 +1074,8 @@ pub(super) fn build_runner(
     write_if_changed(&source_path, &source)?;
     copy_lockfile(&setup.workspace_root, &runner_dir)?;
 
-    let stdout = run_cargo_build(&manifest_path, &project_root, locked, offline)?;
+    let binary_name = runner_binary_name(&project_root);
+    let stdout = run_cargo_build(&manifest_path, &project_root, &binary_name, locked, offline)?;
     let mut binary = None;
     for line in stdout.lines() {
         let Ok(value) = Json::parse(line) else {
@@ -1075,7 +1091,7 @@ pub(super) fn build_runner(
             .get("target")
             .and_then(|target| target.get("name"))
             .and_then(Json::as_str)
-            == Some(RUNNER_NAME);
+            == Some(binary_name.as_str());
         if is_target {
             binary = Some(PathBuf::from(executable));
         }
@@ -1909,6 +1925,15 @@ mod tests {
         assert_ne!(left, right);
         assert!(left.starts_with("app-"));
         assert!(!left.contains('/'));
+    }
+
+    #[test]
+    fn runner_binaries_are_unique_per_project() {
+        // They share one folder of the target directory.
+        let left = runner_binary_name(Path::new("/tmp/project-a"));
+        let right = runner_binary_name(Path::new("/tmp/project-b"));
+        assert_ne!(left, right);
+        assert!(left.starts_with("rui-screenshot-runner-"));
     }
 
     #[test]

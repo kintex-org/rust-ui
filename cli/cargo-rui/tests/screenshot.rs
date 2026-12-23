@@ -494,7 +494,24 @@ fn runner_directories_are_unique_per_project_under_metadata_target() {
         );
     }
     let after = runner_dirs();
-    let created: Vec<&String> = after.difference(&before).collect();
+    // Other test runs may create folders at the same time.
+    let own = [first.path(), second.path()].map(|dir| {
+        std::fs::canonicalize(dir)
+            .expect("fixture path")
+            .display()
+            .to_string()
+    });
+    let created: Vec<&String> = after
+        .difference(&before)
+        .filter(|name| {
+            let manifest = workspace_root()
+                .join("target/rui-runner")
+                .join(name)
+                .join("Cargo.toml");
+            std::fs::read_to_string(manifest)
+                .is_ok_and(|text| own.iter().any(|path| text.contains(path.as_str())))
+        })
+        .collect();
     assert_eq!(
         created.len(),
         2,

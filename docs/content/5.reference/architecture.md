@@ -2459,7 +2459,8 @@ with a different background continue to set `bg-*`.
 Cargo package under `<target_directory>/rui-runner/<package>-<hash12>`. The folder name contains
 a SHA-256 hash of the canonical project path so that workspace members do not
 overwrite each other and no foreign `<project>/target` is created. The manifest has its own
-`[workspace]`, `[[bin]]` `rui-screenshot-runner`, a path dependency on the
+`[workspace]`, `[[bin]]` `rui-screenshot-runner-<hash12>` (cargo puts the binaries of all
+packages with one target directory into one folder, so parallel runs need different names), a path dependency on the
 user's library and the complete `rui` specification from `Cargo.toml` or, with
 `workspace = true`, from `[workspace.dependencies]` (including `git` with `branch`/`tag`/`rev`,
 `registry`, `package`, `features` and `default-features`; member `features` are
