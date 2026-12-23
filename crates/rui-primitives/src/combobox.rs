@@ -19,7 +19,10 @@
 //! contain the typed text are hidden and skipped by every navigation. Asynchronous
 //! result sets are driven from outside: the app swaps the items and marks the
 //! wait through the `loading` prop, which the list reflects as `aria-busy`; a
-//! list without a matching option reports `data-empty`.
+//! list without a matching option reports `data-empty`. When a swap removes
+//! the highlighted option, the highlight moves to the first match, so
+//! `aria-activedescendant` always names a mounted option, and Enter ignores a
+//! value that no registered option names.
 //!
 //! # Example
 //!
@@ -53,8 +56,8 @@ use std::rc::Rc;
 use rui_core::access::AccessRole;
 use rui_core::events::{Event, EventCtx, InputEvent, Key, KeyState, NamedKey};
 use rui_core::reactive::{
-    Callback, IntoCallback, IntoProp, Prop, Signal, on_cleanup, provide_context, signal,
-    use_context,
+    Callback, IntoCallback, IntoProp, Prop, Signal, effect, on_cleanup, provide_context, signal,
+    untrack, use_context,
 };
 use rui_core::view::{Children, NodeRef, SourceLocation, View, component, text};
 use rui_style::Class;
@@ -179,15 +182,14 @@ impl ComboboxContext {
     }
 
     /// Commits the option `value`: the text becomes its label, `on_select`
-    /// fires with the value, and the list closes.
+    /// fires with the value, and the list closes. A value that no registered
+    /// option names (an asynchronous result set replaced it) is ignored.
     fn commit(&self, value: String) {
-        let label = self
-            .group
-            .items()
-            .iter()
-            .find(|item| item.value == value)
-            .map(|item| item.label.get())
-            .unwrap_or_else(|| value.clone());
+        let items = self.group.items();
+        let Some(item) = items.iter().find(|item| item.value == value) else {
+            return;
+        };
+        let label = item.label.get();
         (self.set_value)(label);
         self.on_select.call(value);
         self.close();
@@ -555,7 +557,7 @@ pub fn Root(props: RootProps) -> impl View {
             let value = controllable(value, default_value, on_value_change);
             let open = controllable(open, default_open, on_open_change);
             let input = NodeRef::new();
-            provide_context(ComboboxContext {
+            let context = ComboboxContext {
                 value: value.read.clone(),
                 set_value: Rc::clone(&value.write),
                 open: open.read.clone(),
@@ -571,6 +573,16 @@ pub fn Root(props: RootProps) -> impl View {
                 id_prefix: next_id_prefix("combobox"),
                 disabled: disabled.clone(),
                 loading,
+            };
+            provide_context(context.clone());
+            // Refresh the highlight when the registered items change: an
+            // asynchronous result set can replace the options, and a highlight
+            // that no longer names a mounted option moves to the first match,
+            // so `aria-activedescendant` always points at a mounted option.
+            let reconcile = context.clone();
+            effect(move || {
+                let _ = reconcile.group.items();
+                untrack(|| reconcile.refresh_highlight());
             });
             PartRoot::new(as_child)
                 .class(class)
@@ -896,7 +908,14 @@ pub fn Input(props: InputProps) -> impl View {
                         if !context.open.get() {
                             return None;
                         }
-                        context.highlight.get().map(|value| context.item_id(&value))
+                        let value = context.highlight.get()?;
+                        // The highlight can outlive its option for one
+                        // reactive turn when asynchronous results replace the
+                        // items; never point at an option that is not mounted.
+                        context
+                            .group
+                            .contains(&value)
+                            .then(|| context.item_id(&value))
                     }
                 })
                 .attr("placeholder", {

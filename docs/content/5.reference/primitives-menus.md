@@ -162,7 +162,10 @@ filter via the entry's `disabled` prop.
 The application controls asynchronous results from the outside: it swaps
 the `Item` children (e.g. behind a `Show`) and sets the `loading` prop
 while waiting, which the list mirrors as `aria-busy`; without a matching
-entry the list reports `data-empty`.
+entry the list reports `data-empty`. When the swap removes the highlighted
+option, the highlight moves to the first matching option, so
+`aria-activedescendant` always names a mounted option, and Enter ignores a
+value that no registered option names.
 
 ## Tests
 

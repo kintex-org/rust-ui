@@ -11,8 +11,8 @@ use std::rc::Rc;
 
 use rui_core::access::AccessRole;
 use rui_core::events::{InputEvent, Key, KeyEvent, KeyState, NamedKey};
-use rui_core::reactive::signal;
-use rui_core::view::{Children, View, div};
+use rui_core::reactive::{Signal, signal};
+use rui_core::view::{Children, Show, View, div};
 use rui_primitives::{combobox, popover};
 use support::class;
 use support::tree::TreeHarness;
@@ -32,6 +32,23 @@ fn key_with_text(harness: &mut TreeHarness, key: Key, text: &str) -> bool {
     up.text = Some(String::from(text));
     harness.dispatch(InputEvent::Key(up));
     handled
+}
+
+/// Returns whether the entry with the test id carries the highlight.
+fn highlighted(harness: &TreeHarness, test_id: &str) -> bool {
+    harness
+        .find(test_id)
+        .and_then(|id| harness.attr(id, "data-highlighted"))
+        .is_some_and(|value| value == "true")
+}
+
+/// Returns whether a DOM id names a mounted node.
+fn dom_id_mounted(harness: &TreeHarness, dom_id: &str) -> bool {
+    harness.tree.nodes().any(|node| {
+        node.attributes()
+            .iter()
+            .any(|(name, value)| name == "id" && value == dom_id)
+    })
 }
 
 /// A combobox without `editor`; `on_value_change` and `on_select` share the log.
@@ -217,6 +234,93 @@ fn m2_escape_with_a_closed_list_bubbles_to_a_surrounding_popover() {
         harness.focused(),
         Some(trigger),
         "the focus returns to the popover trigger"
+    );
+}
+
+/// A combobox whose options an asynchronous result set replaces behind a
+/// `Show`: apple and banana first, cherry after the swap.
+fn swapping_combobox(log: &Rc<RefCell<Vec<String>>>, first: Signal<bool>) -> impl View {
+    let entry = |value: &str, label: &str, test_id: &str| {
+        combobox::Item(
+            combobox::ItemProps::builder()
+                .value(value)
+                .label(label.to_string())
+                .test_id(test_id)
+                .class(class("w-[160px] h-[28px]"))
+                .build(),
+        )
+    };
+    combobox::Root(
+        combobox::RootProps::builder()
+            .on_select({
+                let log = Rc::clone(log);
+                move |value: String| log.borrow_mut().push(value)
+            })
+            .child(combobox::Input(
+                combobox::InputProps::builder()
+                    .label("Fruit")
+                    .test_id("combo-input")
+                    .class(class("w-[160px] h-[32px]"))
+                    .build(),
+            ))
+            .child(combobox::Content(
+                combobox::ContentProps::builder()
+                    .test_id("combo-list")
+                    .class(class("w-[160px] h-[120px]"))
+                    .child(Show::new(
+                        first,
+                        move || {
+                            Children::new()
+                                .child(entry("apple", "Apple", "opt-apple"))
+                                .child(entry("banana", "Banana", "opt-banana"))
+                        },
+                        move || Children::new().child(entry("cherry", "Cherry", "opt-cherry")),
+                    ))
+                    .build(),
+            ))
+            .build(),
+    )
+}
+
+#[test]
+fn m5_replaced_options_move_the_highlight_and_block_stale_commits() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let first = signal(true);
+    let mut harness = TreeHarness::new(swapping_combobox(&log, first));
+    let input = harness.find("combo-input").expect("input");
+    harness.click(input);
+    harness.key(NamedKey::ArrowDown);
+    assert!(highlighted(&harness, "opt-apple"));
+
+    // The asynchronous result set replaces the options.
+    first.set(false);
+    harness.frame();
+    harness.frame();
+    assert!(
+        harness.find("opt-apple").is_none(),
+        "the old options unmount"
+    );
+    let cherry = harness.find("opt-cherry").expect("cherry");
+
+    let active = harness
+        .attr(input, "aria-activedescendant")
+        .expect("active descendant");
+    assert!(
+        dom_id_mounted(&harness, &active),
+        "aria-activedescendant names a mounted option"
+    );
+    assert_eq!(
+        harness.attr(cherry, "id").as_deref(),
+        Some(active.as_str()),
+        "the highlight moves to the arrived option"
+    );
+    assert!(highlighted(&harness, "opt-cherry"));
+
+    harness.key(NamedKey::Enter);
+    assert_eq!(
+        log.borrow().as_slice(),
+        ["cherry"],
+        "Enter commits the arrived option, not the removed one"
     );
 }
 
