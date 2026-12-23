@@ -1428,8 +1428,13 @@ other modules use safe wrappers.
      subtrees use the paint cache. Without changes to snapshot, dirty flags, removals or
      frame request, neither layout nor text nor paint is executed; the frame
      yields the cached scene and an empty `AccessUpdate`.
-  5. Accessibility: `AccessUpdate` contains only changed or removed nodes as well as
-     a changed focus; `AccessNode` carries role, name, description, value,
+  5. Accessibility: `AccessUpdate` contains only changed, moved, or removed nodes as well as
+     a changed focus; a node that only moved (for example inside a scrolled container)
+     is reported as a bare `(NodeId, Rect)` entry in `moved` instead of a full copy, and
+     consumers apply it to their stored node. Consumers apply `nodes`, then `moved`, then
+     `removed`; when updates from several frames are merged, a later full node supersedes
+     earlier moves and removals of the same id, and a later removal supersedes earlier
+     nodes and moves. `AccessNode` carries role, name, description, value,
      states, bounds and children. `active_descendant` resolves `aria-activedescendant`
      via the `id` attribute to the referenced node so that composite
      widgets (select, combobox) can keep focus on the container and still point to the
@@ -1483,7 +1488,7 @@ other modules use safe wrappers.
   min_numeric_value, max_numeric_value, numeric_value_step, numeric_value_jump,
   bounds, checked, disabled, focused, expanded, selected, orientation, live, modal,
   children, test_id, actions, text_selection, editor_selection, character_lengths, … }`
-  and `AccessUpdate { nodes, removed, focus, focus_cleared }` are own,
+  and `AccessUpdate { nodes, moved, removed, focus, focus_cleared }` are own,
   platform-neutral types; the platform adapter translates them into AccessKit.
   The semantic roles include `Table`, `Row`, `Cell`, `ColumnHeader`, `RowHeader`,
   `Tree`, `TreeItem`, `Separator` and `Splitter` (written in `view!` as
@@ -1930,6 +1935,9 @@ snapshots.
   outside the clip continues to be drawn because of a visible descendant.
   If this bound does not overlap the clip, the node yields no scene items and
   does not descend into children; on uncertainty or mere edge contact, it is painted.
+  The bounds are memoized across frames in the root state: the frame drops the
+  entries of paint-dirty nodes before painting (the same signal that drops cached
+  paint output), and an older entry is served only while the node is clean.
   The children's clip is the intersection of ancestor clip and own clip, mapped
   through the inverse of the child transform into child space (singular transform → paint unclipped).
   Only unclipped nodes read and write the paint cache; clipped
