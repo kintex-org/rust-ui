@@ -490,8 +490,14 @@ impl Ui {
     }
 
     /// A key with the command modifier of the platform.
+    ///
+    /// Follows [`TextPlatform::default`], not the compile target, so the key
+    /// matches the shortcuts of an app whose tests pinned another platform.
     pub fn command(&mut self, key: &str, shift: bool) {
-        let mac = cfg!(target_os = "macos");
+        let mac = matches!(
+            rui::shortcut::TextPlatform::default(),
+            rui::shortcut::TextPlatform::MacOs
+        );
         let modifiers = Modifiers {
             meta: mac,
             control: !mac,
