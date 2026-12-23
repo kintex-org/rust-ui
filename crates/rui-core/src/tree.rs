@@ -3837,6 +3837,14 @@ impl UiTree {
         }
     }
 
+    /// Returns whether the entry's anchor still resolves to a rectangle. A
+    /// dropped position can only be placed again while the anchor resolves,
+    /// so a re-measure drop without one keeps the last position instead.
+    fn overlay_anchor_resolves(&self, index: usize) -> bool {
+        let anchor = &self.overlay_entries[index].anchor;
+        !matches!(anchor, AnchorSource::None) && self.overlay_anchor_rect(anchor, None).is_some()
+    }
+
     fn node_anchor_aabb(
         &self,
         node_id: NodeId,
@@ -4010,6 +4018,14 @@ impl UiTree {
                 break;
             }
             if external_dirt {
+                // A dropped position can only be placed again while the
+                // anchor resolves. Without one, keep the last valid position
+                // and limit so the content keeps updating against them
+                // instead of freezing in a measuring window that nothing
+                // settles.
+                if !self.overlay_anchor_resolves(index) {
+                    continue;
+                }
                 self.overlay_entries[index].position = None;
                 self.overlay_entries[index].awaiting_natural_measure = true;
                 self.overlay_entries[index].measuring = true;

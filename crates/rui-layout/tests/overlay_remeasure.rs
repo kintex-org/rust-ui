@@ -15,7 +15,7 @@ use rui_core::traits::{
     TextSpan, TextSystem,
 };
 use rui_core::tree::UiTree;
-use rui_core::view::{NodeRef, View, div};
+use rui_core::view::{NodeRef, Presence, View, div};
 use rui_layout::TaffyLayoutEngine;
 use rui_style::{Class, Theme, parse_class};
 
@@ -461,4 +461,114 @@ fn one_frame_after_change_paints_the_final_constrained_bounds() {
     let bounds = content_bounds(&tree);
     assert_eq!(bounds.origin.y, 166.0, "500 - 4 - 330");
     assert_eq!(bounds.size.height, 330.0);
+}
+
+/// Scroll popover whose anchor can be unmounted while the popover stays open.
+fn removable_anchor_popover(
+    height: Signal<f32>,
+    anchor_top: Signal<f32>,
+    anchor_mounted: Signal<bool>,
+) -> impl View {
+    let anchor_ref = NodeRef::new();
+    let top = anchor_top;
+    let anchor_class = move || {
+        cls(&format!(
+            "absolute left-[100px] top-[{}px] w-[80px] h-[32px]",
+            top.get()
+        ))
+    };
+    let h = height;
+    let content_class = move || cls(&format!("w-[200px] h-[{}px]", h.get()));
+    let anchor_ref_child = anchor_ref.clone();
+    div()
+        .class(cls("relative w-[800px] h-[600px]"))
+        .child(Presence::new(anchor_mounted, move || {
+            div()
+                .class(anchor_class())
+                .node_ref(anchor_ref_child.clone())
+                .test_id("anchor")
+        }))
+        .child(
+            Portal::new()
+                .anchor(anchor_ref)
+                .side(Side::Bottom)
+                .align(Align::Start)
+                .offset(4.0)
+                .flip(true)
+                .test_id("content")
+                .class(cls("overflow-y-auto"))
+                .child(div().class(content_class).test_id("child")),
+        )
+}
+
+#[test]
+fn removed_anchor_keeps_last_position_and_content_keeps_updating() {
+    let mut tree = UiTree::new();
+    let height = signal(700.0_f32);
+    let anchor_top = signal(500.0_f32);
+    let anchor_mounted = signal(true);
+    tree.mount_view(removable_anchor_popover(height, anchor_top, anchor_mounted));
+    let mut layout = TaffyLayoutEngine::new();
+    frame(&mut tree, &mut layout, viewport());
+    frame(&mut tree, &mut layout, viewport());
+    let content = content_id(&tree);
+    // 700px fit neither side; the larger side above caps at 496.
+    assert_eq!(content_bounds(&tree).size.height, 496.0);
+    assert!(tree.access_action(content, rui_core::access::AccessAction::ScrollDown));
+    assert!(tree.access_action(content, rui_core::access::AccessAction::ScrollDown));
+    frame(&mut tree, &mut layout, viewport());
+    assert_eq!(tree.scroll_offset(content).y, 80.0);
+
+    // The anchor unmounts while the popover stays open: the last valid
+    // position and limit are kept.
+    anchor_mounted.set(false);
+    frame(&mut tree, &mut layout, viewport());
+    frame(&mut tree, &mut layout, viewport());
+    assert!(
+        tree.nodes()
+            .find(|node| node.test_id() == Some("anchor"))
+            .is_none(),
+        "the anchor node is removed"
+    );
+    assert_eq!(
+        content_bounds(&tree).origin.y,
+        0.0,
+        "the last position is kept"
+    );
+    assert_eq!(
+        content_bounds(&tree).size.height,
+        496.0,
+        "the last limit is kept"
+    );
+
+    // Content dirt with the anchor gone must still update the layout
+    // instead of freezing in a measuring window that nothing settles.
+    height.set(720.0);
+    frame(&mut tree, &mut layout, viewport());
+    frame(&mut tree, &mut layout, viewport());
+
+    let child_bounds = tree
+        .nodes()
+        .find(|node| node.test_id() == Some("child"))
+        .expect("child node")
+        .bounds();
+    assert_eq!(
+        child_bounds.size.height, 720.0,
+        "the content keeps updating without an anchor"
+    );
+    assert_eq!(
+        content_bounds(&tree).size.height,
+        496.0,
+        "the last limit is kept"
+    );
+    assert_eq!(
+        content_bounds(&tree).origin.y,
+        0.0,
+        "the last position is kept"
+    );
+    assert_eq!(
+        tree.scroll_offset(content).y,
+        80.0,
+        "the scroll offset survives"
+    );
 }
