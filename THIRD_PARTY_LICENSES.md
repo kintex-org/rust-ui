@@ -51,11 +51,11 @@ These files embed drawings that match icons of that release:
 | `registry/items/dialog.rs` | `x` |
 | `registry/items/dropdown-menu.rs` | `check`, `chevron-right` |
 | `registry/items/empty.rs` | `folder` |
+| `registry/items/markdown.rs` | `check` |
 | `registry/items/select.rs` | `check`, `chevron-down` |
 | `registry/items/spinner.rs` | `loader-circle` |
 | `registry/items/toast.rs` | `circle-check`, `info`, `loader-circle`, `octagon-x`, `triangle-exclamation-point` |
 | `bench/chat/src/icons.rs` | `arrow-up` |
-| `apps/notes-api/src/icons.rs` | `plus` |
 | `apps/showcase/src/items.rs` | `folder` |
 
 The component pages in `docs/content/3.components/` repeat the source of the
