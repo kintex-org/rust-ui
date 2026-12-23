@@ -1,0 +1,15 @@
+[project]
+name = "notes"
+
+[ui]
+dir = "src/ui"
+
+[bundle]
+name = "Notes"
+identifier = "dev.rustui.notes"
+binary = "notes"
+icon = "assets/icon.png"
+category = "Productivity"
+publisher = "rust-ui"
+description = "Markdown notes in a folder of plain files"
+license = "MIT OR Apache-2.0"
