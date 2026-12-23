@@ -126,7 +126,7 @@ pub(crate) fn toolbar(state: AppState) -> impl View {
                 {icon_button("Command palette", Some("CmdOrCtrl+K"), || icons::SEARCH, "open-palette", move || palette.command("palette"))}
                 {icon_button(
                     "Switch theme",
-                    Some("CmdOrCtrl+Shift+L"),
+                    Some("CmdOrCtrl+Shift+D"),
                     move || match dark.map(|scheme| scheme.get()) {
                         Some(rui::tree::ColorScheme::Dark) => icons::SUN,
                         _ => icons::MOON,

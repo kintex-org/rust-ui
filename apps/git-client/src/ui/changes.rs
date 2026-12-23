@@ -8,11 +8,12 @@ use rui::events::{InputEvent, Key, KeyState, NamedKey};
 use rui::icons;
 use rui::prelude::*;
 use rui::primitives::checkbox::CheckState;
+use rui::primitives::text_input::{TextInput, TextInputProps};
 use rui::primitives::virtual_list::{ScrollAlign, VirtualList, VirtualListHandle};
 use rui::view::NodeRef;
 
 use super::button::{Button, ButtonProps};
-use super::common::{folder, kind_mark, placeholder, row_button};
+use super::common::{FIELD, folder, kind_mark, placeholder, row_button};
 use super::diff::changes_diff;
 use super::items::checkbox::{Checkbox, CheckboxProps};
 use super::items::context_menu::{
@@ -20,7 +21,6 @@ use super::items::context_menu::{
     ContextMenuItemProps, ContextMenuProps, ContextMenuSeparator, ContextMenuSeparatorProps,
     ContextMenuTrigger, ContextMenuTriggerProps,
 };
-use super::items::input::{Input, InputProps};
 use super::items::resizable::{
     ResizableHandle, ResizableHandleProps, ResizablePanel, ResizablePanelGroup,
     ResizablePanelGroupProps, ResizablePanelProps,
@@ -391,15 +391,33 @@ fn commit_box(state: AppState) -> impl View {
     };
     let can = state.clone();
     let commit = state.clone();
+    let submit = state.clone();
+    let enter = state.clone();
+    // The field keeps plain Enter; with the command key it commits.
+    let submit_key = move |cx: &mut EventCtx<'_>| {
+        let commits = matches!(
+            cx.input(),
+            InputEvent::Key(event)
+                if event.state == KeyState::Pressed
+                    && event.key == Key::Named(NamedKey::Enter)
+                    && (event.modifiers.meta || event.modifiers.control)
+        );
+        if commits {
+            enter.command("commit");
+        }
+        commits
+    };
     let toggle = state;
     let has_commit = move || snapshot.get().status.head.oid.is_some();
     view! {
         <div class="flex shrink-0 flex-col gap-2 border-t border-border p-3" test_id="commit-box">
-            <Input
+            <TextInput
                 label="Commit subject"
                 placeholder="Summary of the change"
+                class={FIELD}
                 value={subject}
-                on_change={move |text: String| subject.set(text)}
+                on_key={submit_key}
+                on:change={move |text: String| subject.set(text)}
             />
             <Show when={too_long}>
                 <span class="text-xs text-modified" role="status">
@@ -412,6 +430,7 @@ fn commit_box(state: AppState) -> impl View {
                 class="h-20"
                 value={body}
                 on_change={move |text: String| body.set(text)}
+                on_submit={move |()| submit.command("commit")}
             />
             <div class="flex items-center gap-2">
                 <Checkbox

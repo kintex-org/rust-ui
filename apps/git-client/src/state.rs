@@ -1277,7 +1277,7 @@ impl AppState {
                         let (subject, body) = message.split_once('\n').unwrap_or((&message, ""));
                         batch(|| {
                             self.ui.subject.set(subject.to_string());
-                            self.ui.body.set(body.trim_start_matches('\n').to_string());
+                            self.ui.body.set(body.trim_matches('\n').to_string());
                         });
                     }
                     Err(error) => {

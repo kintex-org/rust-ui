@@ -28,6 +28,7 @@ use super::items::dialog::{
 use super::sidebar::folder_name;
 use crate::AppState;
 use crate::git::Action;
+use crate::state::Confirm;
 
 pub(crate) fn overlays(state: AppState) -> impl View {
     view! {
@@ -42,19 +43,18 @@ pub(crate) fn overlays(state: AppState) -> impl View {
 
 fn error_dialog(state: AppState) -> impl View {
     let error = state.ui.error;
+    let shown = kept(error);
     view! {
         <Dialog
             open={move || error.with(Option::is_some)}
             on_open_change={move |open: bool| if !open { error.set(None) }}
         >
             <DialogOverlay/>
-            <DialogContent class="max-w-[560px]" content={move || {
-                let report = error.get_untracked().unwrap_or_else(|| crate::state::ErrorReport {
-                    title: String::new(),
-                    hint: String::new(),
-                    detail: String::new(),
-                });
-                view! {
+            <DialogContent class="max-w-[560px]" content={move || move || {
+                let Some(report) = shown.get() else {
+                    return AnyView::new(());
+                };
+                AnyView::new(view! {
                     <div class="flex w-full min-w-0 flex-col gap-4" test_id="error-dialog">
                         <DialogHeader>
                             <DialogTitle>{report.title.clone()}</DialogTitle>
@@ -67,14 +67,27 @@ fn error_dialog(state: AppState) -> impl View {
                             <Button test_id="error-close" on_press={move |()| error.set(None)}>"Close"</Button>
                         </DialogFooter>
                     </div>
-                }
+                })
             }}/>
         </Dialog>
     }
 }
 
+/// The last value of a signal that had one, so a closing dialog keeps its text
+/// and a dialog that reopens at once shows the new one.
+fn kept<T: Clone + PartialEq + 'static>(source: Signal<Option<T>>) -> Signal<Option<T>> {
+    let shown = signal(None);
+    effect(move || {
+        if let Some(value) = source.get() {
+            shown.set(Some(value));
+        }
+    });
+    shown
+}
+
 fn confirm_dialog(state: AppState) -> impl View {
     let confirm = state.ui.confirm;
+    let shown = kept(confirm);
     view! {
         <AlertDialog
             open={move || confirm.with(Option::is_some)}
@@ -82,36 +95,33 @@ fn confirm_dialog(state: AppState) -> impl View {
         >
             <AlertDialogOverlay/>
             <AlertDialogContent content={move || {
-                let question = confirm.get_untracked();
-                let title = question.as_ref().map(|q| q.title.clone()).unwrap_or_default();
-                let body = question.as_ref().map(|q| q.body.clone()).unwrap_or_default();
-                let label = question.as_ref().map_or("Confirm", |q| q.confirm);
-                let action = question.map(|q| q.action);
                 let state = state.clone();
-                view! {
-                    <>
-                        <AlertDialogHeader>
-                            <AlertDialogTitle>{title}</AlertDialogTitle>
-                            <AlertDialogDescription>{body}</AlertDialogDescription>
-                        </AlertDialogHeader>
-                        <AlertDialogFooter>
-                            <AlertDialogCancel label="Cancel">"Cancel"</AlertDialogCancel>
-                            <AlertDialogAction
-                                variant={Variant::Destructive}
-                                label={label}
-                                on_action={move |()| {
-                                    if let Some(action) = action.clone() {
-                                        state.perform(action);
-                                    }
-                                }}
-                            >
-                                {label}
-                            </AlertDialogAction>
-                        </AlertDialogFooter>
-                    </>
-                }
+                move || shown.get().map(|question| question_view(state.clone(), question))
             }}/>
         </AlertDialog>
+    }
+}
+
+fn question_view(state: AppState, question: Confirm) -> impl View {
+    let label = question.confirm;
+    let action = question.action;
+    view! {
+        <>
+            <AlertDialogHeader>
+                <AlertDialogTitle>{question.title}</AlertDialogTitle>
+                <AlertDialogDescription>{question.body}</AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+                <AlertDialogCancel label="Cancel">"Cancel"</AlertDialogCancel>
+                <AlertDialogAction
+                    variant={Variant::Destructive}
+                    label={label}
+                    on_action={move |()| state.perform(action.clone())}
+                >
+                    {label}
+                </AlertDialogAction>
+            </AlertDialogFooter>
+        </>
     }
 }
 
