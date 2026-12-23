@@ -172,6 +172,26 @@ fn effective_width(wrap: bool, align: TextAlign, width: Option<f32>) -> Option<f
     }
 }
 
+/// Size a converted layout reports for a shaped parley layout: the layout
+/// width and the sum of the line heights.
+fn shaped_size(layout: &parley::Layout<Rgba>) -> Size {
+    let height = layout
+        .lines()
+        .map(|line| f64::from(line.metrics().line_height))
+        .sum::<f64>() as f32;
+    Size::new(layout.width(), height)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Number of times the live editor's parley layout was refreshed from
+    /// the measure and paint paths, counted for the shaping regression
+    /// tests. Edits that shape inside parley's driver are not counted here.
+    static LIVE_SHAPES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Number of times the separate measurement editor was shaped.
+    static MEASUREMENT_SHAPES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A [`TextEditor`] backed by parley's `PlainEditor`.
 ///
 /// The editor shares its font store with the creating
@@ -888,6 +908,8 @@ impl TextEditor for ParleyEditor {
         if inner.editor.try_layout().is_none() {
             inner.invalidate_layout();
             inner.editor.refresh_layout(font_cx, layout_cx);
+            #[cfg(test)]
+            LIVE_SHAPES.with(|count| count.set(count.get() + 1));
         }
         if let Some(cached) = &inner.cached {
             return Some(Rc::clone(cached));
@@ -907,12 +929,33 @@ impl TextEditor for ParleyEditor {
             return Some(*size);
         }
         let (font_cx, layout_cx) = fonts.contexts();
+        let effective = effective_width(inner.wrap, inner.align, width);
+        // Live path: the requested effective width equals the width the live
+        // editor is already shaped at (applied_width derives from the same
+        // wrap mode and alignment). Some(0.0) is excluded: the min-content
+        // convention measures the longest unbreakable word with
+        // OverflowWrap::Normal, which the live editor does not use. Refreshing
+        // the live layout here changes no observable state — painting would
+        // shape at this width anyway — and painting reuses the same parley
+        // layout, so an edit at a stable width shapes the text once instead
+        // of once per measurement plus once for painting.
+        if effective != Some(0.0) && effective == inner.applied_width {
+            if inner.editor.try_layout().is_none() {
+                inner.invalidate_layout();
+                inner.editor.refresh_layout(font_cx, layout_cx);
+                #[cfg(test)]
+                LIVE_SHAPES.with(|count| count.set(count.get() + 1));
+            }
+            let size = inner.editor.try_layout().map(shaped_size)?;
+            inner.measured.insert(key, size);
+            return Some(size);
+        }
         // Shape a dedicated measurement editor that mirrors the live buffer
         // (including an active preedit and password obscuring) and styles at
         // the requested width. The live editor keeps its own width and
-        // layout, so measuring never reshapes it. The preedit underline is
-        // not mirrored: it is a decoration and does not affect metrics.
-        let effective = effective_width(inner.wrap, inner.align, width);
+        // layout, so measuring at another width never reshapes it. The
+        // preedit underline is not mirrored: it is a decoration and does not
+        // affect metrics.
         {
             let EditorInner {
                 editor,
@@ -932,15 +975,10 @@ impl TextEditor for ParleyEditor {
             }
             measurement.set_width(effective);
             measurement.refresh_layout(font_cx, layout_cx);
+            #[cfg(test)]
+            MEASUREMENT_SHAPES.with(|count| count.set(count.get() + 1));
         }
-        let layout = inner.measurement.try_layout()?;
-        // Same size the converted layout reports: the layout width and the
-        // sum of the line heights.
-        let height = layout
-            .lines()
-            .map(|line| f64::from(line.metrics().line_height))
-            .sum::<f64>() as f32;
-        let size = Size::new(layout.width(), height);
+        let size = inner.measurement.try_layout().map(shaped_size)?;
         inner.measured.insert(key, size);
         Some(size)
     }
@@ -1290,4 +1328,180 @@ fn merge_group(
     }
     last.sel_after = sel_after;
     last.bytes() - before
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn new_editor() -> ParleyEditor {
+        ParleyEditor::new(Rc::new(RefCell::new(FontStore::new(false))))
+    }
+
+    /// (live shapes, measurement shapes) since the last `reset_shapes`.
+    fn shapes() -> (usize, usize) {
+        (
+            LIVE_SHAPES.with(|count| count.get()),
+            MEASUREMENT_SHAPES.with(|count| count.get()),
+        )
+    }
+
+    fn reset_shapes() {
+        LIVE_SHAPES.with(|count| count.set(0));
+        MEASUREMENT_SHAPES.with(|count| count.set(0));
+    }
+
+    /// One edit in a normal wrapped field at a stable width shapes the text
+    /// exactly once across the edit, the measure and the paint: measuring at
+    /// the width the live editor is already shaped at reuses its layout
+    /// instead of shaping a mirrored copy.
+    #[test]
+    fn one_edit_shapes_once_including_measure_and_paint() {
+        let mut editor = new_editor();
+        editor.set_wrap(true);
+        editor.set_width(Some(200.0));
+        editor.insert_text("hello world, this is a wrapped field");
+        editor.layout();
+        reset_shapes();
+        editor.insert_text("!");
+        // Parley's driver shapes during the edit itself; count that shape so
+        // the assertion holds whether the edit or the measure path shaped.
+        let shaped_in_edit = usize::from(editor.inner.borrow().editor.try_layout().is_some());
+        let measured = editor
+            .measure(Some(200.0))
+            .expect("measure at the live width");
+        let painted = editor.layout().expect("paint layout").size();
+        let (live, measurement) = shapes();
+        assert_eq!(measurement, 0, "the measurement editor stays cold");
+        assert_eq!(
+            shaped_in_edit + live,
+            1,
+            "edit, measure and paint shape the text exactly once"
+        );
+        assert_eq!(measured, painted, "measure and paint report the same size");
+        // Repeated measure and paint hit the caches without new shaping.
+        editor.measure(Some(200.0));
+        editor.layout();
+        assert_eq!(shapes(), (live, measurement), "caches avoid reshaping");
+    }
+
+    /// Intrinsic widths (min-content, max-content) and any definite width
+    /// other than the applied one keep using the measurement editor; the
+    /// live editor keeps its layout.
+    #[test]
+    fn other_widths_shape_only_the_measurement_editor() {
+        let mut editor = new_editor();
+        editor.set_wrap(true);
+        editor.set_width(Some(200.0));
+        editor.insert_text("hello world, this is a wrapped field");
+        editor.layout();
+        reset_shapes();
+        editor.measure(Some(0.0));
+        editor.measure(None);
+        editor.measure(Some(320.0));
+        let (live, measurement) = shapes();
+        assert_eq!(live, 0, "the live editor is never reshaped");
+        assert_eq!(
+            measurement, 3,
+            "each other width shapes the measurement editor once"
+        );
+    }
+
+    /// Some(0.0) keeps the min-content convention (the longest unbreakable
+    /// word, shaped with OverflowWrap::Normal) even when the live editor
+    /// happens to be shaped at width zero: it must not take the live path.
+    #[test]
+    fn zero_width_never_takes_the_live_path() {
+        let mut editor = new_editor();
+        editor.set_wrap(true);
+        editor.set_width(Some(0.0));
+        editor.insert_text("a bb ccc");
+        editor.layout();
+        reset_shapes();
+        let min_content = editor.measure(Some(0.0)).expect("min-content measure");
+        let (live, measurement) = shapes();
+        assert_eq!(live, 0, "Some(0.0) never refreshes the live editor");
+        assert_eq!(measurement, 1, "Some(0.0) shapes the measurement editor");
+        // The min-content width is the longest word, not the whole text and
+        // not the width-zero live layout (which breaks words apart).
+        let mut word = new_editor();
+        word.set_wrap(false);
+        word.insert_text("ccc");
+        let longest_word = word.measure(None).expect("max-content measure");
+        assert!(
+            (min_content.width - longest_word.width).abs() < 0.01,
+            "min-content width {} is the longest word width {}",
+            min_content.width,
+            longest_word.width
+        );
+    }
+
+    /// Measures at `width` once through the live path and once through the
+    /// measurement path (forced by desynchronizing `applied_width`) and
+    /// asserts both report the same size.
+    fn assert_paths_agree(setup: impl FnOnce(&mut ParleyEditor), width: Option<f32>) {
+        let mut editor = new_editor();
+        setup(&mut editor);
+        editor.layout();
+        let live = editor.measure(width).expect("live path measure");
+        {
+            let mut inner = editor.inner.borrow_mut();
+            inner.applied_width = Some(-1.0);
+            inner.invalidate_shape();
+        }
+        let measured = editor.measure(width).expect("measurement path measure");
+        assert_eq!(live, measured, "live and measurement path sizes differ");
+    }
+
+    /// Sizes from the live path equal sizes from the measurement path for
+    /// wrapped, unwrapped, centered, obscured, and preedit text.
+    #[test]
+    fn live_path_and_measurement_path_agree() {
+        assert_paths_agree(
+            |editor| {
+                editor.set_wrap(true);
+                editor.set_width(Some(200.0));
+                editor.insert_text("hello world, this is a wrapped field");
+            },
+            Some(200.0),
+        );
+        // Unwrapped and left aligned: the effective width is always None.
+        assert_paths_agree(
+            |editor| {
+                editor.set_wrap(false);
+                editor.insert_text("hello world");
+            },
+            None,
+        );
+        assert_paths_agree(
+            |editor| {
+                editor.set_wrap(true);
+                editor.set_alignment(TextAlign::Center);
+                editor.set_width(Some(200.0));
+                editor.insert_text("hello world, this is a wrapped field");
+            },
+            Some(200.0),
+        );
+        assert_paths_agree(
+            |editor| {
+                editor.set_wrap(true);
+                editor.set_width(Some(200.0));
+                editor.set_obscured(true);
+                editor.insert_text("secret password");
+            },
+            Some(200.0),
+        );
+        assert_paths_agree(
+            |editor| {
+                editor.set_wrap(true);
+                editor.set_width(Some(200.0));
+                editor.insert_text("hello ");
+                editor.set_preedit(Some(Preedit {
+                    text: "wor".to_string(),
+                    cursor: None,
+                }));
+            },
+            Some(200.0),
+        );
+    }
 }
