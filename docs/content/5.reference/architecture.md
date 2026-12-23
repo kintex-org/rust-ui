@@ -674,8 +674,11 @@ min and max content differ and text can shrink in flex lines.
   range); parley underlines the preedit itself via `StyleProperty::Underline`
   on the compose range, and `collect_decorations` takes over the strokes into
   `TextLayout::decorations()`. The layout cache is an LRU with 4096
-  entries keyed by content, paragraph settings and width; `scale` is validated but
-  is not part of the key, and the `LayoutContext` is reused.
+  entries and a 64 MiB byte budget on the estimated heap size of the entries
+  (key text, built text, glyphs, clusters and lines), evicting the least
+  recently used entries first; an entry larger than the budget still stays
+  cached. Entries are keyed by content, paragraph settings and width; `scale`
+  is validated but is not part of the key, and the `LayoutContext` is reused.
 - `rui-text` embeds Inter, JetBrains Mono and Twemoji Mozilla; system fonts can be
   disabled via `ParleyTextSystem::without_system_fonts`. The Twemoji graphics
   are under CC-BY-4.0: apps that pass on the embedded font must include the

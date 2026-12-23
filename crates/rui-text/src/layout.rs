@@ -2,8 +2,9 @@
 //!
 //! Spans are shaped with parley and broken into visual lines, then exposed
 //! through [`rui_core::traits::TextLayout`]. Layouts are cached in an LRU
-//! keyed by content, paragraph settings, and width; the scale factor does not
-//! change the logical layout and is not part of the key.
+//! keyed by content, paragraph settings, and width, bounded by 4096 entries
+//! and a 64 MiB byte budget; the scale factor does not change the logical
+//! layout and is not part of the key.
 //!
 //! # Example
 //!
@@ -52,6 +53,10 @@ use crate::fonts::FontStore;
 /// Maximum number of cached layouts kept before evicting the least recent entry.
 const MAX_CACHE_ENTRIES: usize = 4096;
 
+/// Byte budget for the estimated heap size of cached layouts. The least
+/// recently used entries are evicted once an insert would exceed it.
+const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
 /// Default root font size in logical pixels for unresolved `rem` line heights.
 const DEFAULT_REM_PX: f32 = 16.0;
 
@@ -70,6 +75,8 @@ struct CacheNode {
     key: Rc<LayoutKey>,
     /// Cached shaped layout.
     layout: Rc<ShapedLayout>,
+    /// Estimated heap bytes of the entry, charged against the byte budget.
+    bytes: usize,
     /// More recent neighbour.
     prev: Option<usize>,
     /// Less recent neighbour.
@@ -90,11 +97,20 @@ pub(crate) struct LayoutCache {
     head: Option<usize>,
     /// Least recently used node.
     tail: Option<usize>,
+    /// Estimated heap bytes of all cached entries.
+    bytes: usize,
+    /// Byte budget the estimated heap size is kept within.
+    budget: usize,
 }
 
 impl LayoutCache {
     /// Creates an empty cache for the given font generation.
     pub(crate) fn new(generation: u64) -> Self {
+        Self::with_budget(generation, MAX_CACHE_BYTES)
+    }
+
+    /// Creates an empty cache with a custom byte budget.
+    pub(crate) fn with_budget(generation: u64, budget: usize) -> Self {
         Self {
             generation,
             index: HashMap::new(),
@@ -102,6 +118,8 @@ impl LayoutCache {
             free: Vec::new(),
             head: None,
             tail: None,
+            bytes: 0,
+            budget,
         }
     }
 
@@ -112,6 +130,7 @@ impl LayoutCache {
         self.free.clear();
         self.head = None;
         self.tail = None;
+        self.bytes = 0;
     }
 
     /// Returns a cached layout and marks it as most recently used.
@@ -123,14 +142,21 @@ impl LayoutCache {
             .map(|node| Rc::clone(&node.layout))
     }
 
-    /// Inserts a layout, evicting the least recently used entry when full.
+    /// Inserts a layout, evicting the least recently used entries until the
+    /// new one fits the entry limit and the byte budget. An entry larger than
+    /// the budget still fits into an emptied cache, so the loop terminates
+    /// and the entry stays usable.
     fn insert(&mut self, key: Rc<LayoutKey>, layout: Rc<ShapedLayout>) {
-        if self.index.len() >= MAX_CACHE_ENTRIES {
+        let bytes = entry_bytes(&key, &layout);
+        while !self.index.is_empty()
+            && (self.index.len() >= MAX_CACHE_ENTRIES || self.bytes + bytes > self.budget)
+        {
             self.evict();
         }
         let node = CacheNode {
             key: Rc::clone(&key),
             layout,
+            bytes,
             prev: None,
             next: None,
         };
@@ -145,6 +171,7 @@ impl LayoutCache {
             }
         };
         self.index.insert(key, index);
+        self.bytes += bytes;
         self.push_front(index);
     }
 
@@ -209,9 +236,51 @@ impl LayoutCache {
         self.unlink(tail);
         if let Some(node) = self.nodes[tail].take() {
             self.index.remove(&*node.key);
+            self.bytes -= node.bytes;
         }
         self.free.push(tail);
     }
+}
+
+/// Estimated heap bytes of one parley line and one parley cluster. Parley
+/// does not expose the size of its internal buffers, so the estimate charges
+/// fixed per-item costs for them on top of the exact sizes of the stored
+/// views.
+const LINE_BYTES: usize = 128;
+const CLUSTER_BYTES: usize = 48;
+
+/// Estimates the heap bytes of one cached entry: the key text, the built
+/// text and offset mappings, and the glyphs, clusters and lines of the shaped
+/// layout.
+fn entry_bytes(key: &LayoutKey, layout: &ShapedLayout) -> usize {
+    let key_bytes = std::mem::size_of::<LayoutKey>()
+        + key
+            .spans
+            .iter()
+            .map(|span| {
+                std::mem::size_of::<SpanKey>()
+                    + span.text.len()
+                    + span.font_family.as_deref().map_or(0, str::len)
+            })
+            .sum::<usize>();
+    let mut clusters = 0usize;
+    for line in layout.layout.lines() {
+        for run in line.runs() {
+            clusters += run.clusters().count();
+        }
+    }
+    let glyphs: usize = layout.glyph_runs.iter().map(|run| run.glyphs.len()).sum();
+    key_bytes
+        + layout.text.len()
+        + layout.layout.len() * LINE_BYTES
+        + clusters * CLUSTER_BYTES
+        + glyphs * std::mem::size_of::<PositionedGlyph>()
+        + layout.glyph_runs.len() * std::mem::size_of::<GlyphRun>()
+        + layout.lines.len() * std::mem::size_of::<LineMetrics>()
+        + layout.decorations.len() * std::mem::size_of::<TextDecorationLine>()
+        + layout.raw_to_clean.len() * std::mem::size_of::<usize>()
+        + layout.span_ranges.len() * std::mem::size_of::<Range<usize>>()
+        + layout.padding_clean_positions.len() * std::mem::size_of::<(usize, usize)>()
 }
 
 /// Key identifying a cached shaped layout.
@@ -2048,5 +2117,130 @@ mod tests {
         cache.clear();
         assert!(cache.get(&make_key(0)).is_none());
         assert_eq!(cache.index.len(), 0);
+    }
+
+    #[test]
+    fn layout_cache_evicts_least_recently_used_entries_within_the_byte_budget() {
+        let paragraph = ParagraphStyle::default();
+        let make_key = |text: &str| {
+            Rc::new(LayoutKey::new(
+                &[TextSpan::new(text, test_style(16.0))],
+                &[],
+                &paragraph,
+                Some(100.0),
+            ))
+        };
+        let empty = Rc::new(ShapedLayout::empty());
+        let unit = entry_bytes(&make_key(&"x".repeat(1000)), &empty);
+        let mut cache = LayoutCache::with_budget(0, 3 * unit);
+
+        // Five entries of one unit each exceed the budget of three units, so
+        // the two oldest are evicted first.
+        for index in 0..5 {
+            cache.insert(
+                make_key(&format!("{index}{}", "x".repeat(999))),
+                Rc::clone(&empty),
+            );
+        }
+        assert_eq!(cache.index.len(), 3);
+        assert!(cache.bytes <= 3 * unit);
+        assert!(
+            cache
+                .get(&make_key(&format!("0{}", "x".repeat(999))))
+                .is_none()
+        );
+        assert!(
+            cache
+                .get(&make_key(&format!("1{}", "x".repeat(999))))
+                .is_none()
+        );
+        assert!(
+            cache
+                .get(&make_key(&format!("4{}", "x".repeat(999))))
+                .is_some()
+        );
+
+        // One entry larger than the budget still works: it evicts the others,
+        // stays cached and does not evict in a loop.
+        let huge_text = "y".repeat(10 * unit);
+        cache.insert(make_key(&huge_text), Rc::clone(&empty));
+        assert_eq!(cache.index.len(), 1);
+        assert!(cache.bytes > 3 * unit);
+        assert!(cache.get(&make_key(&huge_text)).is_some());
+
+        // The next insert evicts the oversized entry as the least recently
+        // used one and fits within the budget again.
+        cache.insert(
+            make_key(&format!("5{}", "x".repeat(999))),
+            Rc::clone(&empty),
+        );
+        assert_eq!(cache.index.len(), 1);
+        assert!(cache.bytes <= 3 * unit);
+        assert!(cache.get(&make_key(&huge_text)).is_none());
+        assert!(
+            cache
+                .get(&make_key(&format!("5{}", "x".repeat(999))))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn layout_cache_byte_budget_evicts_real_layouts() {
+        // The production cache uses the default budget.
+        assert_eq!(LayoutCache::new(0).budget, MAX_CACHE_BYTES);
+
+        let mut fonts = FontStore::new(false);
+        let mut cache = LayoutCache::with_budget(fonts.generation(), 300 * 1024);
+        let paragraph = ParagraphStyle::default();
+        let cached_layout =
+            |fonts: &mut FontStore, cache: &mut LayoutCache, index: usize, words: usize| {
+                let spans = [TextSpan::new(
+                    format!("cached line {index} {}", "word ".repeat(words)),
+                    test_style(16.0),
+                )];
+                layout(fonts, cache, &spans, &paragraph, Some(400.0), 1.0).unwrap()
+            };
+
+        // Each layout of about a kilobyte estimates at roughly 90 KiB, so
+        // three of them fit the 300 KiB budget and older ones are evicted.
+        let first = cached_layout(&mut fonts, &mut cache, 0, 200);
+        for index in 1..10 {
+            cached_layout(&mut fonts, &mut cache, index, 200);
+        }
+        assert!(cache.bytes <= 300 * 1024);
+        let first_again = cached_layout(&mut fonts, &mut cache, 0, 200);
+        assert!(
+            !Rc::ptr_eq(&first, &first_again),
+            "the oldest layout must be evicted by the byte budget"
+        );
+        let newest = cached_layout(&mut fonts, &mut cache, 9, 200);
+        assert!(Rc::ptr_eq(
+            &newest,
+            &cached_layout(&mut fonts, &mut cache, 9, 200)
+        ));
+
+        // One entry larger than the budget still works: it evicts the others,
+        // stays cached and does not evict in a loop.
+        let huge = cached_layout(&mut fonts, &mut cache, 100, 20_000);
+        assert_eq!(cache.index.len(), 1);
+        assert!(cache.bytes > 300 * 1024);
+        assert!(Rc::ptr_eq(
+            &huge,
+            &cached_layout(&mut fonts, &mut cache, 100, 20_000)
+        ));
+
+        // A later small entry evicts the oversized one as the least recently
+        // used entry and fits within the budget again.
+        let small = cached_layout(&mut fonts, &mut cache, 101, 200);
+        assert_eq!(cache.index.len(), 1);
+        assert!(cache.bytes <= 300 * 1024);
+        assert!(Rc::ptr_eq(
+            &small,
+            &cached_layout(&mut fonts, &mut cache, 101, 200)
+        ));
+        assert!(!Rc::ptr_eq(
+            &huge,
+            &cached_layout(&mut fonts, &mut cache, 100, 20_000)
+        ));
     }
 }

@@ -1276,6 +1276,43 @@ fn layout_cache_keeps_five_hundred_layouts() {
 }
 
 #[test]
+fn layout_cache_byte_budget_evicts_streamed_layouts() {
+    let mut text = system();
+    let paragraph = ParagraphStyle::default();
+    // Each layout of this size estimates at roughly a megabyte, so eighty of
+    // them exceed the 64 MiB byte budget while staying far below the 4096
+    // entry limit.
+    let layout = |text: &mut ParleyTextSystem, index: usize| {
+        let spans = [span(
+            &format!("{index}: {}", "streamed text line ".repeat(600)),
+            16.0,
+        )];
+        text.layout(&spans, &paragraph, Some(400.0), 1.0).unwrap()
+    };
+
+    let first = layout(&mut text, 0);
+    for index in 1..80 {
+        layout(&mut text, index);
+    }
+    // Touch a recent entry so it becomes the most recently used one.
+    let touched = layout(&mut text, 70);
+    for index in 80..90 {
+        layout(&mut text, index);
+    }
+
+    let first_again = layout(&mut text, 0);
+    assert!(
+        !Rc::ptr_eq(&first, &first_again),
+        "the oldest streamed layout must be evicted by the byte budget"
+    );
+    let touched_again = layout(&mut text, 70);
+    assert!(
+        Rc::ptr_eq(&touched, &touched_again),
+        "a recently used layout must survive the byte budget eviction"
+    );
+}
+
+#[test]
 fn pre_and_prewrap_preserve_input_byte_indices() {
     let mut text = system();
     let content = "ab\tcd\nef";
