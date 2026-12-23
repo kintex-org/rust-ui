@@ -45,6 +45,7 @@ impl FramePacing {
     }
 
     /// Records a drawn frame; returns `true` when the clock has to start.
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn frame_drawn(&mut self) -> bool {
         self.busy = true;
         !std::mem::replace(&mut self.running, true)
@@ -59,10 +60,12 @@ impl FramePacing {
         due
     }
 
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn is_running(&self) -> bool {
         self.running
     }
 
+    #[cfg(target_os = "macos")]
     pub(crate) fn holds_redraw(&self) -> bool {
         self.held
     }
@@ -102,6 +105,7 @@ impl OcclusionState {
         self.occluded
     }
 
+    #[cfg(target_os = "macos")]
     pub(crate) fn holds_redraw(&self) -> bool {
         self.held_redraw
     }
@@ -219,6 +223,7 @@ impl WindowEntry {
         }
     }
 
+    #[cfg(target_os = "macos")]
     pub(crate) fn holds_redraw(&self) -> bool {
         self.occlusion.holds_redraw() || self.pacing.holds_redraw()
     }
