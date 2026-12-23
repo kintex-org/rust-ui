@@ -10,11 +10,11 @@ based on Tauri 2 + React. Two UI variants with an identical JSON output
 format on stdout are measured:
 
 - **Legacy UI** (as in the first measurement series): header plus virtualized
-  10,000-row list. rust-ui side: `apps/perf`; Tauri side: the same
+  10,000-row list. rust-ui side: `bench/perf`; Tauri side: the same
   view in `bench/tauri-react`. Modes: `startup`, `scroll`, `idle`.
 - **Shell UI**: app shell with sidebar and four screens (list, form,
   dashboard, detail), modal dialog and animation overlay. rust-ui side:
-  `apps/bench-rui`; Tauri side: `bench/tauri-react` (shell mode). Modes:
+  `bench/bench-rui`; Tauri side: `bench/tauri-react` (shell mode). Modes:
   `switch`, `mount-unmount`, `typing`, `filter`, `animation`, `memory`.
   `resize` is skipped on both sides (rationale below).
 
@@ -34,15 +34,15 @@ alternately against each other, and additionally measures from the outside
 
 | Mode | rust-ui | Tauri + React | Parameter (default) |
 | --- | --- | --- | --- |
-| `startup` | `apps/perf` | Legacy UI | – |
-| `scroll` | `apps/perf` | Legacy UI | 240 frames |
-| `idle` | `apps/perf` | Legacy UI | 5 s after 3 s settle, no frame requests |
-| `switch` | `apps/bench-rui` | Shell UI | 50 rounds × 4 screens = 200 switches |
-| `mount-unmount` | `apps/bench-rui` | Shell UI | 100 dialog cycles |
-| `typing` | `apps/bench-rui` | Shell UI | 500 characters, one per frame |
-| `filter` | `apps/bench-rui` | Shell UI | 5 rounds × 10 steps |
-| `animation` | `apps/bench-rui` | Shell UI | 100 boxes, 2 s transition |
-| `memory` | `apps/bench-rui` | Shell UI | 200 switches + 1000 dialog cycles |
+| `startup` | `bench/perf` | Legacy UI | – |
+| `scroll` | `bench/perf` | Legacy UI | 240 frames |
+| `idle` | `bench/perf` | Legacy UI | 5 s after 3 s settle, no frame requests |
+| `switch` | `bench/bench-rui` | Shell UI | 50 rounds × 4 screens = 200 switches |
+| `mount-unmount` | `bench/bench-rui` | Shell UI | 100 dialog cycles |
+| `typing` | `bench/bench-rui` | Shell UI | 500 characters, one per frame |
+| `filter` | `bench/bench-rui` | Shell UI | 5 rounds × 10 steps |
+| `animation` | `bench/bench-rui` | Shell UI | 100 boxes, 2 s transition |
+| `memory` | `bench/bench-rui` | Shell UI | 200 switches + 1000 dialog cycles |
 | `resize` | – | – | skipped (see caveats) |
 
 The shell screens: **List** (filter input + virtualized 10,000-row

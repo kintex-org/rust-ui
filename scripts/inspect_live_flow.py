@@ -2,9 +2,9 @@
 """Drives a running rust-ui app exclusively through the inspect MCP API.
 
 Reads URL and session token from the connection file that the app writes
-with `RUI_INSPECT=1` (0600), and runs the gate flow as a real client:
-tree, query, click on a thread in the sidebar, write and send a message,
-screenshot, logs. Python stdlib only.
+with `RUI_INSPECT=1` (0600), and drives the streaming chat (`bench/chat`) as a
+real client: tree, query, write and send a message, screenshot, logs. Python
+stdlib only.
 
 Usage:
     python3 scripts/inspect_live_flow.py <connection-file> [screenshot.png]
@@ -109,38 +109,17 @@ def main() -> int:
         return nodes
 
     nodes = walk(tree)
-    threads = [n for n in nodes if (n.get("test_id") or "").startswith("thread-row-")]
-    print(f"tree: {len(nodes)} nodes, {len(threads)} thread rows")
-    if len(threads) < 2:
-        raise SystemExit("fewer than two thread rows in the sidebar")
+    print(f"tree: {len(nodes)} nodes")
+    if not any(node.get("test_id") == "composer" for node in nodes):
+        raise SystemExit("the composer is not in the tree")
 
-    def subtree_text(node: dict) -> str:
-        parts = [node["text"]] if node.get("text") else []
-        for child in node.get("children", []):
-            parts.append(subtree_text(child))
-        return "".join(parts)
-
-    def thread_title() -> str:
-        current = json.loads(client.text("tree"))
-        for node in walk(current):
-            if node.get("test_id") == "thread-title":
-                return subtree_text(node)
-        raise SystemExit("thread-title not in the tree")
-
-    # 2. Query and 3. click on a thread in the sidebar.
-    target_thread = threads[1]["test_id"]
-    found = json.loads(client.text("query", {"test_id": target_thread}))
-    print(f"query {target_thread}: {len(found['elements'])} hits")
+    # 2. Query the send button.
+    found = json.loads(client.text("query", {"test_id": "send"}))
+    print(f"query send: {len(found['elements'])} hits")
     if not found["elements"]:
-        raise SystemExit(f"{target_thread} not found")
-    before = thread_title()
-    client.call("click", query_target(target_thread))
-    after = thread_title()
-    print(f"click {target_thread}: thread title from {before!r} to {after!r}")
-    if before == after:
-        raise SystemExit("the click on the thread did not change the selection")
+        raise SystemExit("the send button was not found")
 
-    # 4. Write and send a message.
+    # 3. Write and send a message.
     client.call("click", query_target("composer"))
     client.call("type", {"text": "Hello from the gate test"})
     draft = json.loads(client.text("query", {"test_id": "composer"}))
@@ -154,7 +133,7 @@ def main() -> int:
     if not sent["elements"]:
         raise SystemExit("the sent message does not appear in the chat")
 
-    # 5. Screenshot.
+    # 4. Screenshot.
     shot = client.call("screenshot")
     image = next(b for b in shot["content"] if b.get("type") == "image")
     png = base64.b64decode(image["data"])
@@ -163,7 +142,7 @@ def main() -> int:
     width, height = struct.unpack(">II", png[16:24])
     print(f"screenshot: {width}x{height} PNG written to {screenshot_path}")
 
-    # 6. Logs.
+    # 5. Logs.
     logs = json.loads(client.text("logs"))
     print(f"logs: {len(logs.get('entries', []))} entries")
 

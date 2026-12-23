@@ -3,7 +3,7 @@ import { flushSync } from 'react-dom'
 import { controller } from './controller'
 import { OVERSCAN, ROW_COUNT, ROW_HEIGHT } from './rows'
 
-// Same UI as apps/perf/src/lib.rs: header bar plus a virtualized list of
+// Same UI as bench/perf/src/lib.rs: header bar plus a virtualized list of
 // ROW_COUNT rows (label left, badge right), hand-written windowing with only
 // the visible rows plus overscan in the DOM.
 export function App() {

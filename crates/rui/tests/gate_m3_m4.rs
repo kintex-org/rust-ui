@@ -4,7 +4,7 @@
 //! inspect tree.
 //!
 //! The registry components are included verbatim from `registry/items/`, the
-//! same way `apps/registry-fixture` compiles them, so this crate fails to
+//! same way `fixtures/registry-fixture` compiles them, so this crate fails to
 //! build when a registry component stops compiling. The macros check their
 //! class literals against `crates/rui/theme.toml`, which adds the registry
 //! color tokens on top of the built-in defaults.
@@ -16,7 +16,7 @@ use rui::test::HeadlessApp;
 use rui::{Size, View, view};
 
 /// The reference registry sources, included verbatim like in
-/// `apps/registry-fixture`. `app-shell` imports its sibling components from
+/// `fixtures/registry-fixture`. `app-shell` imports its sibling components from
 /// `super`, so all modules live under this one parent.
 #[allow(dead_code)] // one app uses a part of the copied components
 mod registry {

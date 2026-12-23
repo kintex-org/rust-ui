@@ -7,8 +7,8 @@ order: 9
 
 This report records the measurable, reproducible performance checks for
 acceptance (criteria in [testing/acceptance.md](/reference/acceptance): 120 fps when scrolling, 0 % CPU when idle, cold start under 200 ms).
-The measurement app lives in `apps/perf`, the headless contract tests in
-`apps/perf/tests/perf.rs`, the measurement interface (`FrameStats`,
+The measurement app lives in `bench/perf`, the headless contract tests in
+`bench/perf/tests/perf.rs`, the measurement interface (`FrameStats`,
 `App::on_frame_stats`) in `crates/rui/src/app.rs`.
 The comparison against a functionally equivalent Tauri 2 + React app is in
 `/reference/benchmark-tauri-react` (runner `bench/run.py`, app `bench/tauri-react/`).
@@ -111,7 +111,7 @@ thus not the UI pipeline, but the presentation (VSync). The first run
 contains warm-up effects (text shaping caches), hence the higher mean.
 
 Additionally, the headless contract tests check
-(`apps/perf/tests/perf.rs`, run in `cargo test --workspace` with):
+(`bench/perf/tests/perf.rs`, run in `cargo test --workspace` with):
 
 - `scrolling_mounts_only_the_visible_window`: with 10,000 rows, at most
   40 rows remain mounted (visible + overscan), also in the middle of the
@@ -280,7 +280,7 @@ The criteria-related interpretation is in
 ## Pipeline optimization 2026-12-18 (before/after)
 
 Windowed measurements depend on the display cadence and do not show how
-much work a frame really costs. The binary `pipeline` in `apps/bench-rui`
+much work a frame really costs. The binary `pipeline` in `bench/bench-rui`
 therefore measures without a window: it drives the shell UI at
 1200 × 800 and scale 2 through event processing, tree update, layout,
 paint, and render submission into an offscreen texture. It waits for the
@@ -387,12 +387,12 @@ RUI_REQUIRE_GPU=1 cargo test -p perf
   `RUI_REQUIRE_GPU` is set.
 
 
-## Streaming chat benchmark (agent-desktop scenario)
+## Streaming chat benchmark
 
 The streaming-chat acceptance scenario lives in
-`apps/agent-desktop/src/scenario.rs` and is shared by the demo
-(`cargo run -p agent-desktop -- --scenario`), the headless contract tests
-(`apps/agent-desktop/tests/streaming_chat.rs`) and the offscreen benchmark
+`bench/chat/src/scenario.rs` and is shared by the window app
+(`cargo run -p chat`), the headless contract tests
+(`bench/chat/tests/streaming_chat.rs`) and the offscreen benchmark
 binary `bench_chat`. The scenario has 1,000 messages with stable ids and a
 streamed Markdown answer with fenced code blocks; the long variant has 6,149
 words in 108 explicitly bounded chunks (seed `6840335469300290049`), the short
@@ -400,14 +400,19 @@ variant 584 words in 11 chunks. `ScenarioSession` provides `append`, `finish`
 and `reset`; the benchmark drives the same `app_view` through Taffy, Parley
 and wgpu at 1200×800 scale 2 without presenting.
 
-Command: `cargo run --release -p agent-desktop --bin bench_chat` (or
-`cargo run --release -p agent-desktop --bin bench_chat -- long`). It prints one
+Command: `cargo run --release -p chat --bin bench_chat` (or
+`cargo run --release -p chat --bin bench_chat -- long`). It prints one
 JSON line per measured chunk/finish plus a summary per scenario. Each chunk
 line contains scenario size, chunk index, shown words, frame count, mounted
 rows/nodes, event/tree/render/frame timings and follow/at-end/offset
 observations.
 
 ### Measured results (current host, macOS, release, offscreen)
+
+These numbers were measured while the chat was part of the former
+`agent-desktop` app, with its sidebar mounted next to the chat. `bench/chat`
+contains only the chat view, so node counts and frame times of new runs are not
+directly comparable.
 
 Final run (2026-12-20, no visible window, no VSync/display claim). `event_us`
 includes the reactive operation and effect flush, `tree_us` is
@@ -507,7 +512,7 @@ Mean of three runs each, 64 cards; before and after are from the same series.
 A frame in which nothing but an animation runs also skips the work that an
 idle frame skips: style resolution, the accessibility update, and the resize
 check. `UiTree::frame` alone, headless, median of two alternating runs
-(`animation_frame_time_rough_check` in `apps/perf/tests/perf.rs` repeats it):
+(`animation_frame_time_rough_check` in `bench/perf/tests/perf.rs` repeats it):
 
 | Cards | Nodes, about | Before | After |
 | --- | --- | --- | --- |

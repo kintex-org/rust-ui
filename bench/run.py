@@ -7,10 +7,10 @@ alternating between the two apps, samples the involved processes externally
 metric. Standard library only.
 
 Mode mapping:
-- Legacy modes (startup, scroll, idle) run against apps/perf on the rust-ui
+- Legacy modes (startup, scroll, idle) run against bench/perf on the rust-ui
   side and the original measurement UI on the Tauri side.
 - Shell modes (switch, mount-unmount, typing, filter, animation, memory) run
-  against apps/bench-rui on the rust-ui side and the app shell on the Tauri
+  against bench/bench-rui on the rust-ui side and the app shell on the Tauri
   side. Both shell UIs mirror each other (see docs/content/5.reference/benchmark-tauri-react.md).
 - resize is skipped on both sides: the rust-ui platform exposes no
   programmatic window resize, so no equivalent measurement is possible.

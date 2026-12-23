@@ -59,6 +59,8 @@
 //! changes that cancel out in total height are still detected. At offset zero
 //! the top stays pinned unless the list is in follow mode; otherwise the
 //! corrected offset is clamped to the new scroll range.
+//! [`crate::virtual_list::VirtualList::keep_offset`] turns the anchor off for
+//! item changes, for lists that reorder their rows in place.
 //!
 //! A correction that needs the new content size (for example after rows were
 //! prepended near the end) is applied after the layout of the same frame, so
@@ -1369,6 +1371,7 @@ struct VirtualListInner<T, K, V> {
     label: Option<String>,
     handle_slot: Option<Rc<RefCell<Option<VirtualListHandle>>>>,
     follow_end: Prop<bool>,
+    keep_offset: bool,
     copy_text: Option<RowText<T>>,
 }
 
@@ -1413,6 +1416,7 @@ where
         let offset_override: Signal<Option<f64>> = signal(None);
 
         let follow_prop = self.follow_end;
+        let keep_offset = self.keep_offset;
         let follow_initially = follow_prop.with_untracked(|follow| *follow);
         let follow = FollowState {
             enabled: Rc::new(Cell::new(follow_initially)),
@@ -1899,7 +1903,10 @@ where
                 positioner.expire_end_request();
                 let (new_snapshot, same_keys) = old_snapshot.next(new_items, &key_fn);
                 let new_snapshot = Rc::new(new_snapshot);
-                let anchor = if same_keys {
+                if keep_offset {
+                    positioner.pending_anchor.borrow_mut().take();
+                }
+                let anchor = if same_keys || keep_offset {
                     None
                 } else {
                     positioner.anchor(&new_snapshot.index_by_key)
@@ -2141,6 +2148,7 @@ pub struct VirtualList<T, K, V> {
     label: Option<String>,
     handle_slot: Option<Rc<RefCell<Option<VirtualListHandle>>>>,
     follow_end: Prop<bool>,
+    keep_offset: bool,
     copy_text: Option<RowText<T>>,
 }
 
@@ -2199,6 +2207,7 @@ where
             label: None,
             handle_slot: None,
             follow_end: Prop::Value(false),
+            keep_offset: false,
             copy_text: None,
         }
     }
@@ -2265,6 +2274,7 @@ where
             label: None,
             handle_slot: None,
             follow_end: Prop::Value(false),
+            keep_offset: false,
             copy_text: None,
         }
     }
@@ -2356,6 +2366,35 @@ where
         self
     }
 
+    /// Keeps the scroll offset when the items change instead of following the
+    /// first visible row. Off by default.
+    ///
+    /// Use it for a list that reorders its rows in place, such as a table
+    /// sorted by a live value: following a row would move the viewport with
+    /// every update. The offset is still clamped to the new content, and
+    /// [`VirtualList::follow_end`] still keeps a following list at its end.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::reactive::signal;
+    /// use rui_core::view::text;
+    /// use rui_primitives::virtual_list::VirtualList;
+    ///
+    /// let ranking = signal(vec![("alpha", 3_u32), ("beta", 9)]);
+    /// let list = VirtualList::new(
+    ///     ranking,
+    ///     |entry: &(&str, u32)| entry.0,
+    ///     |entry: &(&str, u32), _index| text(format!("{}: {}", entry.0, entry.1)),
+    /// )
+    /// .keep_offset(true);
+    /// let _ = list;
+    /// ```
+    pub fn keep_offset(mut self, keep: bool) -> Self {
+        self.keep_offset = keep;
+        self
+    }
+
     /// Supplies the text of selected rows that are not mounted.
     ///
     /// Static text selection works across the rows when the list or an ancestor
@@ -2407,6 +2446,7 @@ where
             label: self.label,
             handle_slot: self.handle_slot,
             follow_end: self.follow_end,
+            keep_offset: self.keep_offset,
             copy_text: self.copy_text,
         };
         component(
