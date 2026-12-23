@@ -524,6 +524,21 @@ Pacing does not lower the frame rate: the interval is 8.333 ms with a p95 of
 8.345 ms. The rate before was slightly above the cadence because the UI thread
 filled the queue of drawables.
 
+### Covered window against 0.3.0
+
+A 400 × 300 window with one `animate-spin` element, release builds, CPU time
+from `ps` over 5 s, one run each, load average 8. An opaque window of another
+process covered it:
+
+| State | 0.3.0 | After |
+| --- | --- | --- |
+| Visible | 5.3 % | 5.9 % |
+| Covered | 156.8 % | 0.0 % |
+| Visible again | 5.9 % | 6.9 % |
+
+In 0.3.0 nothing slowed the loop of a covered window down, not even the wait for
+a drawable.
+
 ### Limits
 
 - The tree still rebuilds the display lists of the ancestors of the animated
