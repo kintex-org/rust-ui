@@ -624,7 +624,12 @@ min and max content differ and text can shrink in flex lines.
   it starts on the left. `LineHeight::Rem(v)` is resolved with 16 px if the value
   arrives directly at the backend. `max_width = Some(0.0)` is the min-content convention:
   `rui-text` switches off `OverflowWrap::BreakWord` and ellipsis and measures the longest
-  unbreakable word; `None` is max content. The frame pipeline re-lays-out text after the
+  unbreakable word; `None` is max content. With `text_overflow: Ellipsis` the text is
+  truncated to the largest prefix that fits `max_lines` and `max_width` and ends with one
+  ellipsis; with preserved whitespace (`Pre`, `PreWrap`, `PreLine`) each hard line that
+  overflows the width is truncated with its own ellipsis and the other hard lines are
+  kept, while `max_lines` still clamps the visible lines with one ellipsis at the end.
+  The frame pipeline re-lays-out text after the
   final `LayoutEngine::compute` with the final content width (rect minus
   padding/border from `NodeLayout`) and draws that layout.
 - `TextEditor`: `text`, `set_text`, `selection`/`set_selection(TextSelection {
@@ -682,8 +687,11 @@ min and max content differ and text can shrink in flex lines.
   range); parley underlines the preedit itself via `StyleProperty::Underline`
   on the compose range, and `collect_decorations` takes over the strokes into
   `TextLayout::decorations()`. The layout cache is an LRU with 4096
-  entries keyed by content, paragraph settings and width; `scale` is validated but
-  is not part of the key, and the `LayoutContext` is reused.
+  entries and a 64 MiB byte budget on the estimated heap size of the entries
+  (key text, built text, glyphs, clusters and lines), evicting the least
+  recently used entries first; an entry larger than the budget still stays
+  cached. Entries are keyed by content, paragraph settings and width; `scale`
+  is validated but is not part of the key, and the `LayoutContext` is reused.
 - `rui-text` embeds Inter, JetBrains Mono and Twemoji Mozilla; system fonts can be
   disabled via `ParleyTextSystem::without_system_fonts`. The Twemoji graphics
   are under CC-BY-4.0: apps that pass on the embedded font must include the
@@ -2666,7 +2674,7 @@ running process.
 | `rui-macros` | `view!`, `tw!`, `variants!`, `#[component]`, `#[story]`, `#[derive(Store)]`, theme checking and template/story registration | – |
 | `rui-template` | Shared `view!` parser, file scan (`scan_file`) and template comparison (`diff_source`) with syn-free patch, rebuild and syntax error types; classes are not checked | – |
 | `rui-layout` | `TaffyLayoutEngine`: style mapping (block, flex, grid, inline approximation), node management, targeted dirty marking, measure callback, content size, pixel rounding, benchmark with 10,000 nodes | – |
-| `rui-text` | `ParleyTextSystem`: embedded fonts (Inter, JetBrains Mono, Twemoji Mozilla), system font switch, shaping with fallback/bidi/ellipsis/line clamp/decorations, hit test, caret/selection, glyph rasterization (outlines, grayscale AA, subpixel, bitmap and COLR emoji), LRU layout cache (4096), `ParleyEditor` (`create_editor`/`editor_factory`) with grapheme cluster deletion, word/line/document navigation, bidi, diff undo with grouping and byte limit, IME preedit and password mode, module files `fonts`, `layout`, `raster`, `editor` | – |
+| `rui-text` | `ParleyTextSystem`: embedded fonts (Inter, JetBrains Mono, Twemoji Mozilla), system font switch, shaping with fallback/bidi/ellipsis/line clamp/decorations, hit test, caret/selection, glyph rasterization (outlines, grayscale AA, subpixel, bitmap and COLR emoji), LRU layout cache (4096 entries, 64 MiB), `ParleyEditor` (`create_editor`/`editor_factory`) with grapheme cluster deletion, word/line/document navigation, bidi, diff undo with grouping and byte limit, IME preedit and password mode, module files `fonts`, `layout`, `raster`, `editor` | – |
 | `rui-render` | `WgpuRenderer` (`render-core`): `GpuContext` with shared instance/adapter/device, window surface with format choice and Outdated/Lost recovery, headless capture (`RGBA8`, PNG), instancing pipelines for quad/shadow/glyph/image/composite, growing glyph atlas with multiple pages, eviction after 120 frames and bounded negative cache, scissor/SDF clipping with offscreen resolution over eight round clips, nested layers (`SceneItem::Layer`), cropped offscreen layers with release, pixel snapping of pure translations, shadow cutout at the element shape, multi-stage GPU blur for `blur-*`/`backdrop-blur-*` (backdrop copy with mask insertion, intermediate target without `COPY_SRC`), quantized supersampling stages (1/1.5/2/3/4) for scaled layers, tiny-skia paths, resvg SVG with `currentColor` tint, file and encoded images (PNG/JPEG/WebP/SVG) decoded on a bounded worker pool with EXIF orientation, retries, load-state signals, and byte-bounded cache, external wgpu textures via `SurfaceRegistry` with thread-local paint registration | – |
 | `rui-platform` | `WinitPlatform` with winit 0.30 event loop, multiple windows, event translation (pointer, scroll with phases, keyboard logical/physical, modifiers, file drop, focus, resize, scaling, system theme, IME), redraw/timer/waker, cursor and window commands including `CreateFailed`; IME activation and candidate window, on-demand AccessKit adapter with targeted actions, numeric values and text selection properties, arboard on macOS/Windows/X11 as well as Wayland clipboard and primary selection on the app connection, asynchronous native dialogs without `rfd`, muda menus including Windows accelerators, tray, settings polling on macOS/Windows and portal worker on Linux | Linux/BSD menu bar without winit handle; Wayland runtime-tested under Sway 1.10 headless, GNOME/Mutter and KDE/KWin open |
 | `rui-primitives` | 29 primitive module files with roles/keyboard/particularities, additionally `roving`, `popper`, `dismissable`, `focus_scope`, `scroll_area` and `virtual_list`; `text_input`/`text_area`/`text_field` as components with cursor/selection via mouse and keyboard, double/triple click, word- and line-wise dragging, platform conventions (`TextPlatform`), undo/redo, clipboard and primary selection, IME (preedit/commit/cancel), `value`/`default_value`, placeholder, disabled/readonly/password/`max_length`, `on_change`/`on_submit`/`on_key`/`on_paste`, `submit_on_enter` (TextArea), `TextFieldHandle`, auto scroll, blinking caret and auto height (TextArea) as well as accessibility (role, value, text selection), `::rui::__rt` alias test | behavior of the remaining primitives (later tasks) |
