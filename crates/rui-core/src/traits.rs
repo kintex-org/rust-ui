@@ -1879,6 +1879,9 @@ impl WindowTarget {
 pub enum RenderError {
     /// The window surface was lost or could not be created.
     SurfaceLost,
+    /// The GPU device was lost (driver reset, TDR, eGPU removal). The renderer
+    /// must be rebuilt before rendering can continue.
+    DeviceLost,
     /// GPU allocation failed.
     OutOfMemory,
     /// The requested feature is not supported by this backend.
@@ -1891,6 +1894,7 @@ impl fmt::Display for RenderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::SurfaceLost => f.write_str("window surface lost"),
+            Self::DeviceLost => f.write_str("GPU device lost"),
             Self::OutOfMemory => f.write_str("renderer out of memory"),
             Self::Unsupported => f.write_str("rendering operation unsupported"),
             Self::Other(message) => write!(f, "renderer error: {message}"),
