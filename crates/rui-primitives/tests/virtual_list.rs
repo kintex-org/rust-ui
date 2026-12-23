@@ -229,6 +229,40 @@ fn wheel_to_end_shows_last_rows() {
 }
 
 #[test]
+fn rows_announce_their_position_in_the_full_set() {
+    let Some(mut app) = make_app(fixed_list(10_000, 24.0)) else {
+        return;
+    };
+    pump(&mut app);
+
+    let assert_positions = |app: &HeadlessApp| {
+        let rows = row_nodes(app);
+        assert!(!rows.is_empty(), "rows must be mounted");
+        for row in rows {
+            let index = row_index(app, row);
+            assert_eq!(
+                attr_of(app, row, "aria-setsize").as_deref(),
+                Some("10000"),
+                "row {index} announces the full set size"
+            );
+            assert_eq!(
+                attr_of(app, row, "aria-posinset"),
+                Some((index + 1).to_string()),
+                "row {index} announces its 1-based position"
+            );
+        }
+    };
+    assert_positions(&app);
+
+    let container = container_node(&app);
+    app.tree()
+        .handle()
+        .scroll_to(container, Point::new(0.0, 5_000.0 * 24.0));
+    pump(&mut app);
+    assert_positions(&app);
+}
+
+#[test]
 fn row_node_ids_stay_same_when_scrolling_by_one_row() {
     let Some(mut app) = make_app(fixed_list(1000, 24.0)) else {
         return;
