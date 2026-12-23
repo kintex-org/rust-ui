@@ -4439,33 +4439,49 @@ impl UiTree {
     }
 
     /// Runs every timer due at `now` and removes it from the queue.
+    ///
+    /// The due timers are snapshotted in (deadline, id) order, but each
+    /// callback is taken out of the queue only just before it runs, so a
+    /// callback can still cancel another due timer. Timers scheduled during
+    /// the run are not part of the snapshot and wait for the next frame;
+    /// this keeps a callback that reschedules itself with an already due
+    /// deadline from looping within one frame.
     pub(crate) fn run_due_timers(&mut self, now: Instant) {
-        type DueTimer = (Instant, TimerId, Box<dyn FnOnce()>);
-        let mut due: Vec<DueTimer> = Vec::new();
-        {
+        let mut due: Vec<(Instant, TimerId)> = {
             let mut shared = self.shared.borrow_mut();
             shared.clock = Some(now);
-            shared.timers.retain_mut(|timer| {
-                if timer.deadline <= now {
-                    if let Some(callback) = timer.callback.take() {
-                        due.push((timer.deadline, timer.id, callback));
-                    }
-                    false
-                } else {
-                    true
-                }
-            });
-        }
+            shared
+                .timers
+                .iter()
+                .filter(|timer| timer.deadline <= now)
+                .map(|timer| (timer.deadline, timer.id))
+                .collect()
+        };
         if due.is_empty() {
             return;
         }
-        due.sort_by_key(|(deadline, id, _)| (*deadline, *id));
+        due.sort_unstable();
+        let shared = self.shared.clone();
+        let mut ran = false;
         batch(|| {
-            for (_, _, callback) in due {
-                callback();
+            for (_, id) in due {
+                let callback = {
+                    let mut shared = shared.borrow_mut();
+                    let index = shared.timers.iter().position(|timer| timer.id == id);
+                    index.and_then(|index| {
+                        let mut timer = shared.timers.remove(index);
+                        timer.callback.take()
+                    })
+                };
+                if let Some(callback) = callback {
+                    ran = true;
+                    callback();
+                }
             }
         });
-        self.force_frame = true;
+        if ran {
+            self.force_frame = true;
+        }
     }
 
     /// Returns the earliest pending timer deadline, if any.

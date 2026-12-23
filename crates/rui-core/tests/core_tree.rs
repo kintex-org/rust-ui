@@ -28,7 +28,7 @@ use rui_core::traits::{
     TextDecorationLine, TextEditor, TextError, TextHit, TextLayout, TextSpan, TextSystem,
     WindowCommand,
 };
-use rui_core::tree::{BuildCx, ColorScheme, DirtyFlags, NodeId, NodeKind, UiTree};
+use rui_core::tree::{BuildCx, ColorScheme, DirtyFlags, NodeId, NodeKind, TreeHandle, UiTree};
 use rui_core::view::{
     AnyView, Children, ElementPatch, For, NodeRef, Show, SourceLocation, Switch, View, component,
     div, rich_text, text,
@@ -4994,6 +4994,90 @@ fn timers_run_on_the_tree_clock_and_report_wakeups() {
     let after = frame_at(&mut tree, &mut layout, &mut text, deadline);
     assert_eq!(after.next_wakeup, None);
     assert_eq!(fired.get(), 1, "cancelled timer never fires");
+}
+
+#[test]
+fn due_timers_run_one_at_a_time_in_deadline_order() {
+    fn frame_at(
+        tree: &mut UiTree,
+        layout: &mut StubLayout,
+        text: &mut FakeText,
+        now: Instant,
+    ) -> FrameOutput {
+        let mut services = FrameServices::new(layout, text);
+        tree.frame(&mut services, Size::new(200.0, 100.0), 1.0, now)
+    }
+
+    fn schedule_tick(handle: TreeHandle, ticks: Rc<Cell<u32>>) {
+        let now = handle.now();
+        handle.clone().schedule_at(now, move || {
+            ticks.set(ticks.get() + 1);
+            schedule_tick(handle, ticks);
+        });
+    }
+
+    let mut tree = UiTree::new();
+    tree.mount_view(div().class(cls("w-[40px] h-[20px]")));
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    let start = Instant::now();
+    frame_at(&mut tree, &mut layout, &mut text, start);
+    let deadline = start + Duration::from_millis(50);
+
+    // A due callback cancels another due timer that would run right after
+    // it; taking all due callbacks up front would make this ineffective.
+    let runs = Rc::new(RefCell::new(Vec::new()));
+    let victim_id = Rc::new(Cell::new(None));
+    let canceller = tree.handle();
+    let slot = victim_id.clone();
+    let canceller_runs = runs.clone();
+    tree.handle().schedule_at(deadline, move || {
+        canceller_runs.borrow_mut().push("canceller");
+        if let Some(id) = slot.get() {
+            canceller.cancel_timer(id);
+        }
+    });
+    let victim_runs = runs.clone();
+    let victim = tree.handle().schedule_at(deadline, move || {
+        victim_runs.borrow_mut().push("victim");
+    });
+    victim_id.set(Some(victim));
+    frame_at(&mut tree, &mut layout, &mut text, deadline);
+    assert_eq!(
+        *runs.borrow(),
+        vec!["canceller"],
+        "a due timer cancelled by an earlier due callback must not run"
+    );
+
+    // Order: earlier deadline first, then TimerId order within a deadline.
+    let order = Rc::new(RefCell::new(Vec::new()));
+    let first = order.clone();
+    tree.handle().schedule_at(deadline, move || {
+        first.borrow_mut().push("first");
+    });
+    let second = order.clone();
+    tree.handle().schedule_at(deadline, move || {
+        second.borrow_mut().push("second");
+    });
+    let late = order.clone();
+    tree.handle()
+        .schedule_at(deadline + Duration::from_millis(10), move || {
+            late.borrow_mut().push("late");
+        });
+    let later = deadline + Duration::from_millis(10);
+    frame_at(&mut tree, &mut layout, &mut text, later);
+    assert_eq!(*order.borrow(), vec!["first", "second", "late"]);
+
+    // A callback that reschedules itself with an already due deadline runs
+    // exactly once per frame instead of looping within one frame.
+    let ticks = Rc::new(Cell::new(0_u32));
+    schedule_tick(tree.handle(), ticks.clone());
+    frame_at(&mut tree, &mut layout, &mut text, later);
+    assert_eq!(ticks.get(), 1, "one self-rescheduling run per frame");
+    frame_at(&mut tree, &mut layout, &mut text, later);
+    assert_eq!(ticks.get(), 2);
+    frame_at(&mut tree, &mut layout, &mut text, later);
+    assert_eq!(ticks.get(), 3);
 }
 
 #[test]

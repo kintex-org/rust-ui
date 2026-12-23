@@ -1471,10 +1471,14 @@ shared state; timers are thus testable without window and GPU.
   event); before the first frame/event, the fallback `Instant::now()`.
 
 At the beginning of every frame, `run_due_timers(now)` runs (pipeline.rs, before
-`apply_requests`): due timers (`deadline <= now`) are removed from the queue,
-sorted by `(deadline, TimerId)` and their callbacks executed in one
-`batch`; afterwards `force_frame` is set so that the effects become visible in the
-same frame. Pending timers report via
+`apply_requests`): the due timers (`deadline <= now`) are snapshotted in
+`(deadline, TimerId)` order, but each callback is taken out of the queue only
+just before it runs, so a callback can still cancel another due timer; the
+callbacks execute in one `batch`. Timers scheduled during the run are not part
+of the snapshot and wait for the next frame, so a callback that reschedules
+itself with an already due deadline cannot loop within one frame. Afterwards
+`force_frame` is set when a callback ran, so that the effects become visible in
+the same frame. Pending timers report via
 `next_timer_wakeup()` (earliest deadline) and do not mark the tree as needing a frame
 before their due time. The pipeline mixes this wakeup into
 `FrameOutput::next_wakeup` (earliest wakeup wins) — in the single-root path
