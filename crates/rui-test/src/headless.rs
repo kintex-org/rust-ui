@@ -1469,6 +1469,7 @@ impl Drop for HeadlessApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Tolerance, compare_images};
     use rui_core::events::{Event, EventCtx};
     use rui_core::overlay::Portal;
     use rui_core::reactive::signal;
@@ -1504,8 +1505,8 @@ mod tests {
     }
 
     /// Builds a headless app or skips the test when no adapter is available.
-    fn app_or_skip(root: impl rui_core::view::View) -> Option<HeadlessApp> {
-        match HeadlessApp::new(Size::new(320.0, 200.0), 1.0, root) {
+    fn app_or_skip(size: Size, root: impl rui_core::view::View) -> Option<HeadlessApp> {
+        match HeadlessApp::new(size, 1.0, root) {
             Ok(app) => Some(app),
             Err(error) => {
                 if std::env::var_os("CI").is_some() || std::env::var_os("RUI_REQUIRE_GPU").is_some()
@@ -1543,7 +1544,7 @@ mod tests {
                 },
                 div,
             ));
-        let Some(mut app) = app_or_skip(root) else {
+        let Some(mut app) = app_or_skip(Size::new(320.0, 200.0), root) else {
             return;
         };
         assert_eq!(
@@ -1567,5 +1568,28 @@ mod tests {
             clicked.get_untracked(),
             "overlay content is clickable through a query"
         );
+    }
+
+    #[test]
+    fn snapshot_comparison_rejects_a_changed_glyph() {
+        let label = signal(String::from("Total: 100"));
+        let root = div().child(text(move || label.get()));
+        let Some(mut app) = app_or_skip(Size::new(800.0, 600.0), root) else {
+            return;
+        };
+        let before = app.screenshot().expect("initial screenshot");
+        label.set(String::from("Total: 700"));
+        let after = app.screenshot().expect("screenshot after the text change");
+        let diff = compare_images(&before, &after, Tolerance::default());
+        assert!(
+            diff.different_pixels > 0,
+            "the glyph change must produce differing pixels"
+        );
+        assert!(
+            !diff.is_match(),
+            "a changed glyph must not match (fraction {:.6}): {diff:?}",
+            diff.fraction()
+        );
+        assert!(compare_images(&before, &before, Tolerance::default()).is_match());
     }
 }
