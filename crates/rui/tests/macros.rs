@@ -484,6 +484,32 @@ variants! {
     }
 }
 
+variants! {
+    Badge {
+        base: "inline-flex",
+        r#type: {
+            small: "p-2",
+            large: "p-4",
+        },
+    }
+}
+
+#[test]
+fn variants_raw_identifier_axis_keeps_its_field_name() {
+    let class = Badge::new(Type::Large);
+    assert!(class.source().contains("inline-flex"));
+    assert!(class.source().contains("p-4"));
+    let styled = Badge::default().class();
+    assert!(
+        styled.source().contains("p-2"),
+        "the first entry is the default"
+    );
+    let badge = Badge {
+        r#type: Type::Small,
+    };
+    assert!(badge.class().source().contains("p-2"));
+}
+
 #[test]
 fn variants_generate_default_enums_class_and_merge() {
     assert_eq!(Variant::default(), Variant::Default);

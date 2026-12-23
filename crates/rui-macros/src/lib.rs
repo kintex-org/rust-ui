@@ -468,6 +468,27 @@ mod tests {
     }
 
     #[test]
+    fn variants_accepts_raw_identifier_axes() {
+        let tokens = variants::expand(quote! {
+            Badge {
+                base: "inline-flex",
+                r#type: {
+                    small: "p-2",
+                    large: "p-4",
+                },
+            }
+        })
+        .expect("raw identifier axis");
+        let rendered = tokens.to_string();
+        assert!(rendered.contains("pub enum Type"), "{rendered}");
+        assert!(rendered.contains("pub r#type : Type"), "{rendered}");
+        assert!(
+            rendered.contains("__RUI_VARIANTS_BADGE_TYPE_SMALL"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
     fn variants_rejects_bad_syntax_with_code() {
         let error = variants::expand(quote! {
             ButtonStyle { base "flex" }
