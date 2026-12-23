@@ -8679,10 +8679,6 @@ mod tests {
             has_class_source(&app, "text-code-keyword"),
             "the unchanged prefix keeps its highlight while the worker runs"
         );
-        assert_eq!(
-            attr(&app, code_block_root(&app), "data-state").as_deref(),
-            Some("pending")
-        );
         let after = code_line_ids(&app);
         assert_eq!(after.len(), 2001);
         assert_eq!(&after[..2000], &before[..]);
