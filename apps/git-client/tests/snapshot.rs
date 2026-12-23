@@ -1,9 +1,14 @@
 //! Light and dark pictures of the main screens with fixed data.
+//!
+//! The goldens were recorded on macOS, so the tests pin the shortcut labels
+//! to that platform; without the pin a host with other conventions renders
+//! `Ctrl+…` where the goldens show `⌘…`.
 
 #[path = "support/fake.rs"]
 mod fake;
 
 use fake::{Ui, sample};
+use rui::shortcut::TextPlatform;
 use rui::test::{Tolerance, assert_snapshot_with};
 
 fn both(ui: &mut Ui, name: &str) {
@@ -24,6 +29,7 @@ fn both(ui: &mut Ui, name: &str) {
 
 #[test]
 fn welcome() {
+    TextPlatform::pin(TextPlatform::MacOs);
     let store = git_client::config::ConfigStore::in_memory();
     let Some(mut ui) = Ui::with_store(sample(), store) else {
         return;
@@ -33,6 +39,7 @@ fn welcome() {
 
 #[test]
 fn changes() {
+    TextPlatform::pin(TextPlatform::MacOs);
     let Some(mut ui) = Ui::open(sample()) else {
         return;
     };
@@ -42,6 +49,7 @@ fn changes() {
 
 #[test]
 fn history() {
+    TextPlatform::pin(TextPlatform::MacOs);
     let Some(mut ui) = Ui::open(sample()) else {
         return;
     };
@@ -51,6 +59,7 @@ fn history() {
 
 #[test]
 fn dialogs() {
+    TextPlatform::pin(TextPlatform::MacOs);
     let mut data = sample();
     data.fail_next = Some(git_client::git::GitError::Failed {
         command: String::from("git push"),

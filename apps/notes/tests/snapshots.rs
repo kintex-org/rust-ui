@@ -1,8 +1,13 @@
 //! Light and dark pictures of the main screens with fixed notes. Update with
 //! `RUI_UPDATE_SNAPSHOTS=1 cargo test -p notes --test snapshots`.
+//!
+//! The goldens were recorded on macOS, so the tests pin the shortcut labels
+//! to that platform; without the pin a host with other conventions renders
+//! `Ctrl+…` where the goldens show `⌘…`.
 
 mod support;
 
+use rui::shortcut::TextPlatform;
 use rui::test::{HeadlessApp, TestError, Tolerance, assert_snapshot_with};
 use support::{click, open_with, sample, settle, tree_row};
 
@@ -21,6 +26,7 @@ fn check(name: &str, app: &mut HeadlessApp) -> Result<(), TestError> {
 
 #[test]
 fn main_screens() -> Result<(), TestError> {
+    TextPlatform::pin(TextPlatform::MacOs);
     for dark in [false, true] {
         let theme = if dark { "dark" } else { "light" };
         let inline: notes::BlockingRunner = std::rc::Rc::new(|job| job());
@@ -44,6 +50,7 @@ fn main_screens() -> Result<(), TestError> {
 
 #[test]
 fn welcome_dialog_and_reading_view() -> Result<(), TestError> {
+    TextPlatform::pin(TextPlatform::MacOs);
     for dark in [false, true] {
         let theme = if dark { "dark" } else { "light" };
         let size = rui::geom::Size::new(support::WIDTH, support::HEIGHT);

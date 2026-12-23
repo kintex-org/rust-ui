@@ -2,9 +2,14 @@
 //!
 //! Regenerate the goldens with
 //! `RUI_UPDATE_SNAPSHOTS=1 cargo test -p system-monitor --test snapshot`.
+//!
+//! The goldens were recorded on macOS, so the tests pin the shortcut labels
+//! to that platform; without the pin a host with other conventions renders
+//! `Ctrl+…` where the goldens show `⌘…`.
 
 mod support;
 
+use rui::shortcut::TextPlatform;
 use rui::test::{HeadlessApp, Query, Tolerance, assert_snapshot_with};
 
 fn tolerance() -> Tolerance {
@@ -46,6 +51,7 @@ fn selected() -> Option<HeadlessApp> {
 
 #[test]
 fn light_snapshot() {
+    TextPlatform::pin(TextPlatform::MacOs);
     let Some(mut app) = selected() else {
         return;
     };
@@ -54,6 +60,7 @@ fn light_snapshot() {
 
 #[test]
 fn dark_snapshot() {
+    TextPlatform::pin(TextPlatform::MacOs);
     let Some(mut app) = selected() else {
         return;
     };
