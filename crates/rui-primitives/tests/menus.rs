@@ -679,6 +679,105 @@ fn shift_f10_and_the_menu_key_open_the_context_menu() {
 }
 
 /// Select with three sizes and a value log.
+/// A context menu whose only entry is a submenu with an item and a checkbox
+/// item.
+fn context_submenu(log: &Rc<RefCell<Vec<String>>>) -> impl View {
+    let row = || class("w-[160px] h-[28px]");
+    let checked = Rc::clone(log);
+    context_menu::Root(
+        context_menu::RootProps::builder()
+            .child(context_menu::Trigger(
+                context_menu::TriggerProps::builder()
+                    .label("Tab")
+                    .test_id("cm-trigger")
+                    .class(class("w-[300px] h-[40px]"))
+                    .build(),
+            ))
+            .child(context_menu::Content(
+                context_menu::ContentProps::builder()
+                    .test_id("cm-menu")
+                    .class(class("w-[160px] h-[40px]"))
+                    .child(context_menu::Sub(
+                        context_menu::SubProps::builder()
+                            .child(context_menu::SubTrigger(
+                                context_menu::SubTriggerProps::builder()
+                                    .label("Move to")
+                                    .test_id("move-trigger")
+                                    .class(row())
+                                    .build(),
+                            ))
+                            .child(context_menu::SubContent(
+                                context_menu::SubContentProps::builder()
+                                    .test_id("move-menu")
+                                    .class(class("w-[160px] h-[60px]"))
+                                    .children(
+                                        Children::new()
+                                            .child(context_menu::Item(item(
+                                                "left", "left", "Left", log,
+                                            )))
+                                            .child(context_menu::CheckboxItem(
+                                                context_menu::CheckboxItemProps::builder()
+                                                    .value("pin")
+                                                    .label("Pinned")
+                                                    .test_id("pin")
+                                                    .class(row())
+                                                    .on_checked_change(move |next: bool| {
+                                                        checked
+                                                            .borrow_mut()
+                                                            .push(format!("pin={next}"));
+                                                    })
+                                                    .build(),
+                                            )),
+                                    )
+                                    .build(),
+                            ))
+                            .build(),
+                    ))
+                    .build(),
+            ))
+            .build(),
+    )
+}
+
+/// Opens the context menu and its submenu, leaving the first submenu entry
+/// focused.
+fn open_context_submenu(harness: &mut TreeHarness) {
+    let center = trigger_center(harness, "cm-trigger");
+    harness.pointer_with_button(PointerPhase::Down, center, MouseButton::Right, true);
+    harness.pointer_with_button(PointerPhase::Up, center, MouseButton::Right, false);
+    press_key(harness, NamedKey::ArrowDown);
+    assert_eq!(harness.focused(), harness.find("move-trigger"));
+    press_key(harness, NamedKey::ArrowRight);
+    assert!(
+        visible(harness, "move-menu"),
+        "ArrowRight opens the submenu"
+    );
+    assert_eq!(harness.focused(), harness.find("left"));
+}
+
+#[test]
+fn a_context_menu_submenu_is_operated_by_keyboard() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut harness = TreeHarness::new(context_submenu(&log));
+    open_context_submenu(&mut harness);
+    press_key(&mut harness, NamedKey::Enter);
+    assert_eq!(log.borrow().as_slice(), ["left"]);
+    assert!(!visible(&harness, "move-menu"));
+    assert!(!visible(&harness, "cm-menu"));
+}
+
+#[test]
+fn a_checkbox_item_in_a_submenu_toggles_by_keyboard() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut harness = TreeHarness::new(context_submenu(&log));
+    open_context_submenu(&mut harness);
+    press_key(&mut harness, NamedKey::ArrowDown);
+    let pin = harness.find("pin").expect("checkbox item");
+    assert_eq!(harness.focused(), Some(pin));
+    press_key(&mut harness, NamedKey::Enter);
+    assert_eq!(log.borrow().as_slice(), ["pin=true"]);
+}
+
 fn size_select(log: &Rc<RefCell<Vec<String>>>) -> impl View {
     let entry = |value: &str, label: &str, test_id: &str| {
         select::Item(
