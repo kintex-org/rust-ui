@@ -1181,7 +1181,11 @@ other modules use safe wrappers.
   remains hittable on the border even with `overflow-hidden`; children are clipped to the
   padding box (minus border, radii reduced by the border).
   Pointer capture
-  redirects move/release to the capture node and is implicitly released after `Up` and `Cancel`;
+  redirects move/release to the capture node and is implicitly released after a
+  primary `Up` and after `Cancel`; the release of another button still delivers
+  its `Release` event but tears down neither the primary press, drag, text
+  selection, nor capture (a capture started by that button's own press is
+  released again by its release, so no stale capture remains).
   `PointerPhase::Leave` only clears hover and ends neither press
   nor drag. Window focus loss does not end a press or drag because the platform keeps
   delivering moves and the release while the button is held; instead, a mouse `Move`

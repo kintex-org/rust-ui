@@ -4809,19 +4809,35 @@ impl UiTree {
                 }
                 let drag_active = self.drag.as_ref().is_some_and(|drag| drag.active);
                 let drag_started = self.drag.as_ref().is_some_and(|drag| drag.started);
-                if drag_active
+                // Only a primary release tears down the primary press
+                // sequence. The release of another button still reaches its
+                // handlers, but leaves an active left press, drag, text
+                // selection, and capture untouched.
+                if primary
+                    && drag_active
                     && let Some(target) = self.drag_target()
                     && self.node(target).is_some()
                 {
                     let result = self.dispatch_event(Event::DragEnd, input, target, true);
                     handled |= result.handled;
                 }
-                self.drag = None;
-                let selected_by_drag = self.release_static_text();
-                let down = self.pointer_down.take();
-                let down_target = down
+                if primary {
+                    self.drag = None;
+                }
+                let selected_by_drag = if primary {
+                    self.release_static_text()
+                } else {
+                    false
+                };
+                let down_target = self
+                    .pointer_down
                     .as_ref()
                     .and_then(|down| self.resolve_surviving(&down.chain, None));
+                let down = if primary {
+                    self.pointer_down.take()
+                } else {
+                    None
+                };
                 let capture_at_up = self.pointer_capture;
                 let capture_blocks =
                     capture_at_up.is_some_and(|capture| Some(capture) != down_target);
@@ -4857,9 +4873,21 @@ impl UiTree {
                         handled |= result.handled;
                     }
                 }
-                self.pointer_capture = None;
-                self.shared.borrow_mut().pointer_capture = None;
-                if self.pressed.take().is_some() || down.is_some() {
+                if primary {
+                    self.pointer_capture = None;
+                    self.shared.borrow_mut().pointer_capture = None;
+                    if self.pressed.take().is_some() || down.is_some() {
+                        self.request_frame_internal();
+                    }
+                } else if self.pointer_down.is_none()
+                    && self.drag.is_none()
+                    && self.pressed.is_none()
+                    && self.pointer_capture.take().is_some()
+                {
+                    // No primary press sequence is active, so the capture can
+                    // only belong to this button's own press; release it so
+                    // it does not linger as stale state.
+                    self.shared.borrow_mut().pointer_capture = None;
                     self.request_frame_internal();
                 }
                 handled

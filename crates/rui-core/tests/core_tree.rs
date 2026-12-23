@@ -2529,6 +2529,159 @@ fn removing_the_hovered_node_keeps_the_hover_on_the_surviving_ancestor() {
 }
 
 #[test]
+fn releasing_another_button_during_a_left_drag_keeps_the_primary_sequence() {
+    let log = Rc::new(RefCell::new(Vec::<String>::new()));
+    let push = |log: &Rc<RefCell<Vec<String>>>, name: &'static str| {
+        let log = log.clone();
+        move |_cx: &mut rui_core::events::EventCtx<'_>| {
+            log.borrow_mut().push(String::from(name));
+        }
+    };
+    let node_ref = NodeRef::new();
+    let press_log = log.clone();
+    let mut tree = UiTree::new();
+    tree.mount_view(
+        div()
+            .class(cls("w-[200px] h-[200px]"))
+            .node_ref(node_ref.clone())
+            .on(Event::Press, move |cx| {
+                press_log.borrow_mut().push(String::from("press"));
+                cx.capture_pointer();
+            })
+            .on(Event::Release, push(&log, "release"))
+            .on(Event::DragStart, push(&log, "drag-start"))
+            .on(Event::Drag, push(&log, "drag"))
+            .on(Event::DragEnd, push(&log, "drag-end"))
+            .on(Event::Click, push(&log, "click")),
+    );
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    frame_size(&mut tree, &mut layout, &mut text, Size::new(300.0, 300.0));
+    let node = node_ref.id().unwrap();
+    let event = |phase: PointerPhase, x: f32, y: f32, button: Option<MouseButton>, left: bool| {
+        let mut event = PointerEvent::new(phase, Point::new(x, y));
+        event.button = button;
+        event.buttons.left = left;
+        InputEvent::Pointer(event)
+    };
+
+    tree.handle_event(event(
+        PointerPhase::Down,
+        50.0,
+        50.0,
+        Some(MouseButton::Left),
+        true,
+    ));
+    tree.handle_event(event(PointerPhase::Move, 80.0, 50.0, None, true));
+    assert_eq!(tree.pointer_capture(), Some(node));
+    log.borrow_mut().clear();
+
+    // The right button is released while the left drag is still running.
+    tree.handle_event(event(
+        PointerPhase::Up,
+        80.0,
+        50.0,
+        Some(MouseButton::Right),
+        true,
+    ));
+    assert_eq!(
+        *log.borrow(),
+        vec![String::from("release")],
+        "the other button still delivers its Release, but no DragEnd"
+    );
+    assert_eq!(
+        tree.pointer_capture(),
+        Some(node),
+        "the capture of the left press survives the right release"
+    );
+
+    // The left drag continues unaffected.
+    tree.handle_event(event(PointerPhase::Move, 100.0, 50.0, None, true));
+    assert_eq!(
+        *log.borrow(),
+        vec![String::from("release"), String::from("drag")]
+    );
+
+    tree.handle_event(event(
+        PointerPhase::Up,
+        100.0,
+        50.0,
+        Some(MouseButton::Left),
+        false,
+    ));
+    assert_eq!(
+        *log.borrow(),
+        vec![
+            String::from("release"),
+            String::from("drag"),
+            String::from("drag-end"),
+            String::from("release"),
+        ]
+    );
+    assert_eq!(tree.pointer_capture(), None);
+}
+
+#[test]
+fn releasing_the_button_that_started_a_capture_releases_it() {
+    let log = Rc::new(RefCell::new(Vec::<String>::new()));
+    let push = |log: &Rc<RefCell<Vec<String>>>, name: &'static str| {
+        let log = log.clone();
+        move |_cx: &mut rui_core::events::EventCtx<'_>| {
+            log.borrow_mut().push(String::from(name));
+        }
+    };
+    let node_ref = NodeRef::new();
+    let press_log = log.clone();
+    let mut tree = UiTree::new();
+    tree.mount_view(
+        div()
+            .class(cls("w-[200px] h-[200px]"))
+            .node_ref(node_ref.clone())
+            .on(Event::Press, move |cx| {
+                press_log.borrow_mut().push(String::from("press"));
+                cx.capture_pointer();
+            })
+            .on(Event::Release, push(&log, "release")),
+    );
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    frame_size(&mut tree, &mut layout, &mut text, Size::new(300.0, 300.0));
+    let node = node_ref.id().unwrap();
+    let event = |phase: PointerPhase, x: f32, y: f32, button: Option<MouseButton>, right: bool| {
+        let mut event = PointerEvent::new(phase, Point::new(x, y));
+        event.button = button;
+        event.buttons.right = right;
+        InputEvent::Pointer(event)
+    };
+
+    // A right press starts its own sequence through the capture.
+    tree.handle_event(event(
+        PointerPhase::Down,
+        50.0,
+        50.0,
+        Some(MouseButton::Right),
+        true,
+    ));
+    assert_eq!(tree.pointer_capture(), Some(node));
+    assert_eq!(*log.borrow(), vec![String::from("press")]);
+
+    // Its release delivers Release and clears the capture again, so no
+    // stale capture is left behind.
+    tree.handle_event(event(
+        PointerPhase::Up,
+        50.0,
+        50.0,
+        Some(MouseButton::Right),
+        false,
+    ));
+    assert_eq!(
+        *log.borrow(),
+        vec![String::from("press"), String::from("release")]
+    );
+    assert_eq!(tree.pointer_capture(), None);
+}
+
+#[test]
 fn file_drop_events_route_and_dispatch() {
     let log = Rc::new(RefCell::new(Vec::<String>::new()));
     let mut tree = UiTree::new();
