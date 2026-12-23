@@ -737,6 +737,9 @@ fn read_cargo_package(root: &Path) -> Result<CargoPackage, Error> {
         None => None,
     };
     let mut bins = Vec::new();
+    // Paths claimed by an explicit [[bin]] entry; auto-discovered targets
+    // at these paths are skipped so a binary is never counted twice.
+    let mut claimed_paths: Vec<PathBuf> = Vec::new();
     if let Some(entries) = value.get("bin").and_then(toml::Value::as_array) {
         for entry in entries {
             let Some(bin_name) = entry.get("name").and_then(toml::Value::as_str) else {
@@ -745,6 +748,9 @@ fn read_cargo_package(root: &Path) -> Result<CargoPackage, Error> {
                 ));
             };
             bins.push(validate_binary_name(bin_name)?);
+            if let Some(path) = entry.get("path").and_then(toml::Value::as_str) {
+                claimed_paths.push(normalize_join(root, path));
+            }
         }
     }
     let autobins = package
@@ -752,7 +758,7 @@ fn read_cargo_package(root: &Path) -> Result<CargoPackage, Error> {
         .and_then(toml::Value::as_bool)
         .unwrap_or(true);
     if autobins {
-        bins.extend(discover_auto_bins(root, name));
+        bins.extend(discover_auto_bins(root, name, &claimed_paths));
     }
     bins.sort();
     bins.dedup();
@@ -765,9 +771,38 @@ fn read_cargo_package(root: &Path) -> Result<CargoPackage, Error> {
     })
 }
 
-fn discover_auto_bins(root: &Path, package_name: &str) -> Vec<String> {
+/// Normalizes a path lexically (resolving `.` and `..` without touching
+/// the filesystem), so an explicit `[[bin]] path` can be compared with an
+/// auto-discovered path.
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Joins `root` with `raw` and normalizes the result.
+fn normalize_join(root: &Path, raw: &str) -> PathBuf {
+    let path = Path::new(raw);
+    normalize_path(&if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    })
+}
+
+fn discover_auto_bins(root: &Path, package_name: &str, claimed_paths: &[PathBuf]) -> Vec<String> {
     let mut bins = Vec::new();
-    if root.join("src/main.rs").is_file() {
+    if root.join("src/main.rs").is_file()
+        && !claimed_paths.contains(&normalize_join(root, "src/main.rs"))
+    {
         bins.push(package_name.to_string());
     }
     let bin_dir = root.join("src/bin");
@@ -777,14 +812,19 @@ fn discover_auto_bins(root: &Path, package_name: &str) -> Vec<String> {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            if claimed_paths.contains(&normalize_path(&path)) {
+                continue;
+            }
             if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
                 bins.push(stem.to_string());
             }
-        } else if path.is_dir()
-            && path.join("main.rs").is_file()
-            && let Some(name) = path.file_name().and_then(|name| name.to_str())
-        {
-            bins.push(name.to_string());
+        } else if path.is_dir() && path.join("main.rs").is_file() {
+            if claimed_paths.contains(&normalize_path(&path.join("main.rs"))) {
+                continue;
+            }
+            if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+                bins.push(name.to_string());
+            }
         }
     }
     bins
@@ -1146,6 +1186,63 @@ mod tests {
         };
         let error = select_binary(None, &empty).expect_err("no bin");
         assert_eq!(error.code, codes::BUNDLE_CONFIG);
+    }
+
+    #[test]
+    fn explicit_bin_paths_are_not_auto_discovered_again() {
+        // A [[bin]] with its own name and path src/main.rs must not be
+        // counted twice (once explicit, once auto-discovered).
+        let cargo = "[package]\nname = \"hello\"\nversion = \"0.4.0\"\n\n[[bin]]\nname = \"tool\"\npath = \"src/main.rs\"\n";
+        let root = temp_project(&base_rui(), cargo);
+        std::fs::create_dir_all(root.join("src")).expect("src dir");
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").expect("main");
+        let loaded = load_config(&root).expect("valid bins");
+        assert_eq!(loaded.binary.bins, vec!["tool".to_string()]);
+        std::fs::remove_dir_all(&root).expect("cleanup");
+
+        // The same with a path that needs normalization.
+        let cargo = "[package]\nname = \"hello\"\nversion = \"0.4.0\"\n\n[[bin]]\nname = \"tool\"\npath = \"./src/../src/main.rs\"\n";
+        let root = temp_project(&base_rui(), cargo);
+        std::fs::create_dir_all(root.join("src")).expect("src dir");
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").expect("main");
+        let loaded = load_config(&root).expect("valid bins");
+        assert_eq!(loaded.binary.bins, vec!["tool".to_string()]);
+        std::fs::remove_dir_all(&root).expect("cleanup");
+
+        // src/bin/*.rs claimed by an explicit [[bin]] path is skipped,
+        // unclaimed files are still discovered.
+        let cargo = "[package]\nname = \"hello\"\nversion = \"0.4.0\"\n\n[[bin]]\nname = \"tool\"\npath = \"src/bin/tool.rs\"\n";
+        let root = temp_project(&base_rui(), cargo);
+        std::fs::create_dir_all(root.join("src/bin")).expect("bin dir");
+        std::fs::write(root.join("src/bin/tool.rs"), "fn main() {}\n").expect("tool");
+        std::fs::write(root.join("src/bin/other.rs"), "fn main() {}\n").expect("other");
+        let loaded = load_config(&root).expect("valid bins");
+        assert_eq!(
+            loaded.binary.bins,
+            vec!["other".to_string(), "tool".to_string()]
+        );
+        std::fs::remove_dir_all(&root).expect("cleanup");
+
+        // A src/bin/<name>/main.rs directory claimed by an explicit path.
+        let cargo = "[package]\nname = \"hello\"\nversion = \"0.4.0\"\n\n[[bin]]\nname = \"tool\"\npath = \"src/bin/extra/main.rs\"\n";
+        let root = temp_project(&base_rui(), cargo);
+        std::fs::create_dir_all(root.join("src/bin/extra")).expect("bin dir");
+        std::fs::write(root.join("src/bin/extra/main.rs"), "fn main() {}\n").expect("extra");
+        let loaded = load_config(&root).expect("valid bins");
+        assert_eq!(loaded.binary.bins, vec!["tool".to_string()]);
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn autobins_false_disables_auto_discovery() {
+        let cargo = "[package]\nname = \"hello\"\nversion = \"0.4.0\"\nautobins = false\n";
+        let root = temp_project(&base_rui(), cargo);
+        std::fs::create_dir_all(root.join("src/bin")).expect("bin dir");
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").expect("main");
+        std::fs::write(root.join("src/bin/tool.rs"), "fn main() {}\n").expect("tool");
+        let loaded = load_config(&root).expect("valid config");
+        assert!(loaded.binary.bins.is_empty());
+        std::fs::remove_dir_all(&root).expect("cleanup");
     }
 
     #[test]
