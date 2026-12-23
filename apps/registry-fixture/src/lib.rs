@@ -8354,6 +8354,38 @@ mod tests {
         }
     }
 
+    /// Node id of the code block root, the element carrying `data-state`.
+    fn code_block_root(app: &HeadlessApp) -> NodeId {
+        let content = app
+            .tree()
+            .nodes()
+            .find(|node| attr(app, node.id(), "data-code-block-content").is_some())
+            .expect("code block content")
+            .id();
+        app.tree()
+            .node(content)
+            .and_then(|node| node.parent())
+            .expect("code block root")
+    }
+
+    /// Node ids of the rendered code lines inside the code block, in order.
+    fn code_line_ids(app: &HeadlessApp) -> Vec<NodeId> {
+        fn collect(app: &HeadlessApp, id: NodeId, out: &mut Vec<NodeId>) {
+            let Some(node) = app.tree().node(id) else {
+                return;
+            };
+            if matches!(node.kind(), rui::tree::NodeKind::RichText) {
+                out.push(id);
+            }
+            for child in node.children() {
+                collect(app, *child, out);
+            }
+        }
+        let mut ids = Vec::new();
+        collect(app, code_block_root(app), &mut ids);
+        ids
+    }
+
     fn text_contents(app: &HeadlessApp) -> Vec<String> {
         app.tree()
             .nodes()
@@ -8618,6 +8650,64 @@ mod tests {
         );
         drop(app);
         std::thread::yield_now();
+    }
+
+    #[test]
+    fn registry_code_block_growing_large_source_keeps_the_highlighted_prefix() {
+        let mut code = String::new();
+        for index in 0..2000 {
+            code.push_str(&format!("let value_{index} = {index};\n"));
+        }
+        assert!(code.len() > rui::code_view::LARGE_SOURCE_THRESHOLD);
+        let source = signal(code);
+        let Some(mut app) = headless_app(view! {
+            <div class="w-full bg-background p-4 text-foreground">
+                <code_block::CodeBlock source={source} language="rs" />
+            </div>
+        }) else {
+            return;
+        };
+        wait_for_code_class(&mut app, "text-code-keyword", Duration::from_secs(10));
+        let before = code_line_ids(&app);
+        assert_eq!(before.len(), 2000);
+
+        // Appending grows the block: the highlighted prefix keeps its styles
+        // and its nodes while the worker highlights the new source.
+        source.update(|text| text.push_str("let appended = 1;\n"));
+        app.advance_time(Duration::ZERO).expect("append frame");
+        assert!(
+            has_class_source(&app, "text-code-keyword"),
+            "the unchanged prefix keeps its highlight while the worker runs"
+        );
+        assert_eq!(
+            attr(&app, code_block_root(&app), "data-state").as_deref(),
+            Some("pending")
+        );
+        let after = code_line_ids(&app);
+        assert_eq!(after.len(), 2001);
+        assert_eq!(&after[..2000], &before[..]);
+
+        // Further chunks arrive while the worker runs; the latest source is
+        // highlighted once the worker finishes, still keeping the prefix.
+        source.update(|text| text.push_str("let second = 2;\n"));
+        source.update(|text| text.push_str("let marker = \"final-marker\";\n"));
+        app.advance_time(Duration::ZERO).expect("chunk frames");
+        assert!(has_class_source(&app, "text-code-keyword"));
+        wait_for_code_class(&mut app, "text-code-string", Duration::from_secs(10));
+        assert_eq!(
+            attr(&app, code_block_root(&app), "data-state").as_deref(),
+            Some("ready")
+        );
+        let final_lines = code_line_ids(&app);
+        assert_eq!(&final_lines[..2000], &before[..]);
+
+        // The copy button copies the exact current source.
+        app.click(Query::by_test_id("code-block-copy"))
+            .expect("copy");
+        assert_eq!(
+            app.tree().clipboard().read().as_deref(),
+            Some(source.get_untracked().as_str())
+        );
     }
 
     #[test]
@@ -9173,6 +9263,43 @@ mod tests {
         let joined: String = text_contents(&app).concat();
         assert!(joined.contains("let value = 1;"), "{joined:?}");
         assert!(has_class_source(&app, "text-code-keyword"));
+    }
+
+    #[test]
+    fn registry_markdown_update_after_a_large_code_block_keeps_its_highlight() {
+        let mut code = String::new();
+        for index in 0..2000 {
+            code.push_str(&format!("let value_{index} = {index};\n"));
+        }
+        assert!(code.len() > rui::code_view::LARGE_SOURCE_THRESHOLD);
+        let source = signal(format!("```rust\n{code}```\n"));
+        let Some(mut app) = headless_app(view! {
+            <div class="w-full max-w-2xl bg-background p-6 text-foreground">
+                <markdown::Markdown source={source} />
+            </div>
+        }) else {
+            return;
+        };
+        wait_for_code_class(&mut app, "text-code-keyword", Duration::from_secs(10));
+        let root = code_block_root(&app);
+        assert_eq!(attr(&app, root, "data-state").as_deref(), Some("ready"));
+        let before = code_line_ids(&app);
+        assert_eq!(before.len(), 2000);
+
+        // Appending a paragraph after the fence leaves the block source
+        // unchanged: no new highlight starts, the block stays ready, and the
+        // highlighted lines keep their nodes and styles.
+        source.update(|text| text.push_str("\nAfter the block.\n"));
+        app.advance_time(Duration::ZERO).expect("frame");
+        app.query_one(&Query::by_text("After the block."))
+            .expect("appended paragraph renders");
+        assert_eq!(code_block_root(&app), root, "code block node stays mounted");
+        assert_eq!(attr(&app, root, "data-state").as_deref(), Some("ready"));
+        assert!(
+            has_class_source(&app, "text-code-keyword"),
+            "the block keeps its highlight styles"
+        );
+        assert_eq!(code_line_ids(&app), before, "line nodes are kept");
     }
 
     #[test]
