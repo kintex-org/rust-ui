@@ -501,6 +501,42 @@ fn removable_anchor_popover(
         )
 }
 
+/// Scroll popover whose content can be hidden with `display: none` while the
+/// popover stays open.
+fn hideable_popover(height: Signal<f32>, anchor_top: Signal<f32>, open: Signal<bool>) -> impl View {
+    let anchor_ref = NodeRef::new();
+    let top = anchor_top;
+    let anchor_class = move || {
+        cls(&format!(
+            "absolute left-[100px] top-[{}px] w-[80px] h-[32px]",
+            top.get()
+        ))
+    };
+    let h = height;
+    let content_class = move || cls(&format!("w-[200px] h-[{}px]", h.get()));
+    let portal_class = move || {
+        if open.get() {
+            cls("overflow-y-auto")
+        } else {
+            cls("hidden overflow-y-auto")
+        }
+    };
+    div()
+        .class(cls("relative w-[800px] h-[600px]"))
+        .child(div().class(anchor_class).node_ref(anchor_ref.clone()))
+        .child(
+            Portal::new()
+                .anchor(anchor_ref)
+                .side(Side::Bottom)
+                .align(Align::Start)
+                .offset(4.0)
+                .flip(true)
+                .test_id("content")
+                .class(portal_class)
+                .child(div().class(content_class).test_id("child")),
+        )
+}
+
 /// Every published (viewport height, offset y) pair of a content node.
 type SeenMetrics = Rc<std::cell::RefCell<Vec<(f32, f32)>>>;
 
@@ -643,5 +679,104 @@ fn resize_keeps_scroll_offset_and_never_publishes_uncapped_metrics() {
         seen.borrow().last(),
         Some(&(464.0, 80.0)),
         "the constrained values are published once the constrained layout ran"
+    );
+}
+
+#[test]
+fn reopened_popover_keeps_scroll_offset_and_never_publishes_uncapped_metrics() {
+    let mut tree = UiTree::new();
+    let height = signal(700.0_f32);
+    let anchor_top = signal(500.0_f32);
+    let open = signal(true);
+    tree.mount_view(hideable_popover(height, anchor_top, open));
+    let mut layout = TaffyLayoutEngine::new();
+    frame(&mut tree, &mut layout, viewport());
+    frame(&mut tree, &mut layout, viewport());
+    let content = content_id(&tree);
+    assert_eq!(content_bounds(&tree).size.height, 496.0);
+    assert!(tree.access_action(content, rui_core::access::AccessAction::ScrollDown));
+    assert!(tree.access_action(content, rui_core::access::AccessAction::ScrollDown));
+    frame(&mut tree, &mut layout, viewport());
+    assert_eq!(tree.scroll_offset(content).y, 80.0);
+
+    let (seen, _effect) = metrics_log(&tree, content);
+    frame(&mut tree, &mut layout, viewport());
+
+    // Close and reopen the popover without unmounting it. Showing the
+    // content again must measure inside the measuring window.
+    open.set(false);
+    frame(&mut tree, &mut layout, viewport());
+    frame(&mut tree, &mut layout, viewport());
+    assert_eq!(
+        tree.nodes()
+            .find(|node| node.test_id() == Some("content"))
+            .expect("content node")
+            .computed_style()
+            .display,
+        rui_style::Display::None,
+        "the content is really hidden while closed"
+    );
+    open.set(true);
+    frame(&mut tree, &mut layout, viewport());
+    frame(&mut tree, &mut layout, viewport());
+
+    assert_eq!(content_bounds(&tree).size.height, 496.0);
+    assert_eq!(content_bounds(&tree).origin.y, 0.0);
+    assert_eq!(
+        tree.scroll_offset(content).y,
+        80.0,
+        "closing and reopening must not reset the scroll offset"
+    );
+    for (viewport_h, _) in seen.borrow().iter() {
+        assert!(
+            *viewport_h <= 496.0,
+            "uncapped viewport {viewport_h} was published while reopening"
+        );
+    }
+    assert_eq!(
+        seen.borrow().last(),
+        Some(&(496.0, 80.0)),
+        "the constrained values are published once the constrained layout ran"
+    );
+}
+
+#[test]
+fn reopened_popover_is_placed_from_its_natural_size() {
+    let mut tree = UiTree::new();
+    let height = signal(700.0_f32);
+    let anchor_top = signal(500.0_f32);
+    let open = signal(true);
+    tree.mount_view(hideable_popover(height, anchor_top, open));
+    let mut layout = TaffyLayoutEngine::new();
+    frame(&mut tree, &mut layout, viewport());
+    frame(&mut tree, &mut layout, viewport());
+    assert_eq!(content_bounds(&tree).size.height, 496.0);
+
+    // Shrink the content while it is hidden, then show it again: the side
+    // and position must be decided from the fresh natural size (300px fit
+    // above the anchor), not from the stale constrained layout.
+    open.set(false);
+    frame(&mut tree, &mut layout, viewport());
+    frame(&mut tree, &mut layout, viewport());
+    assert_eq!(
+        tree.nodes()
+            .find(|node| node.test_id() == Some("content"))
+            .expect("content node")
+            .computed_style()
+            .display,
+        rui_style::Display::None,
+        "the content is really hidden while closed"
+    );
+    height.set(300.0);
+    frame(&mut tree, &mut layout, viewport());
+    open.set(true);
+    frame(&mut tree, &mut layout, viewport());
+    frame(&mut tree, &mut layout, viewport());
+
+    let bounds = content_bounds(&tree);
+    assert_eq!(bounds.size.height, 300.0, "measured at the natural size");
+    assert_eq!(
+        bounds.origin.y, 196.0,
+        "placed from the natural size (500 - 4 - 300)"
     );
 }
