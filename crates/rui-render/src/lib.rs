@@ -2574,6 +2574,15 @@ impl WgpuRenderer {
         }
     }
 
+    /// Submits the uploads of a frame that is not drawn.
+    ///
+    /// wgpu keeps the staging buffers of queue writes until the next submit, so
+    /// a covered window that keeps requesting frames would pile them up until
+    /// the GPU runs out of memory.
+    fn flush_uploads(&self) {
+        self.context.queue().submit([]);
+    }
+
     /// Encodes all offscreen layer passes followed by the target pass.
     fn record(
         &self,
@@ -3015,15 +3024,16 @@ impl Renderer for WgpuRenderer {
         )?;
         self.upload_plan(&plan, width_px, height_px, target.scale);
 
-        let Some(frame) = self.acquire_surface_texture(
+        let acquired = self.acquire_surface_texture(
             target.window,
             &target.handle,
             width_px,
             height_px,
             target.transparent,
-        )?
-        else {
-            return Ok(());
+        );
+        let Ok(Some(frame)) = acquired else {
+            self.flush_uploads();
+            return acquired.map(|_| ());
         };
         let Some(surface) = self.surfaces.get(&target.window) else {
             return Err(RenderError::SurfaceLost);
@@ -3934,6 +3944,38 @@ mod tests {
         for first in 1..6 {
             assert_eq!(rasterized(first..first + 200), 1, "frame {first}");
         }
+    }
+
+    #[test]
+    fn frames_that_are_not_drawn_release_their_uploads() {
+        let Ok(mut renderer) = WgpuRenderer::try_new() else {
+            return;
+        };
+        let scene = icon_scene(0..20);
+        let size = Size::new(320.0, 16.0);
+        let mut live_buffers = |frames: usize, flush: bool| {
+            for _ in 0..frames {
+                let plan = renderer
+                    .prepare_frame(&scene, size, 320, 16, 1.0, &mut NoText)
+                    .unwrap();
+                renderer.upload_plan(&plan, 320, 16, 1.0);
+                if flush {
+                    renderer.flush_uploads();
+                }
+            }
+            renderer
+                .device()
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+            renderer.device().get_internal_counters().hal.buffers.read()
+        };
+        let settled = live_buffers(1, true);
+        assert!(
+            live_buffers(100, false) >= settled + 100,
+            "uploads without a submit stay alive"
+        );
+        assert_eq!(live_buffers(1, true), settled);
+        assert_eq!(live_buffers(100, true), settled);
     }
 
     #[test]
