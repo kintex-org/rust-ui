@@ -1,0 +1,72 @@
+# System Monitor theme.
+#
+# The chrome is a quiet green-grey. Saturated color is reserved for the three
+# measured resources, which keep their hue everywhere: chart, table column and
+# details panel. Red only marks destructive actions and failures.
+
+[color]
+background = "#fcfdfc"
+foreground = "#15201c"
+chrome = "#f2f5f4"
+card = "#f2f5f4"
+card-foreground = "#15201c"
+popover = "#ffffff"
+popover-foreground = "#15201c"
+muted = "#ebefee"
+muted-foreground = "#546159"
+secondary = "#ebefee"
+secondary-foreground = "#15201c"
+accent = "#e7ecea"
+accent-foreground = "#15201c"
+primary = "#15201c"
+primary-foreground = "#fcfdfc"
+border = "#dce2df"
+input = "#c8d0cd"
+ring = "#44524c"
+overlay = "#0a14108c"
+destructive = "#bd2c2c"
+destructive-foreground = "#ffffff"
+destructive-text = "#a92626"
+selection = "#d3e4de"
+
+cpu = "#00856f"
+memory = "#c2620c"
+load = "#3f6ad8"
+grid = "#e4e9e7"
+
+[color.dark]
+background = "#101413"
+foreground = "#e6ebe9"
+chrome = "#161b1a"
+card = "#161b1a"
+card-foreground = "#e6ebe9"
+popover = "#1a201f"
+popover-foreground = "#e6ebe9"
+muted = "#1f2624"
+muted-foreground = "#96a59f"
+secondary = "#1f2624"
+secondary-foreground = "#e6ebe9"
+accent = "#232b29"
+accent-foreground = "#e6ebe9"
+primary = "#e6ebe9"
+primary-foreground = "#101413"
+border = "#28312e"
+input = "#36413e"
+ring = "#9db0a9"
+overlay = "#000000a6"
+destructive = "#c23a3a"
+destructive-foreground = "#ffffff"
+destructive-text = "#f28080"
+selection = "#22403a"
+
+cpu = "#14a08c"
+memory = "#d26f1c"
+load = "#5b86e8"
+grid = "#212826"
+
+# A dense native tool wants tighter corners than the web defaults.
+[radius]
+sm = "3px"
+md = "5px"
+lg = "8px"
+xl = "12px"
