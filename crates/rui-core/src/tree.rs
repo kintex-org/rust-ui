@@ -24,7 +24,7 @@ use crate::events::{
 use crate::focus::{FocusManager, FocusRestore, FocusScope};
 use crate::geom::{Affine, Corners, Insets, Point, Rect, Size};
 use crate::hash::{FastMap, FastSet};
-use crate::hot_patch::HotOverrides;
+use crate::hot_patch::{ClassTextWrap, HotOverrides};
 use crate::overlay::{
     Anchor, AnchorSource, DismissConfig, DismissReason, OverlayContext, OverlayId, OverlayPriority,
     PositionOptions, PositionResult, compute_position, layer_inline_style, portal_position_class,
@@ -324,6 +324,10 @@ pub struct Node {
     pub(crate) handlers: Vec<(Event, EventHandler)>,
     pub(crate) capture_handlers: Vec<(Event, EventHandler)>,
     pub(crate) role: Option<AccessRole>,
+    /// Implicit role used when neither an explicit role nor a `role`
+    /// attribute resolves; `view!` sets the tag role here when the element
+    /// carries a `role` attribute.
+    pub(crate) role_fallback: Option<AccessRole>,
     pub(crate) label: Option<Prop<String>>,
     pub(crate) test_id: Option<String>,
     pub(crate) source_location: Option<SourceLocation>,
@@ -716,6 +720,7 @@ impl Node {
     pub(crate) fn resolved_role(&self) -> AccessRole {
         self.role
             .or_else(|| self.attribute("role").and_then(|v| role_from_name(&v)))
+            .or(self.role_fallback)
             .unwrap_or(match &self.kind {
                 NodeKind::Text { .. } => AccessRole::StaticText,
                 NodeKind::RichText => AccessRole::Paragraph,
@@ -2149,6 +2154,9 @@ pub struct UiTree {
     event_active: bool,
     /// Hot-reload overrides applied to this tree (see [`crate::hot_patch`]).
     pub(crate) hot_overrides: HotOverrides,
+    /// Class-text wrappers installed by hot reload, keyed by node and binding
+    /// index, so repeated patches update one wrapper instead of chaining them.
+    pub(crate) hot_class_text_wraps: FastMap<(NodeId, usize), ClassTextWrap>,
     pub(crate) text_selection: TextSelectionState,
 }
 
@@ -2228,6 +2236,7 @@ impl UiTree {
             event_dismissed: Vec::new(),
             event_active: false,
             hot_overrides: HotOverrides::new(),
+            hot_class_text_wraps: FastMap::default(),
             text_selection: TextSelectionState::default(),
         }
     }
@@ -7135,6 +7144,7 @@ impl UiTree {
             handlers: Vec::new(),
             capture_handlers: Vec::new(),
             role: None,
+            role_fallback: None,
             label: None,
             test_id: None,
             source_location: None,
@@ -7180,6 +7190,9 @@ impl UiTree {
         if let Some(slot) = self.nodes.get_mut(index)
             && let Some(mut taken) = slot.take()
         {
+            if !self.hot_class_text_wraps.is_empty() {
+                self.hot_class_text_wraps.retain(|(node, _), _| *node != id);
+            }
             if taken.computed_style.position == Position::Sticky {
                 self.sticky_node_count = self.sticky_node_count.saturating_sub(1);
             }
@@ -8474,6 +8487,72 @@ fn parse_bool(value: &str) -> Option<bool> {
     }
 }
 
+/// Implicit accessibility roles of intrinsic tags as (tag, role variant) pairs.
+///
+/// `view!` gives an intrinsic element without an explicit `role` attribute the
+/// role of its tag, and hot reload applies the same table to inserted
+/// subtrees. The table mirrors `rui_template::TAG_ROLES` (rui-core cannot
+/// depend on rui-template); a test in the `rui` facade compares both tables.
+///
+/// # Example
+///
+/// ```
+/// use rui_core::tree::TAG_ROLES;
+/// assert!(TAG_ROLES.contains(&("button", "Button")));
+/// assert!(!TAG_ROLES.iter().any(|(tag, _)| *tag == "div"));
+/// ```
+pub const TAG_ROLES: &[(&str, &str)] = &[
+    ("button", "Button"),
+    ("a", "Link"),
+    ("h1", "Heading"),
+    ("h2", "Heading"),
+    ("h3", "Heading"),
+    ("h4", "Heading"),
+    ("h5", "Heading"),
+    ("h6", "Heading"),
+    ("p", "Paragraph"),
+    ("nav", "Region"),
+    ("main", "Region"),
+    ("section", "Region"),
+    ("article", "Region"),
+    ("header", "Region"),
+    ("footer", "Region"),
+    ("aside", "Region"),
+    ("form", "Region"),
+    ("ul", "List"),
+    ("ol", "List"),
+    ("li", "ListItem"),
+    ("table", "Table"),
+    ("tr", "Row"),
+    ("td", "Cell"),
+    ("th", "ColumnHeader"),
+    ("input", "TextInput"),
+    ("textarea", "MultilineTextInput"),
+    ("select", "ComboBox"),
+    ("dialog", "Dialog"),
+    ("progress", "ProgressIndicator"),
+    ("hr", "Separator"),
+    ("output", "Status"),
+];
+
+/// Returns the implicit accessibility role of an intrinsic tag.
+///
+/// # Example
+///
+/// ```
+/// use rui_core::access::AccessRole;
+/// use rui_core::tree::tag_access_role;
+/// assert_eq!(tag_access_role("button"), Some(AccessRole::Button));
+/// assert_eq!(tag_access_role("h1"), Some(AccessRole::Heading));
+/// assert_eq!(tag_access_role("div"), None);
+/// ```
+pub fn tag_access_role(tag: &str) -> Option<AccessRole> {
+    TAG_ROLES
+        .iter()
+        .find(|(candidate, _)| *candidate == tag)
+        .and_then(|(_, role)| role_from_name(role))
+}
+
 pub(crate) fn role_from_name(name: &str) -> Option<AccessRole> {
     let role = match name.trim().to_ascii_lowercase().as_str() {
         "button" => AccessRole::Button,
@@ -8483,6 +8562,9 @@ pub(crate) fn role_from_name(name: &str) -> Option<AccessRole> {
         "switch" => AccessRole::Switch,
         "slider" => AccessRole::Slider,
         "textbox" | "textinput" | "searchbox" => AccessRole::TextInput,
+        "textarea" | "multilinetextinput" | "multiline-text-input" => {
+            AccessRole::MultilineTextInput
+        }
         "link" => AccessRole::Link,
         "heading" => AccessRole::Heading,
         "img" | "image" => AccessRole::Image,
@@ -8509,7 +8591,7 @@ pub(crate) fn role_from_name(name: &str) -> Option<AccessRole> {
         "combobox" => AccessRole::ComboBox,
         "listbox" => AccessRole::ListBox,
         "option" => AccessRole::Option,
-        "progressbar" => AccessRole::ProgressIndicator,
+        "progressbar" | "progressindicator" | "progress-indicator" => AccessRole::ProgressIndicator,
         "separator" => AccessRole::Separator,
         "splitter" => AccessRole::Splitter,
         "group" => AccessRole::Group,
@@ -8639,6 +8721,46 @@ fn rounded_rect_contains(size: Size, radii: Corners, point: Point) -> bool {
 mod tests {
     use super::*;
     use crate::view::{Children, Fragment, div};
+
+    #[test]
+    fn dynamic_role_attribute_wins_and_falls_back_to_the_tag_role() {
+        // The shape view! emits for <button role={dynamic}>: the tag role as
+        // fallback plus the role attribute.
+        let mut tree = UiTree::new();
+        let known = tree.mount_view(div().role_fallback(AccessRole::Button).attr("role", "link"));
+        assert_eq!(
+            tree.node(known).unwrap().resolved_role(),
+            AccessRole::Link,
+            "a known dynamic value wins over the tag role"
+        );
+        let unknown = tree.mount_view(
+            div()
+                .role_fallback(AccessRole::Button)
+                .attr("role", "bogus"),
+        );
+        assert_eq!(
+            tree.node(unknown).unwrap().resolved_role(),
+            AccessRole::Button,
+            "an unknown dynamic value falls back to the tag role"
+        );
+        let explicit = tree.mount_view(
+            div()
+                .role(AccessRole::Dialog)
+                .role_fallback(AccessRole::Button)
+                .attr("role", "link"),
+        );
+        assert_eq!(
+            tree.node(explicit).unwrap().resolved_role(),
+            AccessRole::Dialog,
+            "an explicit role wins over the attribute and the fallback"
+        );
+        let plain = tree.mount_view(div().attr("role", "bogus"));
+        assert_eq!(
+            tree.node(plain).unwrap().resolved_role(),
+            AccessRole::Generic,
+            "without a tag role an unknown value resolves to the kind default"
+        );
+    }
 
     fn set_test_node(tree: &mut UiTree, id: NodeId, bounds: Rect, style: ComputedStyle) {
         let was_sticky = tree

@@ -39,6 +39,59 @@ fn tw_expression_has_static_class_and_resolves() {
 }
 
 #[test]
+fn dynamic_role_attribute_replaces_the_tag_role() {
+    let role = signal(String::from("link"));
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(view! {
+        <button role={role}>"B"</button>
+    });
+    let node = tree.node(root).expect("button is mounted");
+    assert_eq!(
+        node.role(),
+        None,
+        "the tag role must not be emitted as the explicit role"
+    );
+    assert_eq!(
+        node.attributes(),
+        vec![(
+            std::borrow::Cow::Borrowed("role"),
+            std::borrow::Cow::Borrowed("link")
+        )],
+        "the dynamic value lives in the role attribute"
+    );
+    role.set(String::from("dialog"));
+    assert_eq!(
+        tree.node(root).unwrap().attributes(),
+        vec![(
+            std::borrow::Cow::Borrowed("role"),
+            std::borrow::Cow::Borrowed("dialog")
+        )],
+        "the role attribute stays reactive"
+    );
+}
+
+#[test]
+fn literal_role_attribute_wins_over_the_tag_role() {
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(view! {
+        <button role="link">"B"</button>
+    });
+    assert_eq!(
+        tree.node(root).unwrap().role(),
+        Some(rui::AccessRole::Link),
+        "a known role literal becomes the explicit role"
+    );
+    let plain = tree.mount_view(view! {
+        <button>"B"</button>
+    });
+    assert_eq!(
+        tree.node(plain).unwrap().role(),
+        Some(rui::AccessRole::Button),
+        "without a role attribute the tag role stays explicit"
+    );
+}
+
+#[test]
 fn tw_covers_new_prop_variants_in_const_context() {
     const CLASSES: &[(&str, Class)] = &[
         ("tracking-wide", tw!("tracking-wide")),
@@ -429,6 +482,32 @@ variants! {
         },
         size: { sm: "h-8 px-3", md: "h-9 px-4", lg: "h-10 px-6" },
     }
+}
+
+variants! {
+    Badge {
+        base: "inline-flex",
+        r#type: {
+            small: "p-2",
+            large: "p-4",
+        },
+    }
+}
+
+#[test]
+fn variants_raw_identifier_axis_keeps_its_field_name() {
+    let class = Badge::new(Type::Large);
+    assert!(class.source().contains("inline-flex"));
+    assert!(class.source().contains("p-4"));
+    let styled = Badge::default().class();
+    assert!(
+        styled.source().contains("p-2"),
+        "the first entry is the default"
+    );
+    let badge = Badge {
+        r#type: Type::Small,
+    };
+    assert!(badge.class().source().contains("p-2"));
 }
 
 #[test]

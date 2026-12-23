@@ -2117,6 +2117,7 @@ pub struct Element {
     handlers: Vec<(Event, EventHandler)>,
     capture_handlers: Vec<(Event, EventHandler)>,
     role: Option<AccessRole>,
+    role_fallback: Option<AccessRole>,
     label: Option<Prop<String>>,
     test_id: Option<String>,
     children: Vec<AnyView>,
@@ -2265,6 +2266,7 @@ impl Element {
             handlers: Vec::new(),
             capture_handlers: Vec::new(),
             role: None,
+            role_fallback: None,
             label: None,
             test_id: None,
             children: Vec::new(),
@@ -2366,6 +2368,23 @@ impl Element {
     /// ```
     pub fn role(mut self, role: AccessRole) -> Self {
         self.role = Some(role);
+        self
+    }
+
+    /// Sets the accessibility role used when no explicit role resolves.
+    ///
+    /// `view!` emits this for the implicit tag role when the element carries a
+    /// `role` attribute: a dynamic value that names a known role wins, and any
+    /// other value falls back to the tag role.
+    ///
+    /// ```rust
+    /// use rui_core::access::AccessRole;
+    /// use rui_core::view::div;
+    ///
+    /// let _element = div().role_fallback(AccessRole::Button);
+    /// ```
+    pub fn role_fallback(mut self, role: AccessRole) -> Self {
+        self.role_fallback = Some(role);
         self
     }
 
@@ -2513,6 +2532,7 @@ impl View for Element {
             node.handlers = self.handlers;
             node.capture_handlers = self.capture_handlers;
             node.role = self.role;
+            node.role_fallback = self.role_fallback;
             node.label = self.label;
             node.test_id = self.test_id;
             node.source_location = self.source_location;
