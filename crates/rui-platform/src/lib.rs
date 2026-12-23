@@ -32,9 +32,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Wake, Waker};
-#[cfg(not(target_os = "linux"))]
-use std::time::Duration;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use accesskit_winit::WindowEvent as AccessKitWindowEvent;
 use rui_core::access::AccessUpdate;
@@ -66,6 +64,9 @@ use crate::window::{PendingWindow, WindowEntry, cursor_icon, resize_direction, w
 #[cfg(not(target_os = "linux"))]
 const SETTINGS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Interval between throttled redraws of an occluded window.
+const OCCLUDED_REDRAW_INTERVAL: Duration = Duration::from_millis(250);
+
 #[cfg(not(target_os = "linux"))]
 fn settings_poll_due(last: Option<Instant>, now: Instant) -> bool {
     last.is_none_or(|last| now.saturating_duration_since(last) >= SETTINGS_POLL_INTERVAL)
@@ -82,6 +83,14 @@ fn earliest_deadline(first: Option<Instant>, second: Option<Instant>) -> Option<
         (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
         (None, None) => None,
     }
+}
+
+/// Arms the throttled redraw deadline for occluded windows.
+///
+/// The first held-back request arms the deadline; further requests keep the
+/// armed deadline so a steady requester cannot starve it.
+fn occluded_redraw_deadline(armed: Option<Instant>, now: Instant) -> Option<Instant> {
+    armed.or(Some(now + OCCLUDED_REDRAW_INTERVAL))
 }
 
 fn prefer_observed_theme(
@@ -271,6 +280,8 @@ struct PlatformState {
     #[cfg(not(target_os = "linux"))]
     last_settings_poll: Option<Instant>,
     next_wakeup: Option<Instant>,
+    /// Deadline for the next throttled redraw of occluded windows.
+    occluded_redraw_at: Option<Instant>,
     exit_requested: bool,
     running: bool,
     proxy: Option<EventLoopProxy<UserEvent>>,
@@ -297,6 +308,7 @@ impl PlatformState {
             #[cfg(not(target_os = "linux"))]
             last_settings_poll: None,
             next_wakeup: None,
+            occluded_redraw_at: None,
             exit_requested: false,
             running: false,
             proxy: None,
@@ -331,7 +343,6 @@ impl PlatformState {
                     window.set_visible(true);
                     let entry = WindowEntry::new(
                         window,
-                        pending_window.redraw_requested,
                         access,
                         pending_window.options.transparent,
                         pending_window.options.titlebar,
@@ -422,6 +433,14 @@ impl PlatformState {
                 entry.translator.pointer_position(),
             )),
             WinitWindowEvent::HoveredFileCancelled => Some(file_left()),
+            WinitWindowEvent::Occluded(occluded) => {
+                // Occlusion is tracked per window to hold back redraw
+                // requests; the event itself is not forwarded to the app.
+                if entry.occlusion.set_occluded(occluded) {
+                    entry.window.request_redraw();
+                }
+                None
+            }
             WinitWindowEvent::Touch(touch) => Some(entry.translator.touch(
                 touch.id,
                 touch.phase,
@@ -506,6 +525,15 @@ impl PlatformState {
         if self.windows.contains_key(&id) || self.pending.iter().any(|pending| pending.id == id) {
             self.queued_events
                 .push((id, InputEvent::Window(InputWindowEvent::CloseRequested)));
+        }
+    }
+
+    /// Delivers one throttled redraw to each occluded window holding one.
+    fn deliver_occluded_redraws(&mut self) {
+        for entry in self.windows.values_mut() {
+            if entry.occlusion.deliver_throttled() {
+                entry.window.request_redraw();
+            }
         }
     }
 
@@ -631,11 +659,21 @@ impl Platform for PlatformState {
     }
 
     fn request_redraw(&mut self, id: WindowId) {
+        let mut held = false;
         if let Some(entry) = self.windows.get_mut(&id) {
-            entry.redraw_requested = true;
-            entry.window.request_redraw();
+            if entry.occlusion.request_redraw() {
+                entry.window.request_redraw();
+            } else {
+                held = true;
+            }
         } else if let Some(pending) = self.pending.iter_mut().find(|pending| pending.id == id) {
             pending.redraw_requested = true;
+        }
+        if held {
+            // The window is occluded; a throttled redraw later keeps apps
+            // that rely on continuous frames making progress.
+            self.occluded_redraw_at =
+                occluded_redraw_deadline(self.occluded_redraw_at, Instant::now());
         }
     }
 
@@ -822,6 +860,17 @@ impl<A: AppHandler> Runner<A> {
         self.after_callback(event_loop);
     }
 
+    fn fire_due_occluded_redraw(&mut self) {
+        let Some(deadline) = self.state.occluded_redraw_at else {
+            return;
+        };
+        if deadline > Instant::now() {
+            return;
+        }
+        self.state.occluded_redraw_at = None;
+        self.state.deliver_occluded_redraws();
+    }
+
     fn access_kit_event(&mut self, event: accesskit_winit::Event) {
         let Some(rui_id) = self.state.winit_ids.get(&event.window_id).copied() else {
             return;
@@ -861,7 +910,10 @@ impl<A: AppHandler> Runner<A> {
         };
         #[cfg(target_os = "linux")]
         let settings = None;
-        match earliest_deadline(self.state.next_wakeup, settings) {
+        match earliest_deadline(
+            earliest_deadline(self.state.next_wakeup, settings),
+            self.state.occluded_redraw_at,
+        ) {
             Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }
@@ -978,6 +1030,7 @@ impl<A: AppHandler> ApplicationHandler<UserEvent> for Runner<A> {
         #[cfg(not(target_os = "linux"))]
         self.fire_due_settings_poll(event_loop);
         self.fire_due_wakeup(event_loop);
+        self.fire_due_occluded_redraw();
         self.update_control_flow(event_loop);
     }
 
@@ -985,6 +1038,7 @@ impl<A: AppHandler> ApplicationHandler<UserEvent> for Runner<A> {
         #[cfg(not(target_os = "linux"))]
         self.fire_due_settings_poll(event_loop);
         self.fire_due_wakeup(event_loop);
+        self.fire_due_occluded_redraw();
         self.update_control_flow(event_loop);
     }
 
@@ -1633,6 +1687,19 @@ mod tests {
         let mut state = PlatformState::new();
         state.running = true;
         assert_eq!(state.loop_action(), LoopDecision::Continue);
+    }
+
+    #[test]
+    fn occluded_redraw_deadline_arms_once_and_keeps_the_armed_deadline() {
+        let start = Instant::now();
+        let armed = occluded_redraw_deadline(None, start);
+        assert_eq!(armed, Some(start + OCCLUDED_REDRAW_INTERVAL));
+        // Further held requests keep the armed deadline instead of pushing
+        // it out, so a steady requester cannot starve the delivery.
+        assert_eq!(
+            occluded_redraw_deadline(armed, start + Duration::from_millis(10)),
+            armed
+        );
     }
 
     #[cfg(not(target_os = "linux"))]
