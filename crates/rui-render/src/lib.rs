@@ -97,7 +97,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::task::Waker;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rui_core::geom::{Affine, Point, Rect, Size};
 use rui_core::hash::FastSet;
@@ -208,6 +208,32 @@ struct PaintedTexture {
     height: u32,
 }
 
+/// Wall-clock time the most recent window frame spent in each renderer phase.
+///
+/// The phases do not overlap. `acquire` is waiting time: with a vsynced
+/// surface the display hands out the next texture only after it released an
+/// earlier one, so it says how long the frame waited, not how much it cost.
+///
+/// # Example
+///
+/// ```
+/// use rui_render::FrameTimings;
+///
+/// let timings = FrameTimings::default();
+/// assert_eq!(timings.acquire, std::time::Duration::ZERO);
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameTimings {
+    /// Rasterizing new glyphs and turning the scene into draw instances.
+    pub plan: Duration,
+    /// Writing uniforms and instance buffers.
+    pub upload: Duration,
+    /// Waiting for the next surface texture.
+    pub acquire: Duration,
+    /// Encoding, submitting, and presenting the commands.
+    pub submit: Duration,
+}
+
 /// wgpu-backed UI renderer.
 ///
 /// The renderer owns a [`GpuContext`] unless one is shared with the application
@@ -264,6 +290,8 @@ pub struct WgpuRenderer {
     /// Whether the most recent `render` call skipped the frame because no
     /// surface texture was acquired.
     frame_skipped: bool,
+    /// Phase times of the most recent window frame.
+    frame_timings: FrameTimings,
 }
 
 impl WgpuRenderer {
@@ -394,6 +422,7 @@ impl WgpuRenderer {
             blur_uniform_bind_group,
             frame_pass_count: Cell::new(0),
             frame_skipped: false,
+            frame_timings: FrameTimings::default(),
         }
     }
 
@@ -906,6 +935,20 @@ impl WgpuRenderer {
     /// ```
     pub fn frame_diagnostics(&self) -> (u32, usize) {
         (self.frame_pass_count.get(), self.offscreen.len())
+    }
+
+    /// Returns how long each phase of the most recent window frame took.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui_render::{FrameTimings, WgpuRenderer};
+    ///
+    /// let renderer = WgpuRenderer::new();
+    /// assert_eq!(renderer.frame_timings(), FrameTimings::default());
+    /// ```
+    pub fn frame_timings(&self) -> FrameTimings {
+        self.frame_timings
     }
 
     /// Rebuilds the glyph atlas bind groups after pages were resized or added.
@@ -3082,6 +3125,7 @@ impl Renderer for WgpuRenderer {
         };
         self.ensure_pipelines(format);
 
+        let started = Instant::now();
         let mut plan =
             self.prepare_frame(scene, target.size, width_px, height_px, target.scale, text)?;
 
@@ -3097,7 +3141,14 @@ impl Renderer for WgpuRenderer {
             height_px,
             target.scale,
         )?;
+        let planned = Instant::now();
         self.upload_plan(&plan, width_px, height_px, target.scale);
+        let uploaded = Instant::now();
+        self.frame_timings = FrameTimings {
+            plan: planned - started,
+            upload: uploaded - planned,
+            ..FrameTimings::default()
+        };
 
         let acquired = self.acquire_surface_texture(
             target.window,
@@ -3106,6 +3157,8 @@ impl Renderer for WgpuRenderer {
             height_px,
             target.transparent,
         );
+        let acquired_at = Instant::now();
+        self.frame_timings.acquire = acquired_at - uploaded;
         let Ok(Some(frame)) = acquired else {
             self.flush_uploads();
             if matches!(acquired, Ok(None)) {
@@ -3137,6 +3190,7 @@ impl Renderer for WgpuRenderer {
         )?;
         self.context.queue().submit([encoder.finish()]);
         self.context.queue().present(frame);
+        self.frame_timings.submit = acquired_at.elapsed();
         Ok(())
     }
 

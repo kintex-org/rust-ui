@@ -18,6 +18,13 @@
 //!   docs/content/5.reference/performance.md.
 //! - `startup` — prints the time from process start to the first rendered
 //!   frame as one JSON line on stdout and exits.
+//! - `spinner [frames]` — turns one small ring beside `PERF_CARDS` static
+//!   cards (default 64, 0 for the ring alone) for `frames` frames (default
+//!   600, or `PERF_FRAMES`) after 60 warmup frames, and prints the frame
+//!   rate, the time per frame for tree update, planning, upload, waiting for
+//!   the drawable, and submission, plus the CPU and GPU time of the process.
+//!   CPU time comes from `ps`, GPU time from `ioreg` (macOS only; `null`
+//!   elsewhere).
 //!
 //! Run with `cargo run --release -p perf -- <mode>`. A window and a GPU
 //! adapter are required.
@@ -27,7 +34,7 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use perf::{ROW_COUNT, app_view};
+use perf::{CARD_COUNT, ROW_COUNT, app_view, spinner_view};
 use rui::app::{App, FrameStats};
 use rui::geom::Size;
 use rui::primitives::virtual_list::{ScrollAlign, VirtualListHandle};
@@ -42,8 +49,9 @@ fn main() -> ExitCode {
         "scroll" => run_scroll(),
         "idle" => run_idle(),
         "startup" => run_startup(process_start),
+        "spinner" => run_spinner(),
         other => {
-            eprintln!("unknown mode `{other}`; expected `scroll`, `idle`, or `startup`");
+            eprintln!("unknown mode `{other}`; expected `scroll`, `idle`, `startup`, or `spinner`");
             ExitCode::FAILURE
         }
     }
@@ -248,4 +256,156 @@ fn run_startup(process_start: Instant) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Phase times of one spinner frame in milliseconds.
+#[derive(Clone, Copy, Default)]
+struct SpinnerSample {
+    interval: f64,
+    tree: f64,
+    plan: f64,
+    upload: f64,
+    acquire: f64,
+    submit: f64,
+}
+
+/// CPU time of this process in milliseconds, read through `ps`.
+fn cpu_time_ms() -> Option<f64> {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "cputime=", "-p", &std::process::id().to_string()])
+        .output()
+        .ok()?;
+    let text = String::from_utf8(output.stdout).ok()?;
+    let seconds = text.trim().split(':').try_fold(0.0, |total, part| {
+        part.parse::<f64>().ok().map(|part| total * 60.0 + part)
+    })?;
+    Some(seconds * 1000.0)
+}
+
+/// GPU time in milliseconds the driver accounts to clients whose creator
+/// line contains `needle`, read from the macOS I/O registry.
+fn gpu_time_ms(needle: &str) -> Option<f64> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let output = std::process::Command::new("ioreg")
+        .args(["-r", "-c", "AGXDeviceUserClient", "-d", "1"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let mut total = 0_u64;
+    for client in text.split("+-o ") {
+        if !client.contains(needle) {
+            continue;
+        }
+        for value in client.split("\"accumulatedGPUTime\"=").skip(1) {
+            let digits: String = value.chars().take_while(char::is_ascii_digit).collect();
+            total += digits.parse::<u64>().unwrap_or(0);
+        }
+    }
+    Some(total as f64 / 1_000_000.0)
+}
+
+/// Reads CPU time, own GPU time, and window server GPU time.
+fn usage() -> [Option<f64>; 3] {
+    [
+        cpu_time_ms(),
+        gpu_time_ms(&format!("\"pid {},", std::process::id())),
+        gpu_time_ms("WindowServer\""),
+    ]
+}
+
+fn run_spinner() -> ExitCode {
+    const WARMUP: u64 = 60;
+    let frames = param("PERF_FRAMES", 600).max(2);
+    let cards = std::env::var("PERF_CARDS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(CARD_COUNT);
+    let last_stats = Rc::new(Cell::new(None::<FrameStats>));
+    let samples = Rc::new(RefCell::new(Vec::<SpinnerSample>::new()));
+    let start = Rc::new(Cell::new(None::<(Instant, [Option<f64>; 3])>));
+    let end = Rc::new(Cell::new(None::<(Instant, [Option<f64>; 3])>));
+
+    let stats_slot = Rc::clone(&last_stats);
+    let stats_end = Rc::clone(&end);
+    let (samples_slot, start_slot, end_slot) =
+        (Rc::clone(&samples), Rc::clone(&start), Rc::clone(&end));
+    let result = App::window("rust-ui perf - spinner", Size::new(1200.0, 800.0))
+        .on_frame_stats(move |stats, _handle| {
+            stats_slot.set(Some(stats));
+            stats_end.get().is_none()
+        })
+        .on_frame(move |renderer, _handle, _elapsed| {
+            let Some(stats) = last_stats.get() else {
+                return;
+            };
+            if stats.index == WARMUP {
+                start_slot.set(Some((Instant::now(), usage())));
+            }
+            // The frame after the usage snapshot carries its delay.
+            if stats.index <= WARMUP + 1 || end_slot.get().is_some() {
+                return;
+            }
+            let timings = renderer.frame_timings();
+            let render = timings.plan + timings.upload + timings.acquire + timings.submit;
+            samples_slot.borrow_mut().push(SpinnerSample {
+                interval: ms(stats.interval),
+                tree: ms(stats.work.saturating_sub(render)),
+                plan: ms(timings.plan),
+                upload: ms(timings.upload),
+                acquire: ms(timings.acquire),
+                submit: ms(timings.submit),
+            });
+            if samples_slot.borrow().len() as u64 >= frames {
+                end_slot.set(Some((Instant::now(), usage())));
+            }
+        })
+        .run(move || spinner_view(cards));
+    if let Err(error) = result {
+        eprintln!("perf spinner failed: {error}");
+        return ExitCode::FAILURE;
+    }
+    let (Some((from, before)), Some((to, after))) = (start.get(), end.get()) else {
+        eprintln!("perf spinner ended before all frames were measured");
+        return ExitCode::FAILURE;
+    };
+    let samples = samples.borrow();
+    let phase = |pick: fn(&SpinnerSample) -> f64| {
+        let summary = summarize(&samples.iter().map(pick).collect::<Vec<_>>());
+        format!(
+            "{{\"mean\":{:.3},\"p95\":{:.3}}}",
+            summary.mean, summary.p95
+        )
+    };
+    let elapsed = ms(to - from);
+    let used = |index: usize| match (before[index], after[index]) {
+        (Some(before), Some(after)) => format!("{:.2}", (after - before) / elapsed * 100.0),
+        _ => String::from("null"),
+    };
+    println!(
+        "{{\"mode\":\"spinner\",\"cards\":{cards},\"frames\":{},\"fps\":{:.1},\
+         \"interval_ms\":{},\"tree_ms\":{},\"plan_ms\":{},\"upload_ms\":{},\
+         \"acquire_ms\":{},\"submit_ms\":{},\
+         \"cpu_percent\":{},\"gpu_percent\":{},\"window_server_gpu_percent\":{}}}",
+        samples.len(),
+        1000.0
+            / summarize(
+                &samples
+                    .iter()
+                    .map(|sample| sample.interval)
+                    .collect::<Vec<_>>()
+            )
+            .mean,
+        phase(|sample| sample.interval),
+        phase(|sample| sample.tree),
+        phase(|sample| sample.plan),
+        phase(|sample| sample.upload),
+        phase(|sample| sample.acquire),
+        phase(|sample| sample.submit),
+        used(0),
+        used(1),
+        used(2),
+    );
+    ExitCode::SUCCESS
 }
