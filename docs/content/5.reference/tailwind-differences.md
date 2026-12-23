@@ -90,6 +90,15 @@ transition fields are not inherited.
   `text-<size>/<line-height>` uses the same parser.
   `--text-*--line-height: calc(1.25 / 0.875)` yields a multiplier (~1.43)
   and no pixels.
+- Like Tailwind v4, only `leading-*` sets the shared leading value: the
+  line height implied by a `text-*` size token becomes the last matching
+  `leading-*` value when one exists, and the token's own line height
+  otherwise. `leading-none md:text-sm` therefore keeps `leading-none` at
+  the `md` breakpoint, and `leading-none text-sm` keeps it in either
+  order. The slash form `text-sm/6` sets the line height directly and does
+  not affect other declarations: `text-sm/6 md:text-lg` resolves to the
+  `lg` line height, and `leading-none text-sm/6` resolves to `6` because
+  the slash declaration comes later.
 - The built-in text size scale `text-xs` to `text-9xl` corresponds to
   Tailwind: `xs` to `4xl` pair the size with a rem line height (`xs` 1rem,
   `sm` 1.25rem, `base` 1.5rem, `lg`/`xl` 1.75rem, `2xl` 2rem, `3xl` 2.25rem,

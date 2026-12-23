@@ -422,6 +422,66 @@ fn text_size_tokens_use_tailwind_rem_line_heights() {
 }
 
 #[test]
+fn leading_and_slash_line_height_semantics() {
+    // `leading-*` sets the line height and wins over the line height
+    // implied by `text-*` size tokens, regardless of class order.
+    assert_eq!(
+        style("leading-none text-sm").line_height,
+        LineHeight::Multiplier(1.0)
+    );
+    assert_eq!(
+        style("text-sm leading-none").line_height,
+        LineHeight::Multiplier(1.0)
+    );
+    // The font size from `text-sm` still applies.
+    assert_close(style("leading-none text-sm").font_size, 14.0);
+
+    let md = ResolveCx {
+        window_width: 800.0,
+        ..ResolveCx::default()
+    };
+    // The base `leading-*` also wins at the breakpoint.
+    let at_md = style_with("leading-none md:text-sm", &md);
+    assert_eq!(at_md.line_height, LineHeight::Multiplier(1.0));
+    assert_close(at_md.font_size, 14.0);
+    // Below the breakpoint a non-matching `leading-*` does not count.
+    let below_md = ResolveCx {
+        window_width: 500.0,
+        ..ResolveCx::default()
+    };
+    assert_eq!(
+        style_with("md:leading-none text-sm", &below_md).line_height,
+        LineHeight::Px(20.0)
+    );
+
+    // The slash form sets the line height directly and does not suppress
+    // other declarations.
+    assert_eq!(style("text-sm/6").line_height, LineHeight::Px(24.0));
+    assert_eq!(
+        style("leading-none text-sm/6").line_height,
+        LineHeight::Px(24.0)
+    );
+    assert_eq!(
+        style_with("text-sm/6 md:text-lg", &md).line_height,
+        LineHeight::Px(28.0)
+    );
+    // A token line height yields to the last matching `leading-*`, even
+    // when the slash form set a direct value before it.
+    assert_eq!(
+        style_with("leading-none text-sm/6 md:text-lg", &md).line_height,
+        LineHeight::Multiplier(1.0)
+    );
+
+    // Merging a later class over a component base behaves the same: the
+    // slash line height of the base does not suppress the later token.
+    let base = parse("text-sm/6");
+    let user = parse("text-lg");
+    let merged = base.merge(&user);
+    let style = resolve(&[&merged], &ResolveCx::default(), &ComputedStyle::default());
+    assert_eq!(style.line_height, LineHeight::Px(28.0));
+}
+
+#[test]
 fn background_and_gradient_group_table() {
     let bg = style("bg-primary/90");
     let primary = Theme::default().get_color("primary").unwrap().light;

@@ -89,7 +89,7 @@ fn tw_covers_new_prop_variants_in_const_context() {
     ));
     assert!(matches!(
         prop_of("leading-[1.5rem]")[0].prop,
-        StyleProp::LineHeight(rui::LineHeight::Rem(_))
+        StyleProp::ExplicitLineHeight(rui::LineHeight::Rem(_))
     ));
     for (source, expected) in [
         ("aspect-auto", StyleProp::ClearAspectRatio),

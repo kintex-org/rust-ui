@@ -1913,7 +1913,7 @@ fn parse_typography(
     }
     if let Some(rest) = util.strip_prefix("leading-") {
         let value = parse_leading(rest, util, span, theme)?;
-        return Ok(Some(vec![Prop::LineHeight(value)]));
+        return Ok(Some(vec![Prop::ExplicitLineHeight(value)]));
     }
     if let Some(rest) = util.strip_prefix("tracking-") {
         let prop = parse_tracking(rest, util, span)?;
@@ -2111,7 +2111,7 @@ fn parse_text(
     if let Some(token) = theme.get_text(base) {
         let mut props = vec![Prop::FontSize(token.size)];
         if let Some(line_height) = token.line_height {
-            props.push(Prop::LineHeight(line_height));
+            props.push(Prop::ImpliedLineHeight(line_height));
         }
         if let Some(line_height_raw) = slash_suffix {
             props.push(Prop::LineHeight(parse_leading(

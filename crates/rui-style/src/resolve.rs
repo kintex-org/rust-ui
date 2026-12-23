@@ -25,7 +25,12 @@ use crate::theme::{ThemeKeyframeStop, ThemeKeyframeTransform, ThemeKeyframes};
 /// without an explicit color utility resolve to the final `foreground`
 /// (`currentColor`). Transition utilities imply 150 ms and
 /// `cubic-bezier(0.4, 0, 0.2, 1)` unless an explicit duration or easing is
-/// present.
+/// present; explicit `duration-*`, `delay-*`, and `ease-*` values also apply
+/// to the `animate-in`/`animate-out` animation. A `leading-*` utility sets the
+/// line height and wins over the line height implied by `text-*` size tokens
+/// regardless of order or breakpoint variants, while the
+/// `text-<size>/<line-height>` slash form sets the line height directly
+/// without affecting other declarations.
 ///
 /// # Example
 ///
@@ -63,6 +68,7 @@ pub fn resolve(classes: &[&Class], cx: &ResolveCx<'_>, inherited: &ComputedStyle
     let mut explicit_duration = false;
     let mut explicit_easing = false;
     let mut explicit_delay = false;
+    let mut explicit_line_height: Option<LineHeight> = None;
     let mut has_border_color = false;
     let mut has_ring_color = false;
     let mut has_outline_color = false;
@@ -71,6 +77,7 @@ pub fn resolve(classes: &[&Class], cx: &ResolveCx<'_>, inherited: &ComputedStyle
             Prop::TransitionDuration(_) => explicit_duration = true,
             Prop::TransitionEasing(_) => explicit_easing = true,
             Prop::TransitionDelay(_) => explicit_delay = true,
+            Prop::ExplicitLineHeight(v) => explicit_line_height = Some(v),
             Prop::BorderColor(_) => has_border_color = true,
             Prop::RingColor(_) => has_ring_color = true,
             Prop::OutlineColor(_) => has_outline_color = true,
@@ -98,6 +105,7 @@ pub fn resolve(classes: &[&Class], cx: &ResolveCx<'_>, inherited: &ComputedStyle
                 inherited_font_size,
                 explicit_duration,
                 explicit_easing,
+                explicit_line_height,
             ),
         }
     }
@@ -255,6 +263,13 @@ fn resolved_font_size(length: Length, cx: &ResolveCx<'_>, inherited_size: f32) -
     }
 }
 
+fn resolved_line_height(line_height: LineHeight, cx: &ResolveCx<'_>) -> LineHeight {
+    match line_height {
+        LineHeight::Rem(rem) => LineHeight::Px(rem * cx.rem_px),
+        other => other,
+    }
+}
+
 fn resolved_color(color: ThemeColor, cx: &ResolveCx<'_>) -> crate::color::Rgba {
     color.resolve(cx.dark)
 }
@@ -266,6 +281,7 @@ fn apply_prop(
     inherited_font_size: f32,
     explicit_duration: bool,
     explicit_easing: bool,
+    explicit_line_height: Option<LineHeight>,
 ) {
     match prop {
         Prop::Display(v) => style.display = *v,
@@ -329,11 +345,11 @@ fn apply_prop(
         Prop::FontSize(v) => style.font_size = resolved_font_size(*v, cx, inherited_font_size),
         Prop::FontWeight(v) => style.font_weight = *v,
         Prop::FontStyle(v) => style.font_style = *v,
-        Prop::LineHeight(v) => {
-            style.line_height = match *v {
-                LineHeight::Rem(rem) => LineHeight::Px(rem * cx.rem_px),
-                other => other,
-            };
+        Prop::LineHeight(v) | Prop::ExplicitLineHeight(v) => {
+            style.line_height = resolved_line_height(*v, cx);
+        }
+        Prop::ImpliedLineHeight(v) => {
+            style.line_height = resolved_line_height(explicit_line_height.unwrap_or(*v), cx);
         }
         Prop::LetterSpacing(v) => style.letter_spacing = *v,
         Prop::LetterSpacingEm(v) => style.letter_spacing = *v * style.font_size,
