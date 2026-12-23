@@ -22,7 +22,7 @@ use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::rc::Rc;
 
-use parley::editing::{Generation, PlainEditor};
+use parley::editing::PlainEditor;
 use parley::style::{
     FontFamily, FontStyle as ParleyFontStyle, FontWeight, GenericFamily,
     LineHeight as ParleyLineHeight, OverflowWrap, StyleProperty, TextWrapMode, WhiteSpaceCollapse,
@@ -113,8 +113,10 @@ struct EditorInner {
     open: Option<usize>,
     /// Bytes of old and new text retained in the undo stack.
     undo_bytes: usize,
-    /// Converted layout cache keyed by the parley generation.
-    cached: Option<(Generation, Rc<dyn TextLayout>)>,
+    /// Converted layout cache. Cleared wherever the shaped content or the
+    /// applied width changes; selection changes keep it, because caret and
+    /// selection geometry is computed from the layout on demand.
+    cached: Option<Rc<dyn TextLayout>>,
     /// State from before a composition that replaced a selection; recorded as
     /// an undo group when the composition ends, so the replaced text stays
     /// undoable and a commit insert merges into the same group.
@@ -137,8 +139,20 @@ impl EditorInner {
         if self.applied_width != width {
             self.applied_width = width;
             self.editor.set_width(width);
-            self.cached = None;
+            self.invalidate_layout();
         }
+    }
+
+    /// Drops the converted layout cache; the next `layout` call rebuilds it
+    /// from the current parley layout.
+    fn invalidate_layout(&mut self) {
+        self.cached = None;
+    }
+
+    /// Drops the converted layout cache; called wherever the shaped content,
+    /// style, alignment, or wrap mode changes.
+    fn invalidate_shape(&mut self) {
+        self.cached = None;
     }
 }
 
@@ -304,7 +318,7 @@ impl ParleyEditor {
         };
         {
             let mut inner = self.inner.borrow_mut();
-            inner.cached = None;
+            inner.invalidate_shape();
             inner.editor.set_text(&display);
             let len = display.len();
             let anchor = clamp_boundary(&display, selection.anchor.min(len));
@@ -371,17 +385,29 @@ impl ParleyEditor {
         Some((real_start..real_end, old))
     }
 
-    /// Runs a closure with the parley driver and the inner state.
+    /// Runs a closure with the parley driver and the inner state. Selection-only
+    /// operations keep the cached layout: caret and selection geometry is
+    /// computed from the layout on demand.
     fn with_driver<R>(
         &mut self,
         f: impl FnOnce(&mut parley::editing::PlainEditorDriver<'_, Rgba>) -> R,
     ) -> R {
         let mut inner = self.inner.borrow_mut();
-        inner.cached = None;
         let mut fonts = self.fonts.borrow_mut();
         let (font_cx, layout_cx) = fonts.contexts();
         let mut driver = inner.editor.driver(font_cx, layout_cx);
         f(&mut driver)
+    }
+
+    /// Runs a closure with the parley driver after invalidating the cached
+    /// layout and measurements: the closure edits text, style, or the IME
+    /// preedit, all of which change the shaped output.
+    fn with_edit_driver<R>(
+        &mut self,
+        f: impl FnOnce(&mut parley::editing::PlainEditorDriver<'_, Rgba>) -> R,
+    ) -> R {
+        self.inner.borrow_mut().invalidate_shape();
+        self.with_driver(f)
     }
 
     /// Captures the state a delete operation needs for mirroring.
@@ -427,7 +453,7 @@ impl TextEditor for ParleyEditor {
             inner.undo.clear();
             inner.redo.clear();
             inner.undo_bytes = 0;
-            inner.cached = None;
+            inner.invalidate_shape();
             inner.compose_start = None;
             inner.editor.set_text(&display);
             let len = display.len();
@@ -524,7 +550,7 @@ impl TextEditor for ParleyEditor {
             .unwrap_or_default()
             .to_string();
         let obscured = self.obscured;
-        self.with_driver(|driver| {
+        self.with_edit_driver(|driver| {
             if obscured {
                 driver.insert_or_replace_selection(&obscure_text(text));
             } else {
@@ -550,7 +576,7 @@ impl TextEditor for ParleyEditor {
     fn delete_backward(&mut self, granularity: DeleteGranularity) {
         let sel_before = self.selection();
         let context = self.delete_context();
-        self.with_driver(|driver| match granularity {
+        self.with_edit_driver(|driver| match granularity {
             DeleteGranularity::Character => backdelete_cluster(driver),
             DeleteGranularity::Word => driver.backdelete_word(),
             DeleteGranularity::Line => {
@@ -581,7 +607,7 @@ impl TextEditor for ParleyEditor {
     fn delete_forward(&mut self, granularity: DeleteGranularity) {
         let sel_before = self.selection();
         let context = self.delete_context();
-        self.with_driver(|driver| match granularity {
+        self.with_edit_driver(|driver| match granularity {
             DeleteGranularity::Character => delete_cluster(driver),
             DeleteGranularity::Word => driver.delete_word(),
             DeleteGranularity::Line => {
@@ -652,7 +678,7 @@ impl TextEditor for ParleyEditor {
             self.inner.borrow_mut().compose_start = Some(start);
         }
         let obscured = self.obscured;
-        self.with_driver(|driver| match &active {
+        self.with_edit_driver(|driver| match &active {
             Some(preedit) => {
                 // Obscured fields shape one replacement character per
                 // character, so the preedit must not reveal the real text.
@@ -750,7 +776,7 @@ impl TextEditor for ParleyEditor {
             || style.line_height != self.style.line_height;
         if shape_changed {
             let mut inner = self.inner.borrow_mut();
-            inner.cached = None;
+            inner.invalidate_shape();
             let styles = inner.editor.edit_styles();
             styles.insert(StyleProperty::FontSize(style.font_size));
             styles.insert(StyleProperty::FontFamily(match &style.font_family {
@@ -804,7 +830,7 @@ impl TextEditor for ParleyEditor {
             return;
         }
         inner.align = align;
-        inner.cached = None;
+        inner.invalidate_shape();
         inner.editor.set_alignment(map_alignment(align));
         inner.apply_width();
     }
@@ -815,7 +841,7 @@ impl TextEditor for ParleyEditor {
             return;
         }
         inner.wrap = wrap;
-        inner.cached = None;
+        inner.invalidate_shape();
         let styles = inner.editor.edit_styles();
         if wrap {
             styles.insert(StyleProperty::TextWrapMode(TextWrapMode::Wrap));
@@ -831,17 +857,22 @@ impl TextEditor for ParleyEditor {
         let mut fonts = self.fonts.borrow_mut();
         let mut inner = self.inner.borrow_mut();
         let (font_cx, layout_cx) = fonts.contexts();
-        inner.editor.refresh_layout(font_cx, layout_cx);
-        let generation = inner.editor.generation();
-        if let Some((cached_generation, cached)) = &inner.cached
-            && *cached_generation == generation
-        {
+        // A dirty parley layout means the shaped content changed, so the
+        // converted cache is dropped and rebuilt from the fresh layout.
+        // Selection changes never dirty the parley layout, so moving the
+        // caret or extending the selection keeps the cached layout; caret
+        // and selection geometry is computed from it on demand.
+        if inner.editor.try_layout().is_none() {
+            inner.invalidate_layout();
+            inner.editor.refresh_layout(font_cx, layout_cx);
+        }
+        if let Some(cached) = &inner.cached {
             return Some(Rc::clone(cached));
         }
         let layout = inner.editor.try_layout()?.clone();
         let text = inner.editor.raw_text().to_string();
         let shaped: Rc<dyn TextLayout> = Rc::new(shaped_from_layout(layout, text, &mut fonts));
-        inner.cached = Some((generation, Rc::clone(&shaped)));
+        inner.cached = Some(Rc::clone(&shaped));
         Some(shaped)
     }
 
@@ -876,7 +907,7 @@ impl TextEditor for ParleyEditor {
         {
             let mut inner = self.inner.borrow_mut();
             inner.open = None;
-            inner.cached = None;
+            inner.invalidate_shape();
             inner.editor.set_text(&display);
             let mut fonts = self.fonts.borrow_mut();
             let (font_cx, layout_cx) = fonts.contexts();
@@ -967,7 +998,7 @@ impl TextEditor for ParleyEditor {
             .get(real_start..real_end)
             .unwrap_or_default()
             .to_string();
-        self.with_driver(|driver| {
+        self.with_edit_driver(|driver| {
             driver.select_byte_range(start, end);
             driver.delete_selection();
         });

@@ -1179,3 +1179,113 @@ fn width_changes_do_not_relayout_unwrapped_left_aligned_text() {
     let right_max = glyph_x_bounds(editor.layout().expect("layout").as_ref()).1;
     assert_close(right_max, 400.0, 0.5, "right alignment uses the width");
 }
+
+#[test]
+fn cursor_movement_keeps_the_shaped_layout() {
+    use std::rc::Rc;
+
+    let mut editor = editor();
+    editor.insert_text("hello world");
+    editor.set_width(Some(200.0));
+    let first = editor.layout().expect("layout");
+    let caret_end = first
+        .caret_rect(editor.selection().focus, Affinity::Downstream)
+        .expect("caret at the text end");
+    for movement in [
+        CursorMovement::CharacterLeft,
+        CursorMovement::CharacterRight,
+        CursorMovement::WordLeft,
+        CursorMovement::WordRight,
+        CursorMovement::LineStart,
+        CursorMovement::LineEnd,
+        CursorMovement::Up,
+        CursorMovement::Down,
+        CursorMovement::DocumentStart,
+        CursorMovement::DocumentEnd,
+    ] {
+        editor.move_cursor(movement, false);
+        let layout = editor.layout().expect("layout");
+        assert!(
+            Rc::ptr_eq(&first, &layout),
+            "movement {movement:?} re-shaped the text"
+        );
+    }
+    // Caret geometry still follows the cursor immediately.
+    editor.move_cursor(CursorMovement::DocumentStart, false);
+    let layout = editor.layout().expect("layout");
+    let caret_start = layout
+        .caret_rect(0, Affinity::Downstream)
+        .expect("caret at the text start");
+    assert!(caret_start.left() < caret_end.left());
+}
+
+#[test]
+fn shift_selection_keeps_the_shaped_layout_and_updates_geometry() {
+    use std::rc::Rc;
+
+    let mut editor = editor();
+    editor.insert_text("hello world");
+    let first = editor.layout().expect("layout");
+    editor.move_cursor(CursorMovement::DocumentStart, false);
+    editor.move_cursor(CursorMovement::WordRight, true);
+    let layout = editor.layout().expect("layout");
+    assert!(Rc::ptr_eq(&first, &layout));
+    let selection = editor.selection();
+    assert!(!selection.is_collapsed());
+    // Selection geometry is computed from the cached layout on demand.
+    assert!(!layout.selection_rects(selection.normalized()).is_empty());
+}
+
+#[test]
+fn double_click_word_selection_keeps_the_shaped_layout() {
+    use std::rc::Rc;
+
+    let mut editor = editor();
+    editor.insert_text("hello world");
+    let first = editor.layout().expect("layout");
+    let caret = first
+        .caret_rect(6, Affinity::Downstream)
+        .expect("caret rect for byte 6");
+    let point = Point::new(caret.left() + 1.0, caret.top() + 1.0);
+    editor.select_at(point, SelectionMode::Word);
+    let layout = editor.layout().expect("layout");
+    assert!(Rc::ptr_eq(&first, &layout));
+    assert_eq!(editor.selected_text(), "world");
+}
+
+#[test]
+fn edits_preedit_and_obscuring_invalidate_the_shaped_layout() {
+    use std::rc::Rc;
+
+    let mut editor = editor();
+    editor.insert_text("hello");
+    let first = editor.layout().expect("layout");
+
+    // Undo changes the text and must re-shape.
+    editor.undo();
+    let undone = editor.layout().expect("layout");
+    assert!(!Rc::ptr_eq(&first, &undone));
+    assert_eq!(editor.text(), "");
+
+    // An IME preedit changes the buffer and must re-shape; clearing it again
+    // must re-shape once more.
+    editor.insert_text("ab");
+    let committed = editor.layout().expect("layout");
+    editor.set_preedit(preedit("xy", Some(2..2)));
+    let composing = editor.layout().expect("layout");
+    assert!(!Rc::ptr_eq(&committed, &composing));
+    assert_eq!(composing.text(), "abxy");
+    editor.set_preedit(None);
+    let cleared = editor.layout().expect("layout");
+    assert!(!Rc::ptr_eq(&composing, &cleared));
+    assert_eq!(cleared.text(), "ab");
+
+    // Password mode re-shapes the replacement characters; moving the caret
+    // afterwards keeps that layout.
+    editor.set_obscured(true);
+    let obscured = editor.layout().expect("layout");
+    assert!(!Rc::ptr_eq(&cleared, &obscured));
+    editor.move_cursor(CursorMovement::CharacterLeft, false);
+    let moved = editor.layout().expect("layout");
+    assert!(Rc::ptr_eq(&obscured, &moved));
+}
