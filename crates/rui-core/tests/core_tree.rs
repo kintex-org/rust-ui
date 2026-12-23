@@ -4616,6 +4616,81 @@ fn requested_focus_and_blur_dispatch_focus_events() {
 }
 
 #[test]
+fn blur_handler_moving_focus_suppresses_the_old_targets_focus_event() {
+    let log = Rc::new(RefCell::new(Vec::<String>::new()));
+    let first_ref = NodeRef::new();
+    let second_ref = NodeRef::new();
+    let third_ref = NodeRef::new();
+    let first_blur = log.clone();
+    let blur_third = third_ref.clone();
+    let second_focus = log.clone();
+    let second_blur = log.clone();
+    let third_focus = log.clone();
+    let mut tree = UiTree::new();
+    tree.mount_view(
+        div()
+            .class(cls("w-[200px] h-[100px] relative"))
+            .child(
+                abs_box(0.0, 0.0, 100.0, 20.0, "")
+                    .attr("tabindex", "0")
+                    .node_ref(first_ref.clone())
+                    .on(Event::Blur, move |cx| {
+                        first_blur.borrow_mut().push(String::from("blur:first"));
+                        if let Some(third) = blur_third.id() {
+                            cx.focus(third);
+                        }
+                    }),
+            )
+            .child(
+                abs_box(0.0, 20.0, 100.0, 20.0, "")
+                    .attr("tabindex", "0")
+                    .node_ref(second_ref.clone())
+                    .on(Event::Focus, move |_cx| {
+                        second_focus
+                            .borrow_mut()
+                            .push(String::from("focus:second"));
+                    })
+                    .on(Event::Blur, move |_cx| {
+                        second_blur.borrow_mut().push(String::from("blur:second"));
+                    }),
+            )
+            .child(
+                abs_box(0.0, 40.0, 100.0, 20.0, "")
+                    .attr("tabindex", "0")
+                    .node_ref(third_ref.clone())
+                    .on(Event::Focus, move |_cx| {
+                        third_focus.borrow_mut().push(String::from("focus:third"));
+                    }),
+            ),
+    );
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    frame(&mut tree, &mut layout, &mut text);
+    let first = first_ref.id().unwrap();
+    let second = second_ref.id().unwrap();
+    let third = third_ref.id().unwrap();
+
+    tree.handle().request_focus(first, false);
+    flush_requests(&mut tree);
+    assert_eq!(tree.focus().focused(), Some(first));
+    log.borrow_mut().clear();
+
+    // Focusing the second node blurs the first; the Blur handler moves the
+    // focus to the third node, so the second node must not receive Focus.
+    tree.handle().request_focus(second, false);
+    flush_requests(&mut tree);
+    assert_eq!(tree.focus().focused(), Some(third));
+    assert_eq!(
+        *log.borrow(),
+        vec![
+            String::from("blur:first"),
+            String::from("blur:second"),
+            String::from("focus:third"),
+        ]
+    );
+}
+
+#[test]
 fn focused_node_blurs_when_it_becomes_hidden_or_disabled() {
     let hidden = signal(false);
     let disabled = signal(false);

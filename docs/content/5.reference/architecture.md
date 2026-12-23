@@ -2662,7 +2662,10 @@ running process.
   programmatic focus whose `focus-visible` follows the last input.
   `TreeHandle::request_focus(node, visible)` explicitly determines it; it and
   `TreeHandle::blur()` run via `set_focus` and dispatch `Focus`/`Blur` events
-  like pointer or tab focus.
+  like pointer or tab focus. A focus change dispatches `Blur` to the old node
+  first; `Focus` reaches the new target only when it is still the focused node
+  afterwards, because a `Blur` handler can move the focus again through
+  `EventCtx::focus` (applied at the end of the `Blur` dispatch).
 - `Node::classes()`, `attributes()` and `label()` return evaluated, own values
   (`Vec<Class>`, `Vec<(Cow, Cow)>`, `Option<String>`) because the bindings
   are evaluated reactively. `NodeKind::Text` continues to store `Prop<String>`.

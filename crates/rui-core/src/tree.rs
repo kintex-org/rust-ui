@@ -6513,8 +6513,13 @@ impl UiTree {
                     }
                     let _ = self.dispatch_event(Event::Blur, input, old_id, false);
                 }
+                // A Blur handler can move the focus again through
+                // `EventCtx::focus`, which `apply_event_actions` applies at
+                // the end of the Blur dispatch; send Focus only when the
+                // target is still the focused node.
                 if let Some(new_id) = target
                     && self.node(new_id).is_some()
+                    && self.focus.focused() == target
                 {
                     let _ = self.dispatch_event(Event::Focus, input, new_id, false);
                 }
