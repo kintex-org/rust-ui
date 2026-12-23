@@ -1,5 +1,5 @@
 // Deterministic content generators, mirrored 1:1 by
-// apps/bench-rui/src/lib.rs. Both sides must produce identical content so
+// bench/bench-rui/src/lib.rs. Both sides must produce identical content so
 // the screens being measured are the same.
 
 export const ROW_COUNT = 10_000

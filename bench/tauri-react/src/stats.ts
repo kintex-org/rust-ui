@@ -1,4 +1,4 @@
-// Statistics helpers mirroring apps/bench-rui/src/main.rs: mean plus
+// Statistics helpers mirroring bench/bench-rui/src/main.rs: mean plus
 // nearest-rank percentiles (p50, p95, p99) over sorted samples.
 
 export interface Summary {

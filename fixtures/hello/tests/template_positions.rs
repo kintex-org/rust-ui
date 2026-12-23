@@ -60,7 +60,7 @@ fn real_view_expansion_locations_match_scan_positions() {
     assert_eq!(actual[1].0, actual_file);
 
     // The caller chooses the file name; it must match file!() in the expansion.
-    let caller_file = "apps/hello/tests/fixtures/positions_crlf.rs".to_string();
+    let caller_file = "fixtures/hello/tests/fixtures/positions_crlf.rs".to_string();
     assert_eq!(
         actual_file, caller_file,
         "file!() inside include! matches the fixture path"
