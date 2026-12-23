@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.3.0](https://github.com/kintex-org/rust-ui/compare/0.2.0...0.3.0) (2026-12-23)
+
+
+### ⚠ BREAKING CHANGES
+
+* **core:** BuildCx::mount_as_child returns the mounted root instead of the patched element. Bind a NodeRef through the ElementPatch to reach the element. Siblings of an as_child element are now shown.
+
+### Bug Fixes
+
+* **core:** fix memory leaks and performance issues in text, render… ([#16](https://github.com/kintex-org/rust-ui/issues/16)) ([10483a1](https://github.com/kintex-org/rust-ui/commit/10483a167ccf3654eaac2b2ff4fa75d224f25fbb))
+
 ## [0.2.0](https://github.com/kintex-org/rust-ui/compare/0.1.0...0.2.0) (2026-12-20)
 
 
