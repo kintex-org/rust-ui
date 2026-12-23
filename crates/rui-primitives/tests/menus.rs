@@ -678,7 +678,6 @@ fn shift_f10_and_the_menu_key_open_the_context_menu() {
     );
 }
 
-/// Select with three sizes and a value log.
 /// A context menu whose only entry is a submenu with an item and a checkbox
 /// item.
 fn context_submenu(log: &Rc<RefCell<Vec<String>>>) -> impl View {
@@ -778,6 +777,7 @@ fn a_checkbox_item_in_a_submenu_toggles_by_keyboard() {
     assert_eq!(log.borrow().as_slice(), ["pin=true"]);
 }
 
+/// Select with three sizes and a value log.
 fn size_select(log: &Rc<RefCell<Vec<String>>>) -> impl View {
     let entry = |value: &str, label: &str, test_id: &str| {
         select::Item(
