@@ -2506,13 +2506,22 @@ and holds an override table per `UiTree` (`HotOverrides`).
   class bindings of the nodes (`p-4` does not hit `p-4x`); per binding, the first
   occurrence is replaced.
 - **Attributes:** `label`, `test_id`, `role` and free attributes are set,
-  overwritten or removed (`Bool(false)` removes, like with the macro). Role names
+  overwritten or removed (`Bool(false)` removes, like with the macro). `src`,
+  `alt` and `markup` are routed to the node kind that consumes them (the `src`
+  and `alt` properties of an `Image` node, the `markup` of an `Svg` node)
+  instead of becoming generic attributes; on every other node kind they stay
+  generic attributes, exactly like the baseline macro expansion. Removing
+  `src`, `alt` or `markup` from such a node yields "not applicable", because a
+  rebuild is required. Role names
   come from the same table as the inspect query. An unknown role or the
   removal of a role yields "not applicable", because the implicit tag role cannot be
   reconstructed without rebuild.
 - **Text and children:** `HotPatch::Text` replaces, inserts or removes a text child at
   an index of the child list (replace only if the old or already the new
-  text stands there). `InsertSubtree`, `RemoveSubtree` and `MoveSubtree` change existing
+  text stands there). When the parent anchor is a `<text>` or `<svg>` node, the
+  content lives in the anchor itself: a patch at index 0 replaces, fills or
+  empties that content, and any other index yields "not applicable".
+  `InsertSubtree`, `RemoveSubtree` and `MoveSubtree` change existing
   children; inserted static subtrees mount like compiled templates as
   `div`/text nodes.
 - **Nodes mounted later:** value patches (class, conditional class, attribute,

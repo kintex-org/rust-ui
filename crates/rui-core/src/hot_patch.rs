@@ -44,6 +44,7 @@ use std::fmt;
 use rui_style::{Class, Theme, parse_class};
 
 use crate::reactive::Prop;
+use crate::scene::ImageSrc;
 use crate::tree::{
     AttributeBinding, ClassBinding, DirtyFlags, Node, NodeId, NodeKind, UiTree, role_from_name,
 };
@@ -1383,6 +1384,9 @@ impl UiTree {
 
     fn hot_attribute(&mut self, id: NodeId, name: &str, value: Option<&HotAttrValue>) -> Outcome {
         let text = value.and_then(HotAttrValue::as_attribute_value);
+        if let Some(outcome) = self.hot_kind_attribute(id, name, text.as_deref()) {
+            return outcome;
+        }
         match name {
             "label" => {
                 let Some(node) = self.node_mut(id) else {
@@ -1436,6 +1440,57 @@ impl UiTree {
         Outcome::Applied
     }
 
+    /// Routes `src`, `alt` and `markup` patches to the node kind that consumes
+    /// them, instead of adding a generic attribute that nothing reads.
+    ///
+    /// Returns `None` when the attribute belongs to a node kind that keeps it
+    /// as a generic attribute, exactly like the baseline macro expansion.
+    fn hot_kind_attribute(
+        &mut self,
+        id: NodeId,
+        name: &str,
+        text: Option<&str>,
+    ) -> Option<Outcome> {
+        enum KindAttr {
+            ImageSrc,
+            ImageAlt,
+            SvgMarkup,
+        }
+        let target = match self.node(id).map(Node::kind) {
+            Some(NodeKind::Image { .. }) if name == "src" => Some(KindAttr::ImageSrc),
+            Some(NodeKind::Image { .. }) if name == "alt" => Some(KindAttr::ImageAlt),
+            Some(NodeKind::Svg { .. }) if name == "src" || name == "markup" => {
+                Some(KindAttr::SvgMarkup)
+            }
+            _ => None,
+        }?;
+        let Some(text) = text else {
+            return Some(Outcome::Unsupported(format!(
+                "removing `{name}` from the node kind cannot be expressed; a rebuild is required"
+            )));
+        };
+        let Some(node) = self.node_mut(id) else {
+            return Some(Outcome::Missing);
+        };
+        match (&mut node.kind, target) {
+            (NodeKind::Image { src, .. }, KindAttr::ImageSrc) => {
+                *src = Prop::value(ImageSrc::from(text))
+            }
+            (NodeKind::Image { alt, .. }, KindAttr::ImageAlt) => {
+                *alt = Prop::value(String::from(text))
+            }
+            (NodeKind::Svg { markup }, KindAttr::SvgMarkup) => {
+                *markup = Prop::value(String::from(text))
+            }
+            _ => return Some(Outcome::Missing),
+        }
+        self.hot_mark(
+            id,
+            DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::ACCESS,
+        );
+        Some(Outcome::Applied)
+    }
+
     /// Replaces a `tw!` or `variants!` literal inside the class bindings of one node.
     fn hot_class_text(&mut self, id: NodeId, old: &str, new: &str) -> Outcome {
         let Some(node) = self.node(id) else {
@@ -1475,6 +1530,70 @@ impl UiTree {
         old: Option<&str>,
         new: Option<&str>,
     ) -> Outcome {
+        // `<text>` and `<svg>` carry their content in the anchor node itself,
+        // so the diff addresses that content as child 0 of the element.
+        enum Anchor {
+            Text,
+            Svg,
+        }
+        let anchor = match self.node(parent).map(Node::kind) {
+            Some(NodeKind::Text { .. }) => Some(Anchor::Text),
+            Some(NodeKind::Svg { .. }) => Some(Anchor::Svg),
+            _ => None,
+        };
+        if let Some(anchor) = anchor {
+            if index != 0 {
+                return Outcome::Unsupported(format!(
+                    "text patch at index {index} of a text or SVG anchor cannot be applied; a rebuild is required"
+                ));
+            }
+            let current = match self.node(parent).map(Node::kind) {
+                Some(NodeKind::Text { content }) => content.get(),
+                Some(NodeKind::Svg { markup }) => markup.get(),
+                _ => return Outcome::Missing,
+            };
+            let new_text = match (old, new) {
+                (Some(old), Some(new)) => {
+                    if current != old && current != new {
+                        return Outcome::Missing;
+                    }
+                    new
+                }
+                (None, Some(new)) => {
+                    if !current.is_empty() {
+                        return Outcome::Missing;
+                    }
+                    new
+                }
+                (Some(old), None) => {
+                    if current != old {
+                        return Outcome::Missing;
+                    }
+                    ""
+                }
+                (None, None) => {
+                    return Outcome::Unsupported(String::from(
+                        "text patch without an old and a new value cannot be applied",
+                    ));
+                }
+            };
+            if let Some(node) = self.node_mut(parent) {
+                match (&mut node.kind, anchor) {
+                    (NodeKind::Text { content }, Anchor::Text) => {
+                        *content = Prop::value(String::from(new_text))
+                    }
+                    (NodeKind::Svg { markup }, Anchor::Svg) => {
+                        *markup = Prop::value(String::from(new_text))
+                    }
+                    _ => return Outcome::Missing,
+                }
+            }
+            self.hot_mark(
+                parent,
+                DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::ACCESS,
+            );
+            return Outcome::Applied;
+        }
         let child = self
             .node(parent)
             .and_then(|node| node.children.get(index as usize).copied());
@@ -1870,6 +1989,153 @@ mod tests {
                 .unwrap()
                 .dirty
                 .intersects(DirtyFlags::LAYOUT)
+        );
+    }
+
+    #[test]
+    fn text_patch_applies_to_text_and_svg_anchors() {
+        use crate::view::svg;
+
+        let text_location = SourceLocation::new("app.rs", 2, 5);
+        let svg_location = SourceLocation::new("app.rs", 3, 5);
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div());
+        let text_id = tree.mount_child(root, text("Old").source_location(text_location));
+        let svg_id = tree.mount_child(root, svg("<svg>old</svg>").source_location(svg_location));
+        let patch = |location: SourceLocation, old: &str, new: &str| HotPatch::Text {
+            target: HotChildAddress {
+                parent: HotChildList::new(HotParent::Element {
+                    location: class_target(location),
+                }),
+                index: 0,
+            },
+            old: Some(String::from(old)),
+            new: Some(String::from(new)),
+        };
+        let report = tree.apply_hot_patches([
+            patch(text_location, "Old", "New"),
+            patch(svg_location, "<svg>old</svg>", "<svg>new</svg>"),
+        ]);
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(text_content(&tree, text_id).as_deref(), Some("New"));
+        match tree.node(svg_id).unwrap().kind() {
+            NodeKind::Svg { markup } => assert_eq!(markup.get(), "<svg>new</svg>"),
+            other => panic!("expected an SVG node, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn text_patch_beyond_the_anchor_content_is_unsupported() {
+        let location = SourceLocation::new("app.rs", 2, 5);
+        let mut tree = UiTree::new();
+        tree.mount_view(text("Old").source_location(location));
+        let report = tree.apply_hot_patches([HotPatch::Text {
+            target: HotChildAddress {
+                parent: HotChildList::new(HotParent::Element {
+                    location: class_target(location),
+                }),
+                index: 1,
+            },
+            old: None,
+            new: Some(String::from("Extra")),
+        }]);
+        assert_eq!(report.applied().len(), 0);
+        assert_eq!(report.unsupported().len(), 1);
+    }
+
+    #[test]
+    fn attribute_patch_routes_src_and_alt_to_the_image_kind() {
+        use crate::view::img;
+
+        let location = SourceLocation::new("app.rs", 2, 5);
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div());
+        let image = tree.mount_child(root, img("old.png", "Old").source_location(location));
+        let report = tree.apply_hot_patches([
+            HotPatch::Attribute {
+                target: class_target(location),
+                name: String::from("src"),
+                old: Some(HotAttrValue::Text(String::from("old.png"))),
+                new: Some(HotAttrValue::Text(String::from("new.png"))),
+            },
+            HotPatch::Attribute {
+                target: class_target(location),
+                name: String::from("alt"),
+                old: Some(HotAttrValue::Text(String::from("Old"))),
+                new: Some(HotAttrValue::Text(String::from("New"))),
+            },
+        ]);
+        assert!(report.is_complete(), "{report:?}");
+        let node = tree.node(image).unwrap();
+        match node.kind() {
+            NodeKind::Image { src, alt } => {
+                assert_eq!(src.get(), ImageSrc::from("new.png"));
+                assert_eq!(alt.get(), "New");
+            }
+            other => panic!("expected an image node, got {other:?}"),
+        }
+        assert!(
+            node.attributes().is_empty(),
+            "no generic attribute may be added"
+        );
+    }
+
+    #[test]
+    fn attribute_patch_routes_src_to_the_svg_markup() {
+        use crate::view::svg;
+
+        let location = SourceLocation::new("app.rs", 2, 5);
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div());
+        let svg_id = tree.mount_child(root, svg("<svg>old</svg>").source_location(location));
+        let report = tree.apply_hot_patches([HotPatch::Attribute {
+            target: class_target(location),
+            name: String::from("src"),
+            old: Some(HotAttrValue::Text(String::from("old.svg"))),
+            new: Some(HotAttrValue::Text(String::from("<svg>new</svg>"))),
+        }]);
+        assert!(report.is_complete(), "{report:?}");
+        match tree.node(svg_id).unwrap().kind() {
+            NodeKind::Svg { markup } => assert_eq!(markup.get(), "<svg>new</svg>"),
+            other => panic!("expected an SVG node, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn removing_src_from_an_image_is_unsupported() {
+        use crate::view::img;
+
+        let location = SourceLocation::new("app.rs", 2, 5);
+        let mut tree = UiTree::new();
+        tree.mount_view(img("old.png", "Old").source_location(location));
+        let report = tree.apply_hot_patches([HotPatch::Attribute {
+            target: class_target(location),
+            name: String::from("src"),
+            old: Some(HotAttrValue::Text(String::from("old.png"))),
+            new: None,
+        }]);
+        assert_eq!(report.applied().len(), 0);
+        assert_eq!(report.unsupported().len(), 1);
+    }
+
+    #[test]
+    fn src_patch_on_a_plain_element_stays_a_generic_attribute() {
+        let location = SourceLocation::new("app.rs", 2, 5);
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(element(location, "flex"));
+        let report = tree.apply_hot_patches([HotPatch::Attribute {
+            target: class_target(location),
+            name: String::from("src"),
+            old: None,
+            new: Some(HotAttrValue::Text(String::from("data.bin"))),
+        }]);
+        assert!(report.is_complete(), "{report:?}");
+        assert_eq!(
+            tree.node(root).unwrap().attributes(),
+            vec![(
+                std::borrow::Cow::Borrowed("src"),
+                std::borrow::Cow::Borrowed("data.bin")
+            )]
         );
     }
 
