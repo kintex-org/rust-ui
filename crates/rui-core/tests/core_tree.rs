@@ -2469,6 +2469,66 @@ fn click_double_triple_hover_and_drag_events() {
 }
 
 #[test]
+fn removing_the_hovered_node_keeps_the_hover_on_the_surviving_ancestor() {
+    let log = Rc::new(RefCell::new(Vec::<String>::new()));
+    let push = |log: &Rc<RefCell<Vec<String>>>, name: &'static str| {
+        let log = log.clone();
+        move |_cx: &mut rui_core::events::EventCtx<'_>| {
+            log.borrow_mut().push(String::from(name));
+        }
+    };
+    let inner_ref = NodeRef::new();
+    let mut tree = UiTree::new();
+    tree.mount_view(
+        div()
+            .class(cls("w-[200px] h-[200px]"))
+            .child(
+                div()
+                    .class(cls("w-[200px] h-[200px]"))
+                    .on(Event::PointerEnter, push(&log, "enter:outer"))
+                    .on(Event::PointerLeave, push(&log, "leave:outer"))
+                    .child(
+                        abs_box(0.0, 0.0, 100.0, 100.0, "")
+                            .node_ref(inner_ref.clone())
+                            .on(Event::PointerEnter, push(&log, "enter:inner"))
+                            .on(Event::PointerLeave, push(&log, "leave:inner")),
+                    ),
+            ),
+    );
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    frame_size(&mut tree, &mut layout, &mut text, Size::new(300.0, 300.0));
+    let inner = inner_ref.id().unwrap();
+    let hover = |x: f32, y: f32| {
+        InputEvent::Pointer(PointerEvent::new(PointerPhase::Move, Point::new(x, y)))
+    };
+
+    tree.handle_event(hover(50.0, 50.0));
+    assert_eq!(
+        *log.borrow(),
+        vec![String::from("enter:outer"), String::from("enter:inner")]
+    );
+    log.borrow_mut().clear();
+
+    // Removing the hovered node falls back to the nearest surviving
+    // ancestor instead of clearing the hover.
+    tree.remove_subtree(inner);
+    tree.handle_event(hover(150.0, 150.0));
+    assert_eq!(
+        *log.borrow(),
+        Vec::<String>::new(),
+        "the surviving ancestor must not receive a second PointerEnter"
+    );
+
+    tree.handle_event(hover(250.0, 250.0));
+    assert_eq!(
+        *log.borrow(),
+        vec![String::from("leave:outer")],
+        "the surviving ancestor still receives its PointerLeave"
+    );
+}
+
+#[test]
 fn file_drop_events_route_and_dispatch() {
     let log = Rc::new(RefCell::new(Vec::<String>::new()));
     let mut tree = UiTree::new();

@@ -4296,7 +4296,12 @@ impl UiTree {
             .as_ref()
             .and_then(|drag| self.resolve_surviving(&drag.chain, Some(&in_set)));
         if self.hovered.is_some_and(|node| in_set.contains(&node)) {
-            self.hovered = None;
+            // Fall back to the nearest surviving ancestor like the press and
+            // drag chains do, so the hover chain stays connected: surviving
+            // ancestors must neither receive a second PointerEnter nor miss
+            // their PointerLeave.
+            let chain = self.chain_root_to_node(self.hovered);
+            self.hovered = self.resolve_surviving(&chain, Some(&in_set));
         }
         if self.pointer_down.is_some() {
             if let Some(target) = down_surviving {

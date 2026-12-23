@@ -1194,7 +1194,10 @@ other modules use safe wrappers.
   next begins at 1). `Click` goes to the nearest common ancestor of press
   and release target (fragments are skipped where possible); on press, the
   ancestor chain is stored, and removed targets fall back to the next still
-  living ancestor for click, pressed state (`active:`) and drag.
+  living ancestor for click, pressed state (`active:`), drag, and hover (the
+  hovered node falls back to its nearest surviving ancestor, so surviving
+  ancestors keep their hover chain without a second `PointerEnter` or a
+  missing `PointerLeave`).
   Hover chains yield `PointerEnter`/`PointerLeave`; drag starts after 3 px of movement
   (`DragStart`, `Drag`, `DragEnd`); the subsequent click is only suppressed if
   a `DragStart` handler actually ran or another node captured the pointer.
