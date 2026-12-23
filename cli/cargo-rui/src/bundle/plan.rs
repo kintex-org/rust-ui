@@ -645,7 +645,7 @@ fn plan_msi(
     files.push(copy_file(exe_rel, binary_path, false));
     files.push(text_file(
         wxs_rel.clone(),
-        render_wix_source(meta, &abs_string(&exe_abs), icon_source.as_deref()),
+        render_wix_source(meta, &abs_string(&exe_abs), icon_source.as_deref(), arch),
         false,
     ));
     let wxs_abs = out.join(&wxs_rel);

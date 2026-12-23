@@ -82,7 +82,9 @@ Targets:
   copied and must match the glibc of the runtime `org.freedesktop.Platform`
   24.08; a newer host can be unfitting.
 - `msi`: staged release binary, generated WiX v4 source and `wix build`;
-  the architecture follows the build target (`x64`, `arm64`, `x86`).
+  the architecture follows the build target (`x64`, `arm64`, `x86`), and
+  the generated install folder matches it (`Program Files` for x64 and
+  arm64, `Program Files (x86)` for x86).
 - `all`: all targets; targets of other hosts appear as `unsupported`.
 
 Without `--target` the bundler chooses the targets of the host: macOS
