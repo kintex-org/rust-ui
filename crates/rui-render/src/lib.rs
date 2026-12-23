@@ -411,6 +411,44 @@ impl WgpuRenderer {
         &self.context
     }
 
+    /// Returns whether the GPU device was lost (driver reset, TDR, eGPU
+    /// removal, or an explicit `Device::destroy`).
+    ///
+    /// When this returns `true`, every render call fails with
+    /// [`RenderError::DeviceLost`] until the renderer is rebuilt.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui_render::WgpuRenderer;
+    ///
+    /// let renderer = WgpuRenderer::new();
+    /// assert!(!renderer.is_device_lost());
+    /// ```
+    pub fn is_device_lost(&self) -> bool {
+        self.context.is_device_lost()
+    }
+
+    /// Returns whether this renderer created its own GPU device or shares one
+    /// owned by the application.
+    ///
+    /// Renderers built with [`WgpuRenderer::try_new`] own their device; the app
+    /// runner rebuilds them after a device loss. Renderers built with
+    /// [`WgpuRenderer::with_context`] share an application-owned device; the app
+    /// runner reports the loss but does not replace the device.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui_render::WgpuRenderer;
+    ///
+    /// let renderer = WgpuRenderer::new();
+    /// assert!(renderer.owns_device());
+    /// ```
+    pub fn owns_device(&self) -> bool {
+        self.context.owns_device()
+    }
+
     /// Returns the wgpu device used by this renderer.
     ///
     /// # Example
@@ -2865,6 +2903,9 @@ impl WgpuRenderer {
         scale: f32,
         text: &mut dyn TextSystem,
     ) -> Result<Image, RenderError> {
+        if self.context.is_device_lost() {
+            return Err(RenderError::DeviceLost);
+        }
         let (width_px, height_px) = physical_size(size, scale)?;
         self.check_target_size(width_px, height_px)?;
         let plan = self.prepare_frame(scene, size, width_px, height_px, scale, text)?;
@@ -3011,6 +3052,9 @@ impl Renderer for WgpuRenderer {
         target: &WindowTarget,
         text: &mut dyn TextSystem,
     ) -> Result<(), RenderError> {
+        if self.context.is_device_lost() {
+            return Err(RenderError::DeviceLost);
+        }
         self.frame_skipped = false;
         let (width_px, height_px) = physical_size(target.size, target.scale)?;
         self.check_target_size(width_px, height_px)?;
@@ -3170,6 +3214,9 @@ impl WgpuRenderer {
         scale: f32,
         text: &mut dyn TextSystem,
     ) -> Result<(), RenderError> {
+        if self.context.is_device_lost() {
+            return Err(RenderError::DeviceLost);
+        }
         let (width_px, height_px) = physical_size(size, scale)?;
         self.check_target_size(width_px, height_px)?;
         self.ensure_pipelines(target.format);
