@@ -6,11 +6,15 @@ use rui::prelude::*;
 use rui::view::{For, Show};
 
 use super::items::markdown::{Markdown, MarkdownProps};
-use crate::state::AppState;
 use crate::state::document::Document;
+use crate::state::{AppState, Mode};
 use crate::vault::document::ReadOnly;
 use crate::vault::links::to_markdown;
 
+/// Longest note previewed beside the editor. The whole preview is laid out
+/// again on every keystroke: in release builds a key took about 33 ms with a
+/// 16 KB note, 55 ms with 32 KB and 250 ms with 64 KB, on a busy machine.
+const LIVE_LIMIT_BYTES: usize = 24 * 1024;
 const READING: Class = tw!("font-reading text-[17px] leading-[1.7] gap-4");
 
 pub(super) fn preview(state: AppState) -> impl View {
@@ -36,19 +40,28 @@ pub(super) fn preview(state: AppState) -> impl View {
 
 fn page(state: AppState, document: Rc<Document>) -> impl View {
     let read_only = document.read_only;
-    let too_large = memo(move || read_only.get() == Some(ReadOnly::TooLarge));
-    Show::new(
-        move || too_large.get(),
-        || {
-            view! {
+    let settled = document.settled;
+    let mode = state.mode();
+    let why_not = memo(move || {
+        if read_only.get() == Some(ReadOnly::TooLarge) {
+            Some("The preview is off for notes over 64 KiB. The text is in the editor.")
+        } else if mode.get() == Mode::Split && settled.with(|text| text.len() > LIVE_LIMIT_BYTES) {
+            Some("This note is too long to preview while you type. Choose Read to see it.")
+        } else {
+            None
+        }
+    });
+    For::new(
+        move || vec![why_not.get()],
+        |why_not| *why_not,
+        move |why_not| match *why_not {
+            Some(message) => AnyView::new(view! {
                 <div class="flex h-full w-full items-center justify-center p-6" role="status">
-                    <p class="max-w-xs text-center text-[13px] text-muted-foreground">
-                        "The preview is off for notes over 64 KiB. The text is in the editor."
-                    </p>
+                    <p class="max-w-xs text-center text-[13px] text-muted-foreground">{message}</p>
                 </div>
-            }
+            }),
+            None => AnyView::new(rendered(state.clone(), Rc::clone(&document))),
         },
-        move || rendered(state.clone(), Rc::clone(&document)),
     )
 }
 

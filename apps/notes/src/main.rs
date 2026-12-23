@@ -20,7 +20,9 @@ fn main() -> Result<(), rui::PlatformError> {
     let on_close = Rc::clone(&shared);
     let state = move || on_menu.borrow().clone();
     App::new(options)
-        .on_menu(menu(), move |id| state().is_some_and(|state| state.menu(id)))
+        .on_menu(menu(), move |id| {
+            state().is_some_and(|state| state.menu(id))
+        })
         .on_close_requested(move || {
             let state = on_close.borrow().clone();
             state.is_none_or(|state| state.close_requested())

@@ -323,3 +323,19 @@ fn a_late_search_result_is_dropped() -> Result<(), TestError> {
     assert_eq!(app.query(&Query::by_role(AccessRole::Option))?.len(), 0);
     Ok(())
 }
+
+#[test]
+fn long_notes_are_previewed_only_on_their_own() -> Result<(), TestError> {
+    let text = "## Part\n\n- [ ] a task in a long note\n\n".repeat(800);
+    let fs = sample().with_file("Long.md", text.as_str());
+    let (mut app, state) = open(fs);
+    click(&mut app, tree_row("Long"))?;
+    state.menu("show-split");
+    settle(&mut app);
+    let boxes = Query::by_role(AccessRole::Checkbox);
+    assert!(app.query(&boxes)?.is_empty());
+    state.menu("show-preview");
+    settle(&mut app);
+    assert!(!app.query(&boxes)?.is_empty());
+    Ok(())
+}
