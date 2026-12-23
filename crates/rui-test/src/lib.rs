@@ -54,6 +54,12 @@ pub use story::{
 
 /// Tolerance used when comparing a captured image against a snapshot.
 ///
+/// Next to the per-pixel delta and the global fraction of differing pixels,
+/// [`compare_images`] also rejects strongly differing pixels that cluster
+/// within one small tile, so a changed glyph fails even when it covers less
+/// than `max_different_fraction` of the image. Both cluster thresholds derive
+/// from these two fields, so an explicitly loose tolerance stays usable.
+///
 /// # Example
 ///
 /// ```rust
@@ -150,11 +156,59 @@ fn pixel_at(image: &Image, x: usize, y: usize) -> [u8; 4] {
     }
 }
 
+/// Side length in pixels of the square tiles that [`compare_images`] uses to
+/// detect clustered strong differences.
+pub(crate) const CLUSTER_TILE: usize = 8;
+
+/// Factor between [`Tolerance::max_channel_delta`] and the channel delta above
+/// which a differing pixel counts as strong for the cluster check.
+const STRONG_DELTA_FACTOR: u16 = 32;
+
+/// Floor for the strong-delta threshold, so a strict per-pixel tolerance still
+/// treats clearly visible changes as strong.
+const MIN_STRONG_DELTA: u16 = 32;
+
+/// Factor between the global [`Tolerance::max_different_fraction`] budget and
+/// the number of strong pixels a single tile may contain.
+const CLUSTER_SLACK: f32 = 16.0;
+
+/// Returns the channel delta above which a differing pixel counts as strong.
+///
+/// The threshold scales with [`Tolerance::max_channel_delta`], so a caller who
+/// loosens the per-pixel tolerance loosens the cluster check with it; at 255
+/// no pixel can exceed the threshold and the check is inert.
+pub(crate) fn strong_channel_delta(tolerance: Tolerance) -> u8 {
+    (u16::from(tolerance.max_channel_delta) * STRONG_DELTA_FACTOR)
+        .max(MIN_STRONG_DELTA)
+        .min(u16::from(u8::MAX)) as u8
+}
+
+/// Returns how many strong pixels one [`CLUSTER_TILE`] square tile may contain
+/// before [`compare_images`] reports a mismatch.
+///
+/// The budget scales with [`Tolerance::max_different_fraction`], so an
+/// explicitly loose fraction keeps clustered changes usable.
+pub(crate) fn max_strong_per_tile(tolerance: Tolerance) -> u32 {
+    let tile_area = (CLUSTER_TILE * CLUSTER_TILE) as f32;
+    (tile_area * tolerance.max_different_fraction * CLUSTER_SLACK)
+        .ceil()
+        .max(1.0) as u32
+}
+
 /// Compares two RGBA8 images using `tolerance`.
 ///
 /// Images of different sizes never match; their overlapping area is still
 /// compared so the report shows where they diverge. Pixels whose channel data
 /// lies beyond `image.data` are treated as zero.
+///
+/// Besides the global fraction of differing pixels, strongly differing pixels
+/// may not cluster: a pixel counts as strong when its channel delta exceeds
+/// 32 times `max_channel_delta` (at least 32), and one 8x8 tile may contain at
+/// most as many strong pixels as the fraction budget allows per tile area
+/// (with slack, at least one). Scattered antialiasing noise stays within both
+/// limits, while a changed glyph or label fails even when it covers less than
+/// `max_different_fraction` of the image. Loosening `max_channel_delta` or
+/// `max_different_fraction` loosens the cluster check with them.
 ///
 /// # Example
 ///
@@ -176,6 +230,10 @@ pub fn compare_images(expected: &Image, actual: &Image, tolerance: Tolerance) ->
     let width = expected.width.min(actual.width) as usize;
     let height = expected.height.min(actual.height) as usize;
     let total_pixels = width * height;
+    let strong_delta = strong_channel_delta(tolerance);
+    let strong_limit = max_strong_per_tile(tolerance);
+    let tiles_x = width.div_ceil(CLUSTER_TILE);
+    let mut strong_per_tile = vec![0u32; tiles_x * height.div_ceil(CLUSTER_TILE)];
     let mut different_pixels = 0usize;
     let mut max_channel_delta = 0u8;
     for y in 0..height {
@@ -190,6 +248,9 @@ pub fn compare_images(expected: &Image, actual: &Image, tolerance: Tolerance) ->
             max_channel_delta = max_channel_delta.max(pixel_delta);
             if pixel_delta > tolerance.max_channel_delta {
                 different_pixels += 1;
+                if pixel_delta > strong_delta {
+                    strong_per_tile[(y / CLUSTER_TILE) * tiles_x + x / CLUSTER_TILE] += 1;
+                }
             }
         }
     }
@@ -198,9 +259,10 @@ pub fn compare_images(expected: &Image, actual: &Image, tolerance: Tolerance) ->
     } else {
         different_pixels as f32 / total_pixels as f32
     };
+    let clustered = strong_per_tile.iter().any(|&count| count > strong_limit);
     SnapshotDiff {
         same_size,
-        within_tolerance: same_size && fraction <= tolerance.max_different_fraction,
+        within_tolerance: same_size && fraction <= tolerance.max_different_fraction && !clustered,
         different_pixels,
         total_pixels,
         max_channel_delta,
@@ -375,6 +437,85 @@ mod tests {
             max_different_fraction: 0.1,
         };
         assert!(compare_images(&expected, &actual, loose).is_match());
+    }
+
+    /// Returns a copy of `image` with a solid black block at (`x`, `y`).
+    fn with_block(image: &Image, x: usize, y: usize, width: usize, height: usize) -> Image {
+        let mut data = image.data.clone();
+        for row in y..y + height {
+            for column in x..x + width {
+                let offset = (row * image.width as usize + column) * 4;
+                data[offset..offset + 4].copy_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+        Image::new(image.width, image.height, data)
+    }
+
+    #[test]
+    fn clustered_glyph_sized_changes_fail_despite_small_fraction() {
+        let expected = solid(800, 600, [255, 255, 255, 255]);
+        // 'Total: 100' vs 'Total: 700': one glyph changes.
+        let changed_digit = with_block(&expected, 100, 100, 10, 14);
+        // 'Balance: -5' vs 'Balance: +5': the sign changes.
+        let changed_sign = with_block(&expected, 200, 100, 12, 10);
+        // 'Delete' vs an empty label: the whole word changes.
+        let changed_word = with_block(&expected, 100, 200, 30, 10);
+        for (name, actual) in [
+            ("digit", &changed_digit),
+            ("sign", &changed_sign),
+            ("word", &changed_word),
+        ] {
+            let diff = compare_images(&expected, actual, Tolerance::default());
+            assert!(diff.different_pixels > 0, "{name}");
+            assert!(
+                diff.fraction() <= 0.001,
+                "{name} stays within the global fraction: {}",
+                diff.fraction()
+            );
+            assert!(!diff.is_match(), "{name} must not match: {diff:?}");
+        }
+        // An explicitly loose fraction keeps clustered changes usable.
+        let loose = Tolerance {
+            max_channel_delta: 2,
+            max_different_fraction: 0.5,
+        };
+        assert!(compare_images(&expected, &changed_word, loose).is_match());
+    }
+
+    #[test]
+    fn scattered_weak_noise_passes() {
+        let expected = solid(800, 600, [255, 255, 255, 255]);
+        let mut data = expected.data.clone();
+        // Every 1600th pixel differs by 5: above `max_channel_delta`, far
+        // below the strong threshold, and spread over distinct tiles.
+        for pixel in (0..800 * 600).step_by(1600) {
+            data[pixel * 4] = 250;
+        }
+        let actual = Image::new(800, 600, data);
+        let diff = compare_images(&expected, &actual, Tolerance::default());
+        assert_eq!(diff.different_pixels, 300);
+        assert!(diff.is_match(), "scattered weak noise must pass: {diff:?}");
+    }
+
+    #[test]
+    fn scattered_strong_singles_pass() {
+        let expected = solid(800, 600, [255, 255, 255, 255]);
+        let mut data = expected.data.clone();
+        // Single fully differing pixels on a 40-pixel grid: at most one strong
+        // pixel per 8x8 tile.
+        for y in (0..600).step_by(40) {
+            for x in (0..800).step_by(40) {
+                let offset = (y * 800 + x) * 4;
+                data[offset..offset + 4].copy_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+        let actual = Image::new(800, 600, data);
+        let diff = compare_images(&expected, &actual, Tolerance::default());
+        assert_eq!(diff.different_pixels, 20 * 15);
+        assert!(
+            diff.is_match(),
+            "scattered strong singles must pass: {diff:?}"
+        );
     }
 
     #[test]

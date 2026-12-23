@@ -624,7 +624,12 @@ min and max content differ and text can shrink in flex lines.
   it starts on the left. `LineHeight::Rem(v)` is resolved with 16 px if the value
   arrives directly at the backend. `max_width = Some(0.0)` is the min-content convention:
   `rui-text` switches off `OverflowWrap::BreakWord` and ellipsis and measures the longest
-  unbreakable word; `None` is max content. The frame pipeline re-lays-out text after the
+  unbreakable word; `None` is max content. With `text_overflow: Ellipsis` the text is
+  truncated to the largest prefix that fits `max_lines` and `max_width` and ends with one
+  ellipsis; with preserved whitespace (`Pre`, `PreWrap`, `PreLine`) each hard line that
+  overflows the width is truncated with its own ellipsis and the other hard lines are
+  kept, while `max_lines` still clamps the visible lines with one ellipsis at the end.
+  The frame pipeline re-lays-out text after the
   final `LayoutEngine::compute` with the final content width (rect minus
   padding/border from `NodeLayout`) and draws that layout.
 - `TextEditor`: `text`, `set_text`, `selection`/`set_selection(TextSelection {
@@ -682,8 +687,11 @@ min and max content differ and text can shrink in flex lines.
   range); parley underlines the preedit itself via `StyleProperty::Underline`
   on the compose range, and `collect_decorations` takes over the strokes into
   `TextLayout::decorations()`. The layout cache is an LRU with 4096
-  entries keyed by content, paragraph settings and width; `scale` is validated but
-  is not part of the key, and the `LayoutContext` is reused.
+  entries and a 64 MiB byte budget on the estimated heap size of the entries
+  (key text, built text, glyphs, clusters and lines), evicting the least
+  recently used entries first; an entry larger than the budget still stays
+  cached. Entries are keyed by content, paragraph settings and width; `scale`
+  is validated but is not part of the key, and the `LayoutContext` is reused.
 - `rui-text` embeds Inter, JetBrains Mono and Twemoji Mozilla; system fonts can be
   disabled via `ParleyTextSystem::without_system_fonts`. The Twemoji graphics
   are under CC-BY-4.0: apps that pass on the embedded font must include the
@@ -767,7 +775,10 @@ offscreen layers only for group opacity below 1, non-translation transforms or
 clip overflow. If a shifted group consists only of a borderless `Quad`, its
 opacity is computed directly into the fill color without an offscreen layer.
 Offscreen textures are cropped to the visible content, rounded to 64
-pixels and released after a period of disuse. Input colors are
+pixels and released after a period of disuse; the pool also holds a byte
+budget and evicts the least recently used textures first, never those of
+the current frame, and window-sized exact intermediates are dropped as soon
+as the target size changes. Input colors are
 straight-alpha sRGB; mixing happens browser-style in sRGB space, premultiplied in
 unorm targets (`Rgba8Unorm`; windows prefer a non-sRGB format from the capabilities
 or use a non-sRGB `view_formats` view, otherwise sRGB fallback); `scale` maps
@@ -787,16 +798,20 @@ on the GPU: with `backdrop: true`, the running pass is ended before the item; th
 affected area plus a radius-dependent margin is copied from the current target (window or
 surrounding group layer) into a texture, downscaled in stages, blurred,
 upscaled and inserted with the round corners as a mask; afterwards a new pass continues painting with
-`LoadOp::Load`. If the element with the backdrop blur itself lies in an
+`LoadOp::Load`. Every sampling pass clamps its UVs half a texel inside the
+copied region, so the alignment padding of the rounded pool textures is never
+sampled. If the element with the backdrop blur itself lies in an
 offscreen layer (own opacity below 1, transform or clip), the renderer
 copies the area instead from the enclosing pass at the point where the layer
 is inserted, and draws the blurred result at the bottom into the layer: it lies in
 that group, is masked with its transform and inserted with its opacity.
 To do this, such layers are taken inline into the enclosing pass (after its
 previous draws, before the composite). Translation and scaling are exact; for
-rotation, the axis-aligned bounding box counts as the copied region. If `COPY_SRC` is missing on the
-window target, a scene with blur renders into an
-intermediate target and transfers at the end (premultiplied alpha is preserved).
+rotation, the axis-aligned bounding box counts as the copied region. If `COPY_SRC` is
+missing on the window target, a scene whose backdrop blur copies out of the
+target renders into an intermediate target and transfers at the end
+(premultiplied alpha is preserved); an own-layer blur alone does not force the
+intermediate.
 With
 `backdrop: false`, the layer itself is blurred before it is inserted, and it may
 bleed past the element boundary. The radius is the CSS standard deviation times the
@@ -808,7 +823,13 @@ within a stage rasterizes nothing anew.
 Paths are rasterized by tiny-skia, SVG by resvg (with
 `currentColor` tint from `ImagePrimitive::tint`, hardened against external references,
 blocked image href resolvers, depth limits and size limits capped to the image
-limits), both in bounded caches; inline SVG validation reuses the SVG cache.
+limits), both in bounded caches; inline SVG validation reuses the SVG cache. Path
+bitmaps are cached by content relative to their padded bounds origin, quantized to a
+sixteenth of a physical pixel, so scrolling by whole pixels reuses the cached bitmap
+and only subpixel drift across a quantization step rasterizes anew; a path whose
+padded bounds exceed 4096 physical pixels is cropped to the visible region plus one
+pixel of margin and clamped to that maximum, so memory stays bounded and the visible
+part is still drawn, and the crop window is part of the cache key.
 `ImageSource::File` and `ImageSource::Encoded` detect the format by content (PNG
 via tiny-skia, JPEG and WebP via the `image` crate with default features off and
 only `jpeg`/`webp` enabled, SVG as text) and decode on a bounded worker pool
@@ -872,7 +893,11 @@ Platform-neutral input types:
   `DeleteSurrounding { before, after }`.
 - `WindowEvent`: `Focused`, `Resized`, `ScaleFactorChanged`, `CloseRequested`,
   `CreateFailed(String)`, `ThemeChanged`, `SettingsChanged(SystemSettings)`.
-  `FileDropEvent`: `Hovered`, `Dropped`, `Left`.
+  `FileDropEvent`: `Hovered`, `Dropped`, `Left`. Hovered and dropped positions
+  come from the OS on macOS (`NSWindow.mouseLocationOutsideOfEventStream`,
+  converted to top-left logical coordinates) and Windows (`GetCursorPos` plus
+  `ScreenToClient`), because no cursor-move events reach the window during a
+  native file drag; other systems keep the last tracked pointer position.
 - `Event` (semantic handlers: `Press`, `Release`, `Click`, `DoubleClick`,
   `PointerEnter`, `PointerLeave`, `Move`, `KeyDown`, `KeyUp`, `TextInput`, `Input`,
   `Change`, `Submit`, `Focus`, `Blur`, `Scroll`, `DragStart`, `Drag`, `DragEnd`,
@@ -888,6 +913,11 @@ Platform-neutral input types:
 - Windows: `create_window(WindowOptions)`, `close_window(WindowId)`,
   `window_ids()`, `window_size(WindowId)`, `scale_factor(WindowId)`,
   `request_redraw(WindowId)` and `window_command(WindowId, WindowCommand)`.
+  Redraw requests of an occluded window are held back: one redraw is
+  delivered when the window becomes visible again (`Occluded(false)`), and a
+  throttled redraw every 250 ms while it stays occluded, so occluded windows
+  stop drawing while frame-driven runs (such as `RUI_SMOKE_FRAMES`) still
+  terminate.
 - `WindowCommand`: `StartDrag`, `Resize(ResizeEdge)` with the eight directions
   `Top`, `TopRight`, `Right`, `BottomRight`, `Bottom`, `BottomLeft`, `Left`,
   `TopLeft`, `Minimize`, `ToggleMaximize`, `Close`, `SetTitle(String)`,
@@ -986,7 +1016,11 @@ Platform-neutral input types:
   `set_menu(Some(_))` reports `Unsupported`. Tray uses the ksni backend on Linux.
   The high-level `rui::app::App` facade installs its menu via
   `App::on_menu(MenuSpec, handler)` and optionally a tray icon via
-  `App::tray(TraySpec)` before the event loop starts; `Unsupported` (such as the
+  `App::tray(TraySpec)` before the event loop starts; the specs are validated
+  immediately (so `App::run` still returns spec errors) and the native menu
+  and tray icon are attached when the event loop resumes, before `ready`, so
+  winit's `applicationDidFinishLaunching` cannot overwrite the menu with its
+  default menu. `Unsupported` (such as the
   menu bar on Linux/BSD) is printed exactly once as a warning to stderr
   and startup continues; all other installation errors
   still come back from `App::run`. Tray context menu activations
@@ -994,6 +1028,16 @@ Platform-neutral input types:
   ID namespace). The handler receives the item ID and, on
   `true`, requests the same `CloseRequested`/`close_window` path as the native
   close button; the close handler can still veto closing.
+  On macOS the event loop is built with `with_default_menu(false)` and the
+  platform installs its own application menu (About, Services, Hide, Hide
+  Others, Show All, Quit) in front of the app's entries, also when the app
+  sets no menu. Its Quit item is a regular menu item whose reserved ID the
+  platform routes to `CloseRequested` on every window, so quitting runs
+  through the close handler instead of calling `terminate:` (muda's predefined
+  quit item and winit's default menu both call `terminate:` and skip the close
+  handler). Quitting from the Dock or on logout still bypasses the close
+  handler: winit owns the application delegate, so there is no safe hook for
+  `applicationShouldTerminate:`.
 - System settings: `system_settings() -> SystemSettings` as well as
   `WindowEvent::SettingsChanged` for dark mode, reduced motion and
   font scaling, as far as the operating system exposes the values.
@@ -1966,6 +2010,12 @@ The gate is complete; the points are secured by tests:
   as `PlatformError::Other`. Prerequisite: `FontStore` and
   `WgpuRenderer` are `Send` (checked by compiling); window creation
   remains in the UI thread in the event loop.
+- **Frame retry:** when `WgpuRenderer::render` acquired no surface texture
+  (reported through `WgpuRenderer::take_frame_skipped`) or returned an error,
+  the app runner retries the frame after a delay that doubles from 50 ms up
+  to 1 s, driven by a platform wakeup instead of an immediate redraw request,
+  so a recovering surface never spins in a tight loop. A persisting render
+  error is printed to stderr only once.
 
 ## Contract 10 — Macro Paths (`::rui::__rt::…`)
 
@@ -2645,12 +2695,12 @@ running process.
 | `rui-macros` | `view!`, `tw!`, `variants!`, `#[component]`, `#[story]`, `#[derive(Store)]`, theme checking and template/story registration | – |
 | `rui-template` | Shared `view!` parser, file scan (`scan_file`) and template comparison (`diff_source`) with syn-free patch, rebuild and syntax error types; classes are not checked | – |
 | `rui-layout` | `TaffyLayoutEngine`: style mapping (block, flex, grid, inline approximation), node management, targeted dirty marking, measure callback, content size, pixel rounding, benchmark with 10,000 nodes | – |
-| `rui-text` | `ParleyTextSystem`: embedded fonts (Inter, JetBrains Mono, Twemoji Mozilla), system font switch, shaping with fallback/bidi/ellipsis/line clamp/decorations, hit test, caret/selection, glyph rasterization (outlines, grayscale AA, subpixel, bitmap and COLR emoji), LRU layout cache (4096), `ParleyEditor` (`create_editor`/`editor_factory`) with grapheme cluster deletion, word/line/document navigation, bidi, diff undo with grouping and byte limit, IME preedit and password mode, module files `fonts`, `layout`, `raster`, `editor` | – |
+| `rui-text` | `ParleyTextSystem`: embedded fonts (Inter, JetBrains Mono, Twemoji Mozilla), system font switch, shaping with fallback/bidi/ellipsis/line clamp/decorations, hit test, caret/selection, glyph rasterization (outlines, grayscale AA, subpixel, bitmap and COLR emoji), LRU layout cache (4096 entries, 64 MiB), `ParleyEditor` (`create_editor`/`editor_factory`) with grapheme cluster deletion, word/line/document navigation, bidi, diff undo with grouping and byte limit, IME preedit and password mode, module files `fonts`, `layout`, `raster`, `editor` | – |
 | `rui-render` | `WgpuRenderer` (`render-core`): `GpuContext` with shared instance/adapter/device, window surface with format choice and Outdated/Lost recovery, headless capture (`RGBA8`, PNG), instancing pipelines for quad/shadow/glyph/image/composite, growing glyph atlas with multiple pages, eviction after 120 frames and bounded negative cache, scissor/SDF clipping with offscreen resolution over eight round clips, nested layers (`SceneItem::Layer`), cropped offscreen layers with release, pixel snapping of pure translations, shadow cutout at the element shape, multi-stage GPU blur for `blur-*`/`backdrop-blur-*` (backdrop copy with mask insertion, intermediate target without `COPY_SRC`), quantized supersampling stages (1/1.5/2/3/4) for scaled layers, tiny-skia paths, resvg SVG with `currentColor` tint, file and encoded images (PNG/JPEG/WebP/SVG) decoded on a bounded worker pool with EXIF orientation, retries, load-state signals, and byte-bounded cache, external wgpu textures via `SurfaceRegistry` with thread-local paint registration | – |
 | `rui-platform` | `WinitPlatform` with winit 0.30 event loop, multiple windows, event translation (pointer, scroll with phases, keyboard logical/physical, modifiers, file drop, focus, resize, scaling, system theme, IME), redraw/timer/waker, cursor and window commands including `CreateFailed`; IME activation and candidate window, on-demand AccessKit adapter with targeted actions, numeric values and text selection properties, arboard on macOS/Windows/X11 as well as Wayland clipboard and primary selection on the app connection, asynchronous native dialogs without `rfd`, muda menus including Windows accelerators, tray, settings polling on macOS/Windows and portal worker on Linux | Linux/BSD menu bar without winit handle; Wayland runtime-tested under Sway 1.10 headless, GNOME/Mutter and KDE/KWin open |
 | `rui-primitives` | 29 primitive module files with roles/keyboard/particularities, additionally `roving`, `popper`, `dismissable`, `focus_scope`, `scroll_area` and `virtual_list`; `text_input`/`text_area`/`text_field` as components with cursor/selection via mouse and keyboard, double/triple click, word- and line-wise dragging, platform conventions (`TextPlatform`), undo/redo, clipboard and primary selection, IME (preedit/commit/cancel), `value`/`default_value`, placeholder, disabled/readonly/password/`max_length`, `on_change`/`on_submit`/`on_key`/`on_paste`, `submit_on_enter` (TextArea), `TextFieldHandle`, auto scroll, blinking caret and auto height (TextArea) as well as accessibility (role, value, text selection), `::rui::__rt` alias test | behavior of the remaining primitives (later tasks) |
 | `rui-inspect` | `InspectConfig`/`InspectLimits`, `InspectServer` with own HTTP thread, `poll` handover to the UI thread, waker, `InspectBackend` trait, serializable tool types, JSON-RPC 2.0/MCP protocol (`2025-06-18`, streamable HTTP, stateless), tool schemas and dispatch (`tree`, `query`, `click`, `type`, `key`, `scroll`, `drag`, `screenshot`, `state`, `set_class`, `wait_for`, `logs`), token generation and constant-time comparison, host/origin checking, limits, timeouts, `LogBuffer` ring buffer, debug build gate with release stub, error codes RUI9001–RUI9012 | accessibility lints as own pass (LogKind prepared) |
-| `rui-test` | `HeadlessApp` (fixed size/scaling, virtual clock, supplied fonts, real Taffy/Parley/Wgpu path, drives the reactive executor in `pump`/`advance_time`/`wait_for_animations` via `run_ready_tasks`), serializable `Command`/`CommandResult` types with shared execution (basis for the inspect server), `query`/`click`/`hover`/`type_text`/`key`/`scroll`/`drag`/`screenshot`/`wait_for`/`advance_time`, `Tolerance`, `SnapshotDiff`, `compare_images`, `diff_image`, golden files with update mode via `RUI_UPDATE_SNAPSHOTS` and diff artifacts `*.actual.png`/`*.diff.png`/`*.diff.txt`, story reader (`stories`) and `render_story` via an encapsulated linker section module with sentinels, `access_map` accessor and public `parse_key_name` for the inspect bridge in `rui`; queries also see the overlay root | – |
+| `rui-test` | `HeadlessApp` (fixed size/scaling, virtual clock, supplied fonts, real Taffy/Parley/Wgpu path, drives the reactive executor in `pump`/`advance_time`/`wait_for_animations` via `run_ready_tasks`), serializable `Command`/`CommandResult` types with shared execution (basis for the inspect server), `query`/`click`/`hover`/`type_text`/`key`/`scroll`/`drag`/`screenshot`/`wait_for`/`advance_time` (query-based pointer targets fail with `TestError::UnreachableTarget` when the element center lies outside the window or is clipped away by an ancestor scroll container; explicit point targets are unchanged), `Tolerance`, `SnapshotDiff`, `compare_images` (global fraction limit plus a clustered-strong-pixel check per 8x8 tile, both thresholds derived from `Tolerance` so loose tolerances stay usable), `diff_image`, golden files with update mode via `RUI_UPDATE_SNAPSHOTS` and diff artifacts `*.actual.png`/`*.diff.png`/`*.diff.txt`, story reader (`stories`) and `render_story` via an encapsulated linker section module with sentinels, `access_map` accessor and public `parse_key_name` for the inspect bridge in `rui`; queries also see the overlay root | – |
 | `rui-icons` | Lucide icons as one `Icon` constant per icon (`name`, `svg`, `svg_with_stroke_width`), generated by `scripts/generate-icons.py` from a pinned release; `ALL` and `by_name` only with feature `lookup` (facade: `icons-lookup`) | – |
 | `rui` | Facade: re-exports of all crates, `__rt`, macros, `backend` module, modules `app`, `canvas`, `viewport`, `inspect`, `hot_reload` (patch conversion with feature `hot-reload`) as well as `hot_reload::dev` (loopback transport for `cargo rui dev`, feature- and environment-variable-controlled, wired via `DevHook` in `App::run`); `inspect` (feature `inspect`, debug only): `InspectBackend` implementations for `HeadlessApp` (`HeadlessInspect`/`HeadlessInspectServer`) and the window app (start via `RUI_INSPECT`, poll on the UI thread, token file with 0600, panic hook), shared core via `UiTree`/accessibility map, `set_class` via hot patches, screenshot readback with element crop, error codes RUI8800–RUI8801 | `state` enumerates only signals of the tree owner; `set_class` changes all nodes with the same source location and parses against `Theme::default()` |
 | `cargo-rui` | Library plus thin binary: `init`, `add` (recursive dependencies, tokens light/dark, fixed list of workspace crates), `diff`, `update` (three-way merge with conflict markers, refusal on unresolved markers RUI0023), `search`, `registry build`, `theme import`, `explain` (incl. RUI0042), `screenshot` (story detection via generated runner under `<target_directory>/rui-runner/<project-hash>`, component/`--story` filter, `--all`, `--list`, `--size`, `--scale`, `--dark`, `--out`, `--locked`, `--offline`, `--dry-run`, stable `--json` schemas, safe file names, partial error preservation incl. panic/abort/timeout isolation with restart, live progress on stderr, request file protocol, full `rui` dependency specification with workspace inheritance, `[patch]` and `Cargo.lock`, network error RUI0048, library API in `cargo_rui::screenshot`), `bundle` (`[bundle]` in `rui.toml` strictly validated incl. `binary`, icon list and `publisher`; release build in the project folder with `--message-format=json-render-diagnostics` and binary selection via `--bin`/`[bundle] binary`/`default-run`/only binary, `executable` from Cargo JSON; `.app`/DMG with icon choice `.icns`/`.png` (PNG via `sips`), staged `/Applications` link, `codesign` without `--deep`, notarization only with `--sign-identity` and signed DMG; AppImage only with PNG/SVG icon and Hicolor from PNG IHDR; Flatpak manifest/build plus `.flatpak` via `flatpak build-bundle` (host binary must match the runtime's glibc); MSI with architecture from the build target, `RemoveFolder` and `publisher`; `--target-triple` for cross compilation with advance checking of Rust target (RUI0049) and linker (RUI0050); `--locked`/`--offline` pass-through; network error RUI0048; pure metadata generators, warnings in the result for missing icons; tools only per argument list, live progress on stderr in text mode, error tail from stdout and stderr, missing tools RUI0045, host boundaries reported, output directory with marking `.cargo-rui-bundle` and unique target folders, `--force` only in marked directory, relative roots are made absolute, `--json`, `--dry-run`, `--force`), `--json` with stable schema, `--dry-run`, `--force`; registries embedded (`registry/`), per `@namespace` in `rui.toml`, URL (only https/localhost, redirects checked per hop) and local path; state in `.rui/lock.json` plus originals in `.rui/original/`; target paths symlink-checked (RUI0042), size limits, atomic write accesses with rollback, `dev` (hot reload stage 1: package resolution via `cargo metadata`, build with `--features rui/hot-reload`, baseline snapshot of `src/**/*.rs`, polling with fixed period, loopback transport with session token from `getrandom`, automatic rebuild on `RebuildRequired` except `--no-rebuild`, live progress on stderr, `--json` event protocol, error codes RUI0032–RUI0036) | – |

@@ -13,6 +13,54 @@ use crate::access::AccessState;
 use crate::ime::{ImeNativeState, ImeTransition};
 use crate::input::{EventTranslator, logical_size};
 
+/// Occlusion state of one window and the redraw requests held back while
+/// the window is occluded.
+///
+/// Drawing an occluded window wastes GPU time, so redraw requests are held
+/// back until the window becomes visible again. A throttled delivery keeps
+/// apps that rely on continuous frames (for example `RUI_SMOKE_FRAMES` runs)
+/// making progress while occluded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OcclusionState {
+    occluded: bool,
+    held_redraw: bool,
+}
+
+impl OcclusionState {
+    /// Records a redraw request; returns `true` when it is delivered now.
+    pub(crate) fn request_redraw(&mut self) -> bool {
+        self.held_redraw = true;
+        self.take_if_visible()
+    }
+
+    /// Records an occlusion change; returns `true` when a held redraw is
+    /// delivered now that the window is visible again.
+    pub(crate) fn set_occluded(&mut self, occluded: bool) -> bool {
+        self.occluded = occluded;
+        self.take_if_visible()
+    }
+
+    /// Delivers one throttled redraw while occluded; returns `true` when a
+    /// redraw was held.
+    pub(crate) fn deliver_throttled(&mut self) -> bool {
+        if self.occluded && self.held_redraw {
+            self.held_redraw = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn take_if_visible(&mut self) -> bool {
+        if !self.occluded && self.held_redraw {
+            self.held_redraw = false;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Live state of one native window.
 pub(crate) struct WindowEntry {
     /// Dropped before the native window so the adapter can detach safely.
@@ -21,7 +69,7 @@ pub(crate) struct WindowEntry {
     pub(crate) size: Size,
     pub(crate) scale: f32,
     pub(crate) translator: EventTranslator,
-    pub(crate) redraw_requested: bool,
+    pub(crate) occlusion: OcclusionState,
     pub(crate) transparent: bool,
     titlebar: TitleBarOptions,
     ime_allowed: bool,
@@ -35,7 +83,6 @@ impl WindowEntry {
     /// Creates the entry from a freshly created winit window and its adapter.
     pub(crate) fn new(
         window: Window,
-        redraw_requested: bool,
         access: AccessState,
         transparent: bool,
         titlebar: TitleBarOptions,
@@ -49,7 +96,7 @@ impl WindowEntry {
             size,
             scale,
             translator: EventTranslator::new(scale),
-            redraw_requested,
+            occlusion: OcclusionState::default(),
             transparent,
             titlebar,
             ime_allowed: false,
@@ -264,6 +311,37 @@ pub(crate) fn resize_direction(edge: ResizeEdge) -> ResizeDirection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn occlusion_holds_redraws_until_the_window_is_visible() {
+        let mut state = OcclusionState::default();
+        // A visible window delivers every request immediately.
+        assert!(state.request_redraw());
+        assert!(state.request_redraw());
+
+        // An occluded window holds requests back.
+        assert!(!state.set_occluded(true));
+        assert!(!state.request_redraw());
+        assert!(!state.request_redraw());
+
+        // Becoming visible delivers exactly one held redraw.
+        assert!(state.set_occluded(false));
+        assert!(!state.set_occluded(false));
+        assert!(state.request_redraw());
+    }
+
+    #[test]
+    fn occluded_window_still_progresses_through_throttled_redraws() {
+        // A smoke run requests a redraw after every frame; while occluded the
+        // throttled delivery keeps the run terminating.
+        let mut state = OcclusionState::default();
+        state.set_occluded(true);
+        for _ in 0..5 {
+            assert!(!state.request_redraw(), "held back while occluded");
+            assert!(state.deliver_throttled(), "throttled delivery");
+            assert!(!state.deliver_throttled(), "one delivery per request");
+        }
+    }
 
     #[test]
     fn hidden_title_maps_to_transparent_full_size_titlebar() {

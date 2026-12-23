@@ -7,24 +7,31 @@ use crate::hash::sha256_hex;
 use crate::header::{self, Header};
 use crate::json::Json;
 use crate::paths;
-use crate::project::{self, CratePlan, LockedFile, TokenPlan};
+use crate::project::{self, CratePlan, FeaturePlan, LockedFile, TokenPlan};
 use crate::registry::Loader;
-use crate::textdiff::{has_conflict_markers, merge3, unified_diff};
+use crate::textdiff::{has_conflict_markers, merge3, normalize_lf, unified_diff};
 use crate::{CommandOutput, Context};
 
+use super::add::plan_mod_wiring;
 use super::{load_locked, output, result_json, target_names};
 
 /// Runs `update` for the given components (all locked items when empty).
 ///
 /// For every locked file the original (`.rui/original/`), the current
-/// project file, and the new registry version are merged three-way.
+/// project file, and the new registry version are merged three-way on
+/// LF-normalized text, so CRLF files merge cleanly and are written back
+/// with the local file's line ending.
 /// Non-overlapping changes apply cleanly; overlapping different changes
 /// write `<<<<<<< local` / `>>>>>>> registry` conflict markers and the exit
 /// code is 4. A file that still contains conflict markers from an earlier
 /// run is refused with RUI0023 before anything is merged or reported as
 /// up-to-date. Local edits are never overwritten silently: they are merged,
 /// and new upstream files that exist with local changes are refused with a
-/// diff unless `ctx.is_force()`. All writes are staged before any is
+/// diff unless `ctx.is_force()`. New upstream files are copied and wired
+/// into their directory's `mod.rs` with `pub mod` lines, and facade
+/// features the new registry version requests are added to the `rui`
+/// dependency in `Cargo.toml` (or printed as a manual instruction when the
+/// dependency form cannot be edited). All writes are staged before any is
 /// committed, so a failure leaves no half-updated component. With
 /// `ctx.is_dry_run()` nothing is written.
 ///
@@ -58,12 +65,21 @@ pub fn update(ctx: &Context, names: &[String]) -> Result<CommandOutput, Error> {
     let mut total_conflicts = 0_usize;
     let mut text = String::new();
     let mut items_json = Vec::new();
+    // Targets of new upstream files, wired into `mod.rs` like `add` does.
+    let mut new_targets: Vec<String> = Vec::new();
+    // Facade features the current registry versions request.
+    let mut requested_features: Vec<String> = Vec::new();
 
     for name in &names {
         let locked = load_locked(&project, &lock, &mut loader, name)?;
         let mut entry = locked.entry.clone();
         let item = locked.item.clone();
         let remote_label = format!("registry {}@{}", item.name, item.version);
+        for feature in &item.features {
+            if !requested_features.contains(feature) {
+                requested_features.push(feature.clone());
+            }
+        }
 
         // Remote files by final target, resolved and confined like `add`.
         let mut remote: Vec<(String, &str)> = Vec::with_capacity(item.files.len());
@@ -83,7 +99,7 @@ pub fn update(ctx: &Context, names: &[String]) -> Result<CommandOutput, Error> {
             &mut token_delta,
         )?;
         theme_text = project::apply_tokens(&theme_text, &token_delta)?;
-        if !item.crates.is_empty() {
+        if !item.crates.is_empty() || !item.features.is_empty() {
             if cargo_text.is_none() {
                 let cargo_path = project.root.join("Cargo.toml");
                 cargo_text = Some(super::read_project_file(&cargo_path, "")?);
@@ -111,6 +127,11 @@ pub fn update(ctx: &Context, names: &[String]) -> Result<CommandOutput, Error> {
                 )
             })?;
             let local = header::strip(&local_raw);
+            // Compare and merge on LF-normalized text so CRLF files do not
+            // turn every line into a change; the merged file is written
+            // back with the local file's line ending.
+            let local_lf: &str = &normalize_lf(local);
+            let crlf = local_raw.contains("\r\n");
             // Refuse files that still carry conflict markers from an
             // earlier run — before the up-to-date shortcut, which would
             // otherwise leave the markers in place forever (RUI0023).
@@ -155,27 +176,30 @@ pub fn update(ctx: &Context, names: &[String]) -> Result<CommandOutput, Error> {
                 ]));
                 continue;
             }
-            let merged = merge3(&base, local, remote_content, "local", &remote_label);
+            let merged = merge3(&base, local_lf, remote_content, "local", &remote_label);
             item_conflicts += merged.conflicts;
             let status = if merged.conflicts > 0 {
                 "conflict"
-            } else if merged.text == local {
+            } else if merged.text == local_lf {
                 "up-to-date"
             } else {
                 "merged"
             };
-            if merged.text != local {
+            if merged.text != local_lf {
                 let header = Header {
                     name: entry.name.clone(),
                     version: item.version.clone(),
                     sha256: remote_sha.clone(),
                     source: entry.source.clone(),
                 };
-                let content = format!(
+                let mut content = format!(
                     "{}{}",
                     header::render(&locked_file.target, &header),
                     merged.text
                 );
+                if crlf {
+                    content = content.replace('\n', "\r\n");
+                }
                 writes.push((absolute, content));
             }
             // The stored original always advances to the new upstream
@@ -218,7 +242,9 @@ pub fn update(ctx: &Context, names: &[String]) -> Result<CommandOutput, Error> {
                         format!("cannot read {}: {error}", absolute.display()),
                     )
                 })?;
-                if header::strip(&current) != file.content && !ctx.is_force() {
+                if normalize_lf(header::strip(&current)) != normalize_lf(file.content.as_str())
+                    && !ctx.is_force()
+                {
                     let diff = unified_diff(
                         header::strip(&current),
                         &file.content,
@@ -248,6 +274,7 @@ pub fn update(ctx: &Context, names: &[String]) -> Result<CommandOutput, Error> {
                 ("target".to_string(), Json::string(&target)),
                 ("status".to_string(), Json::string("added")),
             ]));
+            new_targets.push(target.clone());
             entry.files.push(LockedFile { target, sha256 });
         }
         entry.version = item.version.clone();
@@ -262,6 +289,23 @@ pub fn update(ctx: &Context, names: &[String]) -> Result<CommandOutput, Error> {
         ]));
     }
 
+    // New upstream files get their `pub mod` lines, and newly requested
+    // facade features are ensured on the `rui` dependency, like `add` does.
+    let mod_wiring = if new_targets.is_empty() {
+        Vec::new()
+    } else {
+        plan_mod_wiring(&project, new_targets.iter().map(String::as_str))?
+    };
+    let mut features = FeaturePlan::default();
+    if let Some(cargo) = cargo_text.take() {
+        if requested_features.is_empty() {
+            cargo_text = Some(cargo);
+        } else {
+            project::plan_features(&cargo, &requested_features, &mut features)?;
+            cargo_text = Some(project::apply_features(&cargo, &features)?);
+        }
+    }
+
     if !ctx.is_dry_run() {
         let current_theme = super::read_project_file(&theme_path, "")?;
         if current_theme != theme_text {
@@ -274,12 +318,51 @@ pub fn update(ctx: &Context, names: &[String]) -> Result<CommandOutput, Error> {
                 writes.push((cargo_path, cargo_text.clone()));
             }
         }
+        for wiring in &mod_wiring {
+            let current = std::fs::read_to_string(&wiring.absolute).unwrap_or_default();
+            if current != wiring.content {
+                writes.push((wiring.absolute.clone(), wiring.content.clone()));
+            }
+        }
         // The lock file is committed last: the project never records a
         // component that is only partially on disk.
         writes.push((project::lock_path(&project.root), project::lock_text(&lock)));
         project::write_all(&writes)?;
     }
 
+    for wiring in &mod_wiring {
+        let modules: Vec<String> = wiring
+            .added
+            .iter()
+            .map(|name| format!("pub mod {name};"))
+            .collect();
+        text.push_str(&format!(
+            "{} {} ({})\n",
+            if ctx.is_dry_run() {
+                "would wire"
+            } else {
+                "wired"
+            },
+            wiring.target,
+            modules.join(", ")
+        ));
+    }
+    if !features.add.is_empty() {
+        text.push_str(&format!(
+            "{} features: {}\n",
+            if ctx.is_dry_run() {
+                "would add"
+            } else {
+                "added"
+            },
+            features.add.join(", ")
+        ));
+    }
+    if let Some(line) = &features.manual_line {
+        text.push_str(&format!(
+            "features: Cargo.toml left unchanged; add this line to the `rui` dependency:\n  {line}\n"
+        ));
+    }
     if total_conflicts > 0 {
         text.push_str(&format!(
             "{total_conflicts} conflict(s); resolve the markers and run update again\n"
@@ -291,6 +374,47 @@ pub fn update(ctx: &Context, names: &[String]) -> Result<CommandOutput, Error> {
             ("dry_run".to_string(), Json::Bool(ctx.is_dry_run())),
             ("items".to_string(), Json::array(items_json)),
             ("conflicts".to_string(), Json::from(total_conflicts)),
+            (
+                "features".to_string(),
+                Json::object(vec![
+                    (
+                        "added".to_string(),
+                        Json::array(features.add.iter().map(Json::string).collect()),
+                    ),
+                    (
+                        "kept".to_string(),
+                        Json::array(features.kept.iter().map(Json::string).collect()),
+                    ),
+                    (
+                        "manual".to_string(),
+                        Json::array(features.manual.iter().map(Json::string).collect()),
+                    ),
+                    (
+                        "manual_line".to_string(),
+                        match &features.manual_line {
+                            Some(line) => Json::string(line),
+                            None => Json::Null,
+                        },
+                    ),
+                ]),
+            ),
+            (
+                "modules".to_string(),
+                Json::array(
+                    mod_wiring
+                        .iter()
+                        .map(|wiring| {
+                            Json::object(vec![
+                                ("target".to_string(), Json::string(&wiring.target)),
+                                (
+                                    "added".to_string(),
+                                    Json::array(wiring.added.iter().map(Json::string).collect()),
+                                ),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
         ],
     );
     Ok(output(if total_conflicts > 0 { 4 } else { 0 }, text, json))

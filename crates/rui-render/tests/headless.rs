@@ -1280,6 +1280,78 @@ fn backdrop_blur_softens_a_hard_edge() {
 }
 
 #[test]
+fn backdrop_blur_at_the_window_edge_stays_white() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let mut text = DummyText::new();
+    // 100 is no multiple of the 64 pixel pool alignment, so the copied region
+    // ends inside a larger pooled texture and every sampling pass must clamp
+    // to the logical region instead of the texture edge.
+    let blurred = scene(vec![
+        SceneItem::Quad(quad(0.0, 0.0, 100.0, 100.0, WHITE)),
+        SceneItem::Blur(Blur {
+            rect: Rect::new(80.0, 0.0, 20.0, 100.0),
+            radii: Corners::ZERO,
+            radius: 4.0,
+            backdrop: true,
+        }),
+    ]);
+    let image = capture(&mut renderer, &mut text, &blurred, 100.0, 100.0);
+    for y in 0..100 {
+        for x in 0..100 {
+            assert_pixel(
+                pixel(&image, x, y),
+                OPAQUE_WHITE,
+                2,
+                &format!("pixel ({x}, {y})"),
+            );
+        }
+    }
+}
+
+#[test]
+fn backdrop_blur_reuse_shows_no_previous_frame_pixels() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let mut text = DummyText::new();
+    // The red frame blurs a region that rounds to the same pooled texture
+    // size as the white frame's smaller region, so the copy target is reused
+    // and still holds red pixels past the new logical region.
+    let red = scene(vec![
+        SceneItem::Quad(quad(0.0, 0.0, 100.0, 100.0, RED)),
+        SceneItem::Blur(Blur {
+            rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+            radii: Corners::ZERO,
+            radius: 1.0,
+            backdrop: true,
+        }),
+    ]);
+    capture(&mut renderer, &mut text, &red, 100.0, 100.0);
+    let white = scene(vec![
+        SceneItem::Quad(quad(0.0, 0.0, 100.0, 100.0, WHITE)),
+        SceneItem::Blur(Blur {
+            rect: Rect::new(17.0, 0.0, 83.0, 100.0),
+            radii: Corners::ZERO,
+            radius: 1.0,
+            backdrop: true,
+        }),
+    ]);
+    let image = capture(&mut renderer, &mut text, &white, 100.0, 100.0);
+    for y in 0..100 {
+        for x in 0..100 {
+            assert_pixel(
+                pixel(&image, x, y),
+                OPAQUE_WHITE,
+                6,
+                &format!("pixel ({x}, {y})"),
+            );
+        }
+    }
+}
+
+#[test]
 fn path_renders_filled_triangle() {
     let Some(mut renderer) = renderer() else {
         return;

@@ -36,6 +36,72 @@ pub(crate) fn title_bar_double_click_setting() -> Option<String> {
         .map(|value| value.to_string())
 }
 
+/// Returns the current pointer position in the window's logical coordinates.
+///
+/// During an OS file drag the window receives no cursor-move events, so the
+/// tracked position can be stale. macOS and Windows answer the position from
+/// the OS; other systems return `None` so the caller keeps its fallback.
+#[cfg(target_os = "macos")]
+pub(crate) fn pointer_position(
+    window: &winit::window::Window,
+    _scale: f32,
+) -> Option<rui_core::geom::Point> {
+    let ns_window = app_kit_window(window)?;
+    let location = ns_window.mouseLocationOutsideOfEventStream();
+    let height = ns_window.contentView()?.frame().size.height;
+    Some(crate::input::top_left_point(location.x, location.y, height))
+}
+
+/// Returns the current pointer position in the window's logical coordinates.
+///
+/// During an OS file drag the window receives no cursor-move events, so the
+/// tracked position can be stale. macOS and Windows answer the position from
+/// the OS; other systems return `None` so the caller keeps its fallback.
+#[cfg(target_os = "windows")]
+pub(crate) fn pointer_position(
+    window: &winit::window::Window,
+    scale: f32,
+) -> Option<rui_core::geom::Point> {
+    use raw_window_handle::HasWindowHandle as _;
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    let handle = window.window_handle().ok()?;
+    let raw_window_handle::RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return None;
+    };
+    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
+    let mut point = POINT::default();
+    // SAFETY: `point` is a valid out parameter; the call only reads the
+    // cursor position of the interactive session.
+    if unsafe { GetCursorPos(&mut point) }.is_err() {
+        return None;
+    }
+    // SAFETY: `hwnd` belongs to the live window retained by the caller and
+    // `point` is a valid in/out parameter for the conversion.
+    if !unsafe { ScreenToClient(hwnd, &mut point) }.as_bool() {
+        return None;
+    }
+    Some(crate::input::logical_point(
+        winit::dpi::PhysicalPosition::new(f64::from(point.x), f64::from(point.y)),
+        scale,
+    ))
+}
+
+/// Returns the current pointer position in the window's logical coordinates.
+///
+/// During an OS file drag the window receives no cursor-move events, so the
+/// tracked position can be stale. macOS and Windows answer the position from
+/// the OS; other systems return `None` so the caller keeps its fallback.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub(crate) fn pointer_position(
+    _window: &winit::window::Window,
+    _scale: f32,
+) -> Option<rui_core::geom::Point> {
+    None
+}
+
 /// Applies the macOS title bar traffic-light position.
 #[cfg(target_os = "macos")]
 pub(crate) fn apply_titlebar(
@@ -242,7 +308,7 @@ mod com {
     };
     use windows::core::{GUID, HRESULT, IUnknown, Interface, PCWSTR};
 
-    use crate::dialogs::windows_filter_specs;
+    use crate::dialogs::{open_dialog_filters, windows_filter_specs};
 
     pub(crate) struct DialogParent {
         hwnd: isize,
@@ -323,12 +389,16 @@ mod com {
                     .encode_wide()
                     .chain(std::iter::once(0))
                     .collect::<Vec<_>>();
-                let folder: IShellItem =
-                    SHCreateItemFromParsingName(PCWSTR(path.as_ptr()), None::<&IBindCtx>)
-                        .map_err(|error| com_error("open initial dialog folder", error))?;
-                dialog
-                    .SetDefaultFolder(&folder)
-                    .map_err(|error| com_error("set initial dialog folder", error))?;
+                // A start folder that cannot be resolved (for example a
+                // disconnected drive) is ignored instead of failing the
+                // whole dialog.
+                let folder: Result<IShellItem, windows::core::Error> =
+                    SHCreateItemFromParsingName(PCWSTR(path.as_ptr()), None::<&IBindCtx>);
+                if let Ok(folder) = folder {
+                    dialog
+                        .SetDefaultFolder(&folder)
+                        .map_err(|error| com_error("set initial dialog folder", error))?;
+                }
             }
             let filters = windows_filter_specs(filters)
                 .iter()
@@ -437,7 +507,7 @@ mod com {
             &options.title,
             options.directory.as_deref(),
             None,
-            &options.filters,
+            open_dialog_filters(options),
             flags,
         )?;
         if !show_dialog(&dialog, parent)? {
