@@ -15,7 +15,7 @@ import {
 } from './generators'
 
 // Screens, dialog and animation overlay of the app shell. Layout, sizes and
-// colors mirror apps/bench-rui/src/lib.rs; the CSS lives in style.css.
+// colors mirror bench/bench-rui/src/lib.rs; the CSS lives in style.css.
 
 export function ListScreen({
   query,

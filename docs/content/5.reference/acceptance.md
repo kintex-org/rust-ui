@@ -5,6 +5,12 @@ order: 12
 
 # Acceptance v0.1 (M5) — status, evidence, manual remaining checks
 
+> Historical record; paths and commands name the locations of that time. Since
+> then, `perf` moved to `bench/perf` and `bench-rui` to `bench/bench-rui`,
+> `hello`, `cube` and `registry-fixture` moved to `fixtures/`, and
+> `agent-desktop` was reduced to the streaming chat in `bench/chat` (package
+> `chat`).
+
 Status: 2026-12-18, integrated on `454a102` plus the changes made in this
 acceptance run (notes-api: automatic reloading at the list end and
 search filter with optimistic saving; MSRV fix of the workspace manifests;
