@@ -775,7 +775,10 @@ offscreen layers only for group opacity below 1, non-translation transforms or
 clip overflow. If a shifted group consists only of a borderless `Quad`, its
 opacity is computed directly into the fill color without an offscreen layer.
 Offscreen textures are cropped to the visible content, rounded to 64
-pixels and released after a period of disuse. Input colors are
+pixels and released after a period of disuse; the pool also holds a byte
+budget and evicts the least recently used textures first, never those of
+the current frame, and window-sized exact intermediates are dropped as soon
+as the target size changes. Input colors are
 straight-alpha sRGB; mixing happens browser-style in sRGB space, premultiplied in
 unorm targets (`Rgba8Unorm`; windows prefer a non-sRGB format from the capabilities
 or use a non-sRGB `view_formats` view, otherwise sRGB fallback); `scale` maps
@@ -795,16 +798,20 @@ on the GPU: with `backdrop: true`, the running pass is ended before the item; th
 affected area plus a radius-dependent margin is copied from the current target (window or
 surrounding group layer) into a texture, downscaled in stages, blurred,
 upscaled and inserted with the round corners as a mask; afterwards a new pass continues painting with
-`LoadOp::Load`. If the element with the backdrop blur itself lies in an
+`LoadOp::Load`. Every sampling pass clamps its UVs half a texel inside the
+copied region, so the alignment padding of the rounded pool textures is never
+sampled. If the element with the backdrop blur itself lies in an
 offscreen layer (own opacity below 1, transform or clip), the renderer
 copies the area instead from the enclosing pass at the point where the layer
 is inserted, and draws the blurred result at the bottom into the layer: it lies in
 that group, is masked with its transform and inserted with its opacity.
 To do this, such layers are taken inline into the enclosing pass (after its
 previous draws, before the composite). Translation and scaling are exact; for
-rotation, the axis-aligned bounding box counts as the copied region. If `COPY_SRC` is missing on the
-window target, a scene with blur renders into an
-intermediate target and transfers at the end (premultiplied alpha is preserved).
+rotation, the axis-aligned bounding box counts as the copied region. If `COPY_SRC` is
+missing on the window target, a scene whose backdrop blur copies out of the
+target renders into an intermediate target and transfers at the end
+(premultiplied alpha is preserved); an own-layer blur alone does not force the
+intermediate.
 With
 `backdrop: false`, the layer itself is blurred before it is inserted, and it may
 bleed past the element boundary. The radius is the CSS standard deviation times the

@@ -116,7 +116,7 @@ use wgpu::{
 use crate::atlas::{AtlasKind, GlyphAtlas, GlyphKey, subpixel_level};
 use crate::blur::{
     BLUR_UNIFORM_BYTES, BlurCommand, BlurComposite, BlurPipelines, blur_margin_px,
-    composite_uniform, plan_chain, push_uniform, record_blur_command,
+    composite_uniform, plan_chain, push_uniform, record_blur_command, texel_clamp_uv,
 };
 use crate::context::{SurfaceControl, SurfacePoll, WindowSurface, drive_surface};
 use crate::frame_cache::FrameCache;
@@ -190,7 +190,7 @@ struct ActiveClip {
 struct BackdropDraw {
     /// Pool slot holding the blurred backdrop in enclosing-pass pixels.
     result_slot: usize,
-    /// Aligned pixel size of the result slot texture.
+    /// Logical pixel size of the copied region in the result slot texture.
     result_size: (u32, u32),
     /// Origin of the copied region in enclosing-pass pixels.
     region_origin: (f32, f32),
@@ -1508,7 +1508,6 @@ impl WgpuRenderer {
                         );
                         plan.blur_uniform_count = next_uniform;
                         if let Some(copy_target) = copy_target {
-                            let (chain_w, chain_h) = rounded_offscreen_size(region_w, region_h);
                             backdrop_cmd = Some(BlurCommand {
                                 copy: Some((
                                     [rx0 as u32, ry0 as u32, region_w, region_h],
@@ -1520,7 +1519,7 @@ impl WgpuRenderer {
                             });
                             backdrop_draw = Some(BackdropDraw {
                                 result_slot,
-                                result_size: (chain_w, chain_h),
+                                result_size: (region_w, region_h),
                                 region_origin: (rx0, ry0),
                                 parent_rect: [ex0, ey0, ex1, ey1],
                             });
@@ -2245,6 +2244,7 @@ impl WgpuRenderer {
             [pass.width_px as f32, pass.height_px as f32],
             element,
             radii_px,
+            texel_clamp_uv(region_w, region_h),
         );
         let uniform_slot = push_uniform(
             &mut plan.blur_uniforms,
@@ -2308,11 +2308,12 @@ impl WgpuRenderer {
         }
         // Source UV rect within the chain result: the element's rect in the
         // enclosing pass, mapped onto the aligned pool texture.
+        let (alloc_w, alloc_h) = rounded_offscreen_size(draw.result_size.0, draw.result_size.1);
         let uv = [
-            (draw.parent_rect[0] - draw.region_origin.0) / draw.result_size.0 as f32,
-            (draw.parent_rect[1] - draw.region_origin.1) / draw.result_size.1 as f32,
-            (draw.parent_rect[2] - draw.region_origin.0) / draw.result_size.0 as f32,
-            (draw.parent_rect[3] - draw.region_origin.1) / draw.result_size.1 as f32,
+            (draw.parent_rect[0] - draw.region_origin.0) / alloc_w as f32,
+            (draw.parent_rect[1] - draw.region_origin.1) / alloc_h as f32,
+            (draw.parent_rect[2] - draw.region_origin.0) / alloc_w as f32,
+            (draw.parent_rect[3] - draw.region_origin.1) / alloc_h as f32,
         ];
         let radii = clamp_radii(blur.radii, blur.rect.size.width, blur.rect.size.height);
         let radii_px = [
@@ -2328,6 +2329,7 @@ impl WgpuRenderer {
             [pass.width_px as f32, pass.height_px as f32],
             element,
             radii_px,
+            texel_clamp_uv(draw.result_size.0, draw.result_size.1),
         );
         let mut next_uniform = plan.blur_uniform_count;
         let uniform_slot = push_uniform(
@@ -3102,12 +3104,12 @@ pub struct ExternalTarget<'a> {
 impl WgpuRenderer {
     /// Renders a scene into a caller-provided target texture through the same
     /// target path as [`Renderer::render`]: pipelines are selected for
-    /// `target.format`, and when the scene contains backdrop blurs while the
-    /// target cannot be copied (its format differs from [`OFFSCREEN_FORMAT`]
-    /// or `copy_src` is false), the scene renders into an intermediate
-    /// texture that is transferred to the target at the end. Nothing is
-    /// presented; the caller reads the target back through its own copy
-    /// usage.
+    /// `target.format`, and when the scene contains a backdrop blur that copies
+    /// out of the target while the target cannot be copied (its format differs
+    /// from [`OFFSCREEN_FORMAT`] or `copy_src` is false), the scene renders
+    /// into an intermediate texture that is transferred to the target at the
+    /// end. Nothing is presented; the caller reads the target back through its
+    /// own copy usage.
     ///
     /// # Example
     ///
@@ -3177,11 +3179,14 @@ impl WgpuRenderer {
 
     /// Decides whether the scene renders into an intermediate texture first.
     ///
-    /// Backdrop blurs copy out of the current target. When the target cannot
-    /// be copied (format mismatch with [`OFFSCREEN_FORMAT`] or no `COPY_SRC`),
-    /// the whole scene renders into an intermediate texture that is
-    /// transferred to the target at the end. Returns the intermediate slot
-    /// and the encoded transfer composite instance when a transfer is needed.
+    /// Only backdrop blurs that copy out of the target pass itself need a
+    /// copyable target; own-layer blurs and blurs inside offscreen layers read
+    /// pool textures, which always allow copies. When such a copy exists and
+    /// the target cannot be copied (format mismatch with [`OFFSCREEN_FORMAT`]
+    /// or no `COPY_SRC`), the whole scene renders into an intermediate texture
+    /// that is transferred to the target at the end. Returns the intermediate
+    /// slot and the encoded transfer composite instance when a transfer is
+    /// needed.
     fn plan_transfer(
         &mut self,
         plan: &mut FramePlan,
@@ -3191,13 +3196,12 @@ impl WgpuRenderer {
         height_px: u32,
         scale: f32,
     ) -> Result<Option<(usize, u32)>, RenderError> {
-        let has_blur = !plan.target_blurs.is_empty()
-            || plan
-                .offscreen
-                .iter()
-                .any(|offscreen| !offscreen.blurs.is_empty() || !offscreen.post.is_empty());
+        let copies_from_target = plan
+            .target_blurs
+            .iter()
+            .any(|attachment| attachment.cmd.copy.is_some());
         let copyable = format == OFFSCREEN_FORMAT && copy_src;
-        if !has_blur || copyable {
+        if !copies_from_target || copyable {
             return Ok(None);
         }
         // The intermediate target must match the frame viewport exactly: an
