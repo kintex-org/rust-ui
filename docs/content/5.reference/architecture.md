@@ -1840,6 +1840,9 @@ snapshots.
   outside the clip continues to be drawn because of a visible descendant.
   If this bound does not overlap the clip, the node yields no scene items and
   does not descend into children; on uncertainty or mere edge contact, it is painted.
+  The bounds are memoized across frames in the root state: the frame drops the
+  entries of paint-dirty nodes before painting (the same signal that drops cached
+  paint output), and an older entry is served only while the node is clean.
   The children's clip is the intersection of ancestor clip and own clip, mapped
   through the inverse of the child transform into child space (singular transform → paint unclipped).
   Only unclipped nodes read and write the paint cache; clipped
