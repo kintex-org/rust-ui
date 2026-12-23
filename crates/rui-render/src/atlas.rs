@@ -15,8 +15,9 @@
 //! remaining entries are repacked; glyphs touched in the current frame are never
 //! removed. Only a bitmap larger than the device limit cannot be cached.
 //!
-//! Color bitmaps are expected as straight-alpha RGBA8; the color shader
-//! premultiplies while sampling.
+//! Color bitmaps arrive as straight-alpha RGBA8 from the text backend; the
+//! atlas premultiplies them when caching so the color shader samples and
+//! blends them directly.
 
 use rui_core::hash::FastMap;
 use rui_core::traits::{FontId, GlyphBitmap, GlyphFormat};
@@ -284,11 +285,17 @@ impl AtlasPage {
         let Some(region) = self.place_new(bitmap.width, bitmap.height) else {
             return false;
         };
+        let mut data = bitmap.data[..expected_len].to_vec();
+        if self.kind == AtlasKind::Color {
+            // Color bitmaps arrive straight-alpha from the text backend; cache
+            // them premultiplied so the color shader blends them directly.
+            crate::pipelines::premultiply_rgba8(&mut data);
+        }
         let entry = Entry {
             region,
             left: bitmap.left,
             top: bitmap.top,
-            data: bitmap.data[..expected_len].to_vec(),
+            data,
             last_used: frame,
             uploaded: false,
         };
@@ -820,6 +827,29 @@ mod tests {
         let dirty = page.take_dirty();
         assert_eq!(dirty.len(), 1);
         assert_eq!(dirty[0].data.len(), 4 * 4 * 4);
+    }
+
+    #[test]
+    fn color_bitmaps_are_cached_premultiplied() {
+        let mut page = AtlasPage::new(AtlasKind::Color, 32, 32);
+        let mut straight = bitmap(2, 1, GlyphFormat::Color);
+        straight.data = vec![255, 255, 255, 128, 200, 100, 50, 255];
+        assert!(page.insert(key(1), &straight, 1));
+        let dirty = page.take_dirty();
+        assert_eq!(
+            dirty[0].data,
+            vec![128, 128, 128, 128, 200, 100, 50, 255],
+            "color glyphs are premultiplied when cached"
+        );
+    }
+
+    #[test]
+    fn grayscale_bitmaps_are_not_premultiplied() {
+        let mut page = AtlasPage::new(AtlasKind::Grayscale, 32, 32);
+        let glyph = bitmap(2, 2, GlyphFormat::Grayscale);
+        assert!(page.insert(key(1), &glyph, 1));
+        let dirty = page.take_dirty();
+        assert_eq!(dirty[0].data, vec![207; 4]);
     }
 
     #[test]

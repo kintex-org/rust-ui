@@ -5,7 +5,10 @@
 //! the renderer queries at `SceneItem::Surface` before the UI pass: it paints
 //! into a renderer-owned texture at the element's physical size and registers
 //! that texture for display. Window rendering and headless capture share this
-//! path, so neither needs extra wiring.
+//! path, so neither needs extra wiring. The painted texture is displayed
+//! through the image pipeline, so paint functions must produce **premultiplied**
+//! sRGB values (blend with `One` / `OneMinusSrcAlpha` or write color channels
+//! already multiplied by alpha).
 //!
 //! The paint function runs inside a signal observer (`SignalObserver` from
 //! `rui_core::reactive`): signals it reads are

@@ -27,10 +27,12 @@
 //!
 //! # Color convention
 //!
-//! The UI blends in **sRGB space** with premultiplied alpha. The renderer
-//! creates a non-sRGB view for sRGB texture formats, so the application should
-//! write straight-alpha sRGB values into its texture. The sampler uses linear
-//! filtering.
+//! The UI blends in **sRGB space** with premultiplied alpha. Applications must
+//! write **premultiplied** sRGB values into the texture (color channels
+//! already multiplied by alpha); the image pipeline samples the texture
+//! directly and blends it with `One` / `OneMinusSrcAlpha`. Textures holding
+//! straight-alpha values show bright fringes at transparent edges. The sampler
+//! uses linear filtering.
 //!
 //! # Synchronization
 //!

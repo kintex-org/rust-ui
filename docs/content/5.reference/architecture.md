@@ -575,8 +575,9 @@ min and max content differ and text can shrink in flex lines.
   stored axes, `synthetic_oblique: Some(_)` overrides the stored
   slant. Artificial bold draws an additionally horizontally shifted contour.
 - `GlyphBitmap.format`: `Grayscale` is an 8-bit coverage mask (row by row);
-  `Color` is straight-alpha RGBA8 because the shader multiplies alpha itself and
-  the atlas expects straight alpha. COLR layers are composited with their own pixmap and
+  `Color` is straight-alpha RGBA8 from the backend; the renderer premultiplies
+  color bitmaps when caching them in the atlas and the color shader blends them
+  directly. COLR layers are composited with their own pixmap and
   matching blend mode; palette index `0xFFFF` (foreground color) is drawn
   as black times alpha for lack of a color in the contract.
 - `TextLayout`: `size()`, `glyph_runs()`, `hit_test(Point)`, `caret_rect(byte_index,
@@ -772,6 +773,10 @@ straight-alpha sRGB; mixing happens browser-style in sRGB space, premultiplied i
 unorm targets (`Rgba8Unorm`; windows prefer a non-sRGB format from the capabilities
 or use a non-sRGB `view_formats` view, otherwise sRGB fallback); `scale` maps
 logical to physical pixels, and `capture` again yields straight-alpha RGBA8.
+Image and color glyph textures are uploaded premultiplied (straight-alpha
+`scene::Image` pixels and backend color bitmaps are converted at upload) and
+sampled directly, so bilinear filtering blends color and coverage together
+instead of producing dark fringes at transparent edges.
 Glyph atlases grow up to `max_texture_dimension_2d` and then add further pages;
 before growing a page beyond 2048 pixels or adding a new page, they remove
 glyphs that have been unused for at least 120 frames, repack the page and also limit
@@ -852,7 +857,7 @@ rules. `Surface` items draw their texture from the
 renderer paint into its own texture in physical element size before the UI pass (device,
 queue, encoder including target, format and size), again only on new size, changed
 read signals or explicit request. Registered textures must be single-sampled 2D
-textures with one array layer; unusable
+textures with one array layer and hold premultiplied sRGB values; unusable
 textures (unfilterable format, missing `TEXTURE_BINDING`, multisampled, array,
 or an sRGB format whose non-sRGB view format is not listed in `view_formats`)
 are rejected with a `RenderError` instead of a wgpu validation panic, and paint

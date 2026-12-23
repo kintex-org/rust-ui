@@ -125,9 +125,10 @@ registered via `WgpuRenderer::register_surface(SurfaceId, Arc<wgpu::Texture>)`.
 The texture must have `TEXTURE_BINDING` in its usage flags, use a
 filterable format, and be a single-sampled 2D texture with one array layer;
 the renderer holds it until it is replaced or
-`remove_surface` is called. For sRGB texture formats the non-sRGB format must
-be listed in the texture's `view_formats`, or the non-sRGB format is used
-directly.
+`remove_surface` is called. Colors are written as premultiplied sRGB (color
+channels already multiplied by alpha), because the image pipeline samples the
+texture directly. For sRGB texture formats the non-sRGB format must be listed
+in the texture's `view_formats`, or the non-sRGB format is used directly.
 The application must submit its rendering to the shared queue before the
 UI frame; wgpu executes submissions in order. Upon new texture content
 the application calls `TreeHandle::request_frame` (or

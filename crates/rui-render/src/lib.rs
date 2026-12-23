@@ -19,7 +19,10 @@
 //! sRGB conversion ([`OFFSCREEN_FORMAT`] for headless capture and offscreen
 //! layers, a non-sRGB surface format or view format for windows; a surface that
 //! offers neither falls back to sRGB so window creation still succeeds, with
-//! backend conversion applying). Gradients interpolate premultiplied in sRGB,
+//! backend conversion applying). Image and color glyph textures are uploaded
+//! premultiplied and sampled directly, so bilinear filtering produces no dark
+//! fringes at transparent edges; external surface textures must contain
+//! premultiplied values too. Gradients interpolate premultiplied in sRGB,
 //! matching CSS. Headless readback unpremultiplies in sRGB and returns
 //! straight-alpha RGBA8.
 //!
@@ -457,9 +460,13 @@ impl WgpuRenderer {
     ///
     /// # Color convention
     ///
-    /// The UI blends in sRGB space with premultiplied alpha. Write straight-alpha
-    /// sRGB values into the texture; the renderer creates a non-sRGB view for
-    /// sRGB formats.
+    /// The UI blends in sRGB space with premultiplied alpha. Write
+    /// **premultiplied** sRGB values into the texture (color channels already
+    /// multiplied by alpha); the image pipeline samples the texture directly.
+    /// For sRGB texture formats the renderer creates a non-sRGB view so the
+    /// stored bytes reach the shader unchanged; create the texture with the
+    /// non-sRGB format listed in `view_formats`, or use the non-sRGB format
+    /// directly.
     ///
     /// # Example
     ///
@@ -972,6 +979,13 @@ impl WgpuRenderer {
         if source.data.len() < expected {
             return Ok(None);
         }
+        // The image pipeline blends premultiplied alpha and samples the
+        // texture directly, so upload premultiplied pixels: bilinear filtering
+        // then blends color and coverage together instead of producing dark
+        // fringes at transparent edges. `Image` data stays straight-alpha;
+        // only the upload converts.
+        let mut pixels = source.data[..expected].to_vec();
+        crate::pipelines::premultiply_rgba8(&mut pixels);
         let device = self.context.device();
         let texture = device.create_texture(&TextureDescriptor {
             label: Some("rui-render image"),
@@ -996,7 +1010,7 @@ impl WgpuRenderer {
                 origin: Origin3d::ZERO,
                 aspect: TextureAspect::All,
             },
-            &source.data[..expected],
+            &pixels,
             TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(source.width * 4),

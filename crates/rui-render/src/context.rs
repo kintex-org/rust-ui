@@ -7,10 +7,12 @@
 //!
 //! # Color space
 //!
-//! Blending happens in sRGB space like in a browser. Scene colors and images are
-//! straight-alpha sRGB; shaders premultiply them in sRGB and blend with
-//! `One` / `OneMinusSrcAlpha` into non-sRGB (`Unorm`) targets without automatic
-//! sRGB conversion. Offscreen targets use [`OFFSCREEN_FORMAT`] (`Rgba8Unorm`),
+//! Blending happens in sRGB space like in a browser. Scene colors are
+//! straight-alpha sRGB and shaders premultiply them in sRGB; image and color
+//! glyph textures are uploaded premultiplied and sampled directly. Everything
+//! blends with `One` / `OneMinusSrcAlpha` into non-sRGB (`Unorm`) targets
+//! without automatic sRGB conversion. Offscreen targets use
+//! [`OFFSCREEN_FORMAT`] (`Rgba8Unorm`),
 //! and window surfaces prefer a non-sRGB format from the surface capabilities
 //! (or a non-sRGB view format). If neither is offered, the sRGB format is used
 //! as a fallback so window creation still succeeds; that fallback is subject to

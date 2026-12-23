@@ -1249,3 +1249,86 @@ fn paint_target_is_clamped_to_the_device_limit() {
     assert!(rui_render::surface_paint::unregister_surface_paint(id));
 }
 
+#[test]
+fn scaled_image_edge_over_white_stays_white() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let mut text = DummyText::new();
+    // 2x1 image: half-transparent white next to fully transparent, drawn
+    // scaled up so bilinear filtering blends across the texel boundary.
+    let source = ImageSource::Rgba(Arc::new(Image::new(
+        2,
+        1,
+        vec![255u8, 255, 255, 128, 0, 0, 0, 0],
+    )));
+    let mut scene = full_background(8.0, 4.0);
+    let mut layer = Layer::new(LayerId(1));
+    layer.items.push(image_item(
+        Rect::new(0.0, 0.0, 8.0, 4.0),
+        Corners::ZERO,
+        source,
+        ObjectFit::Fill,
+    ));
+    scene.push_layer(layer);
+    let image = capture(&mut renderer, &mut text, &scene, 8.0, 4.0);
+    // Premultiplied upload keeps the filtered edge at 255 over white;
+    // straight-alpha filtering would darken it to about 225.
+    for x in [3u32, 4] {
+        for y in [0u32, 3] {
+            assert_pixel(
+                pixel(&image, x, y),
+                OPAQUE_WHITE,
+                6,
+                &format!("filtered edge pixel ({x}, {y})"),
+            );
+        }
+    }
+}
+
+#[test]
+fn solid_images_keep_exact_colors_with_premultiplied_upload() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let mut text = DummyText::new();
+    // Opaque pixels are unchanged by premultiplication.
+    let opaque = scene(vec![image_item(
+        Rect::new(0.0, 0.0, 2.0, 2.0),
+        Corners::ZERO,
+        ImageSource::Rgba(Arc::new(Image::new(
+            2,
+            2,
+            [12u8, 34, 56, 255].repeat(4).to_vec(),
+        ))),
+        ObjectFit::Fill,
+    )]);
+    let image = capture(&mut renderer, &mut text, &opaque, 2.0, 2.0);
+    assert_pixel(
+        pixel(&image, 1, 1),
+        [12, 34, 56, 255],
+        1,
+        "opaque image pixel stays exact",
+    );
+
+    // A half-transparent solid over a transparent target round-trips through
+    // the premultiplied upload and the unpremultiplying readback.
+    let half = scene(vec![image_item(
+        Rect::new(0.0, 0.0, 2.0, 2.0),
+        Corners::ZERO,
+        ImageSource::Rgba(Arc::new(Image::new(
+            2,
+            2,
+            [200u8, 100, 50, 128].repeat(4).to_vec(),
+        ))),
+        ObjectFit::Fill,
+    )]);
+    let image = capture(&mut renderer, &mut text, &half, 2.0, 2.0);
+    assert_pixel(
+        pixel(&image, 1, 1),
+        [200, 100, 50, 128],
+        2,
+        "half-transparent image pixel keeps its color",
+    );
+}
+
