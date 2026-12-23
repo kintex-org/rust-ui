@@ -48,9 +48,10 @@ impl Drop for TempDir {
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
+        .ancestors()
+        .nth(2)
         .expect("workspace root")
+        .to_path_buf()
 }
 
 fn toml_string(path: &Path) -> String {

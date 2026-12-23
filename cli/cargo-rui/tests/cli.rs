@@ -2654,8 +2654,8 @@ impl Drop for TestServer {
 fn added_components_compile_in_an_offline_library_project() {
     let dir = TempDir::new("e2e-check");
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
+        .ancestors()
+        .nth(2)
         .expect("workspace root");
     let rui_path = workspace
         .join("crates/rui")
@@ -2718,8 +2718,8 @@ fn added_components_compile_in_an_offline_library_project() {
 fn add_icon_enables_the_facade_feature_and_compiles_offline() {
     let dir = TempDir::new("e2e-icon");
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
+        .ancestors()
+        .nth(2)
         .expect("workspace root");
     let rui_path = workspace
         .join("crates/rui")
@@ -2764,8 +2764,8 @@ fn add_icon_enables_the_facade_feature_and_compiles_offline() {
 fn add_settings_page_block_copies_dependencies_and_compiles_offline() {
     let dir = TempDir::new("e2e-settings-page");
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
+        .ancestors()
+        .nth(2)
         .expect("workspace root");
     let rui_path = workspace
         .join("crates/rui")
@@ -2836,8 +2836,8 @@ fn add_settings_page_block_copies_dependencies_and_compiles_offline() {
 fn add_app_shell_block_copies_dependencies_tokens_and_compiles_offline() {
     let dir = TempDir::new("e2e-app-shell");
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
+        .ancestors()
+        .nth(2)
         .expect("workspace root");
     let rui_path = workspace
         .join("crates/rui")
@@ -2917,8 +2917,8 @@ fn add_app_shell_block_copies_dependencies_tokens_and_compiles_offline() {
 fn add_all_registry_items_compile_and_screenshot_offline() {
     let dir = TempDir::new("e2e-all-items");
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
+        .ancestors()
+        .nth(2)
         .expect("workspace root");
     let rui_path = workspace
         .join("crates/rui")
