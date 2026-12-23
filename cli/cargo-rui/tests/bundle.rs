@@ -1157,7 +1157,9 @@ fn real_app_bundle_of_hello_on_macos() {
     let plist = std::fs::read_to_string(&plist_path).expect("plist");
     assert!(plist.contains("<string>dev.rustui.hello</string>"));
     assert!(plist.contains("<string>hello</string>"));
-    assert!(plist.contains("<string>0.1.0</string>"));
+    // hello and cargo-rui share the workspace version.
+    let version = env!("CARGO_PKG_VERSION");
+    assert!(plist.contains(&format!("<string>{version}</string>")));
     assert!(plist.contains("<string>icon.icns</string>"));
     let plutil = Command::new("plutil")
         .args(["-lint"])
