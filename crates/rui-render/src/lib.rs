@@ -256,6 +256,9 @@ pub struct WgpuRenderer {
     blur_uniform_bind_group: BindGroup,
     /// Render passes begun while recording the most recent frame.
     frame_pass_count: Cell<u32>,
+    /// Whether the most recent `render` call skipped the frame because no
+    /// surface texture was acquired.
+    frame_skipped: bool,
 }
 
 impl WgpuRenderer {
@@ -385,6 +388,7 @@ impl WgpuRenderer {
             blur_uniform_stride,
             blur_uniform_bind_group,
             frame_pass_count: Cell::new(0),
+            frame_skipped: false,
         }
     }
 
@@ -574,6 +578,24 @@ impl WgpuRenderer {
     /// ```
     pub fn take_image_wakeup(&self) -> bool {
         self.image_loader.take_wakeup()
+    }
+
+    /// Returns whether the most recent [`Renderer::render`] call skipped the
+    /// frame because no surface texture was acquired, and clears the flag.
+    ///
+    /// A skipped frame presented nothing, so the application retries it after
+    /// a delay instead of requesting the next redraw immediately.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui_render::WgpuRenderer;
+    ///
+    /// let mut renderer = WgpuRenderer::new();
+    /// assert!(!renderer.take_frame_skipped());
+    /// ```
+    pub fn take_frame_skipped(&mut self) -> bool {
+        std::mem::take(&mut self.frame_skipped)
     }
 
     /// Returns the earliest retry deadline of a failed file load, if any.
@@ -2981,6 +3003,7 @@ impl Renderer for WgpuRenderer {
         target: &WindowTarget,
         text: &mut dyn TextSystem,
     ) -> Result<(), RenderError> {
+        self.frame_skipped = false;
         let (width_px, height_px) = physical_size(target.size, target.scale)?;
         self.check_target_size(width_px, height_px)?;
 
@@ -3033,6 +3056,11 @@ impl Renderer for WgpuRenderer {
         );
         let Ok(Some(frame)) = acquired else {
             self.flush_uploads();
+            if matches!(acquired, Ok(None)) {
+                // The surface timeout skipped this frame; report it so the
+                // application retries instead of dropping the frame.
+                self.frame_skipped = true;
+            }
             return acquired.map(|_| ());
         };
         let Some(surface) = self.surfaces.get(&target.window) else {
