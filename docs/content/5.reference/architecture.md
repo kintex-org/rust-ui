@@ -1198,6 +1198,9 @@ other modules use safe wrappers.
   reused; stale IDs no longer resolve (`node`/`node_mut` yield
   `None`). `reset_tree` replaces the tree, keeps the generations and hands the
   old layout and accessibility nodes to the next frame round as pending removals.
+  It also retires the per-node size and scroll-metrics signals like
+  `release_node_slot` does and clears the published editor layout origins and
+  the sticky node count, so a second `mount_view` starts from clean state.
 - `handle_event(event: InputEvent) -> bool` (or `handle_event_at(event, now)`;
   `handle_event` delegates with `Instant::now()`) processes pointer, keyboard, IME, scroll,
   file drop, modifiers and window events in one `batch`. Capture handlers run

@@ -3234,6 +3234,25 @@ impl UiTree {
         self.scroll_lock_count = 0;
         self.event_dismissed.clear();
         self.shared.borrow_mut().scroll_lock_count = 0;
+        // Retire the per-node signals like release_node_slot does; the nodes
+        // they belong to are gone, so nothing may keep reading them.
+        {
+            let mut shared = self.shared.borrow_mut();
+            self.retired_signals.extend(
+                shared
+                    .scroll_metrics_signals
+                    .drain()
+                    .map(|(_, signal)| signal.entity_id()),
+            );
+            self.retired_signals.extend(
+                shared
+                    .size_signals
+                    .drain()
+                    .map(|(_, signal)| signal.entity_id()),
+            );
+            shared.layout_origins.clear();
+        }
+        self.sticky_node_count = 0;
         let next_pipeline = self.pipeline.reset_for_new_tree();
         self.pipeline = next_pipeline;
         self.force_frame = true;
@@ -8970,6 +8989,38 @@ mod tests {
             "node slot storage must reuse removed slots, got {} slots",
             tree.nodes.len()
         );
+    }
+
+    #[test]
+    fn reset_tree_retires_node_signals_and_clears_layout_state() {
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div().child(div()));
+        let child = tree.node(root).unwrap().children()[0];
+        // A frame would publish these per-node signals and layout state.
+        let handle = tree.handle();
+        let _size = handle.size_signal(child);
+        let _metrics = handle.scroll_metrics(child);
+        tree.shared
+            .borrow_mut()
+            .layout_origins
+            .insert(child, Affine::IDENTITY);
+        set_test_node(
+            &mut tree,
+            child,
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            sticky_style(),
+        );
+        assert_eq!(tree.sticky_node_count, 1);
+        // Mounting a new document root resets the whole tree.
+        tree.mount_view(div());
+        let shared = tree.shared.borrow();
+        assert!(shared.size_signals.is_empty());
+        assert!(shared.scroll_metrics_signals.is_empty());
+        assert!(shared.layout_origins.is_empty());
+        drop(shared);
+        assert_eq!(tree.sticky_node_count, 0);
+        // Both signals were retired for release like release_node_slot does.
+        assert_eq!(tree.retired_signals.len(), 2);
     }
 
     /// Reference implementation of the hit test before the fast path: every
