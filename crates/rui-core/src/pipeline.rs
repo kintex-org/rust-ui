@@ -2968,7 +2968,10 @@ fn measure_node(
 ///
 /// Single-line editors (role `TextInput`) never wrap; multi-line editors wrap
 /// at the available width. `MinContent` shapes at width zero, which yields the
-/// longest unbreakable word, mirroring the text-node convention.
+/// longest unbreakable word, mirroring the text-node convention. The
+/// measurement leaves the live editor's own width untouched when the editor
+/// supports non-mutating measurement, so a flex row asking several widths does
+/// not reshape the whole buffer per width.
 fn measure_editor(editor: &EditorHandle, node: &Node, available: AvailableSpace) -> Size {
     let single_line = is_single_line(node);
     let width = match (single_line, available) {
@@ -2985,6 +2988,9 @@ fn measure_editor(editor: &EditorHandle, node: &Node, available: AvailableSpace)
     }
     editor.set_alignment(node.computed_style.text_align);
     editor.set_wrap(!single_line);
+    if let Some(size) = editor.measure(width) {
+        return size;
+    }
     editor.set_width(width);
     editor
         .layout()
@@ -6369,5 +6375,109 @@ mod tests {
             assert_eq!(lookup.find(byte), scan(&ranges, byte), "byte {byte}");
         }
         assert_eq!(SpanLookup::new(&[]).find(0), None);
+    }
+
+    /// Editor that records how the pipeline measures it.
+    struct MeasureEditor {
+        log: Rc<std::cell::RefCell<MeasureLog>>,
+        style: TextStyle,
+    }
+
+    #[derive(Default)]
+    struct MeasureLog {
+        measured_widths: Vec<Option<f32>>,
+        set_width_calls: usize,
+        layout_calls: usize,
+    }
+
+    impl crate::traits::TextEditor for MeasureEditor {
+        fn text(&self) -> &str {
+            ""
+        }
+
+        fn set_text(&mut self, _text: &str) {}
+
+        fn selection(&self) -> TextSelection {
+            TextSelection::default()
+        }
+
+        fn set_selection(&mut self, _selection: TextSelection) {}
+
+        fn move_cursor(&mut self, _movement: crate::traits::CursorMovement, _extend: bool) {}
+
+        fn insert_text(&mut self, _text: &str) {}
+
+        fn delete_backward(&mut self, _granularity: crate::traits::DeleteGranularity) {}
+
+        fn delete_forward(&mut self, _granularity: crate::traits::DeleteGranularity) {}
+
+        fn set_preedit(&mut self, _preedit: Option<crate::traits::Preedit>) {}
+
+        fn preedit(&self) -> Option<&crate::traits::Preedit> {
+            None
+        }
+
+        fn undo(&mut self) {}
+
+        fn redo(&mut self) {}
+
+        fn select_all(&mut self) {}
+
+        fn set_style(&mut self, style: TextStyle) {
+            self.style = style;
+        }
+
+        fn style(&self) -> &TextStyle {
+            &self.style
+        }
+
+        fn set_width(&mut self, _width: Option<f32>) {
+            self.log.borrow_mut().set_width_calls += 1;
+        }
+
+        fn width(&self) -> Option<f32> {
+            None
+        }
+
+        fn layout(&self) -> Option<Rc<dyn TextLayout>> {
+            self.log.borrow_mut().layout_calls += 1;
+            None
+        }
+
+        fn selected_text(&self) -> String {
+            String::new()
+        }
+
+        fn select_at(&mut self, _point: Point, _mode: crate::traits::SelectionMode) {}
+
+        fn measure(&self, width: Option<f32>) -> Option<Size> {
+            self.log.borrow_mut().measured_widths.push(width);
+            Some(Size::new(42.0, 20.0))
+        }
+    }
+
+    #[test]
+    fn measure_editor_prefers_non_mutating_measurement() {
+        let log = Rc::new(std::cell::RefCell::new(MeasureLog::default()));
+        let handle: EditorHandle = Rc::new(std::cell::RefCell::new(Box::new(MeasureEditor {
+            log: Rc::clone(&log),
+            style: TextStyle::new(16.0, Rgba::BLACK),
+        })));
+        let mut tree = UiTree::new();
+        let id = tree.create_node(NodeKind::Element {
+            tag: Cow::Borrowed("div"),
+        });
+        tree.node_mut(id).unwrap().role = Some(AccessRole::TextInput);
+        tree.set_editor(id, Some(Rc::clone(&handle)));
+        let node = tree.node(id).unwrap();
+        let size = measure_editor(&handle, node, AvailableSpace::MinContent);
+        assert_eq!(size, Size::new(42.0, 20.0));
+        let log = log.borrow();
+        assert_eq!(log.measured_widths, vec![Some(0.0)]);
+        assert_eq!(
+            log.set_width_calls, 0,
+            "measuring moved the live editor's width"
+        );
+        assert_eq!(log.layout_calls, 0, "measuring shaped the live editor");
     }
 }

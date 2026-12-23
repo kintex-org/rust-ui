@@ -27,7 +27,8 @@ use parley::style::{
     FontFamily, FontStyle as ParleyFontStyle, FontWeight, GenericFamily,
     LineHeight as ParleyLineHeight, OverflowWrap, StyleProperty, TextWrapMode, WhiteSpaceCollapse,
 };
-use rui_core::geom::Point;
+use rui_core::geom::{Point, Size};
+use rui_core::hash::FastMap;
 use rui_core::traits::{
     CursorMovement, DeleteGranularity, Preedit, SelectionMode, TextEditor, TextLayout,
     TextSelection, TextStyle,
@@ -101,6 +102,12 @@ struct DeleteContext {
 /// Mutable editor state behind the `RefCell`.
 struct EditorInner {
     editor: PlainEditor<Rgba>,
+    /// Separate editor shaped only for intrinsic measurement, so measuring at
+    /// another width never reshapes the live editor.
+    measurement: PlainEditor<Rgba>,
+    /// Measured sizes by requested width, valid until the shaped content
+    /// changes (see `invalidate_shape`).
+    measured: FastMap<Option<u32>, Size>,
     /// Wrap width requested by the caller.
     width: Option<f32>,
     /// Width currently set on the parley editor, see `apply_width`.
@@ -131,11 +138,7 @@ impl EditorInner {
     /// made each keystroke in a single-line field shape the text repeatedly.
     /// Left-aligned text that never wraps looks the same at any width.
     fn apply_width(&mut self) {
-        let width = if !self.wrap && self.align == TextAlign::Left {
-            None
-        } else {
-            self.width
-        };
+        let width = effective_width(self.wrap, self.align, self.width);
         if self.applied_width != width {
             self.applied_width = width;
             self.editor.set_width(width);
@@ -149,10 +152,23 @@ impl EditorInner {
         self.cached = None;
     }
 
-    /// Drops the converted layout cache; called wherever the shaped content,
-    /// style, alignment, or wrap mode changes.
+    /// Drops the converted layout cache and the intrinsic measurements;
+    /// called wherever the shaped content, style, alignment, or wrap mode
+    /// changes.
     fn invalidate_shape(&mut self) {
         self.cached = None;
+        self.measured.clear();
+    }
+}
+
+/// Returns the width parley shapes at for a requested width: left-aligned
+/// text that never wraps looks the same at any width, so the width is
+/// dropped there.
+fn effective_width(wrap: bool, align: TextAlign, width: Option<f32>) -> Option<f32> {
+    if !wrap && align == TextAlign::Left {
+        None
+    } else {
+        width
     }
 }
 
@@ -217,10 +233,17 @@ impl ParleyEditor {
         ));
         styles.insert(StyleProperty::TextWrapMode(TextWrapMode::Wrap));
         styles.insert(StyleProperty::OverflowWrap(OverflowWrap::BreakWord));
+        // The measurement editor mirrors the live buffer and styles on every
+        // use; it only needs the same shaping defaults (scale 1.0, no
+        // quantization).
+        let mut measurement = PlainEditor::new(16.0);
+        measurement.set_quantize(false);
         Self {
             fonts,
             inner: RefCell::new(EditorInner {
                 editor,
+                measurement,
+                measured: FastMap::default(),
                 width: None,
                 applied_width: None,
                 align: TextAlign::Left,
@@ -874,6 +897,52 @@ impl TextEditor for ParleyEditor {
         let shaped: Rc<dyn TextLayout> = Rc::new(shaped_from_layout(layout, text, &mut fonts));
         inner.cached = Some(Rc::clone(&shaped));
         Some(shaped)
+    }
+
+    fn measure(&self, width: Option<f32>) -> Option<Size> {
+        let mut fonts = self.fonts.borrow_mut();
+        let mut inner = self.inner.borrow_mut();
+        let key = width.map(f32::to_bits);
+        if let Some(size) = inner.measured.get(&key) {
+            return Some(*size);
+        }
+        let (font_cx, layout_cx) = fonts.contexts();
+        // Shape a dedicated measurement editor that mirrors the live buffer
+        // (including an active preedit and password obscuring) and styles at
+        // the requested width. The live editor keeps its own width and
+        // layout, so measuring never reshapes it. The preedit underline is
+        // not mirrored: it is a decoration and does not affect metrics.
+        let effective = effective_width(inner.wrap, inner.align, width);
+        {
+            let EditorInner {
+                editor,
+                measurement,
+                align,
+                ..
+            } = &mut *inner;
+            measurement.set_text(editor.raw_text());
+            *measurement.edit_styles() = editor.get_styles().clone();
+            measurement.set_alignment(map_alignment(*align));
+            if effective == Some(0.0) {
+                // Min-content convention: measure the longest unbreakable
+                // word instead of breaking words apart at width zero.
+                measurement
+                    .edit_styles()
+                    .insert(StyleProperty::OverflowWrap(OverflowWrap::Normal));
+            }
+            measurement.set_width(effective);
+            measurement.refresh_layout(font_cx, layout_cx);
+        }
+        let layout = inner.measurement.try_layout()?;
+        // Same size the converted layout reports: the layout width and the
+        // sum of the line heights.
+        let height = layout
+            .lines()
+            .map(|line| f64::from(line.metrics().line_height))
+            .sum::<f64>() as f32;
+        let size = Size::new(layout.width(), height);
+        inner.measured.insert(key, size);
+        Some(size)
     }
 
     fn selected_text(&self) -> String {
