@@ -1735,6 +1735,7 @@ fn stale_access_nodes(
     state: &RootState,
     subtree_ids: &[NodeId],
     hidden: &FastSet<NodeId>,
+    suppressed: &FastSet<NodeId>,
     focused: Option<NodeId>,
 ) -> FastSet<NodeId> {
     let mut stale = FastSet::default();
@@ -1743,8 +1744,12 @@ fn stale_access_nodes(
             continue;
         };
         let published = state.access_nodes.contains_key(id);
+        // Hidden and suppressed nodes are never published, so a node whose
+        // publication matches its exclusion is unchanged; comparing only
+        // against `hidden` would mark every suppressed node stale each frame.
+        let excluded = hidden.contains(id) || suppressed.contains(id);
         let changed = node.dirty.intersects(DirtyFlags::ACCESS)
-            || published == hidden.contains(id)
+            || published == excluded
             || focused == Some(*id)
             || state.last_access_focus == Some(*id)
             || node.editor.is_some()
@@ -1778,7 +1783,7 @@ fn update_access(
     let mut update = AccessUpdate::new();
     let hidden = hidden_access_nodes(tree, root);
     let suppressed = suppressed_access_nodes(tree, root, &hidden);
-    let stale = stale_access_nodes(tree, state, subtree_ids, &hidden, focused);
+    let stale = stale_access_nodes(tree, state, subtree_ids, &hidden, &suppressed, focused);
     let mut run_owners = FastSet::default();
     // Ancestors of the current node with the visual offsets accumulated for
     // their children. `subtree_ids` is in document order, so the parent of
@@ -2645,6 +2650,9 @@ thread_local! {
     /// Key rebuilds for plain text nodes in `refresh_text_layouts`; the
     /// static-content fast path must not take this path when nothing changed.
     static TEXT_KEY_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Access node builds in `build_access_node`; tests use the counter to
+    /// prove suppressed nodes do not stale their ancestors in every frame.
+    static ACCESS_NODE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Lists the inline nodes of a rich text in document order.
@@ -5291,6 +5299,8 @@ fn build_access_node(
     hidden: &FastSet<NodeId>,
     suppressed: &FastSet<NodeId>,
 ) -> AccessNode {
+    #[cfg(test)]
+    ACCESS_NODE_BUILDS.with(|count| count.set(count.get() + 1));
     let role = node.resolved_role();
     let mut access = AccessNode::new(id, role);
     let attrs = node.attributes();
@@ -6385,6 +6395,65 @@ mod tests {
         content.set(String::from("abc"));
         assert_eq!(frame(&mut tree), 1, "a new text computes once");
         assert_eq!(tree.node(run).unwrap().bounds.origin.x, 30.0);
+    }
+
+    #[test]
+    fn suppressed_rich_text_nodes_do_not_stale_their_ancestors() {
+        let content = crate::reactive::signal(String::from("wrapped link words"));
+        let link_ref = crate::NodeRef::new();
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(
+            crate::view::rich_text()
+                .child(crate::view::text("Read "))
+                .child(
+                    div()
+                        .role(crate::access::AccessRole::Link)
+                        .node_ref(link_ref.clone())
+                        .child(crate::view::text(move || content.get())),
+                ),
+        );
+        let mut layout = CountingLayout::default();
+        let mut text = MonoText::default();
+        let mut frame = |tree: &mut UiTree| {
+            let before = ACCESS_NODE_BUILDS.with(std::cell::Cell::get);
+            let mut services = FrameServices::new(&mut layout, &mut text);
+            let output = tree.frame(&mut services, Size::new(400.0, 200.0), 1.0, Instant::now());
+            (
+                output,
+                ACCESS_NODE_BUILDS.with(std::cell::Cell::get) - before,
+            )
+        };
+        let (first, _) = frame(&mut tree);
+        // The link publishes with its combined text; the text leaf inside it
+        // is suppressed and never published.
+        let link = link_ref.id().expect("link bound");
+        let published: FastSet<NodeId> = first.a11y.nodes.iter().map(|node| node.id).collect();
+        assert!(published.contains(&link), "the link is published");
+        let link_text = tree.node(link).unwrap().children()[0];
+        assert!(
+            !published.contains(&link_text),
+            "the text leaf inside the link is suppressed"
+        );
+        // A working frame that changes nothing about accessibility must not
+        // rebuild the ancestors of the suppressed leaf.
+        tree.mark_node_dirty(root, DirtyFlags::PAINT);
+        let (second, builds) = frame(&mut tree);
+        assert_eq!(
+            builds, 0,
+            "a suppressed node does not stale its ancestors in a working frame"
+        );
+        assert!(second.a11y.is_empty());
+        // A text change inside the link still republishes the link's label.
+        content.set(String::from("changed words"));
+        let (third, builds) = frame(&mut tree);
+        assert!(builds >= 1, "a text change rebuilds the link");
+        let label = third
+            .a11y
+            .nodes
+            .iter()
+            .find(|node| node.id == link)
+            .and_then(|node| node.label.clone());
+        assert_eq!(label.as_deref(), Some("changed words"));
     }
 
     #[test]
