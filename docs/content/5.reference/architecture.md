@@ -969,6 +969,12 @@ Platform-neutral input types:
   Redraw requests of an occluded window are held back and delivered at most
   every 250 ms, so frame-driven runs (such as `RUI_SMOKE_FRAMES`) still
   terminate.
+  On macOS 14 and later a `CADisplayLink` paces the redraws of a visible
+  window: a redraw that is requested within one display interval of the last
+  one waits for the next tick instead of blocking the UI thread in the
+  swapchain. The first redraw after a pause is delivered at once, and the link
+  is paused while nothing asks for a redraw. The 250 ms deadline also covers a
+  link that stops ticking. Other systems deliver redraws immediately.
 - `WindowCommand`: `StartDrag`, `Resize(ResizeEdge)` with the eight directions
   `Top`, `TopRight`, `Right`, `BottomRight`, `Bottom`, `BottomLeft`, `Left`,
   `TopLeft`, `Minimize`, `ToggleMaximize`, `Close`, `SetTitle(String)`,
