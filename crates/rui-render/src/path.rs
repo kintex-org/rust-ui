@@ -7,10 +7,11 @@
 //!
 //! # Cache key
 //!
-//! The cache key hashes the path commands, fill brush, stroke, and the scale
-//! factor. Rasterization happens at physical pixel resolution (`scale`), so the
-//! same logical path at different window scales produces different cache
-//! entries.
+//! The cache key hashes the path commands relative to the floored padding
+//! bounds origin, quantized to a sixteenth of a physical pixel, plus the fill
+//! brush, stroke, scale, and bitmap size. The absolute position contributes
+//! nothing, so translating a path by whole pixels reuses the cached bitmap and
+//! subpixel drift below the quantization step does not rasterize anew.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -33,6 +34,11 @@ const MAX_PATH_DIMENSION: u32 = 4096;
 /// Miter limit of stroked paths, matching the tiny-skia stroke.
 const PATH_MITER_LIMIT: f32 = 4.0;
 
+/// Subpixel grid of the cache key in physical pixels: hashed positions are
+/// quantized to `1 / SUBPIXEL_GRID`, so the bitmap is reused within half a
+/// grid step of subpixel drift.
+const SUBPIXEL_GRID: f32 = 16.0;
+
 /// Memory for bitmaps of paths that are not on screen.
 const PATH_CACHE_BYTES: usize = 32 << 20;
 
@@ -43,14 +49,6 @@ const PATH_ENTRY_BYTES: usize = 512;
 pub(crate) struct PathCacheEntry {
     /// Rasterized RGBA8 bitmap (straight alpha), shared for texture upload.
     pub image: Arc<Image>,
-    /// Logical width of the path bounds.
-    pub logical_width: f32,
-    /// Logical height of the path bounds.
-    pub logical_height: f32,
-    /// Logical x offset of the bounds origin.
-    pub origin_x: f32,
-    /// Logical y offset of the bounds origin.
-    pub origin_y: f32,
 }
 
 /// CPU-side cache of rasterized path bitmaps.
@@ -84,6 +82,24 @@ impl PathCache {
     }
 }
 
+/// Raster plan of a path primitive: where the bitmap is drawn, how large it
+/// is, and the cache key of its content.
+pub(crate) struct PathRasterPlan {
+    /// Cache key of the origin-relative, quantized content.
+    pub key: u64,
+    /// Logical x offset where the bitmap is drawn.
+    pub origin_x: f32,
+    /// Logical y offset where the bitmap is drawn.
+    pub origin_y: f32,
+    /// Bitmap width in physical pixels.
+    pub width: u32,
+    /// Bitmap height in physical pixels.
+    pub height: u32,
+    /// Bitmap origin in path pixel space (commands times `scale`).
+    origin_px: (f32, f32),
+    scale: f32,
+}
+
 /// Bounds over all points of the path commands, or `None` when the path has
 /// no points or a non-finite coordinate.
 pub(crate) fn command_bounds(commands: &[PathCommand]) -> Option<[f32; 4]> {
@@ -113,25 +129,6 @@ pub(crate) fn command_bounds(commands: &[PathCommand]) -> Option<[f32; 4]> {
     }
 }
 
-/// Adds `pad` to every side of `bounds` and returns `None` when the padded
-/// bounds are empty.
-///
-/// The padding is added before the emptiness check so that a lone horizontal
-/// or vertical line with a stroke still has bounds.
-pub(crate) fn pad_bounds(bounds: [f32; 4], pad: f32) -> Option<[f32; 4]> {
-    let padded = [
-        bounds[0] - pad,
-        bounds[1] - pad,
-        bounds[2] + pad,
-        bounds[3] + pad,
-    ];
-    if padded[2] > padded[0] && padded[3] > padded[1] {
-        Some(padded)
-    } else {
-        None
-    }
-}
-
 /// Padding a stroke adds around the path bounds, in the units of the stroke
 /// width.
 ///
@@ -151,42 +148,137 @@ pub(crate) fn stroke_pad(stroke: &Stroke) -> f32 {
     join.max(cap)
 }
 
-/// Computes the cache key for a path primitive at a given scale.
-pub(crate) fn path_cache_key(primitive: &PathPrimitive, scale: f32) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    scale.to_bits().hash(&mut hasher);
-    for command in &primitive.commands {
-        hash_path_command(command, &mut hasher);
-    }
-    hash_brush(&primitive.fill, &mut hasher);
-    if let Some(stroke) = &primitive.stroke {
-        hash_stroke(stroke, &mut hasher);
+/// Adds `pad` to every side of `bounds` and returns `None` when the padded
+/// bounds are empty.
+///
+/// The padding is added before the emptiness check so that a lone horizontal
+/// or vertical line with a stroke still has bounds.
+pub(crate) fn pad_bounds(bounds: [f32; 4], pad: f32) -> Option<[f32; 4]> {
+    let padded = [
+        bounds[0] - pad,
+        bounds[1] - pad,
+        bounds[2] + pad,
+        bounds[3] + pad,
+    ];
+    if padded[2] > padded[0] && padded[3] > padded[1] {
+        Some(padded)
     } else {
-        0u8.hash(&mut hasher);
+        None
     }
-    hasher.finish()
 }
 
-fn hash_path_command(command: &PathCommand, hasher: &mut DefaultHasher) {
+/// Quantizes `value` to the nearest multiple of `1 / SUBPIXEL_GRID`.
+fn quantize_subpixel(value: f32) -> f32 {
+    let quantized = (value * SUBPIXEL_GRID).round() / SUBPIXEL_GRID;
+    // Normalize -0.0 so equal positions hash equally.
+    if quantized == 0.0 { 0.0 } else { quantized }
+}
+
+/// Anchors the span `[min, max]` at the floored minimum and returns the
+/// origin and the width in pixels.
+fn anchor_span(min: f32, max: f32) -> (f32, u32) {
+    let origin = min.floor();
+    let width = ((max - origin).ceil() as u32).max(1);
+    (origin, width)
+}
+
+/// Plans the rasterization of a path primitive.
+///
+/// The bitmap is anchored at the floored padded bounds origin, so translating
+/// the path by whole pixels leaves the content and the cache key unchanged.
+///
+/// Returns `None` when the path is empty, has no fill and no stroke, has a
+/// non-finite coordinate, or exceeds the maximum bitmap dimension.
+pub(crate) fn plan_path_raster(primitive: &PathPrimitive, scale: f32) -> Option<PathRasterPlan> {
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    if primitive.commands.is_empty() {
+        return None;
+    }
+    if primitive.fill.is_none() && primitive.stroke.is_none() {
+        return None;
+    }
+
+    let raw = command_bounds(&primitive.commands)?;
+    // One physical pixel of margin for antialiasing on every side.
+    let pad = primitive
+        .stroke
+        .as_ref()
+        .map(|stroke| stroke_pad(stroke) * scale)
+        .unwrap_or(0.0)
+        + 1.0;
+    let [left, top, right, bottom] = pad_bounds(
+        [
+            raw[0] * scale,
+            raw[1] * scale,
+            raw[2] * scale,
+            raw[3] * scale,
+        ],
+        pad,
+    )?;
+    if !left.is_finite() || !top.is_finite() || !right.is_finite() || !bottom.is_finite() {
+        return None;
+    }
+
+    let (origin_px, width, height) = {
+        let (full_x, full_width) = anchor_span(left, right);
+        let (full_y, full_height) = anchor_span(top, bottom);
+        if full_width > MAX_PATH_DIMENSION || full_height > MAX_PATH_DIMENSION {
+            return None;
+        }
+        ((full_x, full_y), full_width, full_height)
+    };
+
+    let mut hasher = DefaultHasher::new();
+    scale.to_bits().hash(&mut hasher);
+    width.hash(&mut hasher);
+    height.hash(&mut hasher);
+    for command in &primitive.commands {
+        hash_path_command(command, origin_px, scale, &mut hasher);
+    }
+    hash_brush(&primitive.fill, origin_px, scale, &mut hasher);
+    match &primitive.stroke {
+        Some(stroke) => hash_stroke(stroke, &mut hasher),
+        None => 0u8.hash(&mut hasher),
+    }
+
+    Some(PathRasterPlan {
+        key: hasher.finish(),
+        origin_x: origin_px.0 / scale,
+        origin_y: origin_px.1 / scale,
+        width,
+        height,
+        origin_px,
+        scale,
+    })
+}
+
+fn hash_path_command(
+    command: &PathCommand,
+    origin: (f32, f32),
+    scale: f32,
+    hasher: &mut DefaultHasher,
+) {
     match command {
         PathCommand::MoveTo(p) => {
             0u8.hash(hasher);
-            hash_point(p, hasher);
+            hash_point(p, origin, scale, hasher);
         }
         PathCommand::LineTo(p) => {
             1u8.hash(hasher);
-            hash_point(p, hasher);
+            hash_point(p, origin, scale, hasher);
         }
         PathCommand::QuadTo(c, p) => {
             2u8.hash(hasher);
-            hash_point(c, hasher);
-            hash_point(p, hasher);
+            hash_point(c, origin, scale, hasher);
+            hash_point(p, origin, scale, hasher);
         }
         PathCommand::CubicTo(c0, c1, p) => {
             3u8.hash(hasher);
-            hash_point(c0, hasher);
-            hash_point(c1, hasher);
-            hash_point(p, hasher);
+            hash_point(c0, origin, scale, hasher);
+            hash_point(c1, origin, scale, hasher);
+            hash_point(p, origin, scale, hasher);
         }
         PathCommand::Close => {
             4u8.hash(hasher);
@@ -194,12 +286,18 @@ fn hash_path_command(command: &PathCommand, hasher: &mut DefaultHasher) {
     }
 }
 
-fn hash_point(point: &Point, hasher: &mut DefaultHasher) {
-    point.x.to_bits().hash(hasher);
-    point.y.to_bits().hash(hasher);
+/// Hashes the point relative to the bitmap origin, quantized to the subpixel
+/// grid, so whole-pixel translations and small subpixel drift keep the key.
+fn hash_point(point: &Point, origin: (f32, f32), scale: f32, hasher: &mut DefaultHasher) {
+    quantize_subpixel(point.x * scale - origin.0)
+        .to_bits()
+        .hash(hasher);
+    quantize_subpixel(point.y * scale - origin.1)
+        .to_bits()
+        .hash(hasher);
 }
 
-fn hash_brush(brush: &Option<Brush>, hasher: &mut DefaultHasher) {
+fn hash_brush(brush: &Option<Brush>, origin: (f32, f32), scale: f32, hasher: &mut DefaultHasher) {
     match brush {
         None => 0u8.hash(hasher),
         Some(Brush::Solid(color)) => {
@@ -208,8 +306,8 @@ fn hash_brush(brush: &Option<Brush>, hasher: &mut DefaultHasher) {
         }
         Some(Brush::LinearGradient(gradient)) => {
             2u8.hash(hasher);
-            hash_point(&gradient.start, hasher);
-            hash_point(&gradient.end, hasher);
+            hash_point(&gradient.start, origin, scale, hasher);
+            hash_point(&gradient.end, origin, scale, hasher);
             for stop in &gradient.stops {
                 stop.offset.to_bits().hash(hasher);
                 hash_rgba(&stop.color, hasher);
@@ -233,28 +331,34 @@ fn hash_stroke(stroke: &Stroke, hasher: &mut DefaultHasher) {
     (stroke.line_join as u8).hash(hasher);
 }
 
-/// Builds a `tiny-skia` path from scene path commands, scaled by `scale`.
-fn build_tiny_skia_path(commands: &[PathCommand], scale: f32) -> Option<Path> {
+/// Builds a `tiny-skia` path from scene path commands, scaled by `scale` and
+/// translated by `-origin` (in path pixel space).
+fn build_tiny_skia_path(commands: &[PathCommand], scale: f32, origin: (f32, f32)) -> Option<Path> {
     let mut builder = PathBuilder::new();
     for command in commands {
         match command {
             PathCommand::MoveTo(p) => {
-                builder.move_to(p.x * scale, p.y * scale);
+                builder.move_to(p.x * scale - origin.0, p.y * scale - origin.1);
             }
             PathCommand::LineTo(p) => {
-                builder.line_to(p.x * scale, p.y * scale);
+                builder.line_to(p.x * scale - origin.0, p.y * scale - origin.1);
             }
             PathCommand::QuadTo(c, p) => {
-                builder.quad_to(c.x * scale, c.y * scale, p.x * scale, p.y * scale);
+                builder.quad_to(
+                    c.x * scale - origin.0,
+                    c.y * scale - origin.1,
+                    p.x * scale - origin.0,
+                    p.y * scale - origin.1,
+                );
             }
             PathCommand::CubicTo(c0, c1, p) => {
                 builder.cubic_to(
-                    c0.x * scale,
-                    c0.y * scale,
-                    c1.x * scale,
-                    c1.y * scale,
-                    p.x * scale,
-                    p.y * scale,
+                    c0.x * scale - origin.0,
+                    c0.y * scale - origin.1,
+                    c1.x * scale - origin.0,
+                    c1.y * scale - origin.1,
+                    p.x * scale - origin.0,
+                    p.y * scale - origin.1,
                 );
             }
             PathCommand::Close => {
@@ -265,16 +369,23 @@ fn build_tiny_skia_path(commands: &[PathCommand], scale: f32) -> Option<Path> {
     builder.finish()
 }
 
-/// Converts a scene brush to a tiny-skia paint, scaled by `scale`.
-fn brush_to_paint(brush: &Brush, scale: f32) -> Paint<'static> {
+/// Converts a scene brush to a tiny-skia paint, scaled by `scale` and
+/// translated by `-origin` (in path pixel space).
+fn brush_to_paint(brush: &Brush, scale: f32, origin: (f32, f32)) -> Paint<'static> {
     let mut paint = Paint::default();
     match brush {
         Brush::Solid(color) => {
             paint.set_color(rgba_to_color(color));
         }
         Brush::LinearGradient(gradient) => {
-            let start = SkiaPoint::from_xy(gradient.start.x * scale, gradient.start.y * scale);
-            let end = SkiaPoint::from_xy(gradient.end.x * scale, gradient.end.y * scale);
+            let start = SkiaPoint::from_xy(
+                gradient.start.x * scale - origin.0,
+                gradient.start.y * scale - origin.1,
+            );
+            let end = SkiaPoint::from_xy(
+                gradient.end.x * scale - origin.0,
+                gradient.end.y * scale - origin.1,
+            );
             let stops: Vec<tiny_skia::GradientStop> = gradient
                 .stops
                 .iter()
@@ -322,58 +433,27 @@ fn to_skia_join(join: LineJoin) -> SkiaLineJoin {
     }
 }
 
-/// Rasterizes a path primitive into an RGBA8 image at the given scale.
+/// Rasterizes a path primitive planned by [`plan_path_raster`] into an RGBA8
+/// image.
 ///
-/// Returns `None` when the path is empty, has no fill and no stroke, or exceeds
-/// the maximum bitmap dimension.
-pub(crate) fn rasterize_path(primitive: &PathPrimitive, scale: f32) -> Option<PathCacheEntry> {
-    if !scale.is_finite() || scale <= 0.0 {
-        return None;
-    }
-    if primitive.commands.is_empty() {
-        return None;
-    }
-    if primitive.fill.is_none() && primitive.stroke.is_none() {
-        return None;
-    }
-
-    let raw = command_bounds(&primitive.commands)?;
-    // One physical pixel of margin for antialiasing on every side.
-    let pad = primitive
-        .stroke
-        .as_ref()
-        .map(|stroke| stroke_pad(stroke) * scale)
-        .unwrap_or(0.0)
-        + 1.0;
-    let [left, top, right, bottom] = pad_bounds(
-        [
-            raw[0] * scale,
-            raw[1] * scale,
-            raw[2] * scale,
-            raw[3] * scale,
-        ],
-        pad,
-    )?;
-
-    let path = build_tiny_skia_path(&primitive.commands, scale)?;
-    let min_x = left.floor();
-    let min_y = top.floor();
-    let max_x = right.ceil();
-    let max_y = bottom.ceil();
-
-    let width = (max_x - min_x).max(1.0) as u32;
-    let height = (max_y - min_y).max(1.0) as u32;
-    if width > MAX_PATH_DIMENSION || height > MAX_PATH_DIMENSION {
-        return None;
-    }
-
-    let mut pixmap = Pixmap::new(width, height)?;
-    let transform = Transform::from_translate(-min_x, -min_y);
+/// Returns `None` when the pixmap allocation fails or the path builds empty.
+pub(crate) fn rasterize_path(
+    primitive: &PathPrimitive,
+    plan: &PathRasterPlan,
+) -> Option<PathCacheEntry> {
+    let path = build_tiny_skia_path(&primitive.commands, plan.scale, plan.origin_px)?;
+    let mut pixmap = Pixmap::new(plan.width, plan.height)?;
 
     if let Some(fill) = &primitive.fill {
-        let mut paint = brush_to_paint(fill, scale);
+        let mut paint = brush_to_paint(fill, plan.scale, plan.origin_px);
         paint.anti_alias = true;
-        pixmap.fill_path(&path, &paint, FillRule::Winding, transform, None);
+        pixmap.fill_path(
+            &path,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
     }
 
     if let Some(stroke) = &primitive.stroke
@@ -384,23 +464,19 @@ pub(crate) fn rasterize_path(primitive: &PathPrimitive, scale: f32) -> Option<Pa
         paint.set_color(rgba_to_color(&stroke.color));
         paint.anti_alias = true;
         let skia_stroke = SkiaStroke {
-            width: stroke.width * scale,
+            width: stroke.width * plan.scale,
             miter_limit: PATH_MITER_LIMIT,
             line_cap: to_skia_cap(stroke.line_cap),
             line_join: to_skia_join(stroke.line_join),
             dash: None,
         };
-        pixmap.stroke_path(&path, &paint, &skia_stroke, transform, None);
+        pixmap.stroke_path(&path, &paint, &skia_stroke, Transform::identity(), None);
     }
 
     // tiny-skia stores premultiplied RGBA; convert to straight alpha.
     let data = pixmap.take_demultiplied();
     Some(PathCacheEntry {
-        image: Arc::new(Image::new(width, height, data)),
-        logical_width: width as f32 / scale,
-        logical_height: height as f32 / scale,
-        origin_x: min_x / scale,
-        origin_y: min_y / scale,
+        image: Arc::new(Image::new(plan.width, plan.height, data)),
     })
 }
 
@@ -423,25 +499,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn rasterize_filled_triangle() {
-        let entry = rasterize_path(&triangle(), 1.0).expect("triangle rasterizes");
-        assert!(entry.image.width >= 10);
-        assert!(entry.image.height >= 10);
-        assert_eq!(
-            entry.image.data.len(),
-            (entry.image.width * entry.image.height * 4) as usize
-        );
-        // Center pixel should be red.
-        let cx = (entry.image.width / 2) as usize;
-        let cy = (entry.image.height / 3) as usize;
-        let offset = (cy * entry.image.width as usize + cx) * 4;
-        assert!(entry.image.data[offset] > 200, "expected red fill");
-    }
-
-    #[test]
-    fn rasterize_stroked_line() {
-        let primitive = PathPrimitive {
+    fn stroked_line() -> PathPrimitive {
+        PathPrimitive {
             commands: vec![
                 PathCommand::MoveTo(Point::new(0.0, 5.0)),
                 PathCommand::LineTo(Point::new(20.0, 5.0)),
@@ -453,14 +512,75 @@ mod tests {
                 line_cap: LineCap::Round,
                 line_join: LineJoin::Round,
             }),
-        };
-        let entry = rasterize_path(&primitive, 1.0).expect("line rasterizes");
+        }
+    }
+
+    /// Returns a copy of `primitive` translated by (`dx`, `dy`), gradient
+    /// points included.
+    fn translated(primitive: &PathPrimitive, dx: f32, dy: f32) -> PathPrimitive {
+        let mut moved = primitive.clone();
+        for command in &mut moved.commands {
+            match command {
+                PathCommand::MoveTo(p) | PathCommand::LineTo(p) => {
+                    p.x += dx;
+                    p.y += dy;
+                }
+                PathCommand::QuadTo(c, p) => {
+                    c.x += dx;
+                    c.y += dy;
+                    p.x += dx;
+                    p.y += dy;
+                }
+                PathCommand::CubicTo(c0, c1, p) => {
+                    c0.x += dx;
+                    c0.y += dy;
+                    c1.x += dx;
+                    c1.y += dy;
+                    p.x += dx;
+                    p.y += dy;
+                }
+                PathCommand::Close => {}
+            }
+        }
+        if let Some(Brush::LinearGradient(gradient)) = &mut moved.fill {
+            gradient.start.x += dx;
+            gradient.start.y += dy;
+            gradient.end.x += dx;
+            gradient.end.y += dy;
+        }
+        moved
+    }
+
+    fn alpha(image: &Image, x: u32, y: u32) -> u8 {
+        image.data[((y * image.width + x) * 4 + 3) as usize]
+    }
+
+    #[test]
+    fn rasterize_filled_triangle() {
+        let plan = plan_path_raster(&triangle(), 1.0).expect("triangle plans");
+        let entry = rasterize_path(&triangle(), &plan).expect("triangle rasterizes");
+        assert!(entry.image.width >= 10);
+        assert!(entry.image.height >= 10);
+        assert_eq!(
+            entry.image.data.len(),
+            (entry.image.width * entry.image.height * 4) as usize
+        );
+        // Center pixel should be red.
+        let cx = entry.image.width / 2;
+        let cy = entry.image.height / 3;
+        let offset = ((cy * entry.image.width + cx) * 4) as usize;
+        assert!(entry.image.data[offset] > 200, "expected red fill");
+    }
+
+    #[test]
+    fn rasterize_stroked_line() {
+        let plan = plan_path_raster(&stroked_line(), 1.0).expect("line plans");
+        let entry = rasterize_path(&stroked_line(), &plan).expect("line rasterizes");
         assert!(entry.image.width >= 20);
         // Middle of the line should have dark pixels.
-        let cx = (entry.image.width / 2) as usize;
-        let cy = (entry.image.height / 2) as usize;
-        let offset = (cy * entry.image.width as usize + cx) * 4;
-        assert!(entry.image.data[offset + 3] > 200, "expected opaque stroke");
+        let cx = entry.image.width / 2;
+        let cy = entry.image.height / 2;
+        assert!(alpha(&entry.image, cx, cy) > 200, "expected opaque stroke");
     }
 
     #[test]
@@ -470,7 +590,7 @@ mod tests {
             fill: Some(Brush::Solid(Rgba::BLACK)),
             stroke: None,
         };
-        assert!(rasterize_path(&primitive, 1.0).is_none());
+        assert!(plan_path_raster(&primitive, 1.0).is_none());
     }
 
     #[test]
@@ -480,14 +600,14 @@ mod tests {
             fill: None,
             stroke: None,
         };
-        assert!(rasterize_path(&primitive, 1.0).is_none());
+        assert!(plan_path_raster(&primitive, 1.0).is_none());
     }
 
     #[test]
     fn cache_key_distinguishes_scale() {
-        let key1 = path_cache_key(&triangle(), 1.0);
-        let key2 = path_cache_key(&triangle(), 2.0);
-        assert_ne!(key1, key2);
+        let key1 = plan_path_raster(&triangle(), 1.0).expect("plan");
+        let key2 = plan_path_raster(&triangle(), 2.0).expect("plan");
+        assert_ne!(key1.key, key2.key);
     }
 
     #[test]
@@ -495,19 +615,37 @@ mod tests {
         let red = triangle();
         let mut blue = triangle();
         blue.fill = Some(Brush::Solid(Rgba::new(0.0, 0.0, 1.0, 1.0)));
-        assert_ne!(path_cache_key(&red, 1.0), path_cache_key(&blue, 1.0));
+        let key1 = plan_path_raster(&red, 1.0).expect("plan");
+        let key2 = plan_path_raster(&blue, 1.0).expect("plan");
+        assert_ne!(key1.key, key2.key);
     }
 
     #[test]
     fn stroked_line_bounds_survive_the_emptiness_check() {
         // A lone horizontal line has zero height; the stroke padding is added
         // before the emptiness check so the bounds stay non-empty.
-        let primitive = PathPrimitive {
+        let commands = stroked_line().commands;
+        let stroke = stroked_line().stroke.expect("stroke");
+        let bounds = command_bounds(&commands).and_then(|raw| pad_bounds(raw, stroke_pad(&stroke)));
+        assert_eq!(bounds, Some([-1.0, 4.0, 21.0, 6.0]));
+        // Without a stroke the line has no area and no bounds.
+        assert!(
+            command_bounds(&commands)
+                .and_then(|raw| pad_bounds(raw, 0.0))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn whole_pixel_moves_reuse_the_cached_raster() {
+        let base = PathPrimitive {
             commands: vec![
-                PathCommand::MoveTo(Point::new(0.0, 5.0)),
-                PathCommand::LineTo(Point::new(20.0, 5.0)),
+                PathCommand::MoveTo(Point::new(10.25, 3.5)),
+                PathCommand::LineTo(Point::new(30.75, 3.5)),
+                PathCommand::LineTo(Point::new(20.5, 8.25)),
+                PathCommand::Close,
             ],
-            fill: None,
+            fill: Some(Brush::Solid(Rgba::new(1.0, 0.0, 0.0, 1.0))),
             stroke: Some(Stroke {
                 width: 2.0,
                 color: Rgba::BLACK,
@@ -515,20 +653,41 @@ mod tests {
                 line_join: LineJoin::Round,
             }),
         };
-        let stroke = primitive.stroke.expect("stroke");
-        let bounds = command_bounds(&primitive.commands)
-            .and_then(|raw| pad_bounds(raw, stroke_pad(&stroke)));
-        assert_eq!(bounds, Some([-1.0, 4.0, 21.0, 6.0]));
-        // Without a stroke the line has no area and no bounds.
-        assert!(
-            command_bounds(&primitive.commands)
-                .and_then(|raw| pad_bounds(raw, 0.0))
-                .is_none()
-        );
+        let first = plan_path_raster(&base, 1.0).expect("plan");
+        let first_entry = rasterize_path(&base, &first).expect("raster");
+        for frame in 1..100 {
+            let dx = (frame * 7) as f32;
+            let dy = (frame * 3) as f32;
+            let moved = translated(&base, dx, dy);
+            let plan = plan_path_raster(&moved, 1.0).expect("plan");
+            assert_eq!(plan.key, first.key, "key changed at frame {frame}");
+            assert_eq!(
+                (plan.width, plan.height),
+                (first.width, first.height),
+                "size changed at frame {frame}"
+            );
+            assert_eq!(plan.origin_x, first.origin_x + dx);
+            assert_eq!(plan.origin_y, first.origin_y + dy);
+            let entry = rasterize_path(&moved, &plan).expect("raster");
+            assert_eq!(
+                entry.image.data, first_entry.image.data,
+                "raster changed at frame {frame}"
+            );
+        }
     }
 
-    fn alpha(image: &Image, x: u32, y: u32) -> u8 {
-        image.data[((y * image.width + x) * 4 + 3) as usize]
+    #[test]
+    fn subpixel_drift_below_the_grid_step_keeps_the_key() {
+        let base = translated(&stroked_line(), 10.25, 3.5);
+        let first = plan_path_raster(&base, 1.0).expect("plan");
+        // 0.02 px stays within the same 1/16 px quantization bucket.
+        let drifted = translated(&base, 0.02, -0.02);
+        let plan = plan_path_raster(&drifted, 1.0).expect("plan");
+        assert_eq!(plan.key, first.key);
+        // A whole grid step moves the quantized content and changes the key.
+        let stepped = translated(&base, 0.0625, 0.0);
+        let plan = plan_path_raster(&stepped, 1.0).expect("plan");
+        assert_ne!(plan.key, first.key);
     }
 
     #[test]
@@ -549,10 +708,11 @@ mod tests {
                 line_join: LineJoin::Miter,
             }),
         };
-        let entry = rasterize_path(&primitive, 1.0).expect("raster");
+        let plan = plan_path_raster(&primitive, 1.0).expect("plan");
+        let entry = rasterize_path(&primitive, &plan).expect("raster");
         // Ink more than 6 px above the vertex row is impossible when the
         // bitmap is padded by only half the width plus one pixel.
-        let vertex_row = (0.0 - entry.origin_y) as i32;
+        let vertex_row = (0.0 - plan.origin_y) as i32;
         let mut topmost_ink = i32::MAX;
         for y in 0..entry.image.height as i32 {
             for x in 0..entry.image.width as i32 {
@@ -585,7 +745,8 @@ mod tests {
                 line_join: LineJoin::Round,
             }),
         };
-        let entry = rasterize_path(&primitive, 1.0).expect("raster");
+        let plan = plan_path_raster(&primitive, 1.0).expect("plan");
+        let entry = rasterize_path(&primitive, &plan).expect("raster");
         let mut rightmost_ink = 0i32;
         for y in 0..entry.image.height as i32 {
             for x in 0..entry.image.width as i32 {
@@ -595,7 +756,7 @@ mod tests {
             }
         }
         // The right edge of the rightmost ink column in path coordinates.
-        let ink_right = (rightmost_ink + 1) as f32 + entry.origin_x;
+        let ink_right = (rightmost_ink + 1) as f32 + plan.origin_x;
         assert!(
             ink_right > 105.5,
             "square cap clipped: ink ends at x {ink_right}, endpoint is at x 100"

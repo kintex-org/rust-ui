@@ -126,7 +126,7 @@ use crate::layers::{
     TextureRef, clamp_radii, clip_limit, push_run_barrier, rounded_offscreen_size,
 };
 use crate::path::{
-    PathCache, command_bounds, pad_bounds, path_cache_key, rasterize_path, stroke_pad,
+    PathCache, command_bounds, pad_bounds, plan_path_raster, rasterize_path, stroke_pad,
 };
 use crate::pipelines::{
     ClipBlock, ClipShape, CompositeInstance, GlyphInstance, GpuLayouts, ImageInstance, MAX_STOPS,
@@ -1998,48 +1998,37 @@ impl WgpuRenderer {
                     );
                 }
                 SceneItem::Path(path) => {
-                    let key = path_cache_key(path, scale);
-                    let entry = match self.path_cache.get(key, frame) {
-                        Some(entry) => {
-                            let image = Arc::clone(&entry.image);
-                            let origin_x = entry.origin_x;
-                            let origin_y = entry.origin_y;
-                            let logical_width = entry.logical_width;
-                            let logical_height = entry.logical_height;
-                            (image, origin_x, origin_y, logical_width, logical_height)
-                        }
+                    let Some(raster) = plan_path_raster(path, scale) else {
+                        continue;
+                    };
+                    let image = match self.path_cache.get(raster.key, frame) {
+                        Some(entry) => Arc::clone(&entry.image),
                         None => {
-                            let Some(entry) = rasterize_path(path, scale) else {
+                            let Some(entry) = rasterize_path(path, &raster) else {
                                 continue;
                             };
                             let image = Arc::clone(&entry.image);
-                            let origin_x = entry.origin_x;
-                            let origin_y = entry.origin_y;
-                            let logical_width = entry.logical_width;
-                            let logical_height = entry.logical_height;
-                            self.path_cache.insert(key, entry, frame);
-                            (image, origin_x, origin_y, logical_width, logical_height)
+                            self.path_cache.insert(raster.key, entry, frame);
+                            image
                         }
                     };
-                    let (source, origin_x, origin_y, logical_width, logical_height) = entry;
-                    let Some(tex_key) = self.ensure_image(&source, frame)? else {
+                    let Some(tex_key) = self.ensure_image(&image, frame)? else {
                         continue;
                     };
                     // Draw the rasterized path at its bounds origin.
                     let path_image = ImagePrimitive {
                         rect: Rect::new(
-                            origin_x + offset.0,
-                            origin_y + offset.1,
-                            logical_width,
-                            logical_height,
+                            raster.origin_x + offset.0,
+                            raster.origin_y + offset.1,
+                            image.width as f32 / scale,
+                            image.height as f32 / scale,
                         ),
                         radii: rui_core::geom::Corners::ZERO,
-                        source: ImageSource::Rgba(Arc::clone(&source)),
+                        source: ImageSource::Rgba(Arc::clone(&image)),
                         fit: rui_style::ObjectFit::Fill,
                         tint: None,
                     };
-                    let instance =
-                        image_instance(&path_image, &source, clip.clip_index, (0.0, 0.0));
+                    let instance = image_instance(&path_image, &image, clip.clip_index, (0.0, 0.0));
                     let start = plan.image_count;
                     instance.encode(&mut plan.images);
                     plan.image_count += 1;
