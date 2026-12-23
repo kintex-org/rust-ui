@@ -1055,6 +1055,11 @@ Platform-neutral input types:
     (pointer moves and redraws do not query it) and mirrors the value into
     `UiTree::window_maximized()` / `TreeHandle::window_maximized() -> Signal<bool>`
     through `UiTree::set_window_maximized(bool)`.
+  - `UiTree::window_focused()` / `TreeHandle::window_focused() -> Signal<bool>`
+    reports whether the window has the keyboard focus. It needs no platform
+    query: it starts as `true` and follows `WindowEvent::Focused`, and it
+    notifies only when the value changes. The handle of a dropped tree returns a
+    new signal that holds `true`.
   - `EventCtx::open_url(url)` and `TreeHandle::open_url(url)` validate with
     `validate_open_url(url) -> Result<(), UrlError>` and return the error
     immediately without queueing anything on failure. A valid URL queues
