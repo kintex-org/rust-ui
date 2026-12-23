@@ -9,7 +9,8 @@ order: 12
 > then, `perf` moved to `bench/perf` and `bench-rui` to `bench/bench-rui`,
 > `hello`, `cube` and `registry-fixture` moved to `fixtures/`, and
 > `agent-desktop` was reduced to the streaming chat in `bench/chat` (package
-> `chat`).
+> `chat`). Later, `editor-shell` and `notes-api` were removed; the apps that
+> took their place are `git-client`, `notes` and `system-monitor` in `apps/`.
 
 Status: 2026-12-18, integrated on `454a102` plus the changes made in this
 acceptance run (notes-api: automatic reloading at the list end and

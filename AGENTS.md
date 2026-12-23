@@ -207,7 +207,8 @@ rui              facade; wires all implementations (+ rui-template optional with
 - `docs/content/5.reference/architecture.md` - all contracts 1-10, macro syntax and expansions, M0 status.
 - `docs/content/5.reference/error-codes.md` - RUI code ranges and assigned codes.
 - `docs/content/5.reference/releasing.md` - release process with release-please.
-- `apps/`, `registry/`, `.agents/` - reference apps, reference registry, and
-  agent skills.
+- `apps/` - the apps `showcase`, `git-client`, `notes` and `system-monitor`
+  (`apps/README.md`).
+- `registry/`, `.agents/` - reference registry and agent skills.
 - `bench/`, `fixtures/` - benchmark packages with the Tauri comparison, and the
   gate, story, and registry test packages.

@@ -783,13 +783,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 
 [[package]]
-name = "editor-shell"
-version = "0.3.0"
-dependencies = [
- "rui",
-]
-
-[[package]]
 name = "endi"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1135,6 +1128,13 @@ checksum = "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159"
 dependencies = [
  "color_quant",
  "weezl",
+]
+
+[[package]]
+name = "git-client"
+version = "0.3.0"
+dependencies = [
+ "rui",
 ]
 
 [[package]]
@@ -1801,7 +1801,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "notes-api"
+name = "notes"
 version = "0.3.0"
 dependencies = [
  "rui",
@@ -3164,6 +3164,13 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "system-monitor"
+version = "0.3.0"
+dependencies = [
+ "rui",
 ]
 
 [[package]]

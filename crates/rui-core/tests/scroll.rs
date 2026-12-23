@@ -13,7 +13,7 @@ use rui_core::events::{
     InputEvent, Key, KeyEvent, KeyState, NamedKey, PointerEvent, PointerPhase, ScrollEvent,
 };
 use rui_core::geom::{Insets, Point, Rect, Size};
-use rui_core::reactive::signal;
+use rui_core::reactive::{effect, signal};
 use rui_core::scene::{Brush, GlyphRun, Layer, PositionedGlyph, Scene, SceneItem, SurfaceId};
 use rui_core::traits::{
     Affinity, CursorMovement, DeleteGranularity, EditorHandle, FontId, GlyphBitmap,
@@ -853,6 +853,50 @@ fn scroll_offset_clamped_when_content_shrinks() {
     items.set(vec![1, 2]);
     frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
     assert_eq!(tree.scroll_offset(root).y, 0.0);
+}
+
+/// An app loads the next page from an effect on the scroll metrics. Appending
+/// below the viewport must neither move the offset nor load a second time.
+#[test]
+fn appending_at_the_scrolled_end_keeps_the_offset() {
+    let items = signal((1..=4_u32).collect::<Vec<_>>());
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(
+        div()
+            .class(cls("w-[200px] h-[100px] overflow-y-auto"))
+            .child(For::new(
+                items,
+                |item| *item,
+                |item| {
+                    div()
+                        .class(cls("w-[200px] h-[50px]"))
+                        .child(text(format!("{item}")))
+                },
+            )),
+    );
+    let metrics = tree.handle().scroll_metrics(root);
+    let loads = Rc::new(Cell::new(0_u32));
+    let counted = Rc::clone(&loads);
+    let _load_more = effect(move || {
+        let metrics = metrics.get();
+        let near_end = metrics.offset.y + metrics.viewport.height + 20.0 >= metrics.content.height;
+        if metrics.offset.y > 0.0 && near_end {
+            counted.set(counted.get() + 1);
+            items.update(|items| items.extend(5..=8));
+        }
+    });
+    let mut layout = TestLayout::new();
+    let size = Size::new(800.0, 600.0);
+    frame(&mut tree, &mut layout, size);
+    assert_eq!(loads.get(), 0, "nothing loads before the user scrolls");
+
+    tree.handle_event(scroll_event(1000.0));
+    frame(&mut tree, &mut layout, size);
+    frame(&mut tree, &mut layout, size);
+
+    assert_eq!(loads.get(), 1);
+    assert_eq!(tree.scroll_offset(root).y, 100.0);
+    assert_eq!(metrics.get().content.height, 400.0);
 }
 
 #[test]

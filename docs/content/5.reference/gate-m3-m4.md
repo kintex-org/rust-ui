@@ -8,7 +8,9 @@ order: 11
 > Historical record; paths and commands name the locations of that time. Since
 > then, `hello`, `cube` and `registry-fixture` moved to `fixtures/`, and
 > `agent-desktop` was reduced to the streaming chat in `bench/chat` (package
-> `chat`), without its sidebar, command palette and settings.
+> `chat`), without its sidebar, command palette and settings. Later,
+> `editor-shell` and `notes-api` were removed; the apps that took their place
+> are `git-client`, `notes` and `system-monitor` in `apps/`.
 
 Integration gate for the milestones M3 (primitives, overlays) and M4 (cargo-rui,
 reference registry, hot reload, inspect server). Status: branch `agent/swift-willow`,
