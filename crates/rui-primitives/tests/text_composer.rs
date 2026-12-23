@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
+use rui_core::access::AccessAction;
 use rui_core::events::{ImeEvent, InputEvent, Key, KeyEvent, KeyState, Modifiers, NamedKey};
 use rui_core::geom::{Rect, Size};
 use rui_core::reactive::{Signal, effect, signal};
@@ -567,4 +568,230 @@ fn readonly_field_skips_the_paste_hook() {
     app.tree().clipboard().write("text");
     app.key_with("v", CTRL).unwrap();
     assert_eq!(pastes.get(), 0);
+}
+
+fn field_node(app: &mut HeadlessApp) -> rui_core::tree::NodeId {
+    app.query_one(&Query::by_test_id("field"))
+        .unwrap()
+        .node_id()
+}
+
+#[test]
+fn access_set_value_replaces_the_whole_value() {
+    let Some(mut app) = app(div().child(TextInput(
+        TextInputProps::builder()
+            .test_id("field")
+            .default_value("abc")
+            .build(),
+    ))) else {
+        return;
+    };
+    app.click(Query::by_test_id("field")).unwrap();
+    // Caret at the start: an insert would produce "xyzabc".
+    app.key("Home").unwrap();
+    let id = field_node(&mut app);
+    assert!(
+        app.tree_mut()
+            .access_action(id, AccessAction::SetValue(String::from("xyz")))
+    );
+    settle(&mut app);
+    assert_eq!(value(&mut app), "xyz");
+    let field = app.query_one(&Query::by_test_id("field")).unwrap();
+    assert_eq!(
+        field.text_selection,
+        Some((3, 3)),
+        "the caret rests at the end of the new value"
+    );
+}
+
+#[test]
+fn access_set_value_is_one_undo_step() {
+    let Some(mut app) = app(div().child(TextInput(
+        TextInputProps::builder()
+            .test_id("field")
+            .platform(TextPlatform::Linux)
+            .default_value("abc")
+            .build(),
+    ))) else {
+        return;
+    };
+    app.click(Query::by_test_id("field")).unwrap();
+    let id = field_node(&mut app);
+    app.tree_mut()
+        .access_action(id, AccessAction::SetValue(String::from("xyz")));
+    settle(&mut app);
+    assert_eq!(value(&mut app), "xyz");
+    app.key_with("z", CTRL).unwrap();
+    assert_eq!(value(&mut app), "abc", "one undo restores the old value");
+}
+
+#[test]
+fn access_set_value_respects_max_length() {
+    let Some(mut app) = app(div().child(TextInput(
+        TextInputProps::builder()
+            .test_id("field")
+            .default_value("abc")
+            .max_length(5)
+            .build(),
+    ))) else {
+        return;
+    };
+    app.click(Query::by_test_id("field")).unwrap();
+    let id = field_node(&mut app);
+    app.tree_mut()
+        .access_action(id, AccessAction::SetValue(String::from("xyzuvw")));
+    settle(&mut app);
+    assert_eq!(value(&mut app), "xyzuv");
+}
+
+#[test]
+fn access_set_value_respects_readonly_and_disabled() {
+    let Some(mut readonly_app) = app(div().child(TextInput(
+        TextInputProps::builder()
+            .test_id("field")
+            .default_value("abc")
+            .readonly(true)
+            .build(),
+    ))) else {
+        return;
+    };
+    let id = field_node(&mut readonly_app);
+    readonly_app
+        .tree_mut()
+        .access_action(id, AccessAction::SetValue(String::from("xyz")));
+    settle(&mut readonly_app);
+    assert_eq!(
+        value(&mut readonly_app),
+        "abc",
+        "a read-only field rejects the value"
+    );
+
+    let Some(mut disabled_app) = app(div().child(TextInput(
+        TextInputProps::builder()
+            .test_id("field")
+            .default_value("abc")
+            .disabled(true)
+            .build(),
+    ))) else {
+        return;
+    };
+    let id = field_node(&mut disabled_app);
+    disabled_app
+        .tree_mut()
+        .access_action(id, AccessAction::SetValue(String::from("xyz")));
+    settle(&mut disabled_app);
+    assert_eq!(
+        value(&mut disabled_app),
+        "abc",
+        "a disabled field rejects the value"
+    );
+}
+
+#[test]
+fn access_set_value_notifies_and_follows_the_controlled_value() {
+    let changes = Rc::new(RefCell::new(Vec::new()));
+    let log = Rc::clone(&changes);
+    let Some(mut rejecting_app) = app(div().child(TextInput(
+        TextInputProps::builder()
+            .test_id("field")
+            .value(signal(String::from("abc")))
+            .on_change(move |text: String| log.borrow_mut().push(text))
+            .build(),
+    ))) else {
+        return;
+    };
+    rejecting_app.click(Query::by_test_id("field")).unwrap();
+    let id = field_node(&mut rejecting_app);
+    rejecting_app
+        .tree_mut()
+        .access_action(id, AccessAction::SetValue(String::from("xyz")));
+    settle(&mut rejecting_app);
+    assert_eq!(
+        *changes.borrow(),
+        [String::from("xyz")],
+        "on_change reports the new value"
+    );
+    assert_eq!(
+        value(&mut rejecting_app),
+        "abc",
+        "an owner that rejects the change keeps its value"
+    );
+
+    let prescribed = signal(String::from("abc"));
+    let target = prescribed;
+    let Some(mut accepting_app) = app(div().child(TextInput(
+        TextInputProps::builder()
+            .test_id("field")
+            .value(prescribed)
+            .on_change(move |text: String| target.set(text))
+            .build(),
+    ))) else {
+        return;
+    };
+    accepting_app.click(Query::by_test_id("field")).unwrap();
+    let id = field_node(&mut accepting_app);
+    accepting_app
+        .tree_mut()
+        .access_action(id, AccessAction::SetValue(String::from("xyz")));
+    settle(&mut accepting_app);
+    assert_eq!(
+        value(&mut accepting_app),
+        "xyz",
+        "an owner that accepts the change sees it"
+    );
+}
+
+#[test]
+fn reactive_placeholder_repaints_the_field() {
+    let placeholder = signal(String::from("Type a long placeholder text"));
+    let target = placeholder;
+    let Some(mut app) = app(div().child(TextInput(
+        TextInputProps::builder()
+            .test_id("field")
+            .placeholder(target)
+            .build(),
+    ))) else {
+        return;
+    };
+    settle(&mut app);
+    let before = app.screenshot().unwrap();
+
+    // A shorter placeholder changes the painted pixels.
+    placeholder.set(String::from("X"));
+    settle(&mut app);
+    let after = app.screenshot().unwrap();
+
+    assert_eq!(before.width, after.width);
+    assert_eq!(before.height, after.height);
+    assert_ne!(
+        before.data, after.data,
+        "a reactive placeholder change must repaint the field"
+    );
+}
+
+#[test]
+fn access_set_value_replaces_value_and_clears_preedit() {
+    let Some(mut app) = app(div().child(TextInput(
+        TextInputProps::builder()
+            .test_id("field")
+            .default_value("abc")
+            .build(),
+    ))) else {
+        return;
+    };
+    app.click(Query::by_test_id("field")).unwrap();
+    // An IME composition is active when the assistive technology sets the value.
+    app.input(preedit("xy")).unwrap();
+    let id = field_node(&mut app);
+    app.tree_mut()
+        .access_action(id, AccessAction::SetValue(String::from("xyz")));
+    settle(&mut app);
+    assert_eq!(
+        value(&mut app),
+        "xyz",
+        "SetValue replaces the whole value, preedit included"
+    );
+    // No composition is left over: a following commit inserts at the caret.
+    app.input(commit("!")).unwrap();
+    assert_eq!(value(&mut app), "xyz!");
 }

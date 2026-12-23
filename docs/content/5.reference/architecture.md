@@ -1211,6 +1211,9 @@ other modules use safe wrappers.
   reused; stale IDs no longer resolve (`node`/`node_mut` yield
   `None`). `reset_tree` replaces the tree, keeps the generations and hands the
   old layout and accessibility nodes to the next frame round as pending removals.
+  It also retires the per-node size and scroll-metrics signals like
+  `release_node_slot` does and clears the published editor layout origins and
+  the sticky node count, so a second `mount_view` starts from clean state.
 - `handle_event(event: InputEvent) -> bool` (or `handle_event_at(event, now)`;
   `handle_event` delegates with `Instant::now()`) processes pointer, keyboard, IME, scroll,
   file drop, modifiers and window events in one `batch`. Capture handlers run
@@ -1447,8 +1450,11 @@ other modules use safe wrappers.
      `AccessAction`s; `access_action(node, action)` translates them into synthetic
      events (`Click`/`Toggle`/`Expand`/`Collapse` → `Click`,
      `Increment`/`Decrement` → `KeyDown`, `SetValue` → `TextInput` with
-     IME commit, `SetNumericValue` → `Change` with `InputEvent::Access`,
-     `ScrollUp`/`ScrollDown` → `Scroll`, `Focus`/`Blur` → focus;
+     `InputEvent::Access` so editable consumers replace the whole value
+     (respecting read-only, disabled and `max_length`, as one undo step with
+     the caret at the end), `SetNumericValue` → `Change` with `InputEvent::Access`,
+     `ScrollUp`/`ScrollDown` → `Scroll` followed by the wheel scroll chain
+     unless default-prevented, `Focus`/`Blur` → focus;
      text selection actions also reach handlers as `InputEvent::Access`).
 - Editor nodes (`Node.editor` via `UiTree::set_editor`, factory via
   `UiTree::set_editor_factory`) measure, lay out and draw the pipeline
@@ -1682,7 +1688,20 @@ counts neither for stacking order, hit test, painting nor dismiss. `compute_posi
 a pure function (table tests in `crates/rui-core/tests/overlay_position.rs`);
 the positioner uses the affine chain `window_to_local_affine_framing` for the
 anchor AABB, limits the size to the minimum of user class and available
-space and shifts the bounds in the first frame to the computed place. Dismiss
+space and shifts the bounds in the first frame to the computed place. The side
+is decided from the unconstrained natural size: when the content changes while
+a limit is active, the position and its limit are dropped so the content
+measures without the limit, then the position is recomputed and the limit
+re-imposed (a capped layout can hide the natural size, since flex children
+shrink instead of overflowing). The natural measuring pass is side-effect
+free for the measured subtree: it does not write layout results back into the
+node bounds (the measured size is captured for placement instead), does not
+clamp scroll offsets, does not publish bounds, metrics or size signals, and
+does not scroll the caret. All of that resumes once the constrained layout for
+the new position has run, where offsets clamp against the real range; until
+then the tree keeps painting and hit-testing the last constrained state, so a
+frame never shows the intermediate unconstrained layout. Nothing outside the
+measured overlay loses its clamping or publishing in these passes. Dismiss
 checks only the topmost normal, non-hiding layer;
 `outside_ignore` subtrees count as outside neither for pointer nor focus.
 Focus
