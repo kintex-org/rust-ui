@@ -9289,6 +9289,90 @@ mod tests {
     }
 
     #[test]
+    fn registry_markdown_ignored_toggle_does_not_steal_the_focus_later() {
+        // A read-only streamed document: on_task_toggle defaults to a no-op,
+        // so the toggle is ignored and the source only changes when the
+        // stream appends.
+        let text = signal(String::new());
+        let source = signal(String::from("- [ ] First\n- [ ] Second"));
+        let Some(mut app) = headless_app(view! {
+            <div class="flex w-full max-w-xl flex-col gap-4 bg-background p-6 text-foreground">
+                <markdown::Markdown source={source} />
+                <input::Input
+                    label="Notes"
+                    value={text}
+                    on:change={move |next: String| text.set(next)}
+                />
+            </div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("settle");
+        app.key("Tab").expect("tab to the first task");
+        let focused_el = focused(&mut app).expect("focused task");
+        assert_eq!(focused_el.role, AccessRole::Checkbox);
+        assert_eq!(focused_el.name.as_deref(), Some("First"));
+        app.key("Space").expect("toggle the task");
+
+        // Move on to the text field and type.
+        app.click(Query::by_role(AccessRole::TextInput).name("Notes"))
+            .expect("focus the text field");
+        app.type_text("abc").expect("type");
+
+        // The stream changes the list block, which remounts it. The focus
+        // must stay in the text field: the blur when the focus moved there
+        // cleared the pending restore.
+        source.update(|text| text.push_str("- [ ] Third\n"));
+        for _ in 0..4 {
+            app.advance_time(Duration::ZERO).expect("stream frame");
+        }
+        let focused_el = focused(&mut app).expect("focused element");
+        assert_eq!(focused_el.role, AccessRole::TextInput);
+        assert_eq!(focused_el.name.as_deref(), Some("Notes"));
+        assert_eq!(text.get_untracked(), "abc");
+    }
+
+    #[test]
+    fn registry_markdown_ignored_toggle_leaves_no_pending_restore() {
+        let source = signal(String::from("- [ ] First\n- [ ] Second"));
+        let Some(mut app) = headless_app(view! {
+            <div class="w-full max-w-xl bg-background p-6 text-foreground">
+                <markdown::Markdown source={source} />
+            </div>
+        }) else {
+            return;
+        };
+        app.advance_time(Duration::ZERO).expect("settle");
+        app.key("Tab").expect("tab to the first task");
+        app.key("Space").expect("toggle the task");
+
+        // Move the focus away and come back.
+        app.key("Tab").expect("tab away");
+        let focused_el = focused(&mut app).expect("focused task");
+        assert_eq!(focused_el.name.as_deref(), Some("Second"));
+        app.key_with(
+            "Tab",
+            rui::events::Modifiers {
+                shift: true,
+                ..rui::events::Modifiers::NONE
+            },
+        )
+        .expect("tab back");
+        let focused_el = focused(&mut app).expect("focused task");
+        assert_eq!(focused_el.name.as_deref(), Some("First"));
+
+        // A stream update remounts the list. The blur when the focus moved
+        // away cleared the pending restore, so the remounted checkbox must
+        // not pull the focus back.
+        source.update(|text| text.push_str("- [ ] Third\n"));
+        for _ in 0..4 {
+            app.advance_time(Duration::ZERO).expect("stream frame");
+        }
+        let stolen = focused(&mut app).is_some_and(|element| element.role == AccessRole::Checkbox);
+        assert!(!stolen, "no pending restore pulls the focus back");
+    }
+
+    #[test]
     fn registry_markdown_supplied_images_render_and_remote_alts_do_not_fetch() {
         let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 20 10\"><rect width=\"20\" height=\"10\" fill=\"#2255aa\"/></svg>";
         let mut images = std::collections::HashMap::new();
