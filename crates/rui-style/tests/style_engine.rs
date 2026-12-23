@@ -244,6 +244,31 @@ fn flex_grid_group_table() {
 }
 
 #[test]
+fn negative_grid_line_at_i16_min_yields_diagnostic() {
+    // `-col-start-[-32768]` would overflow on negation of i16::MIN.
+    // All four grid line props must return RUI1004 instead of panicking.
+    for util in [
+        "-col-start-[-32768]",
+        "-col-end-[-32768]",
+        "-row-start-[-32768]",
+        "-row-end-[-32768]",
+    ] {
+        let result = parse_class(util, &Theme::default());
+        assert!(result.is_err(), "expected error for `{util}`");
+        let diagnostics = result.unwrap_err();
+        assert!(
+            diagnostics.iter().any(|d| d.code == RUI1004_INVALID_VALUE),
+            "expected RUI1004 for `{util}`, got {diagnostics:?}"
+        );
+    }
+    // The positive form still parses.
+    assert!(parse_class("col-start-[-32768]", &Theme::default()).is_ok());
+    // Negation of a non-min value still works.
+    let negated = style("-col-start-3");
+    assert_eq!(negated.grid_column_start, Some(-3));
+}
+
+#[test]
 fn spacing_group_table() {
     let p = style("p-4");
     assert_eq!(p.padding_top, Length::Px(16.0));
@@ -394,6 +419,66 @@ fn text_size_tokens_use_tailwind_rem_line_heights() {
     assert_eq!(style("text-4xl").line_height, LineHeight::Px(40.0));
     assert_eq!(style("text-5xl").line_height, LineHeight::Multiplier(1.0));
     assert_eq!(style("text-9xl").line_height, LineHeight::Multiplier(1.0));
+}
+
+#[test]
+fn leading_and_slash_line_height_semantics() {
+    // `leading-*` sets the line height and wins over the line height
+    // implied by `text-*` size tokens, regardless of class order.
+    assert_eq!(
+        style("leading-none text-sm").line_height,
+        LineHeight::Multiplier(1.0)
+    );
+    assert_eq!(
+        style("text-sm leading-none").line_height,
+        LineHeight::Multiplier(1.0)
+    );
+    // The font size from `text-sm` still applies.
+    assert_close(style("leading-none text-sm").font_size, 14.0);
+
+    let md = ResolveCx {
+        window_width: 800.0,
+        ..ResolveCx::default()
+    };
+    // The base `leading-*` also wins at the breakpoint.
+    let at_md = style_with("leading-none md:text-sm", &md);
+    assert_eq!(at_md.line_height, LineHeight::Multiplier(1.0));
+    assert_close(at_md.font_size, 14.0);
+    // Below the breakpoint a non-matching `leading-*` does not count.
+    let below_md = ResolveCx {
+        window_width: 500.0,
+        ..ResolveCx::default()
+    };
+    assert_eq!(
+        style_with("md:leading-none text-sm", &below_md).line_height,
+        LineHeight::Px(20.0)
+    );
+
+    // The slash form sets the line height directly and does not suppress
+    // other declarations.
+    assert_eq!(style("text-sm/6").line_height, LineHeight::Px(24.0));
+    assert_eq!(
+        style("leading-none text-sm/6").line_height,
+        LineHeight::Px(24.0)
+    );
+    assert_eq!(
+        style_with("text-sm/6 md:text-lg", &md).line_height,
+        LineHeight::Px(28.0)
+    );
+    // A token line height yields to the last matching `leading-*`, even
+    // when the slash form set a direct value before it.
+    assert_eq!(
+        style_with("leading-none text-sm/6 md:text-lg", &md).line_height,
+        LineHeight::Multiplier(1.0)
+    );
+
+    // Merging a later class over a component base behaves the same: the
+    // slash line height of the base does not suppress the later token.
+    let base = parse("text-sm/6");
+    let user = parse("text-lg");
+    let merged = base.merge(&user);
+    let style = resolve(&[&merged], &ResolveCx::default(), &ComputedStyle::default());
+    assert_eq!(style.line_height, LineHeight::Px(28.0));
 }
 
 #[test]
@@ -812,6 +897,78 @@ fn diagnostics_report_codes_spans_and_suggestions() {
     assert_eq!(diagnostics[0].code, RUI1001_UNKNOWN_CLASS);
     assert_eq!(diagnostics[1].code, RUI1002_UNKNOWN_TOKEN);
     assert_eq!(diagnostics[2].code, RUI1004_INVALID_VALUE);
+}
+
+#[test]
+fn every_suggestion_parses() {
+    // RUI1001/RUI1004/RUI1005 suggestions are complete class names and must
+    // parse. RUI1002/RUI1003 suggestions are bare tokens or variant prefixes
+    // meant for substitution into the original class, so they are excluded.
+    let wrong_inputs = [
+        "flx",
+        "hover:flx",
+        "w-[abc]",
+        "items-centre",
+        "bg-[#zzzzzz]",
+        "bg-primary/150",
+        "-p-4",
+        "border-t-current",
+        "border-t-inherit",
+        "border-l-current",
+        "border-r-inherit",
+        "border-t-primary",
+        "border-b-red-500",
+        "border-t-transparent",
+        "ring-offset-primary",
+        "overscroll-sideways",
+        "col-start-abc",
+        "duration-abc",
+        "ease-abc",
+        "leading-abc",
+        "tracking-abc",
+        "blur-abc",
+        "transition-abc",
+        "",
+    ];
+    let theme = Theme::default();
+    for input in wrong_inputs {
+        if let Err(diagnostics) = parse_class(input, &theme) {
+            for diagnostic in &diagnostics {
+                // Only check suggestions that are complete classes (RUI1001,
+                // RUI1004, RUI1005), not bare tokens (RUI1002) or variant
+                // prefixes (RUI1003).
+                if diagnostic.code == RUI1002_UNKNOWN_TOKEN
+                    || diagnostic.code == RUI1003_UNKNOWN_VARIANT
+                {
+                    continue;
+                }
+                if let Some(suggestion) = &diagnostic.suggestion {
+                    assert!(
+                        parse_class(suggestion, &theme).is_ok(),
+                        "suggestion `{suggestion}` for input `{input}` (code {}) does not parse",
+                        diagnostic.code
+                    );
+                }
+            }
+        }
+    }
+    // `border-t-current` and `border-t-inherit` must not suggest
+    // `border-current`/`border-inherit`, which do not parse.
+    for input in ["border-t-current", "border-t-inherit"] {
+        let diagnostics = parse_class(input, &theme).unwrap_err();
+        for diagnostic in &diagnostics {
+            if let Some(suggestion) = &diagnostic.suggestion {
+                assert_ne!(
+                    suggestion, "border-current",
+                    "must not suggest unparseable `border-current`"
+                );
+                assert_ne!(
+                    suggestion, "border-inherit",
+                    "must not suggest unparseable `border-inherit`"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -1317,6 +1474,28 @@ fn enter_and_exit_utilities_build_the_animation_from_their_values() {
     assert_close(stops[0].offset, 1.0);
     let transform = stops[0].transform.expect("transform");
     assert_eq!(transform.translate_x, Length::Percent(100.0));
+}
+
+#[test]
+fn enter_and_exit_copy_explicit_delay() {
+    let enter = style("animate-in fade-in-0 delay-300");
+    let animation = enter.animation.expect("animation");
+    assert_close(animation.delay_ms, 300.0);
+
+    let exit = style("animate-out fade-out-0 delay-150 duration-200");
+    let animation = exit.animation.expect("animation");
+    assert_close(animation.delay_ms, 150.0);
+    assert_close(animation.duration_ms, 200.0);
+
+    // Without an explicit delay, the animation keeps its own delay of 0.
+    let no_delay = style("animate-in fade-in-0");
+    let animation = no_delay.animation.expect("animation");
+    assert_close(animation.delay_ms, 0.0);
+
+    // Other animations are not affected by delay-*.
+    let spin = style("animate-spin delay-300");
+    let animation = spin.animation.expect("animation");
+    assert_close(animation.delay_ms, 0.0);
 }
 
 #[test]

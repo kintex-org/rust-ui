@@ -302,10 +302,10 @@ fn negate_prop(prop: Prop) -> Option<Prop> {
         Prop::Rotate(v) => Some(Prop::Rotate(-v)),
         Prop::ZIndex(v) => Some(Prop::ZIndex(v.saturating_neg())),
         Prop::Order(v) => Some(Prop::Order(v.saturating_neg())),
-        Prop::GridColumnStart(v) => Some(Prop::GridColumnStart(-v)),
-        Prop::GridColumnEnd(v) => Some(Prop::GridColumnEnd(-v)),
-        Prop::GridRowStart(v) => Some(Prop::GridRowStart(-v)),
-        Prop::GridRowEnd(v) => Some(Prop::GridRowEnd(-v)),
+        Prop::GridColumnStart(v) => v.checked_neg().map(Prop::GridColumnStart),
+        Prop::GridColumnEnd(v) => v.checked_neg().map(Prop::GridColumnEnd),
+        Prop::GridRowStart(v) => v.checked_neg().map(Prop::GridRowStart),
+        Prop::GridRowEnd(v) => v.checked_neg().map(Prop::GridRowEnd),
         _ => None,
     }
 }
@@ -1913,7 +1913,7 @@ fn parse_typography(
     }
     if let Some(rest) = util.strip_prefix("leading-") {
         let value = parse_leading(rest, util, span, theme)?;
-        return Ok(Some(vec![Prop::LineHeight(value)]));
+        return Ok(Some(vec![Prop::ExplicitLineHeight(value)]));
     }
     if let Some(rest) = util.strip_prefix("tracking-") {
         let prop = parse_tracking(rest, util, span)?;
@@ -2111,7 +2111,7 @@ fn parse_text(
     if let Some(token) = theme.get_text(base) {
         let mut props = vec![Prop::FontSize(token.size)];
         if let Some(line_height) = token.line_height {
-            props.push(Prop::LineHeight(line_height));
+            props.push(Prop::ImpliedLineHeight(line_height));
         }
         if let Some(line_height_raw) = slash_suffix {
             props.push(Prop::LineHeight(parse_leading(
@@ -2543,11 +2543,18 @@ fn parse_border(
     };
     if let Some((side, width_raw)) = border_side(rest) {
         if !width_raw.is_empty() && looks_like_color(width_raw, theme) {
+            // `current` and `inherit` are not supported as colors, so
+            // `border-current`/`border-inherit` would not parse either.
+            let suggestion = if matches!(width_raw, "current" | "inherit") {
+                None
+            } else {
+                Some(format!("border-{width_raw}"))
+            };
             return Err(invalid_value(
                 util,
                 "per-side border colors are not supported",
                 span.clone(),
-                Some(format!("border-{width_raw}")),
+                suggestion,
             ));
         }
         let width = if width_raw.is_empty() {

@@ -171,6 +171,14 @@ Further fields and rules:
   multiplied by the element's final `font_size` after all props;
   `Prop::LetterSpacing(f32)` remains logical pixels. Percentage font sizes refer to
   the inherited parent size.
+- Line height declarations use three `Prop` variants: `Prop::LineHeight` sets
+  the line height directly (the `text-<size>/<line-height>` slash form),
+  `Prop::ExplicitLineHeight` carries a `leading-*` utility, and
+  `Prop::ImpliedLineHeight` carries the line height implied by a `text-*` size
+  token. An `ImpliedLineHeight` resolves to the last matching
+  `ExplicitLineHeight` value when a `leading-*` matches, and to its own value
+  otherwise, so `leading-none md:text-sm` keeps `leading-none` at the
+  breakpoint while `text-sm/6 md:text-lg` resolves to the `lg` line height.
 - The window root is resolved in `frame_root_inner` with
   `line_height = LineHeight::Multiplier(1.5)` as the inherited starting value
   (Tailwind preflight): text without its own `text-*` or `leading-*` class inherits the
@@ -220,7 +228,10 @@ Further fields and rules:
 - Additional `Prop` variants for resetting optional fields:
   `ClearAspectRatio`, `ClearLineClamp`, `ClearAnimation`, `ClearGradient`,
   `ClearGridColumnStart/End`, `ClearGridRowStart/End`; also added are
-  `Prop::LetterSpacingEm`, `Prop::AnimationWithKeyframes` (carries theme keyframes
+  `Prop::LetterSpacingEm`, `Prop::ExplicitLineHeight` (`leading-*`) and
+  `Prop::ImpliedLineHeight` (`text-*` token line height, yields to the last
+  matching `ExplicitLineHeight`),
+  `Prop::AnimationWithKeyframes` (carries theme keyframes
   for macro and runtime classes) and the `Length` payloads of the width, offset
   and blur props. `ComputedStyle::animation_keyframes` holds the theme keyframes
   belonging to the animation descriptor. `ComputedStyle` keeps all
