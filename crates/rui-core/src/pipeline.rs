@@ -857,6 +857,22 @@ fn frame_root_inner(
         tree.process_branch_focus_requests(&subtree_set);
         tree.apply_overlay_constraints(size);
 
+        // Overlay content that is currently measured naturally (position
+        // dropped for a re-measure) must not write the unconstrained layout
+        // back into the tree: bounds, clamping, publishing and caret scrolling
+        // keep using the last constrained state until the constrained layout
+        // for the new position has run.
+        let mut natural_skip = FastSet::default();
+        let mut measuring_content = Vec::new();
+        if tree.overlay_root == Some(root) {
+            measuring_content = tree.natural_measuring_content();
+            for content in &measuring_content {
+                let mut ids = Vec::new();
+                tree.collect_subtree(*content, &mut ids);
+                natural_skip.extend(ids);
+            }
+        }
+
         if pass == 1 {
             anim_wakeup = step_animations(tree, state, &subtree_ids, now);
             presence_warmup_cleared = process_presence_exits(tree, state, now);
@@ -986,6 +1002,14 @@ fn frame_root_inner(
                 let Some(node_id) = state.layout_nodes.get(layout_id).copied() else {
                     continue;
                 };
+                if natural_skip.contains(&node_id) {
+                    // Natural measuring pass: keep the last constrained bounds
+                    // and only capture the measured size for placement.
+                    if measuring_content.contains(&node_id) {
+                        tree.note_natural_size(node_id, layout.rect.size);
+                    }
+                    continue;
+                }
                 let mut bounds = false;
                 let mut parts = false;
                 if let Some(node) = tree.node_mut(node_id) {
@@ -1015,10 +1039,13 @@ fn frame_root_inner(
             for id in parts_changed {
                 tree.mark_node_dirty(id, DirtyFlags::PAINT);
             }
-            refresh_text_layouts(tree, state, services.text, &boxes, scale);
+            refresh_text_layouts(tree, state, services.text, &boxes, scale, &natural_skip);
 
             let mut fragment_changes = Vec::new();
             for id in subtree_ids.iter().rev().copied() {
+                if natural_skip.contains(&id) {
+                    continue;
+                }
                 if !tree.node(id).is_some_and(|node| node.is_fragment()) {
                     continue;
                 }
@@ -1079,6 +1106,13 @@ fn frame_root_inner(
             tree.clamp_all_scroll_offsets();
         }
 
+        // A re-measured overlay settles once the constrained layout for its
+        // new position ran: from here clamping, publishing and caret scrolling
+        // see the real constrained geometry again.
+        if tree.overlay_root == Some(root) {
+            tree.settle_overlay_measuring(layout_dirty);
+        }
+
         // Sticky offsets depend on the latest layout and clamped scroll
         // offsets, and are recomputed even when only scrolling changed.
         tree.update_sticky_offsets(root);
@@ -1091,14 +1125,20 @@ fn frame_root_inner(
 
         // Typing or moving the caret scrolls it into view in every scrollable
         // ancestor. Only a caret movement triggers this, so a later wheel
-        // scroll by the user is not undone until the caret moves again.
+        // scroll by the user is not undone until the caret moves again. While
+        // the focused node sits in an overlay that is measured naturally, the
+        // scroll is deferred to the pass after the constrained layout ran.
         if caret_moved {
-            if let Some(focused) = snapshot.focused.filter(|id| tree.node(*id).is_some())
-                && let Some(rect) = caret_window_rect(tree, state, focused)
-            {
-                tree.scroll_rect_into_view(focused, rect);
+            let focused = snapshot.focused.filter(|id| tree.node(*id).is_some());
+            let deferred = focused.is_some_and(|id| tree.in_measuring_subtree(id));
+            if !deferred {
+                if let Some(focused) = focused
+                    && let Some(rect) = caret_window_rect(tree, state, focused)
+                {
+                    tree.scroll_rect_into_view(focused, rect);
+                }
+                caret_moved = false;
             }
-            caret_moved = false;
         }
 
         // Publish bounds and metrics so reactive dependents see fresh values.
@@ -3007,9 +3047,13 @@ fn refresh_text_layouts(
     text: &mut dyn TextSystem,
     boxes: &FastMap<LayoutId, AbsoluteLayout>,
     scale: f32,
+    skip: &FastSet<NodeId>,
 ) {
     let mut targets = Vec::new();
     for (layout_id, node_id) in &state.layout_nodes {
+        if skip.contains(node_id) {
+            continue;
+        }
         if let Some(layout) = boxes.get(layout_id) {
             targets.push((*node_id, *layout));
         }
@@ -6664,7 +6708,7 @@ mod tests {
                            boxes: &FastMap<LayoutId, AbsoluteLayout>,
                            scale: f32| {
             let before = TEXT_KEY_BUILDS.with(std::cell::Cell::get);
-            refresh_text_layouts(tree, state, &mut text, boxes, scale);
+            refresh_text_layouts(tree, state, &mut text, boxes, scale, &FastSet::default());
             TEXT_KEY_BUILDS.with(std::cell::Cell::get) - before
         };
         assert_eq!(

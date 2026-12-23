@@ -1879,6 +1879,15 @@ pub(crate) struct OverlayEntry {
     /// Set when the position changed since the last constraint scan, so the
     /// scan can ignore the layout dirt the position update itself caused.
     pub(crate) position_changed_since_scan: bool,
+    /// Set from the re-measure trigger until the constrained layout for the
+    /// new position has run. While set, the natural measuring pass must not
+    /// write layout results back, clamp scroll offsets, publish bounds or
+    /// metrics, or scroll the caret inside the content subtree.
+    pub(crate) measuring: bool,
+    /// Natural content size captured while `measuring` and the position is
+    /// dropped, so resolve_overlay_positions can place from it while the
+    /// node bounds still hold the last constrained layout.
+    pub(crate) natural_size: Option<Size>,
 }
 
 fn notify_request(shared: &Rc<RefCell<TreeShared>>, mutate: impl FnOnce(&mut TreeShared)) {
@@ -3600,6 +3609,8 @@ impl UiTree {
             last_viewport: None,
             awaiting_natural_measure: false,
             position_changed_since_scan: false,
+            measuring: false,
+            natural_size: None,
         });
         let index = self.overlay_entries.len() - 1;
         // The scope is pushed before the portal mounts its children so the
@@ -3836,11 +3847,21 @@ impl UiTree {
             // the imposed max-size (it clears STYLE when it re-resolves), so
             // this layout measured the natural size without the limit.
             let style_dirty = content_node.dirty.intersects(DirtyFlags::STYLE);
-            let size = content_node.bounds.size;
+            let bounds_size = content_node.bounds.size;
+            let measuring = self.overlay_entries[index].measuring;
+            let natural_size = self.overlay_entries[index].natural_size;
             if self.overlay_entries[index].awaiting_natural_measure && style_dirty {
                 continue;
             }
             self.overlay_entries[index].awaiting_natural_measure = false;
+            // While measuring, the node bounds still hold the last constrained
+            // layout (the natural pass does not write back), so place from the
+            // captured natural size instead.
+            let size = if measuring {
+                natural_size.unwrap_or(bounds_size)
+            } else {
+                bounds_size
+            };
             let result = compute_position(Anchor::Rect(anchor_rect), size, &options, viewport);
             let position_changed = previous != Some(result);
             if position_changed {
@@ -3852,16 +3873,21 @@ impl UiTree {
                 }
                 changed_any = true;
             }
-            let current_bounds = self
-                .node(content)
-                .map(|node| node.bounds)
-                .unwrap_or(Rect::ZERO);
-            if current_bounds != result.rect {
-                let delta = Point::new(
-                    result.rect.origin.x - current_bounds.origin.x,
-                    result.rect.origin.y - current_bounds.origin.y,
-                );
-                self.shift_node_subtree(content, delta, Some(result.rect.size));
+            // While measuring, the bounds must keep showing the last
+            // constrained layout until the constrained pass writes back, so
+            // the subtree is not shifted yet.
+            if !measuring {
+                let current_bounds = self
+                    .node(content)
+                    .map(|node| node.bounds)
+                    .unwrap_or(Rect::ZERO);
+                if current_bounds != result.rect {
+                    let delta = Point::new(
+                        result.rect.origin.x - current_bounds.origin.x,
+                        result.rect.origin.y - current_bounds.origin.y,
+                    );
+                    self.shift_node_subtree(content, delta, Some(result.rect.size));
+                }
             }
             if position_changed {
                 self.mark_node_dirty(
@@ -3919,6 +3945,8 @@ impl UiTree {
             if external_dirt {
                 self.overlay_entries[index].position = None;
                 self.overlay_entries[index].awaiting_natural_measure = true;
+                self.overlay_entries[index].measuring = true;
+                self.overlay_entries[index].natural_size = None;
                 // STYLE forces the style pass to strip the imposed max-size;
                 // LAYOUT keeps the frame loop running until the re-measure.
                 self.mark_node_dirty(content, DirtyFlags::STYLE | DirtyFlags::LAYOUT);
@@ -3961,6 +3989,86 @@ impl UiTree {
         for id in changed {
             self.mark_node_dirty(id, DirtyFlags::LAYOUT);
         }
+    }
+
+    /// Content nodes of overlay entries that are currently measured naturally
+    /// (re-measure triggered, position dropped). The layout pass for these
+    /// subtrees runs without the size limit and must not write back, clamp,
+    /// or publish until the constrained layout has run again.
+    pub(crate) fn natural_measuring_content(&self) -> Vec<NodeId> {
+        self.overlay_entries
+            .iter()
+            .filter(|entry| entry.measuring && entry.position.is_none())
+            .map(|entry| entry.content)
+            .collect()
+    }
+
+    /// Content nodes of all overlay entries whose re-measure has not settled
+    /// yet (the constrained layout for the new position has not run).
+    pub(crate) fn measuring_content(&self) -> Vec<NodeId> {
+        self.overlay_entries
+            .iter()
+            .filter(|entry| entry.measuring)
+            .map(|entry| entry.content)
+            .collect()
+    }
+
+    /// Collects the subtree ids of the given content nodes into a set.
+    fn content_subtree_set(&self, content: &[NodeId]) -> FastSet<NodeId> {
+        let mut set = FastSet::default();
+        for root in content {
+            let mut ids = Vec::new();
+            self.collect_subtree(*root, &mut ids);
+            set.extend(ids);
+        }
+        set
+    }
+
+    /// Captures the natural size the layout pass measured for a content node
+    /// whose write-back is skipped while it is measured naturally.
+    pub(crate) fn note_natural_size(&mut self, content: NodeId, size: Size) {
+        for entry in &mut self.overlay_entries {
+            if entry.measuring && entry.position.is_none() && entry.content == content {
+                entry.natural_size = Some(size);
+            }
+        }
+    }
+
+    /// Ends the natural measuring window for entries whose new position is
+    /// set and whose constrained layout just ran. Called by the frame pipeline
+    /// after the layout block of the overlay root.
+    pub(crate) fn settle_overlay_measuring(&mut self, layout_ran: bool) {
+        if !layout_ran {
+            return;
+        }
+        for entry in &mut self.overlay_entries {
+            if entry.measuring && entry.position.is_some() {
+                entry.measuring = false;
+                entry.natural_size = None;
+            }
+        }
+    }
+
+    /// Returns whether the node lies inside the content subtree of an overlay
+    /// entry that is still being measured naturally.
+    pub(crate) fn in_measuring_subtree(&self, id: NodeId) -> bool {
+        let content = self.measuring_content();
+        if content.is_empty() {
+            return false;
+        }
+        let mut current = Some(id);
+        let mut guard = 0_usize;
+        while let Some(node_id) = current {
+            if content.contains(&node_id) {
+                return true;
+            }
+            guard += 1;
+            if guard > self.nodes.len() + 1 {
+                return false;
+            }
+            current = self.node(node_id).and_then(|node| node.parent);
+        }
+        false
     }
 
     fn shift_node_subtree(&mut self, root: NodeId, delta: Point, new_size: Option<Size>) {
@@ -5720,7 +5828,11 @@ impl UiTree {
 
     /// Re-clamps the scroll offsets of all nodes that have a non-zero offset.
     /// Called after layout when children may have changed the scrollable extent.
+    /// Nodes inside an overlay content subtree that is currently measured
+    /// naturally are skipped: their viewport still holds the last constrained
+    /// layout, and the offset is clamped once the constrained layout ran.
     pub(crate) fn clamp_all_scroll_offsets(&mut self) {
+        let skip = self.content_subtree_set(&self.natural_measuring_content());
         let ids: Vec<NodeId> = self
             .nodes
             .iter()
@@ -5729,14 +5841,21 @@ impl UiTree {
             .map(|node| node.id)
             .collect();
         for id in ids {
+            if skip.contains(&id) {
+                continue;
+            }
             self.clamp_scroll_offset(id);
         }
     }
 
     /// Publishes scroll metrics and size signals for all nodes that have
     /// registered signal consumers. Called after layout. Only sets signals
-    /// when the value actually changed.
+    /// when the value actually changed. Nodes inside an overlay content
+    /// subtree that is still being measured naturally are skipped until the
+    /// constrained layout has run, so consumers never see the uncapped
+    /// viewport.
     pub(crate) fn publish_metrics(&mut self, subtree_ids: &[NodeId]) {
+        let skip = self.content_subtree_set(&self.measuring_content());
         // Collect updates first to avoid holding the shared borrow while
         // setting signals (which may trigger effects).
         let mut metrics_updates: Vec<(
@@ -5747,6 +5866,9 @@ impl UiTree {
         {
             let shared = self.shared.borrow();
             for &id in subtree_ids {
+                if skip.contains(&id) {
+                    continue;
+                }
                 let Some(node) = self.node(id) else {
                     continue;
                 };
@@ -7477,10 +7599,19 @@ impl UiTree {
         // At each node: visual_origin = layout_origin - accumulated_offset,
         // where accumulated_offset includes all ancestor scroll offsets.
         // This is O(n) instead of O(n*depth) from per-node ancestor walks.
+        // Subtrees of overlays that are still measured naturally keep their
+        // last published boxes until the constrained layout ran.
+        let skip = self.content_subtree_set(&self.measuring_content());
         let mut shared = self.shared.borrow_mut();
         shared.bounds_publish_count = shared.bounds_publish_count.wrapping_add(1);
         let mut order = 0;
-        self.publish_node_boxes(root, VisualAccum::default(), &mut order, &mut shared.boxes);
+        self.publish_node_boxes(
+            root,
+            VisualAccum::default(),
+            &mut order,
+            &mut shared.boxes,
+            &skip,
+        );
     }
 
     /// Publishes a subtree in document order. `offsets` holds the accumulated
@@ -7491,6 +7622,7 @@ impl UiTree {
         offsets: VisualAccum,
         order: &mut u32,
         out: &mut FastMap<NodeId, PublishedBoxes>,
+        skip: &FastSet<NodeId>,
     ) {
         let Some(node) = self.node(id) else {
             return;
@@ -7504,22 +7636,24 @@ impl UiTree {
                 ),
             )
         };
-        let bounds = offsets.rect(node);
-        let padding = inset(bounds, node.layout_border);
-        out.insert(
-            id,
-            PublishedBoxes {
-                bounds,
-                padding,
-                content: inset(padding, node.layout_padding),
-                order: *order,
-            },
-        );
+        if !skip.contains(&id) {
+            let bounds = offsets.rect(node);
+            let padding = inset(bounds, node.layout_border);
+            out.insert(
+                id,
+                PublishedBoxes {
+                    bounds,
+                    padding,
+                    content: inset(padding, node.layout_padding),
+                    order: *order,
+                },
+            );
+        }
         *order += 1;
         // Children inherit this node's offsets plus its own scroll and sticky shift.
         let child_offsets = offsets.descend(node);
         for child in node.children.iter().copied() {
-            self.publish_node_boxes(child, child_offsets, order, out);
+            self.publish_node_boxes(child, child_offsets, order, out, skip);
         }
     }
 
@@ -9573,6 +9707,8 @@ mod tests {
             last_viewport: None,
             awaiting_natural_measure: false,
             position_changed_since_scan: false,
+            measuring: false,
+            natural_size: None,
         });
         assert_hit_test_matches_reference(&tree, 300.0, 300.0);
         assert_eq!(tree.hit_test(Point::new(50.0, 50.0)), Some(content));

@@ -1672,10 +1672,18 @@ the positioner uses the affine chain `window_to_local_affine_framing` for the
 anchor AABB, limits the size to the minimum of user class and available
 space and shifts the bounds in the first frame to the computed place. The side
 is decided from the unconstrained natural size: when the content changes while
-a limit is active, the position and its limit are dropped for one layout pass
-so the content measures without the limit, then the position is recomputed and
-the limit re-imposed (a capped layout can hide the natural size, since flex
-children shrink instead of overflowing). Dismiss
+a limit is active, the position and its limit are dropped so the content
+measures without the limit, then the position is recomputed and the limit
+re-imposed (a capped layout can hide the natural size, since flex children
+shrink instead of overflowing). The natural measuring pass is side-effect
+free for the measured subtree: it does not write layout results back into the
+node bounds (the measured size is captured for placement instead), does not
+clamp scroll offsets, does not publish bounds, metrics or size signals, and
+does not scroll the caret. All of that resumes once the constrained layout for
+the new position has run, where offsets clamp against the real range; until
+then the tree keeps painting and hit-testing the last constrained state, so a
+frame never shows the intermediate unconstrained layout. Nothing outside the
+measured overlay loses its clamping or publishing in these passes. Dismiss
 checks only the topmost normal, non-hiding layer;
 `outside_ignore` subtrees count as outside neither for pointer nor focus.
 Focus

@@ -102,7 +102,7 @@ fn popover(height: Signal<f32>, anchor_top: Signal<f32>, scroll: bool) -> impl V
                 .flip(true)
                 .test_id("content")
                 .class(portal_class)
-                .child(div().class(content_class)),
+                .child(div().class(content_class).test_id("child")),
         )
 }
 
@@ -253,4 +253,212 @@ fn idle_overlay_causes_no_extra_layout_pass() {
         published,
         "a frame without changes must not re-run layout"
     );
+}
+
+fn content_id(tree: &UiTree) -> rui_core::tree::NodeId {
+    tree.nodes()
+        .find(|node| node.test_id() == Some("content"))
+        .expect("content node")
+        .id()
+}
+
+/// Block-layout popover whose content node is the scroll container: the child
+/// overflows instead of shrinking, so the capped content node has a real
+/// scroll range.
+fn scroll_popover(height: Signal<f32>, anchor_top: Signal<f32>) -> impl View {
+    let anchor_ref = NodeRef::new();
+    let top = anchor_top;
+    let anchor_class = move || {
+        cls(&format!(
+            "absolute left-[100px] top-[{}px] w-[80px] h-[32px]",
+            top.get()
+        ))
+    };
+    let h = height;
+    let content_class = move || cls(&format!("w-[200px] h-[{}px]", h.get()));
+    div()
+        .class(cls("relative w-[800px] h-[600px]"))
+        .child(div().class(anchor_class).node_ref(anchor_ref.clone()))
+        .child(
+            Portal::new()
+                .anchor(anchor_ref)
+                .side(Side::Bottom)
+                .align(Align::Start)
+                .offset(4.0)
+                .flip(true)
+                .test_id("content")
+                .class(cls("overflow-y-auto"))
+                .child(div().class(content_class).test_id("child")),
+        )
+}
+
+/// Mounts the scroll popover, frames twice, scrolls the content node down by
+/// 80px and returns the tree, layout engine, content node and height signal.
+fn scrolled_popover(
+    height: f32,
+) -> (
+    UiTree,
+    TaffyLayoutEngine,
+    rui_core::tree::NodeId,
+    Signal<f32>,
+) {
+    let mut tree = UiTree::new();
+    let height_signal = signal(height);
+    let anchor_top = signal(500.0_f32);
+    tree.mount_view(scroll_popover(height_signal, anchor_top));
+    let mut layout = TaffyLayoutEngine::new();
+    frame(&mut tree, &mut layout, viewport());
+    frame(&mut tree, &mut layout, viewport());
+    let content = content_id(&tree);
+    // 700px natural fit neither side; the larger side above caps at 496.
+    assert_eq!(content_bounds(&tree).size.height, 496.0);
+    assert!(tree.access_action(content, rui_core::access::AccessAction::ScrollDown));
+    assert!(tree.access_action(content, rui_core::access::AccessAction::ScrollDown));
+    frame(&mut tree, &mut layout, viewport());
+    assert_eq!(tree.scroll_offset(content).y, 80.0);
+    (tree, layout, content, height_signal)
+}
+
+#[test]
+fn scrolled_popover_keeps_offset_when_descendant_grows() {
+    let (mut tree, mut layout, content, height) = scrolled_popover(700.0);
+
+    // A descendant grows; side and cap stay, the offset must survive the
+    // natural measuring pass.
+    height.set(720.0);
+    frame(&mut tree, &mut layout, viewport());
+
+    assert_eq!(
+        tree.scroll_offset(content).y,
+        80.0,
+        "the measuring pass must not clamp the offset against the uncapped viewport"
+    );
+    assert_eq!(content_bounds(&tree).size.height, 496.0);
+    assert_eq!(content_bounds(&tree).origin.y, 0.0);
+}
+
+#[test]
+fn scrolled_popover_clamps_offset_to_the_real_range_on_shrink() {
+    let (mut tree, mut layout, content, height) = scrolled_popover(700.0);
+
+    // Shrinking to 550 leaves a real range of 54 below the cap: the offset
+    // must be clamped against that range once the constrained layout ran,
+    // not zeroed by the uncapped measuring pass.
+    height.set(550.0);
+    frame(&mut tree, &mut layout, viewport());
+
+    assert_eq!(
+        tree.scroll_offset(content).y,
+        54.0,
+        "offset clamps against the constrained range (550 - 496)"
+    );
+    assert_eq!(content_bounds(&tree).size.height, 496.0);
+}
+
+#[test]
+fn scrolled_popover_flip_clamps_offset_against_the_new_side() {
+    let (mut tree, mut layout, content, height) = scrolled_popover(700.0);
+
+    // Shrinking to 50 flips the popover below the anchor, where everything
+    // fits: the offset clamps to the new side's range once the constrained
+    // layout ran.
+    height.set(50.0);
+    frame(&mut tree, &mut layout, viewport());
+
+    let bounds = content_bounds(&tree);
+    assert_eq!(bounds.origin.y, 536.0, "flipped below the anchor");
+    assert_eq!(
+        tree.scroll_offset(content).y,
+        0.0,
+        "clamped against the new side's real range"
+    );
+}
+
+#[test]
+fn measuring_pass_never_publishes_the_uncapped_viewport() {
+    // Flex content: the child shrinks under the cap (496) and grows to its
+    // natural height (720) when the cap is dropped, so a publish during the
+    // measuring pass is observable.
+    let mut tree = UiTree::new();
+    let height = signal(700.0_f32);
+    let anchor_top = signal(500.0_f32);
+    tree.mount_view(popover(height, anchor_top, true));
+    let mut layout = TaffyLayoutEngine::new();
+    frame(&mut tree, &mut layout, viewport());
+    frame(&mut tree, &mut layout, viewport());
+    let content = content_id(&tree);
+    let child = tree
+        .nodes()
+        .find(|node| node.test_id() == Some("child"))
+        .expect("child node")
+        .id();
+    assert_eq!(content_bounds(&tree).size.height, 496.0);
+
+    // Consumers like VirtualList or a scrollbar read these signals.
+    let handle = tree.handle();
+    let metrics = handle.scroll_metrics(content);
+    let content_size = handle.size_signal(content);
+    let child_size = handle.size_signal(child);
+    let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let log = Rc::clone(&seen);
+    let _effect = rui_core::reactive::effect(move || {
+        let m = metrics.get();
+        log.borrow_mut().push((
+            m.viewport.height,
+            m.content.height,
+            content_size.get().height,
+            child_size.get().height,
+        ));
+    });
+    frame(&mut tree, &mut layout, viewport());
+
+    height.set(720.0);
+    frame(&mut tree, &mut layout, viewport());
+    frame(&mut tree, &mut layout, viewport());
+
+    for (viewport, extent, content_h, child_h) in seen.borrow().iter() {
+        assert!(
+            *viewport <= 496.0,
+            "uncapped viewport {viewport} was published during the measuring pass"
+        );
+        assert!(
+            *extent <= 496.0,
+            "uncapped content extent {extent} was published during the measuring pass"
+        );
+        assert!(
+            *content_h <= 496.0,
+            "uncapped content size {content_h} was published during the measuring pass"
+        );
+        assert!(
+            *child_h <= 496.0,
+            "uncapped child size {child_h} was published during the measuring pass"
+        );
+    }
+    assert_eq!(
+        seen.borrow().last(),
+        Some(&(496.0, 496.0, 496.0, 496.0)),
+        "the constrained values are published once the constrained layout ran"
+    );
+}
+
+#[test]
+fn one_frame_after_change_paints_the_final_constrained_bounds() {
+    let mut tree = UiTree::new();
+    let height = signal(30.0_f32);
+    let anchor_top = signal(500.0_f32);
+    tree.mount_view(popover(height, anchor_top, false));
+    let mut layout = TaffyLayoutEngine::new();
+    frame(&mut tree, &mut layout, viewport());
+    frame(&mut tree, &mut layout, viewport());
+    assert_eq!(content_bounds(&tree).origin.y, 536.0);
+
+    // Growing to 330 flips the popover above the anchor. Exactly one frame
+    // must be enough to reach the final constrained state; an intermediate
+    // natural size must never be what a paint would use.
+    height.set(330.0);
+    frame(&mut tree, &mut layout, viewport());
+
+    let bounds = content_bounds(&tree);
+    assert_eq!(bounds.origin.y, 166.0, "500 - 4 - 330");
+    assert_eq!(bounds.size.height, 330.0);
 }
