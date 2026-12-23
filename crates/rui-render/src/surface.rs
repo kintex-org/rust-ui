@@ -15,13 +15,24 @@
 //!   `Rgba8Unorm`, `Bgra8Unorm`, `Rgba16Float`). Depth, stencil, and compressed
 //!   formats are rejected at registration.
 //! - The usage flags must include `TEXTURE_BINDING`.
+//! - The texture must be two-dimensional, single-sampled, and have exactly one
+//!   array layer; anything else is rejected at registration.
+//! - An sRGB format (for example `Rgba8UnormSrgb`) is sampled through a
+//!   non-sRGB view so the stored bytes reach the shader unchanged. wgpu only
+//!   allows that view when the texture was created with the non-sRGB format
+//!   listed in `view_formats`; otherwise registration fails with an error
+//!   instead of a wgpu validation panic. Creating the texture with the
+//!   non-sRGB format directly (for example `Rgba8Unorm`) needs no `view_formats`
+//!   entry.
 //!
 //! # Color convention
 //!
-//! The UI blends in **sRGB space** with premultiplied alpha. The renderer
-//! creates a non-sRGB view for sRGB texture formats, so the application should
-//! write straight-alpha sRGB values into its texture. The sampler uses linear
-//! filtering.
+//! The UI blends in **sRGB space** with premultiplied alpha. Applications must
+//! write **premultiplied** sRGB values into the texture (color channels
+//! already multiplied by alpha); the image pipeline samples the texture
+//! directly and blends it with `One` / `OneMinusSrcAlpha`. Textures holding
+//! straight-alpha values show bright fringes at transparent edges. The sampler
+//! uses linear filtering.
 //!
 //! # Synchronization
 //!
@@ -116,8 +127,11 @@ impl SurfaceRegistry {
     /// The texture is kept alive until it is replaced or removed. Returns the
     /// physical size of the registered texture.
     ///
-    /// Returns an error when the format is not filterable or the usage flags
-    /// do not include `TEXTURE_BINDING`.
+    /// Returns an error when the format is not filterable, the usage flags do
+    /// not include `TEXTURE_BINDING`, the texture is not a single-sampled 2D
+    /// texture with one array layer, or wgpu rejects the sampling view (for
+    /// example an sRGB texture whose non-sRGB view format is not listed in the
+    /// texture's `view_formats`).
     pub(crate) fn register(
         &mut self,
         id: SurfaceId,
@@ -138,20 +152,47 @@ impl SurfaceRegistry {
                 "surface texture usage must include TEXTURE_BINDING",
             )));
         }
+        if texture.dimension() != wgpu::TextureDimension::D2 {
+            return Err(RenderError::Other(format!(
+                "surface texture dimension {:?} is not 2D",
+                texture.dimension()
+            )));
+        }
+        if texture.sample_count() != 1 {
+            return Err(RenderError::Other(format!(
+                "surface texture sample count {} is not 1; resolve multisampled textures before registering",
+                texture.sample_count()
+            )));
+        }
+        if texture.depth_or_array_layers() != 1 {
+            return Err(RenderError::Other(format!(
+                "surface texture array layers {} is not 1",
+                texture.depth_or_array_layers()
+            )));
+        }
         let width = texture.width();
         let height = texture.height();
         // Create a non-sRGB view for sRGB-space blending, matching the
-        // renderer's convention for image textures.
+        // renderer's convention for image textures. wgpu only allows the
+        // reinterpreted view when the texture lists the view format, so guard
+        // the creation with an error scope and report a clear error instead of
+        // a validation panic.
         let view_format = if format.has_srgb_suffix() {
             format.remove_srgb_suffix()
         } else {
             format
         };
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let view = texture.create_view(&TextureViewDescriptor {
             format: Some(view_format),
             ..Default::default()
         });
         let bind_group = layouts.texture_bind_group(device, &view, sampler);
+        if let Some(error) = crate::context::block_on(scope.pop()) {
+            return Err(RenderError::Other(format!(
+                "surface texture cannot be sampled: {error}"
+            )));
+        }
         self.entries.insert(
             id,
             SurfaceEntry {

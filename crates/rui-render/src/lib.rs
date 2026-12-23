@@ -19,7 +19,10 @@
 //! sRGB conversion ([`OFFSCREEN_FORMAT`] for headless capture and offscreen
 //! layers, a non-sRGB surface format or view format for windows; a surface that
 //! offers neither falls back to sRGB so window creation still succeeds, with
-//! backend conversion applying). Gradients interpolate premultiplied in sRGB,
+//! backend conversion applying). Image and color glyph textures are uploaded
+//! premultiplied and sampled directly, so bilinear filtering produces no dark
+//! fringes at transparent edges; external surface textures must contain
+//! premultiplied values too. Gradients interpolate premultiplied in sRGB,
 //! matching CSS. Headless readback unpremultiplies in sRGB and returns
 //! straight-alpha RGBA8.
 //!
@@ -443,8 +446,11 @@ impl WgpuRenderer {
     /// usage flags. The renderer keeps the texture alive until it is replaced or
     /// removed with [`WgpuRenderer::remove_surface`].
     ///
-    /// Returns an error when the texture format is not filterable or the usage
-    /// flags are missing `TEXTURE_BINDING`.
+    /// Returns an error instead of panicking when the texture cannot be sampled:
+    /// the format is not filterable, the usage flags are missing
+    /// `TEXTURE_BINDING`, the texture is not a single-sampled 2D texture with
+    /// one array layer, or wgpu rejects the sampling view (an sRGB texture whose
+    /// non-sRGB view format is not listed in the texture's `view_formats`).
     ///
     /// # Synchronization
     ///
@@ -456,9 +462,13 @@ impl WgpuRenderer {
     ///
     /// # Color convention
     ///
-    /// The UI blends in sRGB space with premultiplied alpha. Write straight-alpha
-    /// sRGB values into the texture; the renderer creates a non-sRGB view for
-    /// sRGB formats.
+    /// The UI blends in sRGB space with premultiplied alpha. Write
+    /// **premultiplied** sRGB values into the texture (color channels already
+    /// multiplied by alpha); the image pipeline samples the texture directly.
+    /// For sRGB texture formats the renderer creates a non-sRGB view so the
+    /// stored bytes reach the shader unchanged; create the texture with the
+    /// non-sRGB format listed in `view_formats`, or use the non-sRGB format
+    /// directly.
     ///
     /// # Example
     ///
@@ -971,6 +981,13 @@ impl WgpuRenderer {
         if source.data.len() < expected {
             return Ok(None);
         }
+        // The image pipeline blends premultiplied alpha and samples the
+        // texture directly, so upload premultiplied pixels: bilinear filtering
+        // then blends color and coverage together instead of producing dark
+        // fringes at transparent edges. `Image` data stays straight-alpha;
+        // only the upload converts.
+        let mut pixels = source.data[..expected].to_vec();
+        crate::pipelines::premultiply_rgba8(&mut pixels);
         let device = self.context.device();
         let texture = device.create_texture(&TextureDescriptor {
             label: Some("rui-render image"),
@@ -995,7 +1012,7 @@ impl WgpuRenderer {
                 origin: Origin3d::ZERO,
                 aspect: TextureAspect::All,
             },
-            &source.data[..expected],
+            &pixels,
             TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(source.width * 4),
@@ -1029,7 +1046,9 @@ impl WgpuRenderer {
     /// wiring. A surface repaints when its texture is missing, its physical
     /// size (logical rect times scale) changed, or a repaint was requested
     /// through a tracked signal change or `request_surface_repaint`. Textures
-    /// whose paint registration was removed are freed.
+    /// whose paint registration was removed are freed. A target larger than
+    /// the device texture limit is scaled down uniformly; the drawn rectangle
+    /// stays the logical rect and the sampler upscales the texture.
     fn paint_surfaces(&mut self, scene: &Scene, scale: f32) {
         let targets = surface_paint::collect_paint_targets(scene);
         let stale: Vec<rui_core::scene::SurfaceId> = self
@@ -1049,8 +1068,15 @@ impl WgpuRenderer {
             if !surface_paint::is_registered(id) {
                 continue;
             }
-            let width = (rect.size.width.max(0.0) * scale).round().max(1.0) as u32;
-            let height = (rect.size.height.max(0.0) * scale).round().max(1.0) as u32;
+            let requested_width = (rect.size.width.max(0.0) * scale).round().max(1.0);
+            let requested_height = (rect.size.height.max(0.0) * scale).round().max(1.0);
+            // Scale the paint target down uniformly when it exceeds the device
+            // texture limit; the drawn rectangle stays the logical rect and
+            // the sampler upscales the texture.
+            let max_dimension = self.device().limits().max_texture_dimension_2d;
+            let fit = (max_dimension as f32 / requested_width.max(requested_height)).min(1.0);
+            let width = ((requested_width * fit).round().max(1.0) as u32).min(max_dimension);
+            let height = ((requested_height * fit).round().max(1.0) as u32).min(max_dimension);
             let size_changed = self
                 .paint_textures
                 .get(&id)
@@ -3819,6 +3845,7 @@ fn image_instance(
         radii: clamp_radii(image.radii, image.rect.size.width, image.rect.size.height),
         image_size: [source.width as f32, source.height as f32, 0.0, 0.0],
         fit_code,
+        opacity: 1.0,
         clip_index,
     }
 }
@@ -3831,6 +3858,9 @@ fn surface_instance(
     clip_index: u32,
     offset: (f32, f32),
 ) -> ImageInstance {
+    // Like layer opacity, an invalid (NaN) opacity draws nothing.
+    let opacity = surface.opacity.clamp(0.0, 1.0);
+    let opacity = if opacity.is_nan() { 0.0 } else { opacity };
     ImageInstance {
         rect: [
             surface.rect.origin.x + offset.0,
@@ -3845,6 +3875,7 @@ fn surface_instance(
         ),
         image_size: [tex_width as f32, tex_height as f32, 0.0, 0.0],
         fit_code: 0.0,
+        opacity,
         clip_index,
     }
 }
@@ -3854,6 +3885,28 @@ mod tests {
     use super::*;
     use rui_core::scene::LayerId;
     use std::sync::Arc;
+
+    #[test]
+    fn surface_instance_passes_opacity_through() {
+        let surface = Surface {
+            id: rui_core::scene::SurfaceId(1),
+            rect: Rect::new(0.0, 0.0, 4.0, 4.0),
+            radii: rui_core::geom::Corners::ZERO,
+            opacity: 0.25,
+        };
+        let instance = surface_instance(&surface, 4, 4, 0, (0.0, 0.0));
+        assert_eq!(instance.opacity, 0.25);
+        let clamped = Surface {
+            opacity: 2.0,
+            ..surface
+        };
+        assert_eq!(surface_instance(&clamped, 4, 4, 0, (0.0, 0.0)).opacity, 1.0);
+        let nan = Surface {
+            opacity: f32::NAN,
+            ..surface
+        };
+        assert_eq!(surface_instance(&nan, 4, 4, 0, (0.0, 0.0)).opacity, 0.0);
+    }
 
     #[test]
     fn preload_scene_images_caches_inline_svg_rasterization() {
