@@ -363,7 +363,8 @@ pub struct Ui {
 }
 
 impl Ui {
-    /// Starts with no repository open. Returns `None` without a GPU.
+    /// Starts with no repository open. Returns `None` without a GPU adapter
+    /// (unless `CI` or `RUI_REQUIRE_GPU` force one).
     pub fn start(data: Data) -> Option<Self> {
         Self::with_store(data, ConfigStore::in_memory())
     }
@@ -382,7 +383,11 @@ impl Ui {
         let app = match HeadlessApp::new(Size::new(WIDTH, HEIGHT), 1.0, view) {
             Ok(app) => app,
             Err(error) => {
-                eprintln!("skipped, no headless app: {error}");
+                if std::env::var_os("CI").is_some() || std::env::var_os("RUI_REQUIRE_GPU").is_some()
+                {
+                    panic!("git-client headless test requires a wgpu adapter: {error}");
+                }
+                eprintln!("skipping headless test: {error}");
                 return None;
             }
         };

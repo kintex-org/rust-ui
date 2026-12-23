@@ -19,7 +19,7 @@ Tests: `cargo test -p showcase` checks that every entry of `registry/items/`
 is in the catalog and builds all examples. With a GPU adapter it also renders
 every preview in both themes, operates some of them and compares the start page
 and selected components with the goldens in `showcase/tests/snapshots/`.
-`RUI_REQUIRE_GPU=1` turns a missing adapter into a failure.
+`RUI_REQUIRE_GPU=1` or `CI` turns a missing adapter into a failure.
 
 Limits: a new registry entry has to be added by hand, in
 `showcase/src/items.rs` and in the catalog in `showcase/src/main.rs`.
@@ -46,8 +46,8 @@ the window.
 Tests: `cargo test -p git-client` runs the git layer against temporary
 repositories (needs `git`), the window against a fake backend, and light and
 dark snapshots in `git-client/tests/snapshots/`. The window tests are skipped
-without a GPU adapter. A load test with a large diff and a long history runs
-separately:
+without a GPU adapter; `RUI_REQUIRE_GPU=1` or `CI` turns that into a failure. A
+load test with a large diff and a long history runs separately:
 
 ```bash
 cargo test --release -p git-client --test load -- --ignored --nocapture
@@ -106,7 +106,7 @@ Tests: `cargo test -p system-monitor` parses recorded output of Linux, macOS
 and Windows, drives the window with fixed data, compares light and dark
 snapshots in `system-monitor/tests/snapshots/system-monitor/`, and on Unix
 sends signals to child processes it started itself. The window tests are skipped
-without a GPU adapter; `RUI_REQUIRE_GPU=1` turns that into a failure.
+without a GPU adapter; `RUI_REQUIRE_GPU=1` or `CI` turns that into a failure.
 
 Limits: macOS does not list `kernel_task`. Windows reports no load average, and
 the app shows no process owners there.
