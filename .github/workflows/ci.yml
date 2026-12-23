@@ -100,6 +100,9 @@ jobs:
           RUI_REQUIRE_GPU: "1"
         run: cargo test --workspace --locked
 
+      - name: Inspect without default features
+        run: cargo test -p rui-inspect --no-default-features --locked
+
       - name: Documentation
         env:
           RUSTDOCFLAGS: -D warnings
