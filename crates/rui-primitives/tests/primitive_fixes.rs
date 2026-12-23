@@ -13,7 +13,7 @@ use rui_core::access::AccessRole;
 use rui_core::events::{InputEvent, Key, KeyEvent, KeyState, NamedKey};
 use rui_core::reactive::{Signal, signal};
 use rui_core::view::{Children, Show, View, div};
-use rui_primitives::{combobox, popover};
+use rui_primitives::{combobox, popover, select};
 use support::class;
 use support::tree::TreeHarness;
 
@@ -322,5 +322,115 @@ fn m5_replaced_options_move_the_highlight_and_block_stale_commits() {
         ["cherry"],
         "Enter commits the arrived option, not the removed one"
     );
+}
+
+/// A select with a controlled value; the medium entry takes its disabled
+/// state from a signal. `on_value_change` only logs.
+fn size_select(
+    log: &Rc<RefCell<Vec<String>>>,
+    value: Signal<String>,
+    disabled: Signal<bool>,
+) -> impl View {
+    let entry = |value: &str, label: &str, test_id: &str| {
+        select::Item(
+            select::ItemProps::builder()
+                .value(value)
+                .label(label.to_string())
+                .test_id(test_id)
+                .class(class("w-[160px] h-[28px]"))
+                .build(),
+        )
+    };
+    select::Root(
+        select::RootProps::builder()
+            .value(value)
+            .on_value_change({
+                let log = Rc::clone(log);
+                move |value: String| log.borrow_mut().push(value)
+            })
+            .child(select::Trigger(
+                select::TriggerProps::builder()
+                    .label("Size")
+                    .test_id("select-trigger")
+                    .class(class("w-[160px] h-[32px]"))
+                    .build(),
+            ))
+            .child(select::Content(
+                select::ContentProps::builder()
+                    .test_id("select-list")
+                    .class(class("w-[160px] h-[120px]"))
+                    .children(
+                        Children::new()
+                            .child(entry("small", "Small", "opt-small"))
+                            .child(select::Item(
+                                select::ItemProps::builder()
+                                    .value("medium")
+                                    .label("Medium")
+                                    .test_id("opt-medium")
+                                    .disabled(disabled)
+                                    .class(class("w-[160px] h-[28px]"))
+                                    .build(),
+                            ))
+                            .child(entry("large", "Large", "opt-large")),
+                    )
+                    .build(),
+            ))
+            .build(),
+    )
+}
+
+#[test]
+fn m8_enter_does_not_commit_an_entry_that_became_disabled() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let value = signal(String::from("small"));
+    let disabled = signal(false);
+    let mut harness = TreeHarness::new(size_select(&log, value, disabled));
+    let trigger = harness.find("select-trigger").expect("trigger");
+    harness.click(trigger);
+    harness.key(NamedKey::ArrowDown);
+    assert!(highlighted(&harness, "opt-medium"));
+
+    // The highlighted entry becomes disabled while the list is open.
+    disabled.set(true);
+    harness.frame();
+
+    harness.key(NamedKey::Enter);
+
+    assert_eq!(
+        log.borrow().as_slice(),
+        Vec::<String>::new(),
+        "a disabled entry is not committed"
+    );
+    assert_eq!(value.get(), "small", "the value is unchanged");
+    assert_eq!(
+        harness.attr(trigger, "aria-expanded").as_deref(),
+        Some("true"),
+        "the list stays open"
+    );
+}
+
+#[test]
+fn m8_open_does_not_highlight_a_disabled_selection() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let value = signal(String::from("medium"));
+    let disabled = signal(true);
+    let mut harness = TreeHarness::new(size_select(&log, value, disabled));
+    let trigger = harness.find("select-trigger").expect("trigger");
+
+    harness.click(trigger);
+
+    assert!(
+        !highlighted(&harness, "opt-medium"),
+        "a disabled selection is not highlighted"
+    );
+    assert!(
+        highlighted(&harness, "opt-small"),
+        "the highlight falls back to the first enabled entry"
+    );
+    let active = harness
+        .attr(trigger, "aria-activedescendant")
+        .expect("active descendant");
+    let small = harness.find("opt-small").expect("small");
+    assert_eq!(harness.attr(small, "id").as_deref(), Some(active.as_str()));
 }
 

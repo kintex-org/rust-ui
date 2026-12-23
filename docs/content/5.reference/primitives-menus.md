@@ -110,7 +110,11 @@ remains on the trigger.
 Keyboard model: if the list is open, arrows, Home/End, and typeahead only
 move the highlight; Enter or space accept it. If the list is closed,
 arrows and typeahead change the value directly. A held arrow key only runs
-through the open list. Escape closes and leaves focus on the trigger.
+through the open list. Escape closes and leaves focus on the trigger. A
+disabled entry is never committed: Enter and space ignore a highlight whose
+entry became disabled while the list was open, and opening does not
+highlight a disabled selection — the highlight falls back to the first
+enabled entry, as with an empty selection.
 
 Alignment: `ContentProps::position` defaults to
 `ListPosition::ItemAligned` — the list shifts so that the selected entry
