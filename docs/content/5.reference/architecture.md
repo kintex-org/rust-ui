@@ -943,10 +943,13 @@ Platform-neutral input types:
 - Windows: `create_window(WindowOptions)`, `close_window(WindowId)`,
   `window_ids()`, `window_size(WindowId)`, `scale_factor(WindowId)`,
   `request_redraw(WindowId)` and `window_command(WindowId, WindowCommand)`.
-  Redraw requests of an occluded window are held back: one redraw is
-  delivered when the window becomes visible again (`Occluded(false)`), and a
-  throttled redraw every 250 ms while it stays occluded, so occluded windows
-  stop drawing while frame-driven runs (such as `RUI_SMOKE_FRAMES`) still
+  `window_occluded(WindowId)` reports a hidden, minimized, or completely
+  covered window. The app does not draw it: its tree still updates when a
+  timer is due, a task finishes, or the state changes, but a running animation
+  requests no frame (`UiTree::needs_hidden_frame`). Becoming visible always
+  requests one redraw, and animations go on at the phase of that moment.
+  Redraw requests of an occluded window are held back and delivered at most
+  every 250 ms, so frame-driven runs (such as `RUI_SMOKE_FRAMES`) still
   terminate.
 - `WindowCommand`: `StartDrag`, `Resize(ResizeEdge)` with the eight directions
   `Top`, `TopRight`, `Right`, `BottomRight`, `Bottom`, `BottomLeft`, `Left`,

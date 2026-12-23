@@ -22,6 +22,7 @@ use rui_core::dialog::{DialogQueueGuard, drain_dialog_requests};
 use rui_core::events::{AccessEvent, InputEvent, WindowEvent};
 use rui_core::geom::Size;
 use rui_core::reactive::{register_platform_waker, run_ready_tasks};
+use rui_core::scene::Scene;
 use rui_core::traits::{
     AppHandler, MenuSpec, Platform, PlatformError, RenderError, Renderer, TextSystem, TraySpec,
     WindowCommand, WindowId, WindowOptions, WindowTarget, validate_open_url,
@@ -1068,6 +1069,98 @@ impl AppRunner {
             None => {}
         }
     }
+
+    fn request_needed_frame(&self, platform: &mut dyn Platform, window: WindowId) {
+        if tree_needs_frame(&self.tree, platform, window) {
+            platform.request_redraw(window);
+        }
+    }
+
+    /// Runs one tree frame, hands its results to the platform, and returns the
+    /// scene. Timers run and state changes apply here, drawn or not.
+    fn update_tree(
+        &mut self,
+        platform: &mut dyn Platform,
+        window: WindowId,
+        now: Instant,
+    ) -> Scene {
+        let output = {
+            let mut services = FrameServices::new(&mut self.layout, &mut self.text);
+            self.tree.frame(&mut services, self.size, self.scale, now)
+        };
+        if !output.a11y.is_empty() {
+            #[cfg(all(debug_assertions, feature = "inspect"))]
+            if let Some(inspect) = &mut self.inspect {
+                // Keep the inspect map in sync with frames the app drives
+                // itself, so tool calls never answer from a stale tree.
+                inspect.merge_access_update(&output.a11y);
+            }
+            platform.update_access(window, output.a11y);
+        }
+        platform.set_cursor(window, output.cursor);
+        drive_ime(&self.tree, platform, window, output.ime_area);
+        self.next_wakeup = output.next_wakeup;
+        if let Some(deadline) = output.next_wakeup {
+            platform.schedule_wakeup(deadline);
+        }
+        output.scene
+    }
+
+    /// Draws the scene and handles skipped frames and a lost device. Returns
+    /// `false` without a renderer.
+    fn render_scene(
+        &mut self,
+        platform: &mut dyn Platform,
+        target: &WindowTarget,
+        scene: &Scene,
+        now: Instant,
+    ) -> bool {
+        let (render, skipped, image_layout_changes) = match &mut self.renderer {
+            Some(renderer) => {
+                let result = renderer.render(scene, target, &mut self.text);
+                let skipped = renderer.take_frame_skipped();
+                if let Some(deadline) = renderer.next_image_wakeup() {
+                    platform.schedule_wakeup(deadline);
+                }
+                if renderer.take_image_wakeup() {
+                    self.tree.handle().request_frame();
+                }
+                let changes = renderer.take_image_layout_changes();
+                (result, skipped, changes)
+            }
+            None => return false,
+        };
+        if !image_layout_changes.is_empty() {
+            self.tree.invalidate_images(&image_layout_changes);
+            self.tree.handle().request_frame();
+        }
+        match render {
+            Ok(()) if !skipped => {
+                self.render_retry.record_success();
+                // A presented frame ends the loss episode: the next loss
+                // notifies again and starts with a fresh rebuild budget.
+                self.recovery.presented_frame();
+            }
+            Ok(()) => {
+                // The surface acquired no texture, so the frame presented
+                // nothing. Retry after a backoff delay instead of requesting
+                // the next redraw immediately.
+                let deadline = self.render_retry.record_failure(now);
+                platform.schedule_wakeup(deadline);
+            }
+            Err(RenderError::DeviceLost) => {
+                self.drive_device_recovery(platform, now);
+            }
+            Err(error) => {
+                if self.render_retry.should_log(&error.to_string()) {
+                    eprintln!("rust-ui: render failed: {error}");
+                }
+                let deadline = self.render_retry.record_failure(now);
+                platform.schedule_wakeup(deadline);
+            }
+        }
+        true
+    }
 }
 
 /// Waits for the background renderer initialization and maps its result to a
@@ -1109,16 +1202,29 @@ fn drive_ime(
     platform.set_ime_allowed(window, true);
 }
 
+/// Returns whether the tree has work for another frame. An animation that is
+/// running in a hidden window is none, because nobody sees it.
+fn tree_needs_frame(tree: &UiTree, platform: &dyn Platform, window: WindowId) -> bool {
+    if platform.window_occluded(window) {
+        tree.needs_hidden_frame()
+    } else {
+        tree.needs_frame()
+    }
+}
+
+/// Returns whether a hidden window has to update its tree right away because
+/// a deadline is due; nobody would deliver a redraw for it in time.
 fn drive_wakeup(
     tree: &mut UiTree,
     platform: &mut dyn Platform,
     window: Option<WindowId>,
     next_wakeup: Option<Instant>,
     now: Instant,
-) {
+) -> bool {
+    let due = next_wakeup.is_some_and(|deadline| deadline <= now);
     // A due frame wakeup (for example a caret blink toggle) must mark the
     // tree dirty, otherwise no redraw would be requested.
-    if next_wakeup.is_some_and(|deadline| deadline <= now) {
+    if due {
         tree.handle().request_frame();
     } else if let Some(deadline) = next_wakeup {
         // The platform consumes its deadline when firing; restore a future one.
@@ -1126,6 +1232,15 @@ fn drive_wakeup(
     }
     if let Some(window) = window {
         flush_tree_commands(tree, platform, window);
+        if platform.window_occluded(window) {
+            if due {
+                return true;
+            }
+            if tree_needs_frame(tree, platform, window) {
+                platform.request_redraw(window);
+            }
+            return false;
+        }
         // A scheduled wakeup from `FrameOutput::next_wakeup` fires when an
         // animation delay elapses; at that point `needs_frame()` is still
         // false because the animation has not produced a new value yet.
@@ -1135,6 +1250,7 @@ fn drive_wakeup(
             platform.request_redraw(window);
         }
     }
+    false
 }
 
 impl AppHandler for AppRunner {
@@ -1184,8 +1300,8 @@ impl AppHandler for AppRunner {
             self.flush_commands(platform, window);
             if close_allowed(&mut self.close_handler) {
                 self.close(platform, window);
-            } else if self.tree.needs_frame() {
-                platform.request_redraw(window);
+            } else {
+                self.request_needed_frame(platform, window);
             }
             return;
         }
@@ -1216,9 +1332,7 @@ impl AppHandler for AppRunner {
             self.tree
                 .set_window_maximized(platform.window_maximized(window));
         }
-        if self.tree.needs_frame() {
-            platform.request_redraw(window);
-        }
+        self.request_needed_frame(platform, window);
     }
 
     fn redraw(&mut self, platform: &mut dyn Platform, target: &WindowTarget) {
@@ -1245,69 +1359,10 @@ impl AppHandler for AppRunner {
         self.size = target.size;
         self.scale = target.scale;
         let now = Instant::now();
-        let output = {
-            let mut services = FrameServices::new(&mut self.layout, &mut self.text);
-            self.tree
-                .frame(&mut services, target.size, target.scale, now)
-        };
-        if !output.a11y.is_empty() {
-            #[cfg(all(debug_assertions, feature = "inspect"))]
-            if let Some(inspect) = &mut self.inspect {
-                // Keep the inspect map in sync with frames the app drives
-                // itself, so tool calls never answer from a stale tree.
-                inspect.merge_access_update(&output.a11y);
-            }
-            platform.update_access(target.window, output.a11y);
-        }
-        platform.set_cursor(target.window, output.cursor);
-        drive_ime(&self.tree, platform, target.window, output.ime_area);
-        self.next_wakeup = output.next_wakeup;
-        if let Some(deadline) = output.next_wakeup {
-            platform.schedule_wakeup(deadline);
-        }
-        let (render, skipped, image_layout_changes) = match &mut self.renderer {
-            Some(renderer) => {
-                let result = renderer.render(&output.scene, target, &mut self.text);
-                let skipped = renderer.take_frame_skipped();
-                if let Some(deadline) = renderer.next_image_wakeup() {
-                    platform.schedule_wakeup(deadline);
-                }
-                if renderer.take_image_wakeup() {
-                    self.tree.handle().request_frame();
-                }
-                let changes = renderer.take_image_layout_changes();
-                (result, skipped, changes)
-            }
-            None => return,
-        };
-        if !image_layout_changes.is_empty() {
-            self.tree.invalidate_images(&image_layout_changes);
-            self.tree.handle().request_frame();
-        }
-        match render {
-            Ok(()) if !skipped => {
-                self.render_retry.record_success();
-                // A presented frame ends the loss episode: the next loss
-                // notifies again and starts with a fresh rebuild budget.
-                self.recovery.presented_frame();
-            }
-            Ok(()) => {
-                // The surface acquired no texture, so the frame presented
-                // nothing. Retry after a backoff delay instead of requesting
-                // the next redraw immediately.
-                let deadline = self.render_retry.record_failure(now);
-                platform.schedule_wakeup(deadline);
-            }
-            Err(RenderError::DeviceLost) => {
-                self.drive_device_recovery(platform, now);
-            }
-            Err(error) => {
-                if self.render_retry.should_log(&error.to_string()) {
-                    eprintln!("rust-ui: render failed: {error}");
-                }
-                let deadline = self.render_retry.record_failure(now);
-                platform.schedule_wakeup(deadline);
-            }
+        let scene = self.update_tree(platform, target.window, now);
+        let hidden = platform.window_occluded(target.window);
+        if !hidden && !self.render_scene(platform, target, &scene, now) {
+            return;
         }
         if let Some(handler) = &mut self.frame_stats_handler {
             let stats = self.frame_meter.record(now, now.elapsed(), self.wakeups);
@@ -1343,7 +1398,7 @@ impl AppHandler for AppRunner {
         // frame; requesting a redraw here as well would spin in a tight loop.
         // The same holds while a device-loss rebuild wait is pending or
         // recovery has stopped.
-        if (self.tree.needs_frame() || smoke_pending)
+        if (tree_needs_frame(&self.tree, platform, target.window) || smoke_pending)
             && self.render_retry.deadline().is_none()
             && !self.recovery.blocking()
         {
@@ -1380,13 +1435,14 @@ impl AppHandler for AppRunner {
         // Tasks and cross-thread signals may have queued dialog requests;
         // dispatch them even without a window so a parent-less dialog can open.
         drain_dialog_requests(platform);
-        drive_wakeup(
-            &mut self.tree,
-            platform,
-            self.window,
-            self.next_wakeup,
-            Instant::now(),
-        );
+        let now = Instant::now();
+        let update_hidden =
+            drive_wakeup(&mut self.tree, platform, self.window, self.next_wakeup, now);
+        if update_hidden && let Some(window) = self.window {
+            let _ = self.update_tree(platform, window, now);
+            self.flush_commands(platform, window);
+            self.request_needed_frame(platform, window);
+        }
     }
 
     fn menu_event(&mut self, platform: &mut dyn Platform, id: &str) {
@@ -1406,9 +1462,7 @@ impl AppHandler for AppRunner {
         }
         if let Some(window) = self.window {
             self.flush_commands(platform, window);
-            if self.tree.needs_frame() {
-                platform.request_redraw(window);
-            }
+            self.request_needed_frame(platform, window);
         }
     }
 
@@ -1477,6 +1531,7 @@ mod tests {
         ime: Vec<ImeCall>,
         maximized_queries: Cell<u32>,
         opened_urls: Vec<String>,
+        occluded: bool,
     }
 
     impl DeadlinePlatform {
@@ -1566,6 +1621,10 @@ mod tests {
 
         fn waker(&self) -> Waker {
             Waker::noop().clone()
+        }
+
+        fn window_occluded(&self, _id: WindowId) -> bool {
+            self.occluded
         }
 
         fn window_maximized(&self, _id: WindowId) -> bool {
@@ -2271,6 +2330,48 @@ mod tests {
             "a due deadline must not be re-armed into a busy loop"
         );
         assert!(!platform.fire_due(second));
+    }
+
+    #[test]
+    fn a_hidden_window_runs_timers_but_requests_no_animation_frames() {
+        let window = WindowId(1);
+        let mut tree = UiTree::new();
+        tree.mount_view(
+            div().class(parse_class("size-4 animate-spin", &Theme::default()).unwrap()),
+        );
+        let mut runner = test_runner(tree);
+        let mut platform = DeadlinePlatform::default();
+        let start = Instant::now();
+        runner.update_tree(&mut platform, window, start);
+        runner.update_tree(&mut platform, window, Instant::now());
+        assert!(runner.tree.needs_frame());
+        runner.wakeup(&mut platform);
+        assert_eq!(platform.redraws, vec![window], "a visible window animates");
+
+        // Hidden, the running animation is no reason for a frame.
+        platform.redraws.clear();
+        platform.occluded = true;
+        runner.wakeup(&mut platform);
+        assert!(platform.redraws.is_empty());
+
+        // A due timer runs at once instead of waiting for a redraw.
+        let ran = Rc::new(Cell::new(0));
+        let count = Rc::clone(&ran);
+        runner
+            .tree
+            .handle()
+            .schedule_at(start, move || count.set(count.get() + 1));
+        runner.next_wakeup = Some(start);
+        runner.wakeup(&mut platform);
+        assert_eq!(ran.get(), 1);
+        platform.redraws.clear();
+        runner.wakeup(&mut platform);
+        assert!(platform.redraws.is_empty());
+
+        // Shown again, the animation goes on by itself.
+        platform.occluded = false;
+        runner.wakeup(&mut platform);
+        assert_eq!(platform.redraws, vec![window]);
     }
 
     fn frame_focus(

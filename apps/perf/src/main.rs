@@ -25,6 +25,11 @@
 //!   the drawable, and submission, plus the CPU and GPU time of the process.
 //!   CPU time comes from `ps`, GPU time from `ioreg` (macOS only; `null`
 //!   elsewhere).
+//! - `watch [seconds]` — turns the spinner beside the static cards for
+//!   `seconds` seconds (default 20, or `PERF_SECONDS`) and prints once per
+//!   second how many frames ran, how often a 100 ms timer fired, and the CPU
+//!   and GPU time. Hide, minimize, or cover the window meanwhile to see what
+//!   it costs then.
 //!
 //! Run with `cargo run --release -p perf -- <mode>`. A window and a GPU
 //! adapter are required.
@@ -38,6 +43,7 @@ use perf::{CARD_COUNT, ROW_COUNT, app_view, spinner_view};
 use rui::app::{App, FrameStats};
 use rui::geom::Size;
 use rui::primitives::virtual_list::{ScrollAlign, VirtualListHandle};
+use rui::tree::TreeHandle;
 
 fn main() -> ExitCode {
     let process_start = Instant::now();
@@ -50,8 +56,11 @@ fn main() -> ExitCode {
         "idle" => run_idle(),
         "startup" => run_startup(process_start),
         "spinner" => run_spinner(),
+        "watch" => run_watch(),
         other => {
-            eprintln!("unknown mode `{other}`; expected `scroll`, `idle`, `startup`, or `spinner`");
+            eprintln!(
+                "unknown mode `{other}`; expected `scroll`, `idle`, `startup`, `spinner`, or `watch`"
+            );
             ExitCode::FAILURE
         }
     }
@@ -408,4 +417,64 @@ fn run_spinner() -> ExitCode {
         used(2),
     );
     ExitCode::SUCCESS
+}
+
+/// Counts of the current second, shared by the timer and frame handler.
+#[derive(Default)]
+struct Watch {
+    frames: Cell<u64>,
+    ticks: Cell<u64>,
+    seconds: Cell<u64>,
+}
+
+/// Fires every 100 ms and prints the counts of every full second.
+fn watch_tick(handle: TreeHandle, watch: Rc<Watch>, mut before: [Option<f64>; 3], limit: u64) {
+    watch.ticks.set(watch.ticks.get() + 1);
+    if watch.ticks.get() == 10 {
+        let after = usage();
+        let used = |index: usize| match (before[index], after[index]) {
+            (Some(before), Some(after)) => format!("{:.1}", after - before),
+            _ => String::from("null"),
+        };
+        watch.seconds.set(watch.seconds.get() + 1);
+        println!(
+            "{{\"mode\":\"watch\",\"second\":{},\"frames\":{},\"cpu_ms\":{},\"gpu_ms\":{}}}",
+            watch.seconds.get(),
+            watch.frames.replace(0),
+            used(0),
+            used(1),
+        );
+        watch.ticks.set(0);
+        before = after;
+    }
+    if watch.seconds.get() >= limit {
+        // The frame handler ends the run in the next frame.
+        handle.request_frame();
+        return;
+    }
+    let next = handle.clone();
+    handle.schedule_at(handle.now() + Duration::from_millis(100), move || {
+        watch_tick(next, watch, before, limit);
+    });
+}
+
+fn run_watch() -> ExitCode {
+    let limit = param("PERF_SECONDS", 20).max(1);
+    let watch = Rc::new(Watch::default());
+    let result = App::window("rust-ui perf - watch", Size::new(1200.0, 800.0))
+        .on_frame_stats(move |stats, handle| {
+            watch.frames.set(watch.frames.get() + 1);
+            if stats.index == 1 {
+                watch_tick(handle.clone(), Rc::clone(&watch), usage(), limit);
+            }
+            watch.seconds.get() < limit
+        })
+        .run(|| spinner_view(CARD_COUNT));
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("perf watch failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }

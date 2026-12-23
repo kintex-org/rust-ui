@@ -26,6 +26,18 @@ pub(crate) fn app_kit_window(
     }
 }
 
+/// Returns whether macOS reports that no part of the window can be seen.
+#[cfg(target_os = "macos")]
+pub(crate) fn window_hidden(window: &winit::window::Window) -> bool {
+    use objc2_app_kit::NSWindowOcclusionState;
+
+    app_kit_window(window).is_some_and(|window| {
+        !window
+            .occlusionState()
+            .contains(NSWindowOcclusionState::Visible)
+    })
+}
+
 /// Reads the macOS preference for double-clicking the window title bar.
 #[cfg(target_os = "macos")]
 pub(crate) fn title_bar_double_click_setting() -> Option<String> {

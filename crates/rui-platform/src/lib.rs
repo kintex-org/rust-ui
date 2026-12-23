@@ -447,6 +447,15 @@ impl PlatformState {
                 let logical = logical_size(physical, entry.scale);
                 entry.size = logical;
                 entry.apply_titlebar();
+                // Windows reports no occlusion, but gives a minimized window
+                // an empty client area.
+                #[cfg(target_os = "windows")]
+                if entry
+                    .occlusion
+                    .set_occluded(physical.width == 0 || physical.height == 0)
+                {
+                    entry.window.request_redraw();
+                }
                 Some(InputEvent::Window(InputWindowEvent::Resized(logical)))
             }
             WinitWindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -890,6 +899,12 @@ impl Platform for PlatformState {
             .is_some_and(|entry| entry.window.is_maximized())
     }
 
+    fn window_occluded(&self, id: WindowId) -> bool {
+        self.windows
+            .get(&id)
+            .is_some_and(|entry| entry.occlusion.is_occluded())
+    }
+
     fn open_url(&mut self, url: &str) -> Result<(), PlatformError> {
         open_url::open(url)
     }
@@ -1051,6 +1066,7 @@ impl<A: AppHandler> ApplicationHandler<UserEvent> for Runner<A> {
             WinitWindowEvent::RedrawRequested => {
                 if let Some(entry) = self.state.windows.get_mut(&rui_id) {
                     entry.apply_titlebar();
+                    entry.sync_occlusion();
                     let handle: Arc<dyn WindowHandle> = entry.window.clone();
                     let target = WindowTarget::new(
                         rui_id,
@@ -1413,6 +1429,10 @@ impl Platform for WinitPlatform {
 
     fn window_maximized(&self, id: WindowId) -> bool {
         Platform::window_maximized(&self.inner, id)
+    }
+
+    fn window_occluded(&self, id: WindowId) -> bool {
+        Platform::window_occluded(&self.inner, id)
     }
 
     fn open_url(&mut self, url: &str) -> Result<(), PlatformError> {
