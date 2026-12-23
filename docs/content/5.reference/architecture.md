@@ -434,9 +434,15 @@ pub fn component<V: View>(
   IntoProp<bool>`, both branches as `FnMut`, only the chosen one runs) mount as a
   fragment with their own owner. `For` reconciles by key; a changed item with an
   unchanged key does not rebuild its row (signals in the item are read), and
-  returned keys discard still-pending changes. `Show` rebuilds only on an
-  actual change of the bool value (true -> false -> true before the frame keeps
-  the subtree) and evaluates the branch closures untracked.
+  returned keys discard still-pending changes. Each `For` row mounts in its own
+  child owner of the list owner, stored with the entry: removing a row disposes
+  that owner after the subtree removal (cleanups run exactly once, effects stop,
+  shortcuts unregister), reused rows keep their owner, and disposing the list
+  disposes every row owner — the same per-branch owner model `Show` uses.
+  Reactive values a row closure creates are released with the row, so a handle
+  kept beyond its row's lifetime must use the `try_` accessors. `Show` rebuilds
+  only on an actual change of the bool value (true -> false -> true before the
+  frame keeps the subtree) and evaluates the branch closures untracked.
   `Switch::new(value)` with `.case(key, closure)` per case and optional
   `.fallback(closure)` is the multi-branch counterpart to `Show`: `value` is an
   `IntoProp<K>` with `K: PartialEq + Clone + 'static` (typically an enum), exactly

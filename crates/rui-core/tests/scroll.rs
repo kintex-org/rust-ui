@@ -14,7 +14,7 @@ use rui_core::events::{
     ScrollEvent,
 };
 use rui_core::geom::{Insets, Point, Rect, Size};
-use rui_core::reactive::signal;
+use rui_core::reactive::{effect, on_cleanup, signal};
 use rui_core::scene::{Brush, GlyphRun, Layer, PositionedGlyph, Scene, SceneItem, SurfaceId};
 use rui_core::traits::{
     Affinity, CursorMovement, DeleteGranularity, EditorHandle, FontId, GlyphBitmap,
@@ -672,6 +672,129 @@ fn for_list_focus_retained_on_reorder() {
     let focused_after = tree.focus().focused();
     assert_eq!(focused_before, focused_after);
     assert_eq!(focused_after, Some(initial_ids[1]));
+}
+
+#[test]
+fn for_row_effects_stop_when_row_is_removed() {
+    let items = signal(vec![1_u32, 2, 3]);
+    let trigger = signal(0_u32);
+    let runs = Rc::new(Cell::new(0_u32));
+    let runs_for_row = runs.clone();
+    let mut tree = UiTree::new();
+    let _root = tree.mount_view(For::new(
+        items,
+        |item| *item,
+        move |item| {
+            let runs = runs_for_row.clone();
+            let _effect = effect(move || {
+                let _ = trigger.get();
+                runs.set(runs.get() + 1);
+            });
+            text(format!("#{item}"))
+        },
+    ));
+    let mut layout = TestLayout::new();
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    assert_eq!(runs.get(), 3);
+    trigger.set(1);
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    assert_eq!(runs.get(), 6);
+
+    // Remove rows 2 and 3; only row 1 keeps its effect.
+    items.set(vec![1]);
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    let after_removal = runs.get();
+    trigger.set(2);
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    assert_eq!(
+        runs.get() - after_removal,
+        1,
+        "effects of removed rows must not run again"
+    );
+}
+
+#[test]
+fn for_row_cleanups_run_exactly_once() {
+    let items = signal(vec![1_u32, 2, 3]);
+    let cleaned = Rc::new(RefCell::new(Vec::<u32>::new()));
+    let cleaned_for_row = cleaned.clone();
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(For::new(
+        items,
+        |item| *item,
+        move |item| {
+            let key = *item;
+            let cleaned = cleaned_for_row.clone();
+            on_cleanup(move || cleaned.borrow_mut().push(key));
+            text(format!("#{key}"))
+        },
+    ));
+    let mut layout = TestLayout::new();
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    assert!(cleaned.borrow().is_empty());
+
+    // Removing row 2 runs its cleanup exactly once.
+    items.set(vec![1, 3]);
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    assert_eq!(cleaned.borrow().as_slice(), &[2]);
+
+    // Clearing the list runs the remaining cleanups in row order.
+    items.set(vec![]);
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    assert_eq!(cleaned.borrow().as_slice(), &[2, 1, 3]);
+
+    // Disposing the whole list must not run any cleanup a second time.
+    tree.remove_subtree(root);
+    assert_eq!(cleaned.borrow().as_slice(), &[2, 1, 3]);
+}
+
+#[test]
+fn for_reused_rows_keep_their_owner_across_reorder() {
+    let items = signal(vec![1_u32, 2, 3]);
+    let trigger = signal(0_u32);
+    let runs = Rc::new(RefCell::new(HashMap::<u32, u32>::new()));
+    let cleaned = Rc::new(RefCell::new(Vec::<u32>::new()));
+    let runs_for_row = runs.clone();
+    let cleaned_for_row = cleaned.clone();
+    let mut tree = UiTree::new();
+    let _root = tree.mount_view(For::new(
+        items,
+        |item| *item,
+        move |item| {
+            let key = *item;
+            let runs = runs_for_row.clone();
+            let cleaned = cleaned_for_row.clone();
+            let _effect = effect(move || {
+                let _ = trigger.get();
+                *runs.borrow_mut().entry(key).or_insert(0) += 1;
+            });
+            on_cleanup(move || cleaned.borrow_mut().push(key));
+            text(format!("#{key}"))
+        },
+    ));
+    let mut layout = TestLayout::new();
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    assert_eq!(runs.borrow().len(), 3);
+
+    // Reorder: [1,2,3] -> [3,1,2]. Reused rows keep their owner and state.
+    items.set(vec![3, 1, 2]);
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    assert!(cleaned.borrow().is_empty());
+    trigger.set(1);
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    for key in [1, 2, 3] {
+        assert_eq!(runs.borrow().get(&key), Some(&2), "row {key}");
+    }
+
+    // Remove row 1; rows 3 and 2 keep working, row 1 is cleaned up once.
+    items.set(vec![3, 2]);
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    assert_eq!(cleaned.borrow().as_slice(), &[1]);
+    trigger.set(2);
+    frame(&mut tree, &mut layout, Size::new(800.0, 600.0));
+    assert_eq!(runs.borrow().get(&1), Some(&2), "removed row must not run");
+    assert_eq!(runs.borrow().get(&3), Some(&3));
+    assert_eq!(runs.borrow().get(&2), Some(&3));
 }
 
 #[test]
