@@ -17,7 +17,7 @@
 //!   `data-state` is `open` or `closed`
 //!
 //! AlertDialog shares the part props and the layer machinery of
-//! [`dialog`]; the props are re-exported here, so only the
+//! [`dialog`](crate::dialog); the props are re-exported here, so only the
 //! function names differ. Content mounts through a factory for the same
 //! reason as in `dialog`.
 //!
