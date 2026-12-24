@@ -449,7 +449,9 @@ pub struct Element {
     pub text_selection: Option<(usize, usize)>,
     /// Test identifier set through `test_id`.
     pub test_id: Option<String>,
-    /// Bounds in window logical pixels.
+    /// Painted bounds in window logical pixels: scroll and sticky offsets plus
+    /// the transforms of the node and its ancestors, as an axis-aligned
+    /// bounding box for rotations.
     #[serde(with = "rect_serde")]
     pub bounds: Rect,
     /// Whether the element currently has keyboard focus.

@@ -37,6 +37,7 @@ use crate::tree::{
     DirtyFlags, Node, NodeId, NodeKind, PresenceExit, PresenceLifecycle, UiTree, VisualAccum,
     child_visual_offset, root_visual_offset, shrink_corners, sort_paint_order, style_clip_corners,
     style_has_clip, style_transform, transform_is_identity, transform_to_affine,
+    visual_offset_from_parent_origin,
 };
 
 /// Backend services borrowed during [`UiTree::frame`].
@@ -827,6 +828,7 @@ fn frame_root_inner(
     // freshly resolved ComputedStyle), not once per pass.
     let mut anim_wakeup: Option<Instant> = None;
     let mut presence_warmup_cleared = false;
+    let mut transform_settled = false;
 
     // Tailwind's preflight sets line-height 1.5 on the root element; nodes
     // without their own text-* or leading-* class inherit this multiplier.
@@ -888,7 +890,10 @@ fn frame_root_inner(
         }
 
         if pass == 1 {
-            anim_wakeup = step_animations(tree, state, &subtree_ids, only_animations, now);
+            let (wakeup, settled) =
+                step_animations(tree, state, &subtree_ids, only_animations, now);
+            anim_wakeup = wakeup;
+            transform_settled = settled;
             presence_warmup_cleared = process_presence_exits(tree, state, now);
         }
 
@@ -1399,10 +1404,10 @@ fn frame_root_inner(
         cursor
     };
     let ime_area = snapshot.focused.and_then(|id| {
-        // Prefer the editor's caret-following IME area; fall back to
-        // visual_bounds for text inputs without an editor.
-        editor_ime_area(tree, id).or_else(|| {
-            tree.visual_bounds(id)
+        // Prefer the editor's caret-following IME area; fall back to the
+        // painted bounds for text inputs without an editor.
+        editor_ime_area(tree, id, &state.animations).or_else(|| {
+            tree.visual_bounds_framing(id, &state.animations)
                 .filter(|_| tree.node(id).is_some_and(is_text_input))
         })
     });
@@ -1416,6 +1421,7 @@ fn frame_root_inner(
         && !layout_ran
         && !work_remaining
         && !tree.force_frame
+        && !transform_settled
         && final_focused == state.last_access_focus
         && tree.scroll_revision() == start_scroll_revision
         && state.access_removed.is_empty()
@@ -1452,17 +1458,21 @@ fn frame_root_inner(
 /// a sampled value changed. Only [`DirtyFlags::PAINT`] is set, never layout.
 ///
 /// Returns the earliest wakeup time across all running animations, which the
-/// caller uses as [`FrameOutput::next_wakeup`].
+/// caller uses as [`FrameOutput::next_wakeup`], and whether a transform
+/// animation settled this frame: its sampled value was cleared because the
+/// transition or keyframe animation finished, so the painted position jumps to
+/// the final value and accessibility must publish once more.
 fn step_animations(
     tree: &mut UiTree,
     state: &mut RootState,
     subtree_ids: &[NodeId],
     only_known: bool,
     now: Instant,
-) -> Option<Instant> {
+) -> (Option<Instant>, bool) {
     let reduced_motion = tree.reduced_motion;
     let mut next_wakeup: Option<Instant> = None;
     let mut any_active = false;
+    let mut transform_settled = false;
     let mut to_remove = Vec::new();
 
     for &id in subtree_ids {
@@ -1588,8 +1598,15 @@ fn step_animations(
         // removal, so the exit never flashes back to the computed style.
         let exiting = node_in_exiting_subtree(tree, id);
         let foreground_before = anims.sampled(AnimProperty::Foreground);
+        let transform_before = anims.sampled(AnimProperty::Transform);
         let changed = anims.sample(now, exiting);
         let foreground_after = anims.sampled(AnimProperty::Foreground);
+        if transform_before.is_some() && anims.sampled(AnimProperty::Transform).is_none() {
+            // A transform animation finished this frame: the painted position
+            // jumps to the final value, so accessibility must publish once
+            // more even on an otherwise animation-only frame.
+            transform_settled = true;
+        }
         if changed {
             tree.mark_node_dirty(id, DirtyFlags::PAINT);
         }
@@ -1626,7 +1643,7 @@ fn step_animations(
     }
 
     state.animations_active = any_active;
-    next_wakeup
+    (next_wakeup, transform_settled)
 }
 
 /// Returns whether the node is inside a subtree marked as exiting by
@@ -1876,24 +1893,64 @@ fn update_access(
     let stale = stale_access_nodes(tree, state, subtree_ids, &hidden, &suppressed, focused);
     let mut run_owners = FastSet::default();
     // Ancestors of the current node with the visual offsets accumulated for
-    // their children. `subtree_ids` is in document order, so the parent of
-    // every node is still on the stack when the node is reached.
-    let mut scrolled: Vec<(NodeId, VisualAccum)> = Vec::new();
+    // their children and the forward map from their border-box local space to
+    // window space. The map stays unset while no transform occurs, so
+    // untransformed nodes keep the scrolled rect bit-identical. `subtree_ids`
+    // is in document order, so the parent of every node is still on the stack
+    // when the node is reached.
+    let mut scrolled: Vec<(NodeId, VisualAccum, Option<Affine>)> = Vec::new();
     for id in subtree_ids {
         let Some(node) = tree.node(*id) else {
             continue;
         };
         while scrolled
             .last()
-            .is_some_and(|(ancestor, _)| Some(*ancestor) != node.parent)
+            .is_some_and(|(ancestor, _, _)| Some(*ancestor) != node.parent)
         {
             scrolled.pop();
         }
-        let offsets = scrolled
-            .last()
-            .map_or(VisualAccum::default(), |(_, offsets)| *offsets);
+        let (offsets, parent_forward, parent_origin) = match scrolled.last() {
+            Some((parent_id, offsets, forward)) => {
+                let origin = tree.node(*parent_id).map_or(Point::ZERO, |parent| {
+                    Point::new(
+                        parent.bounds.origin.x + parent.scroll_offset.x,
+                        parent.bounds.origin.y + parent.scroll_offset.y,
+                    )
+                });
+                (*offsets, *forward, origin)
+            }
+            None => (VisualAccum::default(), None, Point::ZERO),
+        };
+        // The painted box composes the same transform walk painting and hit
+        // testing use; without a transform it is the scrolled rect.
+        let offset = visual_offset_from_parent_origin(node, parent_origin);
+        let transform =
+            effective_node_transform(state, *id, &node.computed_style, node.bounds.size);
+        let identity = transform_is_identity(&transform);
+        let forward = match parent_forward {
+            None if identity => None,
+            None => {
+                // First transform in the chain: seed the map with the scrolled
+                // origin, so the composition starts from the position the
+                // untransformed walk would publish.
+                let origin = offsets.rect(node).origin;
+                Some(
+                    transform_to_affine(&transform, node.bounds.size)
+                        .then(Affine::translate(origin.x, origin.y)),
+                )
+            }
+            Some(map) => {
+                let step = if identity {
+                    Affine::translate(offset.x, offset.y)
+                } else {
+                    transform_to_affine(&transform, node.bounds.size)
+                        .then(Affine::translate(offset.x, offset.y))
+                };
+                Some(step.then(map))
+            }
+        };
         if !node.children.is_empty() {
-            scrolled.push((*id, offsets.descend(node)));
+            scrolled.push((*id, offsets.descend(node), forward));
         }
         if hidden.contains(id) || suppressed.contains(id) {
             if state.access_nodes.remove(id).is_some() {
@@ -1901,7 +1958,12 @@ fn update_access(
             }
             continue;
         }
-        let bounds = offsets.rect(node);
+        let bounds = match forward {
+            None => offsets.rect(node),
+            Some(map) => {
+                transform_rect_affine(Rect::from_origin_size(Point::ZERO, node.bounds.size), map)
+            }
+        };
         if !stale.contains(id)
             && let Some(cached) = state.access_nodes.get_mut(id)
         {
@@ -6023,14 +6085,19 @@ pub(crate) fn is_text_field(node: &Node) -> bool {
 /// caret rectangle of its editor, mapped through the node position, the
 /// editor's scroll offset and the ancestor transforms, so the candidate
 /// window follows the text cursor. Focused text inputs without an editor fall
-/// back to their node bounds.
-fn editor_ime_area(tree: &UiTree, id: NodeId) -> Option<Rect> {
+/// back to their painted bounds. `animations` holds the current frame's
+/// animations, so the area agrees with what the frame paints.
+fn editor_ime_area(
+    tree: &UiTree,
+    id: NodeId,
+    animations: &FastMap<NodeId, NodeAnimations>,
+) -> Option<Rect> {
     let node = tree.node(id)?;
     if node.computed_style.display == Display::None || !is_text_input(node) {
         return None;
     }
     let Some(editor_handle) = node.editor() else {
-        return tree.visual_bounds(id);
+        return tree.visual_bounds_framing(id, animations);
     };
     let caret = {
         let editor = editor_handle.borrow();

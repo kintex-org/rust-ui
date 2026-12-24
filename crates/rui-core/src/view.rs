@@ -157,6 +157,10 @@ impl NodeRef {
 
     /// Returns the node bounds in window coordinates from the last frame.
     ///
+    /// The bounds are layout-based plus scroll and sticky offsets and exclude
+    /// transforms; see [`UiTree::visual_bounds`](crate::tree::UiTree::visual_bounds)
+    /// for the painted box including transforms.
+    ///
     /// ```rust
     /// use rui_core::geom::Rect;
     /// use rui_core::tree::UiTree;

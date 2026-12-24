@@ -1391,7 +1391,9 @@ impl HeadlessApp {
                     .editor_selection
                     .map(|selection| (selection.anchor, selection.focus)),
                 test_id: access.test_id.clone(),
-                bounds: access.bounds,
+                // Read the painted bounds live so queries are exact even
+                // mid-animation, when the cached accessibility bounds lag.
+                bounds: self.tree.visual_bounds(id).unwrap_or(access.bounds),
                 focused: access.focused,
                 disabled: access.disabled,
             });
@@ -1449,15 +1451,38 @@ impl HeadlessApp {
             let style = node.computed_style();
             let clips =
                 style.overflow_x != Overflow::Visible || style.overflow_y != Overflow::Visible;
-            if clips
-                && let Some(padding) = self.tree.handle().padding_box(id)
-                && !padding.contains(center)
-            {
-                return Err(TestError::UnreachableTarget {
-                    query: query.clone(),
-                    center,
-                    reason: "clipped away by a scroll container",
-                });
+            if clips {
+                let handle = self.tree.handle();
+                let clipped = match handle.bounds(id).zip(handle.padding_box(id)) {
+                    Some((bounds, padding)) => {
+                        // Map the point into the ancestor's local space so the
+                        // clip test follows transforms. The local padding box
+                        // is the published padding box relative to the
+                        // published border box; fragments have no local space
+                        // and keep the window-space test.
+                        match self.tree.window_to_local(id, center) {
+                            Some(local) => {
+                                let local_padding = Rect::from_origin_size(
+                                    Point::new(
+                                        padding.origin.x - bounds.origin.x,
+                                        padding.origin.y - bounds.origin.y,
+                                    ),
+                                    padding.size,
+                                );
+                                !local_padding.contains(local)
+                            }
+                            None => !padding.contains(center),
+                        }
+                    }
+                    None => false,
+                };
+                if clipped {
+                    return Err(TestError::UnreachableTarget {
+                        query: query.clone(),
+                        center,
+                        reason: "clipped away by a scroll container",
+                    });
+                }
             }
             ancestor = node.parent();
         }

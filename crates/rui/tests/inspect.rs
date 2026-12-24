@@ -227,6 +227,45 @@ fn click_runs_through_the_event_pipeline() {
 }
 
 #[test]
+fn translated_nodes_report_painted_bounds_and_click_there() {
+    let presses = signal(0_u32);
+    let root = view! {
+        <div class="w-[320px] h-[240px]">
+            <button
+                class="w-[100px] h-[40px] translate-x-[150px]"
+                test_id="moved"
+                label="Moved"
+                on:press={move |_: &mut EventCtx<'_>| presses.set(presses.get() + 1)}
+            >
+                "Moved"
+            </button>
+        </div>
+    };
+    let Some(mut app) = app(root) else {
+        return;
+    };
+    let mut backend = backend(&mut app);
+    let tree = backend.tree(&TreeRequest::default()).expect("tree");
+    let node = find(&tree, "moved").expect("translated button");
+    // Layout box x 0..100; the translate paints it at x 150..250.
+    assert_eq!(
+        node.bounds.x, 150.0,
+        "inspect bounds must include the translate: {:?}",
+        node.bounds
+    );
+    backend
+        .click(&Target::Query {
+            query: Query::new().test_id("moved"),
+        })
+        .expect("click");
+    assert_eq!(
+        presses.get(),
+        1,
+        "the inspect click must land on the painted position"
+    );
+}
+
+#[test]
 fn type_text_reaches_the_focused_text_input() {
     let Some(mut app) = app(view! {
         <div class="p-4">

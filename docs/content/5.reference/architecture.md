@@ -1291,16 +1291,20 @@ other modules use safe wrappers.
   `Link` dispatches `Click` through the regular event path when `KeyDown` was not
   prevented. The hit test
   inverse-transforms the pointer point; transformed elements
-  receive pointer events at their painted position. **Boundary:** The
-  published bounds (`NodeRef::bounds`, `TreeHandle::bounds`,
-  accessibility bounds) remain layout-based plus scroll and sticky offsets
-  and do not contain the transformation — pointer targets derived from them
-  (test harness queries, inspect clicks) land on the untransformed position
-  for transformed elements.
-  Primitives like the slider deliberately position
-  thumbs with paint-time transformations given layout-bounds logic;
-  a transform-aware bounds publication would break this
-  contract. The element's own border box
+  receive pointer events at their painted position. **Boundary:** Two bounds
+  families coexist. `NodeRef::bounds` and `TreeHandle::bounds` remain
+  layout-based plus scroll and sticky offsets and do not contain the
+  transformation — primitives like the slider deliberately position
+  thumbs with paint-time transformations and do their pointer math on these
+  layout bounds. `UiTree::visual_bounds`, the accessibility tree, test
+  harness queries and inspect clicks instead publish the painted box: scroll
+  and sticky offsets plus the transforms of the node and its ancestors, as an
+  axis-aligned bounding box for rotations, so pointer targets derived from
+  them land on the painted position. While a transform animation runs, the
+  accessibility tree updates when the animation settles, so it ends on the
+  final position. Scroll requests (`scroll_into_view`,
+  `scroll_rect_into_view`) work in the layout space of the scrolled bounds,
+  without transforms. The element's own border box
   remains hittable on the border even with `overflow-hidden`; children are clipped to the
   padding box (minus border, radii reduced by the border).
   Pointer capture
