@@ -158,7 +158,7 @@ pub(crate) fn parse_lock(text: &str) -> Result<Lock, Error> {
             format!("invalid lock file: {message}"),
         )
     };
-    let json = Json::parse(text).map_err(&invalid)?;
+    let json = Json::parse(text).map_err(invalid)?;
     if json.get("schema").and_then(Json::as_i64) != Some(1) {
         return Err(invalid("missing `\"schema\": 1`".to_string()));
     }

@@ -91,6 +91,11 @@ unsafe_code = "deny"
 missing_docs = "warn"
 rust_2018_idioms = { level = "warn", priority = -1 }
 
+[workspace.lints.rustdoc]
+# Rust 1.101 resolves links in `//!` docs from the module, older versions from
+# its parent, so explicit targets are required by one and redundant in the other.
+redundant_explicit_links = "allow"
+
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 dbg_macro = "deny"

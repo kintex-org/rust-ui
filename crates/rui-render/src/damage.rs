@@ -16,8 +16,8 @@ use rui_core::scene::{Clip, GlyphRun, ImageSource, Layer, Scene, SceneItem};
 use crate::layers::{FramePlan, Kind, Run, TextureRef, clip_limit};
 use crate::path::{command_bounds, pad_bounds, stroke_pad};
 use crate::{
-    intersect_scissor, is_pure_translation, rect_bounds, shadow_instance, transform_rect_aabb,
-    union_bounds,
+    intersect_scissor, is_pure_translation, quantize_scale_step, rect_bounds, shadow_instance,
+    transform_rect_aabb, transform_scale, union_bounds,
 };
 
 /// Rectangles kept apart; more are merged. Every rectangle repeats the draw
@@ -121,6 +121,7 @@ pub(crate) fn scene_damage(
         offset_px: (0.0, 0.0),
         clip: [0, 0, width_px, height_px],
         rounded_clips: 0,
+        render_scale: scale,
     };
     for (old, new) in old.layers().iter().zip(new.layers()) {
         diff.layers(old, new, place);
@@ -134,6 +135,9 @@ struct Place {
     offset_px: (f32, f32),
     clip: [u32; 4],
     rounded_clips: usize,
+    /// Physical pixels per logical unit in the enclosing pass, including
+    /// quantized ancestor steps.
+    render_scale: f32,
 }
 
 struct SceneDiff {
@@ -163,8 +167,8 @@ impl SceneDiff {
             || !inline(old)
             || !inline(new)
         {
-            self.add(layer_bounds(old), place);
-            self.add(layer_bounds(new), place);
+            self.add(layer_bounds(old, place.render_scale), place);
+            self.add(layer_bounds(new, place.render_scale), place);
             return;
         }
         let mut clip = place.clip;
@@ -184,6 +188,7 @@ impl SceneDiff {
             ),
             clip,
             rounded_clips,
+            render_scale: place.render_scale,
         };
         self.items(&old.items, &new.items, inner);
     }
@@ -209,14 +214,14 @@ impl SceneDiff {
                     (SceneItem::Layer(old), SceneItem::Layer(new)) => self.layers(old, new, place),
                     _ if same_item(old, new) => {}
                     _ => {
-                        self.add(item_bounds(old), place);
-                        self.add(item_bounds(new), place);
+                        self.add(item_bounds(old, place.render_scale), place);
+                        self.add(item_bounds(new, place.render_scale), place);
                     }
                 }
             }
         } else {
             for item in old.iter().chain(new) {
-                self.add(item_bounds(item), place);
+                self.add(item_bounds(item, place.render_scale), place);
             }
         }
     }
@@ -326,7 +331,7 @@ fn clip_bounds(clip: &Clip) -> Bounds {
     rect_bounds_of(clip.rect)
 }
 
-fn item_bounds(item: &SceneItem) -> Bounds {
+fn item_bounds(item: &SceneItem, render_scale: f32) -> Bounds {
     match item {
         SceneItem::Quad(quad) => rect_bounds_of(quad.rect),
         SceneItem::Image(image) => rect_bounds_of(image.rect),
@@ -344,7 +349,7 @@ fn item_bounds(item: &SceneItem) -> Bounds {
         // A backdrop blur writes inside its rectangle and samples around it.
         // `restrict_plan` adds the sampled region when the damage touches it.
         SceneItem::Blur(blur) => rect_bounds_of(blur.rect),
-        SceneItem::Layer(layer) => layer_bounds(layer),
+        SceneItem::Layer(layer) => layer_bounds(layer, render_scale),
     }
 }
 
@@ -368,17 +373,25 @@ fn glyph_run_bounds(run: &GlyphRun) -> Bounds {
     Bounds::new(bounds)
 }
 
-fn layer_bounds(layer: &Layer) -> Bounds {
+fn layer_bounds(layer: &Layer, parent_render_scale: f32) -> Bounds {
+    let render_scale = parent_render_scale * quantize_scale_step(transform_scale(layer.transform));
     let mut bounds = Bounds::Empty;
     let mut spread = 0.0f32;
     for item in &layer.items {
-        bounds = bounds.union(item_bounds(item));
+        bounds = bounds.union(item_bounds(item, render_scale));
         if let SceneItem::Blur(blur) = item
             && !blur.backdrop
         {
-            // Three standard deviations, rounded up to whole pixels while
-            // blurring; the extra units cover that at any scale above one half.
-            spread = spread.max(blur.radius.max(0.0) * 3.0 + 4.0);
+            // Three standard deviations, plus the old allowance and slack for
+            // rounding and filtering at small render scales. The renderer
+            // rounds its blur margin up to at least one physical pixel, which
+            // occupies more local units as the render scale decreases.
+            let padding = if render_scale.is_finite() && render_scale > 0.0 {
+                4.0 + 2.0 / render_scale
+            } else {
+                f32::INFINITY
+            };
+            spread = spread.max(blur.radius.max(0.0) * 3.0 + padding);
         }
     }
     let Bounds::Rect(rect) = bounds else {
@@ -486,4 +499,34 @@ fn composite_slots(runs: &[Run]) -> impl Iterator<Item = usize> + '_ {
         (Kind::Composite, Some(TextureRef::Composite(slot))) => Some(slot),
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rui_core::geom::Corners;
+    use rui_core::scene::{Blur, LayerId};
+
+    fn bounds_rect(bounds: Bounds) -> [f32; 4] {
+        match bounds {
+            Bounds::Rect(rect) => rect,
+            Bounds::Empty | Bounds::Unknown => panic!("expected finite bounds"),
+        }
+    }
+
+    #[test]
+    fn blur_damage_padding_grows_at_small_render_scales() {
+        let mut layer = Layer::new(LayerId(1));
+        layer.items.push(SceneItem::Blur(Blur {
+            rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+            radii: Corners::ZERO,
+            radius: 1.0,
+            backdrop: false,
+        }));
+
+        let ordinary = bounds_rect(layer_bounds(&layer, 1.0));
+        let small = bounds_rect(layer_bounds(&layer, 0.125));
+        assert!(small[2] - small[0] > ordinary[2] - ordinary[0]);
+        assert!(small[3] - small[1] > ordinary[3] - ordinary[1]);
+    }
 }

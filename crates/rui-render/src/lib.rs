@@ -1400,9 +1400,10 @@ impl WgpuRenderer {
         for layer in scene.layers() {
             self.prepare_layer_glyphs(layer, scale, frame, text, false);
         }
-        // Only magnified layers can have their scale reduced; without one the
-        // second phase would look up every glyph again at the same scale.
-        if !scene.layers().iter().any(has_magnified_layer) {
+        // A scaled layer can have its scale reduced by the texture limit,
+        // including a minified layer. Without one the second phase would look
+        // up every glyph again at the same scale.
+        if !scene.layers().iter().any(has_scaled_layer) {
             return;
         }
         for layer in scene.layers() {
@@ -1442,9 +1443,10 @@ impl WgpuRenderer {
     }
 
     /// Computes the render scale for a layer's offscreen content: the pass
-    /// scale times the quantized supersampling step of the layer transform,
-    /// reduced so the layer bounds fit the device texture limit. Returns the
-    /// scale and the layer's local bounds at the unreduced scale.
+    /// scale times the quantized rasterization step of the layer transform,
+    /// reduced so the layer bounds fit the device texture limit and the
+    /// offscreen pool's byte budget. Returns the scale and the layer's local
+    /// bounds at the unreduced scale.
     fn layer_render_scale(
         &mut self,
         layer: &Layer,
@@ -1461,13 +1463,23 @@ impl WgpuRenderer {
         let align = crate::layers::OFFSCREEN_ALIGN;
         let max_aligned = (max_texture / align * align) as f32;
         let mut step = step0;
-        while step > 1.0 {
+        loop {
             let width = bounds[2] - bounds[0];
             let height = bounds[3] - bounds[1];
-            if width * scale * step <= max_aligned && height * scale * step <= max_aligned {
+            let width_px = width * scale * step;
+            let height_px = height * scale * step;
+            let bytes = f64::from(width_px) * f64::from(height_px) * 4.0;
+            if width_px <= max_aligned
+                && height_px <= max_aligned
+                && bytes <= crate::layers::OFFSCREEN_POOL_BUDGET_BYTES as f64
+            {
                 break;
             }
-            step = lower_scale_step(step);
+            let lower = lower_scale_step(step);
+            if lower <= 0.0 || lower == step {
+                break;
+            }
+            step = lower;
         }
         Ok((scale * step, Some(bounds)))
     }
@@ -1572,9 +1584,10 @@ impl WgpuRenderer {
             );
         }
 
-        // Scaled layers render offscreen at a quantized supersampling step so
+        // Scaled layers render offscreen at a quantized rasterization step so
         // the composite downscales instead of upscaling. The step stays
         // constant within its range, so scale animations do not re-raster.
+        let unreduced_render_scale = scale * quantize_scale_step(transform_scale(layer.transform));
         let (render_scale, local_bounds) = self.layer_render_scale(layer, scale, frame)?;
         let Some(local_bounds) = local_bounds else {
             return Ok(());
@@ -1595,14 +1608,23 @@ impl WgpuRenderer {
             return Ok(());
         };
         // Own-layer blurs may bleed past the element bounds, so the crop grows
-        // by the blur margin on every side.
+        // by the blur margin on every side. Bounds were measured at the
+        // unreduced scale for glyph preparation; if the texture budget lowered
+        // the step, two final-scale pixels of slack keep the final glyph
+        // raster from being clipped at the crop edge.
         let blur_margin = own_blur
             .map(|blur| blur_margin_px(blur.radius * render_scale) / render_scale)
             .unwrap_or(0.0);
-        let min_x = local_bounds[0].max(visible_local[0]) - blur_margin;
-        let min_y = local_bounds[1].max(visible_local[1]) - blur_margin;
-        let max_x = local_bounds[2].min(visible_local[2]) + blur_margin;
-        let max_y = local_bounds[3].min(visible_local[3]) + blur_margin;
+        let reduction_padding = if render_scale > 0.0 && render_scale < unreduced_render_scale {
+            2.0 / render_scale
+        } else {
+            0.0
+        };
+        let crop_margin = blur_margin + reduction_padding;
+        let min_x = local_bounds[0].max(visible_local[0]) - crop_margin;
+        let min_y = local_bounds[1].max(visible_local[1]) - crop_margin;
+        let max_x = local_bounds[2].min(visible_local[2]) + crop_margin;
+        let max_y = local_bounds[3].min(visible_local[3]) + crop_margin;
         if max_x <= min_x || max_y <= min_y {
             return Ok(());
         }
@@ -2590,9 +2612,11 @@ impl WgpuRenderer {
                     let opacity = child.opacity.clamp(0.0, 1.0);
                     if opacity.is_nan() || opacity <= 0.0 {
                         None
-                    } else if let Some(child_bounds) =
-                        self.layer_local_bounds(child, scale, frame)?
-                    {
+                    } else if let Some(child_bounds) = self.layer_local_bounds(
+                        child,
+                        scale * quantize_scale_step(transform_scale(child.transform)),
+                        frame,
+                    )? {
                         transform_rect_aabb(
                             child.transform,
                             child_bounds[0],
@@ -3830,17 +3854,27 @@ fn snap_offset_px(offset: (f32, f32)) -> (f32, f32) {
     (offset.0.round(), offset.1.round())
 }
 
-/// Returns whether a transform only translates.
-/// Fixed supersampling steps for scaled layers.
-const SCALE_STEPS: [f32; 4] = [1.5, 2.0, 3.0, 4.0];
+/// Fixed rasterization steps for scaled layers, ordered from small to large.
+const SCALE_STEPS: [f32; 14] = [
+    0.125, 0.25, 0.375, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0,
+];
 
-/// Quantizes a layer scale to the fixed supersampling steps: one for scales
-/// up to one, otherwise the smallest step covering the scale, capped at four.
+/// Quantizes a layer scale to the fixed rasterization steps: the smallest
+/// step covering the scale, capped at sixteen. Below the smallest table entry,
+/// power-of-two steps keep very small scales from allocating at a fixed floor.
 /// Within one step the rasterization scale stays constant, so a running scale
 /// animation does not re-raster paths, SVGs, canvases, or glyphs.
 fn quantize_scale_step(scale: f32) -> f32 {
-    if !scale.is_finite() || scale <= 1.0 {
+    if !scale.is_finite() || scale <= 0.0 {
         return 1.0;
+    }
+    if scale < SCALE_STEPS[0] {
+        let step = 2.0f64.powf(f64::from(scale).log2().ceil()) as f32;
+        return if step.is_finite() && step > 0.0 {
+            if step < scale { step * 2.0 } else { step }
+        } else {
+            SCALE_STEPS[0]
+        };
     }
     for step in SCALE_STEPS {
         if scale <= step {
@@ -3850,9 +3884,12 @@ fn quantize_scale_step(scale: f32) -> f32 {
     SCALE_STEPS[SCALE_STEPS.len() - 1]
 }
 
-/// Returns the next lower supersampling step (4 → 3 → 2 → 1.5 → 1).
+/// Returns the next lower rasterization step, or the same step at the floor.
 fn lower_scale_step(step: f32) -> f32 {
-    let mut lower = 1.0;
+    if step < SCALE_STEPS[0] {
+        return step * 0.5;
+    }
+    let mut lower = SCALE_STEPS[0];
     for candidate in SCALE_STEPS {
         if candidate < step {
             lower = candidate;
@@ -3870,6 +3907,7 @@ fn transform_scale(transform: Affine) -> f32 {
     x.max(y)
 }
 
+/// Returns whether a transform only translates.
 fn is_pure_translation(transform: Affine) -> bool {
     (transform.m11 - 1.0).abs() <= 1.0e-6
         && transform.m12.abs() <= 1.0e-6
@@ -4064,13 +4102,13 @@ fn faded_quad(quad: &Quad, opacity: f32) -> Quad {
     faded
 }
 
-/// Returns whether the layer or a nested one renders supersampled.
-fn has_magnified_layer(layer: &Layer) -> bool {
-    quantize_scale_step(transform_scale(layer.transform)) > 1.0
+/// Returns whether the layer or a nested one uses a non-unit raster step.
+fn has_scaled_layer(layer: &Layer) -> bool {
+    quantize_scale_step(transform_scale(layer.transform)) != 1.0
         || layer
             .items
             .iter()
-            .any(|item| matches!(item, SceneItem::Layer(child) if has_magnified_layer(child)))
+            .any(|item| matches!(item, SceneItem::Layer(child) if has_scaled_layer(child)))
 }
 
 /// Builds a composite instance with the given texture placement.
@@ -4338,6 +4376,22 @@ mod tests {
     use super::*;
     use rui_core::scene::LayerId;
     use std::sync::Arc;
+
+    #[test]
+    fn raster_steps_cover_minification_without_raw_scale_leaks() {
+        assert_eq!(quantize_scale_step(0.1), 0.125);
+        assert_eq!(quantize_scale_step(0.06), 0.0625);
+        assert_eq!(quantize_scale_step(0.13), 0.25);
+        assert_eq!(quantize_scale_step(0.9), 1.0);
+        assert_eq!(quantize_scale_step(20.0), 16.0);
+        assert_eq!(quantize_scale_step(f32::NAN), 1.0);
+
+        let above_power_of_two = 0.031_250_004_f32;
+        assert!(above_power_of_two > 0.03125);
+        assert_eq!(quantize_scale_step(above_power_of_two), 0.0625);
+        assert_eq!(lower_scale_step(1.0), 0.75);
+        assert_eq!(lower_scale_step(0.125), 0.125);
+    }
 
     #[test]
     fn surface_instance_passes_opacity_through() {

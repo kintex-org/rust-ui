@@ -135,7 +135,7 @@ impl Tracker {
                     (Some(before), Some(after)) => {
                         let total = after.total.checked_sub(before.total)?;
                         let busy = after.busy.saturating_sub(before.busy);
-                        (total > 0).then(|| busy as f64 / total as f64)?
+                        (total > 0).then_some(busy as f64 / total as f64)?
                     }
                     _ => used / (elapsed * f64::from(snapshot.cores.max(1))),
                 };
