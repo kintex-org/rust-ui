@@ -26,19 +26,22 @@ fn down_scaled_layer_does_not_allocate_at_full_window_scale() {
     let image = app.screenshot().expect("screenshot");
     assert_eq!((image.width, image.height), (2880, 1800));
 
-    // Leaves room for scale quantization, padding, and alignment.
-    let window_area = u64::from(image.width) * u64::from(image.height);
+    // The rectangle covers 1200x600 logical, so 2400x1200 physical pixels.
+    // Rounding the scale up to a raster step adds up to 25% per axis here, and
+    // 96 px cover padding and alignment. The bound stays below the window area
+    // (2880x1800), so rasterizing the layer at window size fails.
+    let max_axis = |visible: u64| visible * 5 / 4 + 96;
+    let max_area = max_axis(2400) * max_axis(1200);
     let sizes = app.renderer().offscreen_texture_sizes();
     let offscreen_area: u64 = sizes
         .iter()
         .map(|&(width, height)| u64::from(width) * u64::from(height))
         .sum();
     assert!(
-        offscreen_area <= 2 * window_area,
-        "a down-scaled layer should rasterize at its reduced scale: {sizes:?}"
+        offscreen_area <= max_area,
+        "a down-scaled layer should rasterize at its reduced scale, at most {max_area} pixels: {sizes:?}"
     );
 
-    // The rectangle covers 1200x600 logical, so 2400x1200 physical pixels.
     let is_red = |x: u32, y: u32| {
         let index = (y as usize * image.width as usize + x as usize) * 4;
         let [r, g, b, a] = image.data[index..index + 4] else {
