@@ -886,7 +886,14 @@ and the intrinsic size probe walks JPEG segments and WebP chunks by seeking
 (reading only the start of dimension chunks and bounded EXIF metadata) with a
 segment limit. Limits are checked before allocation: 16 MiB encoded bytes, 16,384
 pixels per side, 64 MiB decoded per image, 64 MiB total decoded cache, and 64
-cached failures. Corrupt or truncated files return failures and never panic.
+cached failures. The decoded cache and the GPU texture cache each hold 64 MiB
+by default and evict least recently used entries between frames — what the
+current frame draws always stays, even over the budget. Both budgets are
+configurable with `WgpuRenderer::set_image_cache_limit` (or
+`App::with_image_cache_limit`, which also covers rebuilds after device loss);
+`0` releases everything the frame did not draw, so unmounted images free their
+memory on the next frame. Corrupt or truncated files return failures and never
+panic.
 JPEG/WebP EXIF orientation is applied to decoded pixels and swaps the intrinsic
 width/height. While a decode is pending nothing is painted and layout uses the
 header size when known; completion wakes the renderer's installed waker

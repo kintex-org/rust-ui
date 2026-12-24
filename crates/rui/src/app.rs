@@ -123,6 +123,7 @@ pub struct App {
     gpu_context: Option<GpuContext>,
     system_fonts: bool,
     fonts: Vec<(String, Vec<u8>)>,
+    image_cache_limit: Option<usize>,
     close_handler: Option<Box<dyn FnMut() -> bool>>,
     menu: Option<MenuSpec>,
     menu_handler: Option<MenuHandler>,
@@ -150,6 +151,7 @@ impl App {
             gpu_context: None,
             system_fonts: true,
             fonts: Vec::new(),
+            image_cache_limit: None,
             close_handler: None,
             menu: None,
             menu_handler: None,
@@ -220,6 +222,30 @@ impl App {
     /// ```
     pub fn with_system_fonts(mut self, enabled: bool) -> Self {
         self.system_fonts = enabled;
+        self
+    }
+
+    /// Sets the byte budget of the renderer's image caches.
+    ///
+    /// The budget applies separately to decoded images and to GPU textures;
+    /// each side evicts least recently used entries between frames, and what
+    /// the current frame draws always stays. `0` releases everything the frame
+    /// did not draw. The default is 64 MiB per side. The limit applies to the
+    /// background-built renderer, a renderer sharing a
+    /// [`GpuContext`](Self::with_gpu_context), and every rebuild after device
+    /// loss.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui::Size;
+    /// use rui::app::App;
+    ///
+    /// let app = App::window("Demo", Size::new(400.0, 300.0)).with_image_cache_limit(8 << 20);
+    /// let _ = app;
+    /// ```
+    pub fn with_image_cache_limit(mut self, bytes: usize) -> Self {
+        self.image_cache_limit = Some(bytes);
         self
     }
 
@@ -484,17 +510,22 @@ impl App {
             .system_fonts
             .then(ParleyTextSystem::start_with_system_fonts);
         let shared_gpu_context = self.gpu_context.is_some();
+        let image_cache_limit = self.image_cache_limit;
         let pending_renderer = self
             .gpu_context
             .is_none()
-            .then(|| std::thread::spawn(WgpuRenderer::try_new));
+            .then(|| std::thread::spawn(renderer_factory(image_cache_limit)));
         let mut text = match pending_text {
             Some(pending) => pending.finish(),
             None => ParleyTextSystem::without_system_fonts(),
         };
         register_fonts(&mut text, self.fonts)?;
         let mut platform = WinitPlatform::new();
-        let renderer = self.gpu_context.map(WgpuRenderer::with_context);
+        let renderer = self.gpu_context.map(|context| {
+            let mut renderer = WgpuRenderer::with_context(context);
+            apply_image_cache_limit(&mut renderer, image_cache_limit);
+            renderer
+        });
         let mut tree = UiTree::new();
         tree.set_image_sizer(rui_render::image_size::image_sizer());
         tree.set_editor_factory(text.editor_factory());
@@ -518,7 +549,7 @@ impl App {
             frame_stats_handler: self.frame_stats_handler,
             device_lost_handler: self.device_lost_handler,
             recovery: DeviceRecovery::new(shared_gpu_context),
-            rebuild_renderer: Box::new(WgpuRenderer::try_new),
+            rebuild_renderer: Box::new(renderer_factory(image_cache_limit)),
             frame_meter: FrameMeter::default(),
             render_retry: RenderRetry::new(),
             wakeups: 0,
@@ -1172,6 +1203,26 @@ fn join_pending_renderer(
         Ok(Ok(renderer)) => Ok(renderer),
         Ok(Err(error)) => Err(format!("renderer: {error}")),
         Err(_) => Err(String::from("renderer: initialization thread panicked")),
+    }
+}
+
+/// Applies the configured image cache limit to a renderer.
+fn apply_image_cache_limit(renderer: &mut WgpuRenderer, limit: Option<usize>) {
+    if let Some(limit) = limit {
+        renderer.set_image_cache_limit(limit);
+    }
+}
+
+/// Builds a renderer with the configured image cache limit. Used for the
+/// background-built renderer and every rebuild after device loss, so the
+/// limit survives both.
+fn renderer_factory(
+    image_cache_limit: Option<usize>,
+) -> impl FnMut() -> Result<WgpuRenderer, RenderError> {
+    move || {
+        let mut renderer = WgpuRenderer::try_new()?;
+        apply_image_cache_limit(&mut renderer, image_cache_limit);
+        Ok(renderer)
     }
 }
 
@@ -2824,5 +2875,26 @@ mod tests {
         assert_eq!(app.fonts.len(), 1);
         assert_eq!(app.fonts[0].0, "Display");
         assert_eq!(app.fonts[0].1, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn image_cache_limit_is_applied_to_built_and_rebuilt_renderers() {
+        let app = App::window("Cache", Size::new(320.0, 200.0)).with_image_cache_limit(1234);
+        assert_eq!(app.image_cache_limit, Some(1234));
+        // The background-built renderer and every rebuild after device loss go
+        // through the same factory.
+        let mut build = renderer_factory(app.image_cache_limit);
+        let Ok(first) = build() else {
+            return;
+        };
+        assert_eq!(first.image_cache_limit(), 1234);
+        let Ok(rebuilt) = build() else {
+            return;
+        };
+        assert_eq!(
+            rebuilt.image_cache_limit(),
+            1234,
+            "the limit survives a renderer rebuild"
+        );
     }
 }

@@ -687,6 +687,16 @@ impl ImageLoader {
         Self::with_mode_and_limit(mode, MAX_CACHE_BYTES)
     }
 
+    /// Sets the byte budget for decoded images; eviction runs at frame end.
+    pub(crate) fn set_limit(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes;
+    }
+
+    /// Returns the byte budget for decoded images.
+    pub(crate) fn limit(&self) -> usize {
+        self.max_bytes
+    }
+
     pub(crate) fn with_mode_and_limit(mode: ImageLoadingMode, max_bytes: usize) -> Self {
         Self {
             mode,
@@ -747,6 +757,11 @@ impl ImageLoader {
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.files.len() + self.encoded.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_files(&self) -> Vec<String> {
+        self.files.keys().cloned().collect()
     }
 
     #[cfg(test)]

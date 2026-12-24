@@ -29,6 +29,11 @@ impl<K: Copy + Eq + Hash, V> FrameCache<K, V> {
         }
     }
 
+    /// Sets the byte budget; eviction runs at the next frame boundary.
+    pub(crate) fn set_budget(&mut self, budget: usize) {
+        self.budget = budget;
+    }
+
     /// Returns a value and marks it as drawn in `frame`.
     pub(crate) fn get(&mut self, key: &K, frame: u64) -> Option<&V> {
         let entry = self.entries.get_mut(key)?;
@@ -97,6 +102,11 @@ impl<K: Copy + Eq + Hash, V> FrameCache<K, V> {
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
+        self.entries.values().map(|entry| &entry.value)
     }
 
     #[cfg(test)]

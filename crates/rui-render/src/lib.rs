@@ -643,6 +643,44 @@ impl WgpuRenderer {
         self.image_loader.set_mode(mode);
     }
 
+    /// Sets the byte budget of the image caches.
+    ///
+    /// The budget applies separately to decoded images and to GPU textures:
+    /// each side evicts least recently used entries between frames until it
+    /// holds at most `bytes`. What the current frame draws always stays, even
+    /// over the budget. `0` releases everything the frame did not draw, so
+    /// unmounted images free their memory on the next frame. The default is
+    /// 64 MiB per side, which keeps images scrolled out of view decoded.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui_render::WgpuRenderer;
+    ///
+    /// let mut renderer = WgpuRenderer::new();
+    /// renderer.set_image_cache_limit(8 << 20);
+    /// assert_eq!(renderer.image_cache_limit(), 8 << 20);
+    /// ```
+    pub fn set_image_cache_limit(&mut self, bytes: usize) {
+        self.image_loader.set_limit(bytes);
+        self.images.set_budget(bytes);
+    }
+
+    /// Returns the byte budget of the image caches, applied separately to
+    /// decoded images and to GPU textures.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui_render::WgpuRenderer;
+    ///
+    /// let renderer = WgpuRenderer::new();
+    /// assert_eq!(renderer.image_cache_limit(), 64 << 20);
+    /// ```
+    pub fn image_cache_limit(&self) -> usize {
+        self.image_loader.limit()
+    }
+
     /// Installs the waker used to notify the event loop when a decode finishes.
     ///
     /// The waker is cloned by the worker threads and woken after a result is
@@ -735,7 +773,9 @@ impl WgpuRenderer {
     ///
     /// Returns whether any image load state changed. The headless harness calls
     /// this after each tree frame in synchronous mode so load-state signals and
-    /// fallbacks settle before queries and captures.
+    /// fallbacks settle before queries and captures. Each call advances the
+    /// frame counter, so cache eviction also runs when no render happens
+    /// between preloads; a following render re-stamps the images it draws.
     ///
     /// # Example
     ///
@@ -749,7 +789,8 @@ impl WgpuRenderer {
     /// assert!(!changed);
     /// ```
     pub fn preload_scene_images(&mut self, scene: &Scene, now: Instant) -> bool {
-        let frame = self.frame_index + 1;
+        self.frame_index += 1;
+        let frame = self.frame_index;
         self.image_loader.process_completions(frame, now);
         let mut sources = Vec::new();
         collect_scene_image_sources(scene, &mut sources);
@@ -1299,12 +1340,14 @@ impl WgpuRenderer {
         let plan = self.plan_scene(scene, pass, scale, frame);
         self.path_cache.evict_before(frame);
         self.svg_cache.evict_before(frame);
-        // Textures whose image is gone can never be drawn again.
+        // Evict decoded images first: a texture whose image is gone can never
+        // be drawn again and drops in the same frame, even when no further
+        // frame comes.
+        self.image_loader.finish_frame(frame);
         self.images
             .retain_since(frame, |entry| entry.image.strong_count() > 0);
         self.images.evict_before(frame);
         let plan = plan?;
-        self.image_loader.finish_frame(frame);
         let device = self.context.device().clone();
         let queue = self.context.queue().clone();
         self.atlas.upload(&device, &queue);
@@ -4477,5 +4520,226 @@ mod tests {
         assert_eq!(render(&scene), 1);
         drop(scene);
         assert_eq!(render(&icon_scene(0..0)), 0);
+    }
+
+    /// Writes a solid-color PNG and returns its path.
+    fn write_png_file(name: &str, width: u32, height: u32) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "rui_render_cache_test_{}_{name}",
+            std::process::id()
+        ));
+        let data = vec![255u8; (width * height * 4) as usize];
+        let size = tiny_skia::IntSize::from_wh(width, height).expect("valid size");
+        let pixmap = tiny_skia::Pixmap::from_vec(data, size).expect("valid pixmap");
+        let png = pixmap.encode_png().expect("encode png");
+        std::fs::write(&path, png).expect("write test file");
+        path
+    }
+
+    /// Builds a scene drawing each image file in a small rect.
+    fn file_image_scene(paths: &[std::path::PathBuf]) -> Scene {
+        let mut layer = Layer::new(LayerId::ROOT);
+        for (index, path) in paths.iter().enumerate() {
+            layer.items.push(SceneItem::Image(ImagePrimitive {
+                rect: Rect::new(0.0, index as f32 * 8.0, 8.0, 8.0),
+                radii: rui_core::geom::Corners::ZERO,
+                source: ImageSource::File(Arc::from(path.to_string_lossy().as_ref())),
+                fit: rui_style::ObjectFit::Fill,
+                tint: None,
+            }));
+        }
+        let mut scene = Scene::new();
+        scene.push_layer(layer);
+        scene
+    }
+
+    /// Renders one headless frame.
+    fn render_frame(renderer: &mut WgpuRenderer, scene: &Scene) {
+        renderer
+            .render_headless(scene, Size::new(320.0, 200.0), 1.0, &mut NoText)
+            .expect("render");
+    }
+
+    #[test]
+    fn textures_whose_decoded_image_was_evicted_drop_in_the_same_frame() {
+        let Ok(mut renderer) = WgpuRenderer::try_new() else {
+            return;
+        };
+        renderer.set_image_loading_mode(ImageLoadingMode::Sync);
+        // 40 images of ~2 MiB exceed the 64 MiB default, so finishing the
+        // empty second frame evicts the oldest decoded images.
+        let paths: Vec<_> = (0..40)
+            .map(|index| write_png_file(&format!("orphan_{index}"), 736, 736))
+            .collect();
+        render_frame(&mut renderer, &file_image_scene(&paths));
+        render_frame(&mut renderer, &icon_scene(0..0));
+        assert!(
+            renderer.image_loader.cache_bytes() <= 64 << 20,
+            "the default limit holds: {} bytes",
+            renderer.image_loader.cache_bytes()
+        );
+        let orphaned = renderer
+            .images
+            .values()
+            .filter(|entry| entry.image.strong_count() == 0)
+            .count();
+        assert_eq!(
+            orphaned, 0,
+            "textures whose decoded image was evicted drop in the same frame"
+        );
+    }
+
+    #[test]
+    fn preload_evicts_over_limit_images_once_they_are_unmounted() {
+        let Ok(mut renderer) = WgpuRenderer::try_new() else {
+            return;
+        };
+        renderer.set_image_loading_mode(ImageLoadingMode::Sync);
+        let paths: Vec<_> = (0..40)
+            .map(|index| write_png_file(&format!("preload_{index}"), 736, 736))
+            .collect();
+        let now = Instant::now();
+        renderer.preload_scene_images(&file_image_scene(&paths), now);
+        assert!(
+            renderer.image_loader.cache_bytes() > 64 << 20,
+            "the first preload holds every image: {} bytes",
+            renderer.image_loader.cache_bytes()
+        );
+        // Unmounting everything must free down to the default limit even
+        // when no render ever advanced the frame counter.
+        renderer.preload_scene_images(&icon_scene(0..0), now);
+        assert!(
+            renderer.image_loader.cache_bytes() <= 64 << 20,
+            "unmounted images are evicted over the default limit: {} bytes",
+            renderer.image_loader.cache_bytes()
+        );
+    }
+
+    #[test]
+    fn image_cache_limit_zero_releases_unmounted_images() {
+        let Ok(mut renderer) = WgpuRenderer::try_new() else {
+            return;
+        };
+        renderer.set_image_loading_mode(ImageLoadingMode::Sync);
+        let paths: Vec<_> = (0..40)
+            .map(|index| write_png_file(&format!("zero_{index}"), 128, 128))
+            .collect();
+        render_frame(&mut renderer, &file_image_scene(&paths));
+        assert_eq!(renderer.images.len(), 40, "every image has a texture");
+        assert!(renderer.image_loader.cache_bytes() > 0);
+        renderer.set_image_cache_limit(0);
+        assert_eq!(renderer.image_cache_limit(), 0);
+        render_frame(&mut renderer, &icon_scene(0..0));
+        assert_eq!(
+            renderer.images.len(),
+            0,
+            "limit 0 releases every texture the frame did not draw"
+        );
+        assert_eq!(
+            renderer.image_loader.cache_bytes(),
+            0,
+            "limit 0 releases every decoded image the frame did not draw"
+        );
+    }
+
+    #[test]
+    fn drawn_images_survive_a_zero_limit() {
+        let Ok(mut renderer) = WgpuRenderer::try_new() else {
+            return;
+        };
+        renderer.set_image_loading_mode(ImageLoadingMode::Sync);
+        renderer.set_image_cache_limit(0);
+        let paths: Vec<_> = (0..3)
+            .map(|index| write_png_file(&format!("drawn_{index}"), 64, 64))
+            .collect();
+        let scene = file_image_scene(&paths);
+        render_frame(&mut renderer, &scene);
+        assert_eq!(
+            renderer.images.len(),
+            3,
+            "what the current frame draws always stays, even over the budget"
+        );
+        assert!(
+            renderer.image_loader.cache_bytes() > 0,
+            "drawn images stay decoded"
+        );
+        render_frame(&mut renderer, &scene);
+        assert_eq!(renderer.images.len(), 3, "redrawing keeps them");
+        render_frame(&mut renderer, &icon_scene(0..0));
+        assert_eq!(renderer.images.len(), 0, "unmounted images are released");
+        assert_eq!(renderer.image_loader.cache_bytes(), 0);
+    }
+
+    #[test]
+    fn mid_size_limit_keeps_the_most_recently_used() {
+        let Ok(mut renderer) = WgpuRenderer::try_new() else {
+            return;
+        };
+        renderer.set_image_loading_mode(ImageLoadingMode::Sync);
+        // Ten images of 16 KiB decoded each; the limit fits five.
+        let paths: Vec<_> = (0..10)
+            .map(|index| write_png_file(&format!("mru_{index}"), 64, 64))
+            .collect();
+        let image_bytes = 64 * 64 * 4;
+        renderer.set_image_cache_limit(5 * image_bytes);
+        let now = Instant::now();
+        // The first batch fills the limit; preloading the second, more recent
+        // batch evicts the first one least recently used first.
+        renderer.preload_scene_images(&file_image_scene(&paths[..5]), now);
+        assert_eq!(renderer.image_loader.cache_bytes(), 5 * image_bytes);
+        renderer.preload_scene_images(&file_image_scene(&paths[5..]), now);
+        assert_eq!(
+            renderer.image_loader.cache_bytes(),
+            5 * image_bytes,
+            "the limit holds while the recent batch is cached"
+        );
+        let surviving = renderer.image_loader.cached_files();
+        assert_eq!(surviving.len(), 5);
+        assert!(
+            surviving.iter().all(|key| paths[5..]
+                .iter()
+                .any(|path| path.to_string_lossy() == key.as_str())),
+            "the most recently used batch survives: {surviving:?}"
+        );
+        // Within the budget the recent batch stays cached on unmount; lowering
+        // the limit to 0 releases it on the next frame boundary.
+        renderer.preload_scene_images(&icon_scene(0..0), now);
+        assert_eq!(
+            renderer.image_loader.cache_bytes(),
+            5 * image_bytes,
+            "within the budget the recent batch stays cached"
+        );
+        renderer.set_image_cache_limit(0);
+        renderer.preload_scene_images(&icon_scene(0..0), now);
+        assert_eq!(
+            renderer.image_loader.cache_bytes(),
+            0,
+            "limit 0 releases the rest"
+        );
+    }
+
+    #[test]
+    fn unmounted_images_stay_cached_under_the_default_limit() {
+        // Documents the reported behavior: under the 64 MiB default, unmounted
+        // images stay cached so scrolling back does not decode again. Apps
+        // that prefer earlier release lower the limit with
+        // `set_image_cache_limit`.
+        let Ok(mut renderer) = WgpuRenderer::try_new() else {
+            return;
+        };
+        renderer.set_image_loading_mode(ImageLoadingMode::Sync);
+        let paths: Vec<_> = (0..40)
+            .map(|index| write_png_file(&format!("default_{index}"), 128, 128))
+            .collect();
+        render_frame(&mut renderer, &file_image_scene(&paths));
+        let cached = renderer.image_loader.cache_bytes();
+        assert!(cached > 0 && cached < 64 << 20);
+        render_frame(&mut renderer, &icon_scene(0..0));
+        assert_eq!(
+            renderer.image_loader.cache_bytes(),
+            cached,
+            "under the default limit nothing is evicted on unmount"
+        );
+        assert_eq!(renderer.images.len(), 40);
     }
 }
