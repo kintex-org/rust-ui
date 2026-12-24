@@ -283,8 +283,9 @@ pub(crate) struct RootState {
     text_layouts: FastMap<NodeId, CachedText>,
     rich_geometry: FastMap<NodeId, CachedRichGeometry>,
     canvas: FastMap<NodeId, CachedCanvas>,
-    /// Last (content size, scale bits) notified to each node's resize handlers.
-    resize_notified: FastMap<NodeId, (Size, u32)>,
+    /// Last (content size, border-box size, scale bits) notified to each
+    /// node's resize handlers.
+    resize_notified: FastMap<NodeId, (Size, Size, u32)>,
     /// Caret blink state of the focused editor node.
     caret: Option<CaretState>,
     pending_layout_removals: Vec<LayoutId>,
@@ -3375,13 +3376,15 @@ fn refresh_canvas_draws(
     }
 }
 
-/// Notifies `on:resize` handlers whose content-box size or scale factor
-/// changed since the last notification.
+/// Notifies `on:resize` handlers whose content-box size, border-box size, or
+/// scale factor changed since the last notification.
 ///
 /// Runs after layout on every frame; the change check against
 /// [`RootState::resize_notified`] means the first layout notifies and an
 /// unchanged frame does not, so handlers cannot trigger an endless frame
-/// loop by themselves.
+/// loop by themselves. The event still carries the content size; handlers read
+/// the border box from the node's published bounds, which layout publishes
+/// before this dispatch. Moving a node without resizing it does not notify.
 fn dispatch_resize_events(
     tree: &mut UiTree,
     state: &mut RootState,
@@ -3397,12 +3400,12 @@ fn dispatch_resize_events(
                 .handlers
                 .iter()
                 .any(|(event, _)| *event == Event::Resize);
-            has_handler.then_some(node.layout_content_size)
+            has_handler.then_some((node.layout_content_size, node.bounds.size))
         });
-        let Some(size) = extracted else {
+        let Some((size, border_box)) = extracted else {
             continue;
         };
-        let key = (size, scale.to_bits());
+        let key = (size, border_box, scale.to_bits());
         if state.resize_notified.get(id) == Some(&key) {
             continue;
         }

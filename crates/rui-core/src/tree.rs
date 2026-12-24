@@ -7517,8 +7517,9 @@ impl UiTree {
     /// Dispatches a resize notification to the node's `Event::Resize` handlers.
     ///
     /// Called by the frame pipeline after layout on the first layout and
-    /// whenever the content size or scale factor changed. Resize events do
-    /// not bubble.
+    /// whenever the content size, the border-box size, or the scale factor
+    /// changed. The event carries the content size; handlers read the border
+    /// box from the node's published bounds. Resize events do not bubble.
     pub(crate) fn dispatch_resize(&mut self, node: NodeId, size: Size, scale: f32) {
         let input = InputEvent::Resize(ResizeEvent { size, scale });
         self.dispatch_event(Event::Resize, &input, node, false);

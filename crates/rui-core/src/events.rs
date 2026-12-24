@@ -72,11 +72,14 @@ pub enum Event {
     DragEnd,
     /// Dropped data or files.
     Drop,
-    /// The element's content-box size or the scale factor changed.
+    /// The element's content-box size, border-box size, or scale factor changed.
     ///
     /// Dispatched by the frame pipeline after layout, on the first layout and
-    /// whenever the content size or scale changes. Handlers read the new
-    /// values from [`EventCtx::resize`]. Resize events do not bubble.
+    /// whenever the content size, the border-box size, or the scale changes.
+    /// The event carries the content size and scale; handlers read the border
+    /// box from the node's published bounds
+    /// ([`NodeRef::bounds`](crate::view::NodeRef::bounds)). Resize events do
+    /// not bubble.
     Resize,
 }
 
