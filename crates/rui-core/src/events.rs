@@ -1118,7 +1118,14 @@ impl<'a> EventCtx<'a> {
         self.actions.borrow_mut().focus = Some(node);
     }
 
-    /// Captures the pointer for the event target until `release_pointer` is called.
+    /// Captures the pointer for the node whose handler runs until
+    /// `release_pointer` is called.
+    ///
+    /// Moves and the release go to the capture node. Capture on the pressed
+    /// node itself never suppresses its click; a strict ancestor that captures
+    /// on press still allows the child's click while the pointer never left
+    /// the drag slop (3 px, 8 px for touch), and capture on an unrelated node
+    /// suppresses the click.
     ///
     /// ```rust
     /// use rui_core::events::{Event, EventCtx, EventPhase, InputEvent, Modifiers, WindowEvent};

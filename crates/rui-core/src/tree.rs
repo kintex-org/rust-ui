@@ -2039,6 +2039,10 @@ fn window_focused_signal(shared: &Rc<RefCell<TreeShared>>) -> crate::reactive::S
 struct PointerDown {
     chain: Vec<NodeId>,
     start: Point,
+    /// Greatest distance from `start` observed so far. An ancestor that
+    /// captured the pointer still allows the click while the pointer never
+    /// left the drag slop; dragging away and back does not.
+    max_travel: f32,
     /// Whether a Press handler default-prevented the press. A prevented press
     /// claims the touch and never turns into a touch scroll.
     prevented: bool,
@@ -5168,6 +5172,9 @@ impl UiTree {
                 {
                     let _ = self.cancel_pointer(input);
                 }
+                if let Some(down) = &mut self.pointer_down {
+                    down.max_travel = down.max_travel.max(down.start.distance(pointer.position));
+                }
                 let hit = self.hit_test(pointer.position);
                 let mut handled = self.update_hover(hit, input);
                 let should_start = self
@@ -5304,6 +5311,7 @@ impl UiTree {
                         self.pointer_down = Some(PointerDown {
                             chain: press_chain.clone(),
                             start: pointer.position,
+                            max_travel: 0.0,
                             prevented: result.default_prevented,
                         });
                         self.drag = Some(DragState {
@@ -5368,9 +5376,38 @@ impl UiTree {
                 } else {
                     None
                 };
+                // The release position counts towards the travel as well, so a
+                // press that moved away and back between two events still
+                // traveled.
+                let max_travel = down.as_ref().map_or(0.0, |down| {
+                    down.max_travel.max(down.start.distance(pointer.position))
+                });
                 let capture_at_up = self.pointer_capture;
-                let capture_blocks =
-                    capture_at_up.is_some_and(|capture| Some(capture) != down_target);
+                // Capture on the pressed node itself never blocks the click. A
+                // strict ancestor may capture on press (scroll containers, drag
+                // handles) without losing the child's click, as long as the
+                // pointer never left the drag slop. Capture on any other node
+                // still suppresses the click.
+                let capture_blocks = capture_at_up.is_some_and(|capture| {
+                    if Some(capture) == down_target {
+                        return false;
+                    }
+                    let Some(down_target) = down_target else {
+                        return true;
+                    };
+                    if !self
+                        .chain_root_to_node(Some(down_target))
+                        .contains(&capture)
+                    {
+                        return true;
+                    }
+                    let slop = if pointer.kind == PointerKind::Touch {
+                        8.0
+                    } else {
+                        3.0
+                    };
+                    max_travel > slop
+                });
                 let release_target = capture_at_up.or(hit).or(down_target);
                 if let Some(target) = release_target
                     && self.node(target).is_some()
@@ -5378,6 +5415,14 @@ impl UiTree {
                     let result = self.dispatch_event(Event::Release, input, target, true);
                     handled |= result.handled;
                 }
+                // Without a blocking capture the click goes to the node under
+                // the pointer, as if nothing had captured; capture on the
+                // pressed node itself keeps the click on that node.
+                let click_release = if capture_at_up == down_target {
+                    capture_at_up.or(hit)
+                } else {
+                    hit
+                };
                 if primary
                     && !self.touch_scroll
                     && !drag_started
@@ -5385,7 +5430,7 @@ impl UiTree {
                     && !capture_blocks
                     && let Some(down_target) = down_target
                     && self.node(down_target).is_some()
-                    && let Some(release_target) = capture_at_up.or(hit)
+                    && let Some(release_target) = click_release
                     && let Some(click_target) = self.common_ancestor(down_target, release_target)
                 {
                     let count = self.next_click_count(click_target, pointer.position, now);

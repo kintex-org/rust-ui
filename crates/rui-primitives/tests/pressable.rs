@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use rui_core::access::AccessRole;
 use rui_core::events::{
-    InputEvent, Key, KeyEvent, KeyState, MouseButton, MouseButtons, NamedKey, PointerEvent,
+    Event, InputEvent, Key, KeyEvent, KeyState, MouseButton, MouseButtons, NamedKey, PointerEvent,
     PointerKind, PointerPhase,
 };
 use rui_core::geom::Point;
@@ -213,4 +213,47 @@ fn as_child_adopts_the_child_element() {
     assert_eq!(button.test_id.as_deref(), Some("custom"));
     app.click(Query::by_test_id("custom")).expect("click");
     assert_eq!(presses.get(), 1);
+}
+
+#[test]
+fn press_inside_capturing_ancestor_activates_once_and_clears_pressed() {
+    let presses = Rc::new(Cell::new(0_u32));
+    let seen = presses.clone();
+    let Some(mut app) = app_with(
+        div()
+            .class(class("w-[300px] h-[200px]"))
+            .on(Event::Press, |cx| cx.capture_pointer())
+            .child(Pressable(
+                PressableProps::builder()
+                    .class(class("w-[200px] h-[40px]"))
+                    .label("Save")
+                    .test_id("save")
+                    .on_press(move || seen.set(seen.get() + 1))
+                    .build(),
+            )),
+    ) else {
+        return;
+    };
+    let query = Query::by_test_id("save");
+    let center = center(&mut app, &query);
+    let id = app.query_one(&query).expect("button").node_id();
+    app.tree_mut().handle_event(pointer(
+        PointerKind::Mouse,
+        PointerPhase::Down,
+        center,
+        true,
+    ));
+    assert_eq!(attr(&app, id, "data-pressed").as_deref(), Some("true"));
+    app.tree_mut()
+        .handle_event(pointer(PointerKind::Mouse, PointerPhase::Up, center, false));
+    assert_eq!(
+        presses.get(),
+        1,
+        "the child still activates when an ancestor captured the pointer"
+    );
+    assert_eq!(
+        attr(&app, id, "data-pressed"),
+        None,
+        "the pressed state clears even though the child never saw Release"
+    );
 }

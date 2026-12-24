@@ -1308,7 +1308,15 @@ other modules use safe wrappers.
   primary `Up` and after `Cancel`; the release of another button still delivers
   its `Release` event but tears down neither the primary press, drag, text
   selection, nor capture (a capture started by that button's own press is
-  released again by its release, so no stale capture remains).
+  released again by its release, so no stale capture remains). Capture on the
+  pressed node itself never suppresses its click. A strict ancestor that
+  captures on press (scroll containers, drag handles) still allows the child's
+  click while the pointer never left the drag slop — 3 px, 8 px for touch,
+  measured as the greatest travel from the press point, so dragging away and
+  back is not a click; the click then goes to the nearest common ancestor of
+  the pressed node and the node under the release, as without capture, and the
+  `Release` still goes to the capture node. Capture on any unrelated node
+  suppresses the click.
   `PointerPhase::Leave` only clears hover and ends neither press
   nor drag. Window focus loss does not end a press or drag because the platform keeps
   delivering moves and the release while the button is held; instead, a mouse `Move`
@@ -1333,7 +1341,8 @@ other modules use safe wrappers.
   missing `PointerLeave`).
   Hover chains yield `PointerEnter`/`PointerLeave`; drag starts after 3 px of movement
   (`DragStart`, `Drag`, `DragEnd`); the subsequent click is only suppressed if
-  a `DragStart` handler actually ran or another node captured the pointer.
+  a `DragStart` handler actually ran, an unrelated node captured the pointer,
+  or an ancestor capture saw the pointer leave the drag slop.
   File drop yields `DragStart`/`Drag`/`DragEnd` and `Drop`.
 - Focus: tab order sorts positive `tabindex` ascending before `0` in
   document order; negative, `disabled` and `display: none` are skipped.
