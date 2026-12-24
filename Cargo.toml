@@ -26,7 +26,7 @@ members = [
 exclude = ["registry"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT OR Apache-2.0"
@@ -35,21 +35,21 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates
-rui = { path = "crates/rui", version = "0.4.0" }
-rui-core = { path = "crates/rui-core", version = "0.4.0" }
-rui-style = { path = "crates/rui-style", version = "0.4.0" }
-rui-macros = { path = "crates/rui-macros", version = "0.4.0" }
-rui-template = { path = "crates/rui-template", version = "0.4.0", default-features = false }
-rui-layout = { path = "crates/rui-layout", version = "0.4.0" }
-rui-text = { path = "crates/rui-text", version = "0.4.0" }
-rui-render = { path = "crates/rui-render", version = "0.4.0" }
-rui-platform = { path = "crates/rui-platform", version = "0.4.0" }
-rui-primitives = { path = "crates/rui-primitives", version = "0.4.0" }
-rui-inspect = { path = "crates/rui-inspect", version = "0.4.0" }
-rui-test = { path = "crates/rui-test", version = "0.4.0" }
-rui-icons = { path = "crates/rui-icons", version = "0.4.0" }
-rui-code = { path = "crates/rui-code", version = "0.4.0", default-features = false }
-rui-markdown = { path = "crates/rui-markdown", version = "0.4.0" }
+rui = { path = "crates/rui", version = "0.4.1" }
+rui-core = { path = "crates/rui-core", version = "0.4.1" }
+rui-style = { path = "crates/rui-style", version = "0.4.1" }
+rui-macros = { path = "crates/rui-macros", version = "0.4.1" }
+rui-template = { path = "crates/rui-template", version = "0.4.1", default-features = false }
+rui-layout = { path = "crates/rui-layout", version = "0.4.1" }
+rui-text = { path = "crates/rui-text", version = "0.4.1" }
+rui-render = { path = "crates/rui-render", version = "0.4.1" }
+rui-platform = { path = "crates/rui-platform", version = "0.4.1" }
+rui-primitives = { path = "crates/rui-primitives", version = "0.4.1" }
+rui-inspect = { path = "crates/rui-inspect", version = "0.4.1" }
+rui-test = { path = "crates/rui-test", version = "0.4.1" }
+rui-icons = { path = "crates/rui-icons", version = "0.4.1" }
+rui-code = { path = "crates/rui-code", version = "0.4.1", default-features = false }
+rui-markdown = { path = "crates/rui-markdown", version = "0.4.1" }
 
 # External crates (versions checked against crates.io, December 2026)
 wgpu = "31.0"

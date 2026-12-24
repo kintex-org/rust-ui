@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.1](https://github.com/kintex-org/rust-ui/compare/0.4.0...0.4.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* **core:** fire resize, image cache, and pointer click gaps for 0.4.0 ([#27](https://github.com/kintex-org/rust-ui/issues/27)) ([c8dd111](https://github.com/kintex-org/rust-ui/commit/c8dd11135b9892bc8b8432ece785a37ace317c66))
+* **deps:** update dependency better-sqlite3 to v13 ([#11](https://github.com/kintex-org/rust-ui/issues/11)) ([88926f8](https://github.com/kintex-org/rust-ui/commit/88926f8162daa795efa5cd17336d82ce80074517))
+* **deps:** update dependency lucide-vue-next to v1 ([#13](https://github.com/kintex-org/rust-ui/issues/13)) ([faffd9a](https://github.com/kintex-org/rust-ui/commit/faffd9a5b1862640987d3391631594837151b748))
+* **deps:** update dependency vue-router to v5 ([#14](https://github.com/kintex-org/rust-ui/issues/14)) ([3ebabaa](https://github.com/kintex-org/rust-ui/commit/3ebabaa96db10a52fdceecad5ca6608b977f7593))
+* **deps:** update rust crate tray-icon to 0.29 ([#22](https://github.com/kintex-org/rust-ui/issues/22)) ([d2d718e](https://github.com/kintex-org/rust-ui/commit/d2d718edcea581e054256d2335917ee63e4216a9))
+* **render:** rasterize minified layers at reduced scale ([#30](https://github.com/kintex-org/rust-ui/issues/30)) ([5f5601f](https://github.com/kintex-org/rust-ui/commit/5f5601f4d715742f1a108a2526353d76ab309853))
+
 ## [0.4.0](https://github.com/kintex-org/rust-ui/compare/0.3.0...0.4.0) (2026-12-23)
 
 
