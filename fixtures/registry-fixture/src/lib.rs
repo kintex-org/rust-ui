@@ -5240,6 +5240,10 @@ mod tests {
             .expect("open");
         app.advance_time(Duration::ZERO).expect("open frame");
         settle(&mut app);
+        // Let the 500ms slide-in finish: query bounds are painted, so mid-
+        // animation they still show the off-screen start position.
+        app.advance_time(Duration::from_millis(600))
+            .expect("entrance animation");
         let dialog = app
             .query_one(&Query::by_role(AccessRole::Dialog))
             .expect("sheet panel");
@@ -5352,6 +5356,10 @@ mod tests {
         app.click(Query::by_role(AccessRole::Button).name("Open sheet"))
             .expect("reopen");
         app.advance_time(Duration::ZERO).expect("open frame");
+        // Let the 500ms slide-in finish so the painted close button is inside
+        // the window before clicking it.
+        app.advance_time(Duration::from_millis(600))
+            .expect("entrance animation");
         app.click(Query::by_role(AccessRole::Button).name("Close"))
             .expect("close");
         app.advance_time(Duration::from_millis(500))
@@ -5426,6 +5434,10 @@ mod tests {
                 return;
             };
             app.advance_time(Duration::ZERO).expect("frame");
+            // Let the 500ms slide-in finish: query bounds are painted, so
+            // mid-animation they still show the off-screen start position.
+            app.advance_time(Duration::from_millis(600))
+                .expect("entrance animation");
             let panel = app
                 .query_one(&Query::by_role(AccessRole::Dialog))
                 .expect("panel")
@@ -7752,6 +7764,10 @@ mod tests {
             return;
         };
         app.advance_time(Duration::ZERO).expect("open frame");
+        // Let the 200ms zoom-in finish: query bounds are painted, so bounds
+        // taken at different animation times would not compare consistently.
+        app.advance_time(Duration::from_millis(250))
+            .expect("entrance animation");
         let box_id = node_with_class(&app, "max-w-lg");
         let dialog_box = app.tree().node(box_id).expect("dialog box").bounds();
         let list = app

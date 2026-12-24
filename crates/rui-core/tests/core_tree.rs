@@ -4469,7 +4469,7 @@ fn removing_dragged_leaf_falls_back_to_surviving_ancestor_for_drag() {
 }
 
 #[test]
-fn click_suppressed_only_when_drag_start_runs_or_other_node_captures_pointer() {
+fn click_suppressed_only_when_drag_start_runs() {
     let clicks = Rc::new(Cell::new(0_u32));
     let click_counter = clicks.clone();
     let mut tree = UiTree::new();
@@ -4513,30 +4513,10 @@ fn click_suppressed_only_when_drag_start_runs_or_other_node_captures_pointer() {
     tree.handle_event(pointer(PointerPhase::Up, 20.0, 10.0));
     assert_eq!(drag_starts.get(), 1);
     assert_eq!(drag_clicks.get(), 0, "a handled DragStart suppresses Click");
+}
 
-    let capture_clicks = Rc::new(Cell::new(0_u32));
-    let capture_counter = capture_clicks.clone();
-    let mut tree = UiTree::new();
-    tree.mount_view(
-        div().class(cls("w-[100px] h-[100px] relative")).child(
-            abs_box(0.0, 0.0, 100.0, 100.0, "")
-                .on(Event::Press, |cx| cx.capture_pointer())
-                .child(
-                    abs_box(10.0, 10.0, 20.0, 20.0, "").on(Event::Click, move |_cx| {
-                        capture_counter.set(capture_counter.get() + 1);
-                    }),
-                ),
-        ),
-    );
-    frame(&mut tree, &mut layout, &mut text);
-    tree.handle_event(pointer(PointerPhase::Down, 10.0, 10.0));
-    tree.handle_event(pointer(PointerPhase::Up, 10.0, 10.0));
-    assert_eq!(
-        capture_clicks.get(),
-        0,
-        "capture on another node suppresses Click"
-    );
-
+#[test]
+fn capture_on_the_pressed_node_does_not_suppress_click() {
     let same_clicks = Rc::new(Cell::new(0_u32));
     let same_counter = same_clicks.clone();
     let mut tree = UiTree::new();
@@ -4548,6 +4528,8 @@ fn click_suppressed_only_when_drag_start_runs_or_other_node_captures_pointer() {
                 same_counter.set(same_counter.get() + 1);
             }),
     );
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
     frame(&mut tree, &mut layout, &mut text);
     tree.handle_event(pointer(PointerPhase::Down, 10.0, 10.0));
     tree.handle_event(pointer(PointerPhase::Move, 15.0, 10.0));
@@ -4556,6 +4538,117 @@ fn click_suppressed_only_when_drag_start_runs_or_other_node_captures_pointer() {
         same_clicks.get(),
         1,
         "capture on the pressed node does not suppress Click"
+    );
+}
+
+#[test]
+fn unrelated_capture_suppresses_click() {
+    let clicks = Rc::new(Cell::new(0_u32));
+    let click_counter = clicks.clone();
+    let mut tree = UiTree::new();
+    tree.mount_view(
+        div()
+            .class(cls("w-[200px] h-[100px] relative"))
+            .child(
+                abs_box(0.0, 0.0, 50.0, 50.0, "").on(Event::Click, move |_cx| {
+                    click_counter.set(click_counter.get() + 1);
+                }),
+            )
+            .child(abs_box(100.0, 0.0, 50.0, 50.0, "").on(Event::Move, |cx| cx.capture_pointer())),
+    );
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    frame(&mut tree, &mut layout, &mut text);
+    tree.handle_event(pointer(PointerPhase::Down, 10.0, 10.0));
+    tree.handle_event(pointer(PointerPhase::Move, 110.0, 10.0));
+    tree.handle_event(pointer(PointerPhase::Up, 110.0, 10.0));
+    assert_eq!(
+        clicks.get(),
+        0,
+        "capture on an unrelated node suppresses Click"
+    );
+}
+
+/// Builds a tree where the middle box captures the pointer on press and the
+/// inner box counts clicks, and returns it after a frame.
+fn ancestor_capture_tree(clicks: &Rc<Cell<u32>>) -> UiTree {
+    let click_counter = clicks.clone();
+    let mut tree = UiTree::new();
+    tree.mount_view(
+        div().class(cls("w-[100px] h-[100px] relative")).child(
+            abs_box(0.0, 0.0, 100.0, 100.0, "")
+                .on(Event::Press, |cx| cx.capture_pointer())
+                .child(
+                    abs_box(10.0, 10.0, 20.0, 20.0, "").on(Event::Click, move |_cx| {
+                        click_counter.set(click_counter.get() + 1);
+                    }),
+                ),
+        ),
+    );
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    frame(&mut tree, &mut layout, &mut text);
+    tree
+}
+
+#[test]
+fn ancestor_capture_clicks_the_pressed_child() {
+    let clicks = Rc::new(Cell::new(0_u32));
+    let mut tree = ancestor_capture_tree(&clicks);
+    tree.handle_event(pointer(PointerPhase::Down, 15.0, 15.0));
+    tree.handle_event(pointer(PointerPhase::Up, 15.0, 15.0));
+    assert_eq!(
+        clicks.get(),
+        1,
+        "a press and release on the same child still clicks when an ancestor captures the pointer"
+    );
+}
+
+#[test]
+fn ancestor_capture_drag_beyond_the_slop_suppresses_click() {
+    let clicks = Rc::new(Cell::new(0_u32));
+    let mut tree = ancestor_capture_tree(&clicks);
+    tree.handle_event(pointer(PointerPhase::Down, 15.0, 15.0));
+    tree.handle_event(pointer(PointerPhase::Move, 25.0, 15.0));
+    tree.handle_event(pointer(PointerPhase::Up, 25.0, 15.0));
+    assert_eq!(
+        clicks.get(),
+        0,
+        "dragging beyond the 3 px slop suppresses Click even under ancestor capture"
+    );
+}
+
+#[test]
+fn ancestor_capture_drag_out_and_back_suppresses_click() {
+    let clicks = Rc::new(Cell::new(0_u32));
+    let mut tree = ancestor_capture_tree(&clicks);
+    tree.handle_event(pointer(PointerPhase::Down, 15.0, 15.0));
+    tree.handle_event(pointer(PointerPhase::Move, 60.0, 15.0));
+    tree.handle_event(pointer(PointerPhase::Move, 15.0, 15.0));
+    tree.handle_event(pointer(PointerPhase::Up, 15.0, 15.0));
+    assert_eq!(
+        clicks.get(),
+        0,
+        "dragging away and back is not a click, even when the release lands on the child"
+    );
+}
+
+#[test]
+fn ancestor_capture_touch_jitter_below_the_slop_clicks() {
+    let clicks = Rc::new(Cell::new(0_u32));
+    let mut tree = ancestor_capture_tree(&clicks);
+    let touch = |phase, x, y| {
+        let mut event = PointerEvent::new(phase, Point::new(x, y));
+        event.kind = PointerKind::Touch;
+        InputEvent::Pointer(event)
+    };
+    tree.handle_event(touch(PointerPhase::Down, 15.0, 15.0));
+    tree.handle_event(touch(PointerPhase::Move, 20.0, 15.0));
+    tree.handle_event(touch(PointerPhase::Up, 20.0, 15.0));
+    assert_eq!(
+        clicks.get(),
+        1,
+        "touch jitter below the 8 px slop still clicks under ancestor capture"
     );
 }
 

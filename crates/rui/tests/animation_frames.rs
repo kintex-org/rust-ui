@@ -163,3 +163,70 @@ fn a_transition_starts_while_another_animation_runs() {
         "the transition must advance: {values:?}"
     );
 }
+
+#[test]
+fn a_settled_transform_transition_publishes_the_final_position() {
+    let moved = signal(false);
+    let box_ref = NodeRef::new();
+    let mut stage = Stage::new(
+        div().child(
+            div()
+                .class(tw!(
+                    "w-20 h-20 transition-transform duration-200 ease-linear"
+                ))
+                .class_if(moved, tw!("translate-x-[150px]"))
+                .node_ref(box_ref.clone())
+                .test_id("box")
+                .role(AccessRole::Button),
+        ),
+    );
+    let box_id = box_ref.id().expect("mounted box");
+
+    // The first frame after the change starts the transition at t = 0, so
+    // the published position still matches the layout position.
+    moved.set(true);
+    stage.frame();
+
+    // Frames that only advance the animation keep accessibility silent.
+    stage.now += Duration::from_millis(100);
+    let output = stage.frame();
+    assert!(
+        output.a11y.is_empty(),
+        "mid-animation frames must not publish: {:?}",
+        output.a11y
+    );
+
+    // The frame that samples the finished transition publishes the final
+    // painted position once, so accessibility ends where the node paints.
+    stage.now += Duration::from_millis(200);
+    let output = stage.frame();
+    let settled = output
+        .a11y
+        .moved
+        .iter()
+        .find(|(id, _)| *id == box_id)
+        .map(|(_, bounds)| *bounds)
+        .or_else(|| {
+            output
+                .a11y
+                .nodes
+                .iter()
+                .find(|node| node.id == box_id)
+                .map(|node| node.bounds)
+        });
+    assert_eq!(
+        settled.map(|bounds| bounds.origin.x),
+        Some(150.0),
+        "the settle frame must publish the final painted position: {:?}",
+        output.a11y
+    );
+
+    // Once settled, frames go quiet again.
+    stage.now += Duration::from_millis(50);
+    let output = stage.frame();
+    assert!(
+        output.a11y.is_empty(),
+        "after the settle frame nothing may publish: {:?}",
+        output.a11y
+    );
+}

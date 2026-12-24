@@ -421,11 +421,22 @@ fn geometry_follows_the_value_reactively() {
     };
     let track = bounds_of(&mut app, "track");
 
-    // Value 0: the thumb's layout box starts at the track start, vertically
-    // centered; the range spans from the minimum, so it has zero width.
+    // Query bounds are painted: the thumb's paint-time translate of -50%
+    // centers its box on the value point, half the thumb size off its layout
+    // box. Value 0: the painted box starts half the thumb width before the
+    // track start and sits on the track's cross-axis center; the range spans
+    // from the minimum, so it has zero width.
     let thumb0 = bounds_of(&mut app, "thumb");
-    assert_eq!(thumb0.origin.x, track.origin.x);
-    assert_eq!(thumb0.origin.y, track.origin.y + track.size.height / 2.0);
+    assert_eq!(
+        thumb0.origin.x,
+        track.origin.x - thumb0.size.width / 2.0,
+        "the painted thumb is centered on the track start: {thumb0:?}"
+    );
+    assert_eq!(
+        thumb0.origin.y,
+        track.origin.y + track.size.height / 2.0 - thumb0.size.height / 2.0,
+        "the painted thumb is centered on the track cross axis: {thumb0:?}"
+    );
     let range0 = bounds_of(&mut app, "range");
     assert_eq!(range0.origin.x, track.origin.x);
     assert_eq!(range0.size.width, 0.0);
@@ -434,8 +445,8 @@ fn geometry_follows_the_value_reactively() {
     app.advance_time(std::time::Duration::ZERO).expect("frame");
     let thumb25 = bounds_of(&mut app, "thumb");
     assert!(
-        (thumb25.origin.x - (track.origin.x + 50.0)).abs() < 0.01,
-        "25% of the 200px track is 50px: {thumb25:?}"
+        (thumb25.origin.x - (track.origin.x + 50.0 - thumb25.size.width / 2.0)).abs() < 0.01,
+        "25% of the 200px track is 50px, centered: {thumb25:?}"
     );
     let range25 = bounds_of(&mut app, "range");
     assert!(
@@ -447,29 +458,34 @@ fn geometry_follows_the_value_reactively() {
     app.advance_time(std::time::Duration::ZERO).expect("frame");
     let thumb100 = bounds_of(&mut app, "thumb");
     assert!(
-        (thumb100.origin.x - (track.origin.x + 200.0)).abs() < 0.01,
-        "100% sits at the track end: {thumb100:?}"
+        (thumb100.origin.x - (track.origin.x + 200.0 - thumb100.size.width / 2.0)).abs() < 0.01,
+        "100% sits at the track end, centered: {thumb100:?}"
     );
     let range100 = bounds_of(&mut app, "range");
     assert!((range100.size.width - 200.0).abs() < 0.01);
 
-    // Centering: the paint-time translate of -50% shifts the visual box half
-    // the thumb size off its layout box; hit testing respects the transform.
+    // Centering: the painted box is shifted half the thumb size off the
+    // layout box, which stays available through the tree handle; hit testing
+    // respects the transform.
     value.set(SliderValue::Single(50.0));
     app.advance_time(std::time::Duration::ZERO).expect("frame");
     let thumb_id = app
         .query_one(&Query::by_test_id("thumb"))
         .expect("thumb")
         .node_id();
-    let layout = bounds_of(&mut app, "thumb");
-    let visual_left = layout.origin.x - layout.size.width / 2.0;
+    let painted = bounds_of(&mut app, "thumb");
+    let layout = app.tree().handle().bounds(thumb_id).expect("layout bounds");
+    assert!(
+        (painted.origin.x - (layout.origin.x - layout.size.width / 2.0)).abs() < 0.01,
+        "the painted box is centered on the value point: {painted:?} vs {layout:?}"
+    );
     let hit = app
         .tree()
-        .hit_test(Point::new(visual_left + 1.0, layout.origin.y + 1.0));
+        .hit_test(Point::new(painted.origin.x + 1.0, painted.origin.y + 1.0));
     assert_eq!(
         hit,
         Some(thumb_id),
-        "the visually centered thumb is hit outside its layout box"
+        "the painted thumb box is hit outside its layout box"
     );
 }
 
@@ -489,8 +505,9 @@ fn geometry_handles_min_equals_max_rtl_and_vertical() {
     let thumb_bounds = bounds_of(&mut app, "thumb");
     assert!(thumb_bounds.origin.x.is_finite());
     assert_eq!(
-        thumb_bounds.origin.x, track.origin.x,
-        "min == max places the thumb at fraction 0"
+        thumb_bounds.origin.x,
+        track.origin.x - thumb_bounds.size.width / 2.0,
+        "min == max places the painted thumb centered on fraction 0"
     );
     assert_eq!(bounds_of(&mut app, "range").size.width, 0.0);
 
@@ -506,8 +523,9 @@ fn geometry_handles_min_equals_max_rtl_and_vertical() {
     let track = bounds_of(&mut app, "track");
     let thumb_bounds = bounds_of(&mut app, "thumb");
     assert!(
-        (thumb_bounds.origin.x - (track.origin.x + 150.0)).abs() < 0.01,
-        "RTL mirrors 25% to 75% of the track: {thumb_bounds:?}"
+        (thumb_bounds.origin.x - (track.origin.x + 150.0 - thumb_bounds.size.width / 2.0)).abs()
+            < 0.01,
+        "RTL mirrors 25% to 75% of the track, centered: {thumb_bounds:?}"
     );
 
     // Vertical orientation maps the value to the inverted y axis.
@@ -523,12 +541,14 @@ fn geometry_handles_min_equals_max_rtl_and_vertical() {
     let track = bounds_of(&mut app, "track");
     let thumb_bounds = bounds_of(&mut app, "thumb");
     assert!(
-        (thumb_bounds.origin.y - (track.origin.y + 150.0)).abs() < 0.01,
-        "vertical 25% sits at 75% from the top: {thumb_bounds:?}"
+        (thumb_bounds.origin.y - (track.origin.y + 150.0 - thumb_bounds.size.height / 2.0)).abs()
+            < 0.01,
+        "vertical 25% sits at 75% from the top, centered: {thumb_bounds:?}"
     );
     assert!(
-        (thumb_bounds.origin.x - (track.origin.x + 10.0)).abs() < 0.01,
-        "the thumb is centered on the 20px track cross axis: {thumb_bounds:?}"
+        (thumb_bounds.origin.x - (track.origin.x + 10.0 - thumb_bounds.size.width / 2.0)).abs()
+            < 0.01,
+        "the painted thumb is centered on the 20px track cross axis: {thumb_bounds:?}"
     );
 }
 
@@ -558,8 +578,9 @@ fn geometry_updates_after_a_drag() {
     app.advance_time(std::time::Duration::ZERO).expect("frame");
     let thumb_bounds = bounds_of(&mut app, "thumb");
     assert!(
-        (thumb_bounds.origin.x - (track.origin.x + 150.0)).abs() < 0.01,
-        "after the drag the thumb sits at 75%: {thumb_bounds:?}"
+        (thumb_bounds.origin.x - (track.origin.x + 150.0 - thumb_bounds.size.width / 2.0)).abs()
+            < 0.01,
+        "after the drag the painted thumb is centered on 75%: {thumb_bounds:?}"
     );
 }
 

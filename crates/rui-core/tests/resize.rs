@@ -297,3 +297,162 @@ fn resize_fires_once_across_layout_passes_for_surface_node() {
         .on(Event::Resize, recording_resize_handler(&events));
     assert_resize_once_after_multiple_passes(root, wide, &events);
 }
+
+/// Layout stub with a fixed content size and test-controlled padding, border,
+/// and origin: the border box moves while the content size stays constant.
+#[derive(Default)]
+struct BoxLayout {
+    content: Size,
+    padding: Insets,
+    border: Insets,
+    origin: Point,
+}
+
+impl LayoutEngine for BoxLayout {
+    fn create_node(&mut self, _style: &ComputedStyle) -> LayoutId {
+        LayoutId(1)
+    }
+
+    fn update_node(&mut self, _id: LayoutId, _style: &ComputedStyle) {}
+
+    fn remove_node(&mut self, _id: LayoutId) {}
+
+    fn set_children(&mut self, _parent: LayoutId, _children: &[LayoutId]) {}
+
+    fn mark_dirty(&mut self, _id: LayoutId) {}
+
+    fn mark_measured(&mut self, _id: LayoutId, _measured: bool) {}
+
+    fn compute(
+        &mut self,
+        root: LayoutId,
+        _available: Size,
+        _scale: f32,
+        _measure: &mut dyn FnMut(MeasureInput) -> Size,
+    ) -> LayoutOutput {
+        let border_box = Size::new(
+            self.content.width + self.padding.horizontal() + self.border.horizontal(),
+            self.content.height + self.padding.vertical() + self.border.vertical(),
+        );
+        let mut output = LayoutOutput::new(border_box);
+        output.insert(
+            root,
+            NodeLayout::with_parts(
+                Rect::from_origin_size(self.origin, border_box),
+                self.content,
+                self.padding,
+                self.border,
+            ),
+        );
+        output
+    }
+}
+
+/// Harness around [`BoxLayout`] whose resize handler records both the event
+/// and the node's published bounds at dispatch time.
+struct BoxHarness {
+    tree: UiTree,
+    layout: BoxLayout,
+    text: StubText,
+    events: Rc<RefCell<Vec<ResizeEvent>>>,
+    boxes: Rc<RefCell<Vec<Rect>>>,
+}
+
+impl BoxHarness {
+    fn new() -> Self {
+        let events: Rc<RefCell<Vec<ResizeEvent>>> = Rc::new(RefCell::new(Vec::new()));
+        let boxes: Rc<RefCell<Vec<Rect>>> = Rc::new(RefCell::new(Vec::new()));
+        let record_events = Rc::clone(&events);
+        let record_boxes = Rc::clone(&boxes);
+        let node = rui_core::view::NodeRef::new();
+        let handler_node = node.clone();
+        let handler = move |cx: &mut EventCtx<'_>| {
+            if let Some(event) = cx.resize() {
+                record_events.borrow_mut().push(event);
+                // NodeRef::bounds is published before the dispatch.
+                record_boxes
+                    .borrow_mut()
+                    .push(handler_node.bounds().unwrap_or(Rect::ZERO));
+            }
+        };
+        let mut tree = UiTree::new();
+        tree.mount_view(div().node_ref(node).on(Event::Resize, handler));
+        Self {
+            tree,
+            layout: BoxLayout {
+                content: Size::new(100.0, 50.0),
+                ..BoxLayout::default()
+            },
+            text: StubText,
+            events,
+            boxes,
+        }
+    }
+
+    /// Runs a frame with a new window size so layout re-runs; the stub ignores
+    /// the available size and uses its knobs instead.
+    fn relayout(&mut self, window: Size) {
+        self.tree.handle_event_at(
+            InputEvent::Window(WindowEvent::Resized(window)),
+            Instant::now(),
+        );
+        let mut services = FrameServices::new(&mut self.layout, &mut self.text);
+        let _ = self.tree.frame(&mut services, window, 1.0, Instant::now());
+    }
+}
+
+#[test]
+fn resize_fires_when_padding_grows_the_border_box_with_constant_content() {
+    let mut harness = BoxHarness::new();
+    harness.relayout(Size::new(120.0, 80.0));
+    assert_eq!(harness.events.borrow().len(), 1, "first layout notifies");
+    // Padding grows the border box to 120x70 while the content stays 100x50.
+    harness.layout.padding = Insets::all(10.0);
+    harness.relayout(Size::new(200.0, 100.0));
+    let events = harness.events.borrow();
+    assert_eq!(
+        events.len(),
+        2,
+        "a border-box change with constant content size must notify"
+    );
+    assert_eq!(
+        events[1].size,
+        Size::new(100.0, 50.0),
+        "the event still carries the content size"
+    );
+    drop(events);
+    let boxes = harness.boxes.borrow();
+    assert_eq!(boxes.len(), 2);
+    assert_eq!(
+        boxes[1],
+        Rect::from_origin_size(Point::ZERO, Size::new(120.0, 70.0)),
+        "the handler sees the new border box through NodeRef::bounds"
+    );
+}
+
+#[test]
+fn resize_fires_when_the_border_grows_with_constant_content() {
+    let mut harness = BoxHarness::new();
+    harness.relayout(Size::new(120.0, 80.0));
+    harness.layout.border = Insets::all(2.0);
+    harness.relayout(Size::new(200.0, 100.0));
+    assert_eq!(
+        harness.events.borrow().len(),
+        2,
+        "a border change with constant content size must notify"
+    );
+}
+
+#[test]
+fn resize_does_not_fire_when_only_the_position_changes() {
+    let mut harness = BoxHarness::new();
+    harness.relayout(Size::new(120.0, 80.0));
+    harness.layout.origin = Point::new(50.0, 30.0);
+    harness.relayout(Size::new(200.0, 100.0));
+    harness.relayout(Size::new(300.0, 120.0));
+    assert_eq!(
+        harness.events.borrow().len(),
+        1,
+        "moving a node without resizing it must not notify"
+    );
+}

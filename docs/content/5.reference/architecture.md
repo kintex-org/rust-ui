@@ -886,7 +886,14 @@ and the intrinsic size probe walks JPEG segments and WebP chunks by seeking
 (reading only the start of dimension chunks and bounded EXIF metadata) with a
 segment limit. Limits are checked before allocation: 16 MiB encoded bytes, 16,384
 pixels per side, 64 MiB decoded per image, 64 MiB total decoded cache, and 64
-cached failures. Corrupt or truncated files return failures and never panic.
+cached failures. The decoded cache and the GPU texture cache each hold 64 MiB
+by default and evict least recently used entries between frames — what the
+current frame draws always stays, even over the budget. Both budgets are
+configurable with `WgpuRenderer::set_image_cache_limit` (or
+`App::with_image_cache_limit`, which also covers rebuilds after device loss);
+`0` releases everything the frame did not draw, so unmounted images free their
+memory on the next frame. Corrupt or truncated files return failures and never
+panic.
 JPEG/WebP EXIF orientation is applied to decoded pixels and swaps the intrinsic
 width/height. While a decode is pending nothing is painted and layout uses the
 header size when known; completion wakes the renderer's installed waker
@@ -1291,16 +1298,20 @@ other modules use safe wrappers.
   `Link` dispatches `Click` through the regular event path when `KeyDown` was not
   prevented. The hit test
   inverse-transforms the pointer point; transformed elements
-  receive pointer events at their painted position. **Boundary:** The
-  published bounds (`NodeRef::bounds`, `TreeHandle::bounds`,
-  accessibility bounds) remain layout-based plus scroll and sticky offsets
-  and do not contain the transformation — pointer targets derived from them
-  (test harness queries, inspect clicks) land on the untransformed position
-  for transformed elements.
-  Primitives like the slider deliberately position
-  thumbs with paint-time transformations given layout-bounds logic;
-  a transform-aware bounds publication would break this
-  contract. The element's own border box
+  receive pointer events at their painted position. **Boundary:** Two bounds
+  families coexist. `NodeRef::bounds` and `TreeHandle::bounds` remain
+  layout-based plus scroll and sticky offsets and do not contain the
+  transformation — primitives like the slider deliberately position
+  thumbs with paint-time transformations and do their pointer math on these
+  layout bounds. `UiTree::visual_bounds`, the accessibility tree, test
+  harness queries and inspect clicks instead publish the painted box: scroll
+  and sticky offsets plus the transforms of the node and its ancestors, as an
+  axis-aligned bounding box for rotations, so pointer targets derived from
+  them land on the painted position. While a transform animation runs, the
+  accessibility tree updates when the animation settles, so it ends on the
+  final position. Scroll requests (`scroll_into_view`,
+  `scroll_rect_into_view`) work in the layout space of the scrolled bounds,
+  without transforms. The element's own border box
   remains hittable on the border even with `overflow-hidden`; children are clipped to the
   padding box (minus border, radii reduced by the border).
   Pointer capture
@@ -1308,7 +1319,15 @@ other modules use safe wrappers.
   primary `Up` and after `Cancel`; the release of another button still delivers
   its `Release` event but tears down neither the primary press, drag, text
   selection, nor capture (a capture started by that button's own press is
-  released again by its release, so no stale capture remains).
+  released again by its release, so no stale capture remains). Capture on the
+  pressed node itself never suppresses its click. A strict ancestor that
+  captures on press (scroll containers, drag handles) still allows the child's
+  click while the pointer never left the drag slop — 3 px, 8 px for touch,
+  measured as the greatest travel from the press point, so dragging away and
+  back is not a click; the click then goes to the nearest common ancestor of
+  the pressed node and the node under the release, as without capture, and the
+  `Release` still goes to the capture node. Capture on any unrelated node
+  suppresses the click.
   `PointerPhase::Leave` only clears hover and ends neither press
   nor drag. Window focus loss does not end a press or drag because the platform keeps
   delivering moves and the release while the button is held; instead, a mouse `Move`
@@ -1333,7 +1352,8 @@ other modules use safe wrappers.
   missing `PointerLeave`).
   Hover chains yield `PointerEnter`/`PointerLeave`; drag starts after 3 px of movement
   (`DragStart`, `Drag`, `DragEnd`); the subsequent click is only suppressed if
-  a `DragStart` handler actually ran or another node captured the pointer.
+  a `DragStart` handler actually ran, an unrelated node captured the pointer,
+  or an ancestor capture saw the pointer leave the drag slop.
   File drop yields `DragStart`/`Drag`/`DragEnd` and `Drop`.
 - Focus: tab order sorts positive `tabindex` ascending before `0` in
   document order; negative, `disabled` and `display: none` are skipped.

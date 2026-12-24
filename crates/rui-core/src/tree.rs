@@ -1662,6 +1662,11 @@ impl TreeHandle {
 
     /// Returns the bounds of a node in window coordinates from the last frame.
     ///
+    /// The bounds are layout-based plus scroll and sticky offsets and exclude
+    /// transforms; primitives such as the slider do their pointer math on
+    /// them. See [`UiTree::visual_bounds`] for the painted box including
+    /// transforms.
+    ///
     /// Returns `None` before the first frame has laid out the node.
     ///
     /// ```rust
@@ -2039,6 +2044,10 @@ fn window_focused_signal(shared: &Rc<RefCell<TreeShared>>) -> crate::reactive::S
 struct PointerDown {
     chain: Vec<NodeId>,
     start: Point,
+    /// Greatest distance from `start` observed so far. An ancestor that
+    /// captured the pointer still allows the click while the pointer never
+    /// left the drag slop; dragging away and back does not.
+    max_travel: f32,
     /// Whether a Press handler default-prevented the press. A prevented press
     /// claims the touch and never turns into a touch scroll.
     prevented: bool,
@@ -3969,7 +3978,7 @@ impl UiTree {
                 .and_then(Affine::inverse),
         };
         let Some(local_to_window) = local_to_window else {
-            return self.visual_bounds(node_id);
+            return self.scrolled_bounds(node_id);
         };
         let corners = [
             local_to_window.transform_point(Point::new(0.0, 0.0)),
@@ -5168,6 +5177,9 @@ impl UiTree {
                 {
                     let _ = self.cancel_pointer(input);
                 }
+                if let Some(down) = &mut self.pointer_down {
+                    down.max_travel = down.max_travel.max(down.start.distance(pointer.position));
+                }
                 let hit = self.hit_test(pointer.position);
                 let mut handled = self.update_hover(hit, input);
                 let should_start = self
@@ -5304,6 +5316,7 @@ impl UiTree {
                         self.pointer_down = Some(PointerDown {
                             chain: press_chain.clone(),
                             start: pointer.position,
+                            max_travel: 0.0,
                             prevented: result.default_prevented,
                         });
                         self.drag = Some(DragState {
@@ -5368,9 +5381,38 @@ impl UiTree {
                 } else {
                     None
                 };
+                // The release position counts towards the travel as well, so a
+                // press that moved away and back between two events still
+                // traveled.
+                let max_travel = down.as_ref().map_or(0.0, |down| {
+                    down.max_travel.max(down.start.distance(pointer.position))
+                });
                 let capture_at_up = self.pointer_capture;
-                let capture_blocks =
-                    capture_at_up.is_some_and(|capture| Some(capture) != down_target);
+                // Capture on the pressed node itself never blocks the click. A
+                // strict ancestor may capture on press (scroll containers, drag
+                // handles) without losing the child's click, as long as the
+                // pointer never left the drag slop. Capture on any other node
+                // still suppresses the click.
+                let capture_blocks = capture_at_up.is_some_and(|capture| {
+                    if Some(capture) == down_target {
+                        return false;
+                    }
+                    let Some(down_target) = down_target else {
+                        return true;
+                    };
+                    if !self
+                        .chain_root_to_node(Some(down_target))
+                        .contains(&capture)
+                    {
+                        return true;
+                    }
+                    let slop = if pointer.kind == PointerKind::Touch {
+                        8.0
+                    } else {
+                        3.0
+                    };
+                    max_travel > slop
+                });
                 let release_target = capture_at_up.or(hit).or(down_target);
                 if let Some(target) = release_target
                     && self.node(target).is_some()
@@ -5378,6 +5420,14 @@ impl UiTree {
                     let result = self.dispatch_event(Event::Release, input, target, true);
                     handled |= result.handled;
                 }
+                // Without a blocking capture the click goes to the node under
+                // the pointer, as if nothing had captured; capture on the
+                // pressed node itself keeps the click on that node.
+                let click_release = if capture_at_up == down_target {
+                    capture_at_up.or(hit)
+                } else {
+                    hit
+                };
                 if primary
                     && !self.touch_scroll
                     && !drag_started
@@ -5385,7 +5435,7 @@ impl UiTree {
                     && !capture_blocks
                     && let Some(down_target) = down_target
                     && self.node(down_target).is_some()
-                    && let Some(release_target) = capture_at_up.or(hit)
+                    && let Some(release_target) = click_release
                     && let Some(click_target) = self.common_ancestor(down_target, release_target)
                 {
                     let count = self.next_click_count(click_target, pointer.position, now);
@@ -6446,13 +6496,15 @@ impl UiTree {
             let can_x = self.node_can_scroll(id, ScrollAxis::Horizontal);
             let can_y = self.node_can_scroll(id, ScrollAxis::Vertical);
             if can_x || can_y {
-                let Some(target_visual) = self.visual_bounds(target) else {
+                let Some(target_visual) = self.scrolled_bounds(target) else {
                     break;
                 };
-                // The container's viewport is at its visual position (accounting
-                // for outer scroll offsets), not its layout position. visual_bounds
-                // starts from the parent, so the container's own offset is excluded.
-                let Some(container_visual) = self.visual_bounds(id) else {
+                // The container's viewport is at its scrolled position
+                // (accounting for outer scroll offsets), not its layout
+                // position. scrolled_bounds starts from the parent, so the
+                // container's own offset is excluded. Scroll requests work in
+                // this layout space, without transforms.
+                let Some(container_visual) = self.scrolled_bounds(id) else {
                     break;
                 };
                 let viewport_size = self.scroll_viewport_size(id);
@@ -6521,7 +6573,7 @@ impl UiTree {
             let can_x = self.node_can_scroll(id, ScrollAxis::Horizontal);
             let can_y = self.node_can_scroll(id, ScrollAxis::Vertical);
             if can_x || can_y {
-                let Some(container_visual) = self.visual_bounds(id) else {
+                let Some(container_visual) = self.scrolled_bounds(id) else {
                     break;
                 };
                 let viewport_size = self.scroll_viewport_size(id);
@@ -6554,11 +6606,11 @@ impl UiTree {
                     },
                 );
                 if axis_delta != Point::ZERO {
-                    let before = self.visual_bounds(target).map(|bounds| bounds.origin);
+                    let before = self.scrolled_bounds(target).map(|bounds| bounds.origin);
                     let consumed = self.scroll_node_by(id, axis_delta);
                     if consumed != Point::ZERO {
                         changed = true;
-                        let after = self.visual_bounds(target).map(|bounds| bounds.origin);
+                        let after = self.scrolled_bounds(target).map(|bounds| bounds.origin);
                         if let (Some(before), Some(after)) = (before, after) {
                             rect.origin.x += after.x - before.x;
                             rect.origin.y += after.y - before.y;
@@ -7465,8 +7517,9 @@ impl UiTree {
     /// Dispatches a resize notification to the node's `Event::Resize` handlers.
     ///
     /// Called by the frame pipeline after layout on the first layout and
-    /// whenever the content size or scale factor changed. Resize events do
-    /// not bubble.
+    /// whenever the content size, the border-box size, or the scale factor
+    /// changed. The event carries the content size; handlers read the border
+    /// box from the node's published bounds. Resize events do not bubble.
     pub(crate) fn dispatch_resize(&mut self, node: NodeId, size: Size, scale: f32) {
         let input = InputEvent::Resize(ResizeEvent { size, scale });
         self.dispatch_event(Event::Resize, &input, node, false);
@@ -7838,11 +7891,109 @@ impl UiTree {
         out
     }
 
-    /// Computes the visual bounds of a node in window coordinates, accounting
-    /// for the scroll offsets of all scrollable ancestors. This is the position
-    /// where the node actually appears on screen, as opposed to its layout
-    /// position which does not include scroll offsets.
+    /// Computes the visual bounds of a node in window coordinates: the box
+    /// where the node actually appears on screen, including the scroll and
+    /// sticky offsets and the transforms of the node and its ancestors, as
+    /// opposed to its layout position. Rotation yields the axis-aligned
+    /// bounding box of the painted box.
     pub fn visual_bounds(&self, id: NodeId) -> Option<Rect> {
+        self.visual_bounds_with(id, None)
+    }
+
+    /// Variant of [`visual_bounds`](Self::visual_bounds) for use while a frame
+    /// runs: the root being framed is taken out of `pipeline.roots`, so its
+    /// animations are passed explicitly and the published box agrees with what
+    /// the frame paints and hit-tests.
+    pub(crate) fn visual_bounds_framing(
+        &self,
+        id: NodeId,
+        animations: &FastMap<NodeId, NodeAnimations>,
+    ) -> Option<Rect> {
+        self.visual_bounds_with(id, Some(animations))
+    }
+
+    fn visual_bounds_with(
+        &self,
+        id: NodeId,
+        framing: Option<&FastMap<NodeId, NodeAnimations>>,
+    ) -> Option<Rect> {
+        let node = self.node(id)?;
+        // One upward walk collects the ancestor chain, accumulates the scroll
+        // and sticky offsets exactly like `scrolled_bounds`, and detects
+        // transforms.
+        let mut chain = Vec::new();
+        let mut offsets = VisualAccum::default();
+        let mut transformed = false;
+        let mut current = Some(id);
+        let mut guard = 0_usize;
+        while let Some(node_id) = current {
+            guard += 1;
+            if guard > self.nodes.len() + 1 {
+                break;
+            }
+            let Some(current_node) = self.node(node_id) else {
+                break;
+            };
+            chain.push(node_id);
+            if node_id != id {
+                offsets = offsets.descend(current_node);
+            }
+            if !current_node.is_fragment() {
+                let transform = self.effective_transform(
+                    node_id,
+                    &current_node.computed_style.transform,
+                    current_node.bounds.size,
+                    framing,
+                );
+                transformed |= !transform_is_identity(&transform);
+            }
+            current = current_node.parent;
+        }
+        if !transformed {
+            // No transform anywhere in the chain: the scrolled rect,
+            // bit-identical to the layout-space walk.
+            return Some(offsets.rect(node));
+        }
+        // Compose the forward map from the node's border-box local space to
+        // window space down from the root, the same walk hit testing uses.
+        let mut forward = Affine::IDENTITY;
+        let mut parent_origin = Point::ZERO;
+        for node_id in chain.iter().rev() {
+            let node = self.node(*node_id)?;
+            if node.is_fragment() {
+                continue;
+            }
+            let offset = visual_offset_from_parent_origin(node, parent_origin);
+            let transform = self.effective_transform(
+                *node_id,
+                &node.computed_style.transform,
+                node.bounds.size,
+                framing,
+            );
+            let map = if transform_is_identity(&transform) {
+                Affine::translate(offset.x, offset.y)
+            } else {
+                transform_to_affine(&transform, node.bounds.size)
+                    .then(Affine::translate(offset.x, offset.y))
+            };
+            forward = map.then(forward);
+            parent_origin = Point::new(
+                node.bounds.origin.x + node.scroll_offset.x,
+                node.bounds.origin.y + node.scroll_offset.y,
+            );
+        }
+        Some(crate::pipeline::transform_rect_affine(
+            Rect::from_origin_size(Point::ZERO, node.bounds.size),
+            forward,
+        ))
+    }
+
+    /// The scrolled bounds of a node: layout bounds plus the scroll and sticky
+    /// offsets of all ancestors, without transforms. Scroll requests work in
+    /// this layout space, so [`scroll_into_view`](Self::scroll_into_view) and
+    /// [`scroll_rect_into_view`](Self::scroll_rect_into_view) use this instead
+    /// of the painted [`visual_bounds`](Self::visual_bounds).
+    fn scrolled_bounds(&self, id: NodeId) -> Option<Rect> {
         let node = self.node(id)?;
         let mut offsets = VisualAccum::default();
         let mut current = node.parent;
@@ -9287,6 +9438,95 @@ mod tests {
         set_test_node(&mut tree, header, Rect::new(0.0, 40.0, 200.0, 20.0), hidden);
         tree.update_sticky_offsets(root);
         assert_eq!(tree.node(header).unwrap().sticky_offset, Point::ZERO);
+    }
+
+    #[test]
+    fn visual_bounds_include_transforms_while_published_bounds_stay_layout_based() {
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div().child(div().child(div())));
+        let parent = tree.node(root).unwrap().children()[0];
+        let child = tree.node(parent).unwrap().children()[0];
+
+        set_test_node(
+            &mut tree,
+            root,
+            Rect::new(0.0, 0.0, 400.0, 300.0),
+            ComputedStyle::default(),
+        );
+        let parent_style = ComputedStyle {
+            transform: Transform {
+                translate_x: Length::Px(150.0),
+                ..Transform::IDENTITY
+            },
+            ..ComputedStyle::default()
+        };
+        set_test_node(
+            &mut tree,
+            parent,
+            Rect::new(0.0, 0.0, 400.0, 300.0),
+            parent_style,
+        );
+        set_test_node(
+            &mut tree,
+            child,
+            Rect::new(0.0, 0.0, 100.0, 40.0),
+            ComputedStyle::default(),
+        );
+        tree.publish_bounds(root);
+
+        // Published bounds stay layout-based plus scroll offsets.
+        assert_eq!(tree.handle().bounds(child).unwrap().origin.x, 0.0);
+
+        // visual_bounds returns the painted box, including the ancestor
+        // transform.
+        let painted = tree.visual_bounds(child).unwrap();
+        assert_eq!(painted.origin.x, 150.0, "ancestor translate must show");
+        assert_eq!(painted.origin.y, 0.0);
+        assert_eq!(painted.size, Size::new(100.0, 40.0));
+
+        // The node's own transform composes with the ancestor's.
+        let child_style = ComputedStyle {
+            transform: Transform {
+                scale_x: 0.5,
+                scale_y: 0.5,
+                ..Transform::IDENTITY
+            },
+            ..ComputedStyle::default()
+        };
+        set_test_node(
+            &mut tree,
+            child,
+            Rect::new(0.0, 0.0, 100.0, 40.0),
+            child_style,
+        );
+        let painted = tree.visual_bounds(child).unwrap();
+        // Scale 0.5 about the center (50, 20) paints x 25..75, y 10..30 in
+        // parent space; the ancestor translate shifts that to x 175..225.
+        assert_eq!(painted.origin.x, 175.0, "own scale must compose");
+        assert_eq!(painted.origin.y, 10.0);
+        assert_eq!(painted.size, Size::new(50.0, 20.0));
+
+        // Rotation yields the axis-aligned bounding box.
+        let rotated_style = ComputedStyle {
+            transform: Transform {
+                rotate_deg: 90.0,
+                ..Transform::IDENTITY
+            },
+            ..ComputedStyle::default()
+        };
+        set_test_node(
+            &mut tree,
+            child,
+            Rect::new(100.0, 100.0, 100.0, 40.0),
+            rotated_style,
+        );
+        let painted = tree.visual_bounds(child).unwrap();
+        // Layout box x 100..200, y 100..140, center (150, 120); rotated 90
+        // degrees it paints as x 130..170, y 70..170, then the ancestor
+        // translate shifts x by 150.
+        assert_eq!(painted.origin.x, 280.0, "rotation must yield the AABB");
+        assert_eq!(painted.origin.y, 70.0);
+        assert_eq!(painted.size, Size::new(40.0, 100.0));
     }
 
     #[test]

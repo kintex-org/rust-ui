@@ -19,9 +19,10 @@
 //! # Resize notifications
 //!
 //! `on:resize` handlers run on the first layout and whenever the element's
-//! content-box size (logical pixels) or the scale factor changes. The handler
-//! reads both from `EventCtx::resize`. Use them to recreate the texture at the
-//! new physical size (`size * scale`) and re-register it.
+//! content-box size, border-box size (logical pixels), or the scale factor
+//! changes. The handler reads content size and scale from `EventCtx::resize`
+//! and the border box from the node's published bounds. Use them to recreate
+//! the texture at the new physical size (`size * scale`) and re-register it.
 //!
 //! # Pointer input
 //!

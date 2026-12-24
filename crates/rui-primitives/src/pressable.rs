@@ -11,7 +11,10 @@
 //! so releasing outside the element never activates it. `PointerLeave` clears
 //! the pressed state while the pointer is outside, and `PointerEnter` with the
 //! primary button held restores it (drag back in). A pointer cancel dispatches
-//! `Release`, which ends the pressed state without activating.
+//! `Release`, which ends the pressed state without activating. When an ancestor
+//! captures the pointer on press, a press and release without drag still clicks
+//! the element, but the child never sees `Release`; `Click` clears the pressed
+//! state in that case.
 //!
 //! Keyboard activation fires exactly once per press: auto-repeat key events are
 //! ignored, and Space only activates when the key up arrives while the button
@@ -312,6 +315,10 @@ pub fn Pressable(props: PressableProps) -> impl View {
                     let disabled = disabled.clone();
                     let on_press = on_press.clone();
                     move |cx| {
+                        // An ancestor may hold the pointer capture, in which
+                        // case the child never sees Release; the click ends
+                        // the press either way.
+                        pressed.set(false);
                         if cx.is_default_prevented() {
                             return;
                         }

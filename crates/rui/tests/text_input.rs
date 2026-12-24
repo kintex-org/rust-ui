@@ -746,7 +746,13 @@ fn ime_area_includes_ancestor_transforms() {
         return;
     };
     let bounds = element(&mut app).bounds;
-    // The node is translated 40px (spacing base 4px * 10); click its visual position.
+    // The node is translated 40px (spacing base 4px * 10); query bounds are
+    // painted, so they already include the translate.
+    assert_eq!(
+        bounds.origin.x, 40.0,
+        "query bounds include the ancestor translate: {bounds:?}"
+    );
+    // Click its visual position.
     let point = Point::new(bounds.origin.x + 45.0, bounds.origin.y + 5.0);
     app.click(point).unwrap();
     assert!(
@@ -757,7 +763,7 @@ fn ime_area_includes_ancestor_transforms() {
     app.key("end").unwrap();
     let area = app.ime_area().expect("ime area");
     assert!(
-        area.origin.x >= bounds.origin.x + 39.0,
+        area.origin.x >= 39.0,
         "the ime area includes the 40px ancestor translate: {area:?} vs {bounds:?}"
     );
 }

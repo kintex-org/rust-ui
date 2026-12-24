@@ -135,9 +135,10 @@ the application calls `TreeHandle::request_frame` (or
 `EventCtx::request_frame`), so that the scene is redrawn without new
 layout.
 
-`on:resize` runs at the first layout and when the logical content size or
-the scale factor changes; the handler reads both via
-`EventCtx::resize()`. Pointer events are delivered through the normal
+`on:resize` runs at the first layout and when the logical content size, the
+border-box size, or the scale factor changes; the handler reads content size
+and scale via `EventCtx::resize()` and the border box from the node's
+published bounds. Pointer events are delivered through the normal
 capture/bubble phases; `EventCtx::capture_pointer()` keeps
 move/release events even outside the bounds (e.g. for camera dragging).
 Supported events are `on:press`, `release`, `click`, `double-click`,
