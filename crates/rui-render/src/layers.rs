@@ -82,7 +82,7 @@ pub(crate) struct OffscreenPlan {
     /// Physical height of the cropped offscreen texture (pass viewport height).
     pub(crate) height_px: u32,
     /// Pixels per logical unit in this pass; scaled layers render at a
-    /// quantized supersampling step, chain passes at the parent pass scale.
+    /// quantized rasterization step, chain passes at the parent pass scale.
     pub(crate) scale: f32,
     pub(crate) runs: Vec<Run>,
     /// Blur commands attached after the given number of runs.

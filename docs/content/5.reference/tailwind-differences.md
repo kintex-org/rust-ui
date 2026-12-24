@@ -212,10 +212,11 @@ transition fields are not inherited.
 - Transforms are two-dimensional: `translate-x/y-*`, `scale-*`/`scale-x/y-*`
   and `rotate-*`. `scale-95` sets both axes; `scale-x-*`/`scale-y-*` only
   one. `transform-origin`, `skew-*`, `matrix`, `transform-none`, and 3D
-  transforms are missing. Layers with scaling above 1 are supersampled in
-  fixed stages (1, 1.5, 2, 3, 4, limited by the texture limit) instead of
-  being re-rasterized every frame; within a stage, a running scaling
-  animation remains equally sharp.
+  transforms are missing. Layers with non-unit scaling use fixed quantized
+  rasterization stages above and below 1 (up to 16, with smaller power-of-two
+  stages for extreme minification, limited by the texture and offscreen byte
+  budgets) instead of being re-rasterized every frame; within a stage, a
+  running scaling animation remains equally sharp.
 - `transition`/`transition-all` set all four supported property flags
   (`color`, `opacity`, `transform`, `shadow`); `transition-colors`,
   `-opacity`, `-shadow`, and `-transform` each set one flag.
