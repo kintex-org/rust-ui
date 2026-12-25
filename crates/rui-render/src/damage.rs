@@ -109,13 +109,13 @@ pub(crate) fn scene_damage(
     width_px: u32,
     height_px: u32,
     scale: f32,
-    manual: &FastSet<SurfaceId>,
+    changed_surfaces: &FastSet<SurfaceId>,
 ) -> Option<Damage> {
     let mut diff = SceneDiff {
         damage: Damage::default(),
         scale,
         unbounded: false,
-        manual,
+        changed_surfaces,
     };
     let place = Place {
         offset_px: (0.0, 0.0),
@@ -236,9 +236,8 @@ struct SceneDiff<'a> {
     scale: f32,
     /// A change without finite bounds was found.
     unbounded: bool,
-    /// Manually registered surfaces, whose content the renderer cannot
-    /// compare. They count as changed in every frame.
-    manual: &'a FastSet<SurfaceId>,
+    /// Repainted surfaces and all manually registered textures.
+    changed_surfaces: &'a FastSet<SurfaceId>,
 }
 
 impl SceneDiff<'_> {
@@ -248,7 +247,8 @@ impl SceneDiff<'_> {
     fn same_item(&self, old: &SceneItem, new: &SceneItem) -> bool {
         match (old, new) {
             (SceneItem::Surface(old), SceneItem::Surface(new))
-                if self.manual.contains(&old.id) || self.manual.contains(&new.id) =>
+                if self.changed_surfaces.contains(&old.id)
+                    || self.changed_surfaces.contains(&new.id) =>
             {
                 false
             }

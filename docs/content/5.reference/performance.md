@@ -397,6 +397,30 @@ step 4 renderer with the same benchmark:
 | `busy-surface` (static painted surface) | 2,334 µs | 612 µs | 2,659 µs | 899 µs |
 | `busy-surface-repaint` (repaint every frame) | 2,614 µs | 2,616 µs | 2,970 µs | 2,996 µs |
 
+### Repainted surfaces and window CPU
+
+At `a86973a` a repaint still invalidated the entire window. Tracking the
+last surface version seen by each window lets the scene diff limit damage to
+the changed surface. Four alternating pairs of 200 frames each gave these
+medians against `a86973a` (microseconds per frame). The p95 columns report
+the median of the four runs' 95th percentiles for total time.
+
+| Scenario | tree before / after | render before / after | total before / after | p95 before / after |
+| --- | --- | --- | --- | --- |
+| `busy-surface` | 256 / 243.5 | 583 / 574.5 | 838.5 / 818.5 | 1,211.5 / 1,183.5 |
+| `busy-surface-repaint` | 397.5 / 260.5 | 2,702 / 673 | 3,083 / 956.5 | 4,642.5 / 1,177 |
+
+With 420 cards and no menus, `spinner_frame` counted 4,627 main nodes and
+zero overlay nodes. Adding 40 closed menus produced 5,107 main nodes and
+1,201 overlay nodes. The mounted menu contents account for 30 nodes per menu
+plus one shared overlay root in this fixture.
+
+In a real 1,200 × 800 window, `PERF_CARDS=420 ./target/release/perf spinner 360`
+measured median process CPU of 18.45% at `bc72911` and 9.32% after the
+optimizations, at about 120 fps in both builds (four alternating pairs).
+This benchmark uses static cards and a spinner. Process CPU includes worker
+threads and cannot establish the main thread utilization of another app.
+
 A profile with symbols showed why planning less helps so much: the draw runs
 of a frame merge thousands of instances, and cutting a run to the damage only
 narrows its scissor rectangle, not its instance range. The CPU cost of
@@ -409,6 +433,8 @@ reduced only the recorded passes did not move the submit cost.
 
 ```bash
 cargo build --release -p perf
+./target/release/spinner_frame 200 busy-surface
+PERF_CARDS=420 ./target/release/perf spinner 360
 ./target/release/perf scroll 600     # scrolling, windowed, VSync-bound
 ./target/release/perf idle 5         # idle, windowed
 ./target/release/perf startup        # cold start, windowed

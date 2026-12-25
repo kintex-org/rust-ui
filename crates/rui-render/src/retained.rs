@@ -46,17 +46,14 @@ pub(crate) struct FrameInputs {
     /// evicted without a change to the scene. Counted before planning, not
     /// hashed from the planned images.
     pub(crate) images: u64,
-    /// Version summary of the surfaces in the scene. A painted surface bumps
-    /// its version when it repaints, is resized, or is removed. Manually
-    /// registered textures cannot be compared by the renderer and damage
-    /// their own bounds every frame instead.
-    pub(crate) surfaces: u64,
 }
 
 /// What the renderer remembers about the frames of one window.
 #[derive(Default)]
 pub(crate) struct WindowHistory {
     last: Option<(Scene, FrameInputs)>,
+    /// Last surface update seen by this window, across all surface IDs.
+    pub(crate) surface_version: u64,
     small_changes: u32,
     picture: Option<Picture>,
 }
@@ -68,9 +65,9 @@ impl WindowHistory {
         &self,
         scene: &Scene,
         inputs: FrameInputs,
-        manual: &FastSet<SurfaceId>,
+        changed_surfaces: &FastSet<SurfaceId>,
     ) -> (Redraw, bool) {
-        let Some(damage) = self.damage(scene, inputs, manual) else {
+        let Some(damage) = self.damage(scene, inputs, changed_surfaces) else {
             return (Redraw::Direct, false);
         };
         let redraw = if self.picture.is_some() {
@@ -88,14 +85,21 @@ impl WindowHistory {
         &self,
         scene: &Scene,
         inputs: FrameInputs,
-        manual: &FastSet<SurfaceId>,
+        changed_surfaces: &FastSet<SurfaceId>,
     ) -> Option<Damage> {
         let (last_scene, last_inputs) = self.last.as_ref()?;
         if *last_inputs != inputs {
             return None;
         }
         let (width, height) = (inputs.width_px, inputs.height_px);
-        let damage = scene_damage(last_scene, scene, width, height, inputs.scale, manual)?;
+        let damage = scene_damage(
+            last_scene,
+            scene,
+            width,
+            height,
+            inputs.scale,
+            changed_surfaces,
+        )?;
         let limit = u64::from(width) * u64::from(height) * MAX_DAMAGE_PERCENT / 100;
         (damage.area() <= limit).then_some(damage)
     }
