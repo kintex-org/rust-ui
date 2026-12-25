@@ -60,10 +60,12 @@ struct Bench {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     now: Instant,
+    /// Requests a repaint of the benchmark surface before every frame.
+    repaint_surface: bool,
 }
 
 impl Bench {
-    fn new(options: BusyOptions) -> Result<Self, String> {
+    fn new(options: BusyOptions, repaint_surface: bool) -> Result<Self, String> {
         let renderer = WgpuRenderer::try_new().map_err(|error| error.to_string())?;
         let texture = renderer.device().create_texture(&wgpu::TextureDescriptor {
             label: Some("spinner frame bench target"),
@@ -93,6 +95,7 @@ impl Bench {
             texture,
             view,
             now: Instant::now(),
+            repaint_surface,
         };
         // The ring turns forever, so the tree never becomes idle; warm up a
         // fixed number of frames instead of waiting for `needs_frame` to
@@ -107,6 +110,9 @@ impl Bench {
     /// Renders one frame, timing the parts separately.
     fn step(&mut self) -> Result<Sample, String> {
         self.now += FRAME;
+        if self.repaint_surface {
+            rui::render::surface_paint::request_surface_repaint(perf::BUSY_SURFACE_ID);
+        }
         let start = Instant::now();
         let output = {
             let mut services = FrameServices::new(&mut self.layout, &mut self.text);
@@ -208,9 +214,14 @@ fn report(name: &str, nodes: (usize, usize, usize), samples: &[Sample]) {
 ///
 /// With `SPINNER_FRAME_TRACE` set, every frame goes to stderr as one CSV line
 /// of `index,tree_us,hidden_us,render_us`.
-fn run(name: &str, options: BusyOptions, frames: usize) -> Result<(), String> {
+fn run(
+    name: &str,
+    options: BusyOptions,
+    frames: usize,
+    repaint_surface: bool,
+) -> Result<(), String> {
     let trace = std::env::var_os("SPINNER_FRAME_TRACE").is_some();
-    let mut bench = Bench::new(options)?;
+    let mut bench = Bench::new(options, repaint_surface)?;
     let mut samples = Vec::with_capacity(frames);
     for index in 0..frames {
         let sample = bench.step()?;
@@ -240,16 +251,18 @@ fn main() -> ExitCode {
         menus: BUSY_MENUS,
         open_first_menu: false,
         spinner_in_menu: false,
+        surface: false,
     };
-    let scenarios: [(&str, BusyOptions); 4] = [
-        ("busy-plain", BusyOptions { menus: 0, ..base }),
-        ("busy-menus", base),
+    let scenarios: [(&str, BusyOptions, bool); 6] = [
+        ("busy-plain", BusyOptions { menus: 0, ..base }, false),
+        ("busy-menus", base, false),
         (
             "busy-menu-open",
             BusyOptions {
                 open_first_menu: true,
                 ..base
             },
+            false,
         ),
         (
             "busy-overlay-spin",
@@ -258,16 +271,35 @@ fn main() -> ExitCode {
                 spinner_in_menu: true,
                 ..base
             },
+            false,
+        ),
+        (
+            "busy-surface",
+            BusyOptions {
+                surface: true,
+                ..base
+            },
+            false,
+        ),
+        (
+            "busy-surface-repaint",
+            BusyOptions {
+                surface: true,
+                ..base
+            },
+            true,
         ),
     ];
-    for (name, options) in scenarios {
+    rui::render::surface_paint::register_surface_paint(perf::BUSY_SURFACE_ID, |_cx| Ok(()), || {});
+    for (name, options, repaint_surface) in scenarios {
         if !name.starts_with(&prefix) {
             continue;
         }
-        if let Err(error) = run(name, options, frames) {
+        if let Err(error) = run(name, options, frames, repaint_surface) {
             eprintln!("{name} failed: {error}");
             return ExitCode::FAILURE;
         }
     }
+    rui::render::surface_paint::unregister_surface_paint(perf::BUSY_SURFACE_ID);
     ExitCode::SUCCESS
 }

@@ -219,6 +219,7 @@ pub const BUSY_MENU_ITEMS: usize = 6;
 ///     menus: perf::BUSY_MENUS,
 ///     open_first_menu: false,
 ///     spinner_in_menu: false,
+///     surface: false,
 /// };
 /// let _view = perf::busy_app_view(options);
 /// ```
@@ -232,7 +233,18 @@ pub struct BusyOptions {
     pub open_first_menu: bool,
     /// Puts a turning ring inside the first menu instead of the header.
     pub spinner_in_menu: bool,
+    /// Adds a painted surface element with [`BUSY_SURFACE_ID`].
+    pub surface: bool,
 }
+
+/// Surface id of the optional surface element in [`busy_app_view`].
+///
+/// # Example
+///
+/// ```rust
+/// assert_eq!(perf::BUSY_SURFACE_ID.0, 9001);
+/// ```
+pub const BUSY_SURFACE_ID: rui::core::scene::SurfaceId = rui::core::scene::SurfaceId(9001);
 
 /// Builds a large app view: a header with a turning ring, `cards` static
 /// cards, and `menus` rows that each carry a dropdown menu.
@@ -250,6 +262,7 @@ pub struct BusyOptions {
 ///     menus: perf::BUSY_MENUS,
 ///     open_first_menu: false,
 ///     spinner_in_menu: false,
+///     surface: false,
 /// });
 /// ```
 pub fn busy_app_view(options: BusyOptions) -> impl View {
@@ -281,11 +294,16 @@ pub fn busy_app_view(options: BusyOptions) -> impl View {
             spinner
         })
         .child(text("Loading"));
-    div()
+    let root = div()
         .class(tw!("flex h-screen w-screen flex-col bg-zinc-100"))
         .child(header)
         .child(grid)
-        .child(rows)
+        .child(rows);
+    if options.surface {
+        root.child(rui::core::view::surface(BUSY_SURFACE_ID).class(tw!("size-10 shrink-0")))
+    } else {
+        root
+    }
 }
 
 /// Builds one row with a dropdown menu of [`BUSY_MENU_ITEMS`] entries.
