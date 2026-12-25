@@ -7,7 +7,7 @@ components you copy into your project. No webview.
 ![Component gallery with the button variants and sizes](apps/showcase/tests/snapshots/light.png)
 
 > [!WARNING]
-> rust-ui is at v0.1 and experimental. The API can change in any minor release.
+> This repository is experimental. APIs can change or break at any time.
 > See [platform status](#platform-status) for what has been tested.
 
 - **Styling:** Tailwind-like utility classes are checked at compile time and
@@ -60,8 +60,8 @@ cargo install --git https://github.com/kintex-org/rust-ui --tag 0.4.2 --locked c
 
 <!-- x-release-please-end -->
 
-Every push to `main` also publishes a beta such as `0.2.0-beta.41`, listed as a
-prerelease on the releases page. Use its tag to try changes early.
+Pushes to `main` publish betas, listed as prereleases on the releases page. Use
+a beta's tag to try changes early.
 
 Then set up the project and copy your first component:
 
@@ -80,7 +80,7 @@ rest. On Linux you also need the system packages listed in
 | --- | --- | --- |
 | macOS | CI | yes |
 | Linux | CI with software Vulkan | not yet |
-| Windows | none, only compiled | not yet |
+| Windows | CI for the CLI only, the rest is just compiled | not yet |
 
 Screen readers (VoiceOver, Orca, Narrator) and Japanese input through fcitx5
 and ibus have not been tested by hand on any platform. The
@@ -127,17 +127,18 @@ cargo run -p showcase
 | `rui-test` | Test harness and snapshot comparison |
 | `rui-icons` | Lucide icons as constants, optional through the feature `icons` |
 | `rui-code` | Incremental syntax highlighter, optional through the feature `code` (with `code-<language>` and `code-all`) |
+| `rui-markdown` | Markdown parser for complete and streamed text, optional through the feature `markdown` |
 | `cargo-rui` | The `cargo rui` CLI |
 
 ## Documentation
 
-The API docs, guides, and design documents are in English. Generate the API
-docs with `cargo doc --workspace --no-deps --open`:
-
-- [Guides](docs/content/2.guide/)
+- [Guides](docs/content/2.guide/), from layout and state to testing and packaging
+- [Components](docs/content/3.components/) and [blocks](docs/content/4.blocks/)
+- [Architecture](docs/content/5.reference/architecture.md)
 - [Differences from Tailwind](docs/content/5.reference/tailwind-differences.md)
 - [Performance measurements](docs/content/5.reference/performance.md)
 - [Error codes](docs/content/5.reference/error-codes.md), also through `cargo rui explain <code>`
+- API docs: `cargo doc --workspace --no-deps --open`
 
 ## Contributing
 

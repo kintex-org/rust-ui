@@ -37,7 +37,7 @@ function isActive(match: string) {
           </span>
           <span class="text-sm font-semibold tracking-tight">rust-ui</span>
           <span class="hidden rounded-md border border-border bg-muted px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-foreground sm:inline-block">
-            v0.1
+            experimental
           </span>
         </NuxtLink>
 
