@@ -8,7 +8,8 @@
 
 use std::collections::HashMap;
 
-use rui_core::scene::Scene;
+use rui_core::hash::FastSet;
+use rui_core::scene::{Scene, SurfaceId};
 use wgpu::{
     BindGroup, Device, RenderPass, RenderPipeline, TextureDescriptor, TextureDimension,
     TextureFormat, TextureUsages, TextureView, TextureViewDescriptor,
@@ -45,9 +46,11 @@ pub(crate) struct FrameInputs {
     /// evicted without a change to the scene. Counted before planning, not
     /// hashed from the planned images.
     pub(crate) images: u64,
-    /// Whether the frame shows textures of the application, whose content the
-    /// renderer cannot compare.
-    pub(crate) surfaces: bool,
+    /// Version summary of the surfaces in the scene. A painted surface bumps
+    /// its version when it repaints, is resized, or is removed. Manually
+    /// registered textures cannot be compared by the renderer and damage
+    /// their own bounds every frame instead.
+    pub(crate) surfaces: u64,
 }
 
 /// What the renderer remembers about the frames of one window.
@@ -61,8 +64,13 @@ pub(crate) struct WindowHistory {
 impl WindowHistory {
     /// Decides how to draw `scene` and says whether little changed. The answer
     /// holds for the frame drawn next; call [`WindowHistory::drawn`] once it is.
-    pub(crate) fn plan(&self, scene: &Scene, inputs: FrameInputs) -> (Redraw, bool) {
-        let Some(damage) = self.damage(scene, inputs) else {
+    pub(crate) fn plan(
+        &self,
+        scene: &Scene,
+        inputs: FrameInputs,
+        manual: &FastSet<SurfaceId>,
+    ) -> (Redraw, bool) {
+        let Some(damage) = self.damage(scene, inputs, manual) else {
             return (Redraw::Direct, false);
         };
         let redraw = if self.picture.is_some() {
@@ -76,13 +84,18 @@ impl WindowHistory {
     }
 
     /// Damage since the last frame, or `None` when it is large or unknown.
-    fn damage(&self, scene: &Scene, inputs: FrameInputs) -> Option<Damage> {
+    fn damage(
+        &self,
+        scene: &Scene,
+        inputs: FrameInputs,
+        manual: &FastSet<SurfaceId>,
+    ) -> Option<Damage> {
         let (last_scene, last_inputs) = self.last.as_ref()?;
-        if *last_inputs != inputs || inputs.surfaces {
+        if *last_inputs != inputs {
             return None;
         }
         let (width, height) = (inputs.width_px, inputs.height_px);
-        let damage = scene_damage(last_scene, scene, width, height, inputs.scale)?;
+        let damage = scene_damage(last_scene, scene, width, height, inputs.scale, manual)?;
         let limit = u64::from(width) * u64::from(height) * MAX_DAMAGE_PERCENT / 100;
         (damage.area() <= limit).then_some(damage)
     }

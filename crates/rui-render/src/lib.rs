@@ -313,9 +313,20 @@ pub struct WgpuRenderer {
     /// Partial frames since the last full plan. Partial frames neither stamp
     /// nor evict cache entries, so a full plan is forced after a while.
     partials_since_full: u32,
-    /// Whether the scene of the current frame contains surface items, whose
-    /// content the renderer cannot compare.
-    scene_has_surfaces: bool,
+    /// Version summary of the surfaces in the current scene, collected while
+    /// preparing glyphs. A painted surface bumps its version when it
+    /// repaints, is resized, or is removed, and a changed summary forces a
+    /// full redraw.
+    scene_surface_versions: u64,
+    /// Manually registered surfaces in the current scene. The renderer cannot
+    /// compare their content, so they damage their own bounds every frame.
+    scene_manual_surfaces: FastSet<rui_core::scene::SurfaceId>,
+    /// Version of every surface, bumped when its content changes.
+    surface_versions: HashMap<rui_core::scene::SurfaceId, u64>,
+    next_surface_version: u64,
+    /// Surfaces registered by the application, whose content the renderer
+    /// cannot compare.
+    manual_surfaces: FastSet<rui_core::scene::SurfaceId>,
     /// Whether the scene of the current frame contains a backdrop blur, which
     /// reads pixels outside its own bounds.
     scene_has_backdrop_blur: bool,
@@ -458,7 +469,11 @@ impl WgpuRenderer {
             images_version: 0,
             loader_frame: 0,
             partials_since_full: 0,
-            scene_has_surfaces: false,
+            scene_surface_versions: 0,
+            scene_manual_surfaces: FastSet::default(),
+            surface_versions: HashMap::new(),
+            next_surface_version: 0,
+            manual_surfaces: FastSet::default(),
             scene_has_backdrop_blur: false,
             redrawn_pixels: (0, 0),
         }
@@ -602,6 +617,20 @@ impl WgpuRenderer {
         id: rui_core::scene::SurfaceId,
         texture: Arc<wgpu::Texture>,
     ) -> Result<(), RenderError> {
+        // Application textures cannot be compared by the renderer, so they
+        // damage their own bounds in every frame.
+        self.manual_surfaces.insert(id);
+        self.bump_surface(id);
+        self.register_surface_texture(id, texture)
+    }
+
+    /// Registers a texture without marking it as application-provided; used
+    /// for the renderer's own painted surfaces.
+    fn register_surface_texture(
+        &mut self,
+        id: rui_core::scene::SurfaceId,
+        texture: Arc<wgpu::Texture>,
+    ) -> Result<(), RenderError> {
         let frame = self.frame_index;
         let device = self.context.device().clone();
         let layouts = &self.layouts;
@@ -609,6 +638,13 @@ impl WgpuRenderer {
         self.surface_registry
             .register(id, texture, &device, layouts, sampler, frame)?;
         Ok(())
+    }
+
+    /// Marks a surface as changed, so the next damage computation redraws
+    /// it.
+    fn bump_surface(&mut self, id: rui_core::scene::SurfaceId) {
+        self.next_surface_version += 1;
+        self.surface_versions.insert(id, self.next_surface_version);
     }
 
     /// Removes a previously registered external texture.
@@ -625,6 +661,8 @@ impl WgpuRenderer {
     /// assert!(!renderer.remove_surface(SurfaceId(1)));
     /// ```
     pub fn remove_surface(&mut self, id: rui_core::scene::SurfaceId) -> bool {
+        self.manual_surfaces.remove(&id);
+        self.bump_surface(id);
         self.surface_registry.remove(id)
     }
 
@@ -1248,6 +1286,7 @@ impl WgpuRenderer {
             {
                 self.surface_registry.remove(id);
             }
+            self.bump_surface(id);
         }
         for (id, rect) in targets {
             if !surface_paint::is_registered(id) {
@@ -1270,6 +1309,9 @@ impl WgpuRenderer {
             if !size_changed && !requested {
                 continue;
             }
+            // The content changes only when the surface is repainted, is
+            // resized, or is removed, so only then does it need a redraw.
+            self.bump_surface(id);
             if size_changed {
                 let texture = Arc::new(self.device().create_texture(&wgpu::TextureDescriptor {
                     label: Some("surface paint target"),
@@ -1287,7 +1329,7 @@ impl WgpuRenderer {
                     view_formats: &[],
                     texture_binding_view_dimension: None,
                 }));
-                if let Err(error) = self.register_surface(id, Arc::clone(&texture)) {
+                if let Err(error) = self.register_surface_texture(id, Arc::clone(&texture)) {
                     eprintln!("surface paint target for {id:?} rejected: {error}");
                     continue;
                 }
@@ -1374,7 +1416,8 @@ impl WgpuRenderer {
         self.requested_glyphs.clear();
         self.offscreen.begin_frame(frame);
         self.surface_bind_groups.clear();
-        self.scene_has_surfaces = false;
+        self.scene_surface_versions = 0;
+        self.scene_manual_surfaces.clear();
         self.scene_has_backdrop_blur = false;
         self.paint_surfaces(scene, scale);
         // Rasterize every glyph at the scale planning will look it up, so the
@@ -1492,7 +1535,19 @@ impl WgpuRenderer {
                 SceneItem::Layer(child) => {
                     self.prepare_layer_glyphs(child, render_scale, frame, text, final_scale);
                 }
-                SceneItem::Surface(_) => self.scene_has_surfaces = true,
+                SceneItem::Surface(surface) => {
+                    let version = self.surface_versions.get(&surface.id).copied().unwrap_or(0);
+                    // Order-dependent summary over the scene's surfaces; the
+                    // walk order is stable while the scene is unchanged.
+                    self.scene_surface_versions = self
+                        .scene_surface_versions
+                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        .wrapping_add(surface.id.0)
+                        .wrapping_add(version);
+                    if self.manual_surfaces.contains(&surface.id) {
+                        self.scene_manual_surfaces.insert(surface.id);
+                    }
+                }
                 SceneItem::Blur(blur) if blur.backdrop => self.scene_has_backdrop_blur = true,
                 _ => {}
             }
@@ -3653,10 +3708,14 @@ impl WgpuRenderer {
             height_px,
             scale,
             images: self.images_version,
-            surfaces: self.scene_has_surfaces,
+            surfaces: self.scene_surface_versions,
         };
         let (mut redraw, small_change) = if supports_format(format) {
-            self.history.entry(window).or_default().plan(scene, inputs)
+            let manual = self.scene_manual_surfaces.clone();
+            self.history
+                .entry(window)
+                .or_default()
+                .plan(scene, inputs, &manual)
         } else {
             (Redraw::Direct, false)
         };
@@ -4964,6 +5023,80 @@ mod tests {
         render_window_frame(&mut renderer, window, &scene);
         assert_eq!(renderer.image_loader.len(), 2);
         assert_eq!(renderer.image_loader.cache_bytes(), bytes);
+        rui_core::traits::Renderer::window_closed(&mut renderer, window);
+    }
+
+    #[test]
+    fn painted_surfaces_redraw_only_when_repainted() {
+        let Ok(mut renderer) = WgpuRenderer::try_new() else {
+            return;
+        };
+        let id = rui_core::scene::SurfaceId(9311);
+        surface_paint::register_surface_paint(id, |_cx| Ok(()), || {});
+        let window = WindowId(932);
+        let mut root = Layer::new(LayerId::ROOT);
+        root.items.push(SceneItem::Quad(Quad {
+            rect: Rect::new(0.0, 0.0, 320.0, 200.0),
+            radii: rui_core::geom::Corners::ZERO,
+            fill: rui_core::scene::Brush::Solid(Rgba::WHITE),
+            border: None,
+        }));
+        root.items
+            .push(SceneItem::Surface(rui_core::scene::Surface {
+                id,
+                rect: Rect::new(280.0, 160.0, 16.0, 16.0),
+                radii: rui_core::geom::Corners::ZERO,
+                opacity: 1.0,
+            }));
+        root.items.push(SceneItem::Quad(Quad {
+            rect: Rect::new(0.0, 40.0, 10.0, 10.0),
+            radii: rui_core::geom::Corners::ZERO,
+            fill: rui_core::scene::Brush::Solid(Rgba::BLACK),
+            border: None,
+        }));
+        let moving = root.items.len() - 1;
+        let mut scene = Scene::new();
+        scene.push_layer(root.clone());
+        for _ in 0..3 {
+            render_window_frame(&mut renderer, window, &scene);
+        }
+        for step in 0..10 {
+            if let Some(SceneItem::Quad(quad)) = root.items.get_mut(moving) {
+                quad.rect.origin.x = (step % 20) as f32;
+            }
+            let mut scene = Scene::new();
+            scene.push_layer(root.clone());
+            render_window_frame(&mut renderer, window, &scene);
+            assert!(
+                renderer.redrawn_share() < 1.0,
+                "frame {step}: an unchanged painted surface must not force a full redraw"
+            );
+        }
+        // A repaint changes the surface version and forces a full redraw.
+        surface_paint::request_surface_repaint(id);
+        let mut scene = Scene::new();
+        scene.push_layer(root.clone());
+        render_window_frame(&mut renderer, window, &scene);
+        assert_eq!(
+            renderer.redrawn_share(),
+            1.0,
+            "a repaint must redraw the whole window"
+        );
+        // Partial redraws resume once the surface is stable again, after the
+        // two full frames that re-establish the kept picture.
+        for _ in 0..2 {
+            let mut scene = Scene::new();
+            scene.push_layer(root.clone());
+            render_window_frame(&mut renderer, window, &scene);
+        }
+        if let Some(SceneItem::Quad(quad)) = root.items.get_mut(moving) {
+            quad.rect.origin.x = 5.0;
+        }
+        let mut scene = Scene::new();
+        scene.push_layer(root.clone());
+        render_window_frame(&mut renderer, window, &scene);
+        assert!(renderer.redrawn_share() < 1.0);
+        assert!(surface_paint::unregister_surface_paint(id));
         rui_core::traits::Renderer::window_closed(&mut renderer, window);
     }
 

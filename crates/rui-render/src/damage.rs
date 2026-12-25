@@ -11,7 +11,8 @@
 //! pixel inside the damage gets the value a full redraw gives it.
 
 use rui_core::geom::{Affine, Rect};
-use rui_core::scene::{Clip, GlyphRun, ImageSource, Layer, Scene, SceneItem};
+use rui_core::hash::FastSet;
+use rui_core::scene::{Clip, GlyphRun, ImageSource, Layer, Scene, SceneItem, SurfaceId};
 
 use crate::layers::{FramePlan, Kind, Run, TextureRef, clip_limit};
 use crate::path::{command_bounds, pad_bounds, stroke_pad};
@@ -108,11 +109,13 @@ pub(crate) fn scene_damage(
     width_px: u32,
     height_px: u32,
     scale: f32,
+    manual: &FastSet<SurfaceId>,
 ) -> Option<Damage> {
     let mut diff = SceneDiff {
         damage: Damage::default(),
         scale,
         unbounded: false,
+        manual,
     };
     let place = Place {
         offset_px: (0.0, 0.0),
@@ -228,16 +231,46 @@ struct Place {
     render_scale: f32,
 }
 
-struct SceneDiff {
+struct SceneDiff<'a> {
     damage: Damage,
     scale: f32,
     /// A change without finite bounds was found.
     unbounded: bool,
+    /// Manually registered surfaces, whose content the renderer cannot
+    /// compare. They count as changed in every frame.
+    manual: &'a FastSet<SurfaceId>,
 }
 
-impl SceneDiff {
+impl SceneDiff<'_> {
+    /// Whether two items are equal for the diff. A manually registered
+    /// surface always counts as changed, so its bounds are damaged every
+    /// frame.
+    fn same_item(&self, old: &SceneItem, new: &SceneItem) -> bool {
+        match (old, new) {
+            (SceneItem::Surface(old), SceneItem::Surface(new))
+                if self.manual.contains(&old.id) || self.manual.contains(&new.id) =>
+            {
+                false
+            }
+            (SceneItem::Layer(old), SceneItem::Layer(new)) => self.same_layer(old, new),
+            _ => same_item(old, new),
+        }
+    }
+
+    fn same_layer(&self, old: &Layer, new: &Layer) -> bool {
+        old.opacity == new.opacity
+            && old.transform == new.transform
+            && old.clips == new.clips
+            && old.items.len() == new.items.len()
+            && old
+                .items
+                .iter()
+                .zip(&new.items)
+                .all(|(old, new)| self.same_item(old, new))
+    }
+
     fn layers(&mut self, old: &Layer, new: &Layer, place: Place) {
-        if same_layer(old, new) {
+        if self.same_layer(old, new) {
             return;
         }
         let rounded_clips = place.rounded_clips + new.clips.len();
@@ -285,14 +318,14 @@ impl SceneDiff {
         let prefix = old
             .iter()
             .zip(new)
-            .take_while(|(old, new)| same_item(old, new))
+            .take_while(|(old, new)| self.same_item(old, new))
             .count();
         let (old, new) = (&old[prefix..], &new[prefix..]);
         let suffix = old
             .iter()
             .rev()
             .zip(new.iter().rev())
-            .take_while(|(old, new)| same_item(old, new))
+            .take_while(|(old, new)| self.same_item(old, new))
             .count();
         let old = &old[..old.len() - suffix];
         let new = &new[..new.len() - suffix];
@@ -300,7 +333,7 @@ impl SceneDiff {
             for (old, new) in old.iter().zip(new) {
                 match (old, new) {
                     (SceneItem::Layer(old), SceneItem::Layer(new)) => self.layers(old, new, place),
-                    _ if same_item(old, new) => {}
+                    _ if self.same_item(old, new) => {}
                     _ => {
                         self.add(item_bounds(old, place.render_scale), place);
                         self.add(item_bounds(new, place.render_scale), place);
@@ -335,21 +368,11 @@ impl SceneDiff {
     }
 }
 
-fn same_layer(old: &Layer, new: &Layer) -> bool {
-    old.opacity == new.opacity
-        && old.transform == new.transform
-        && old.clips == new.clips
-        && old.items.len() == new.items.len()
-        && old
-            .items
-            .iter()
-            .zip(&new.items)
-            .all(|(old, new)| same_item(old, new))
-}
-
+/// Compares items without layers and surfaces: [`SceneDiff::same_item`]
+/// handles those, because layers recurse and manual surfaces always count as
+/// changed.
 fn same_item(old: &SceneItem, new: &SceneItem) -> bool {
     match (old, new) {
-        (SceneItem::Layer(old), SceneItem::Layer(new)) => same_layer(old, new),
         (SceneItem::Image(old), SceneItem::Image(new)) => {
             // Comparing pixels would cost more than redrawing them.
             let same_source = match (&old.source, &new.source) {

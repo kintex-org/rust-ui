@@ -434,9 +434,10 @@ fn long_partial_sequences_match_full_redraws() {
 }
 
 #[test]
-fn surfaces_still_force_full_redraws() {
-    // The renderer cannot compare external textures, so a scene with a
-    // surface keeps drawing fully even when only a small quad moves.
+fn manual_surfaces_damage_their_bounds() {
+    // Application textures cannot be compared by the renderer, so they
+    // damage their own bounds every frame. The rest of the window still
+    // redraws partially, and the result matches a full redraw.
     let Some(mut renderer) = renderer() else {
         return;
     };
@@ -472,17 +473,28 @@ fn surfaces_still_force_full_redraws() {
     root.items
         .push(SceneItem::Quad(quad(0.0, 40.0, 10.0, 10.0, Rgba::BLACK)));
     let moving = root.items.len() - 1;
+    let mut scene = Scene::new();
+    scene.push_layer(root.clone());
+    // Three warmup frames bring the window to partial redraws.
+    for _ in 0..3 {
+        let _ = draw(&mut renderer, window, &scene, 1.0, false, &mut text);
+    }
     for step in 0..6 {
         if let Some(SceneItem::Quad(quad)) = root.items.get_mut(moving) {
             quad.rect.origin.x = step as f32;
         }
         let mut scene = Scene::new();
         scene.push_layer(root.clone());
-        let _ = draw(&mut renderer, window, &scene, 1.0, false, &mut text);
-        assert_eq!(
-            renderer.redrawn_share(),
-            1.0,
-            "step {step} must redraw fully with a surface in the scene"
+        let share = expect_same_as_full(
+            &mut renderer,
+            window,
+            &scene,
+            &mut text,
+            &format!("step {step}"),
+        );
+        assert!(
+            share < 1.0,
+            "step {step}: only the damage should be redrawn, got share {share}"
         );
     }
     assert!(renderer.remove_surface(id));

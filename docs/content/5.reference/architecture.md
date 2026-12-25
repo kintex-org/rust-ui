@@ -858,9 +858,13 @@ its own (`retained.rs`): later frames clear and draw only the damaged rectangles
 there and copy the picture to the drawable, because a swapchain hands out
 drawables with undefined content. The result is identical to a full redraw. A
 frame is drawn completely and directly when the size or the scale factor
-changes, when the image availability version changed, when it shows app
-surfaces, when the damage is larger, or when the target format is not
-`Rgba8Unorm` or `Bgra8Unorm`. The damage is computed before planning, and
+changes, when the image availability version changed, when a painted surface
+repainted, when the damage is larger, or when the target format is not
+`Rgba8Unorm` or `Bgra8Unorm`. Surfaces no longer force a full redraw by their
+presence alone: a painted surface bumps its version only when it repaints, is
+resized, or is removed, and a manually registered texture, whose content the
+renderer cannot compare, damages its own bounds in every frame instead. The
+damage is computed before planning, and
 planning skips every item whose conservative bounds miss it (`DamageFilter` in
 `damage.rs`), so a small animation no longer encodes and uploads the whole
 scene; a layer with its own texture is planned fully or not at all, because a

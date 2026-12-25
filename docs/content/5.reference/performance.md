@@ -373,6 +373,7 @@ between two separately built binaries and reports medians of several pairs.
 | `5b9a152` | dirty nodes tracked in a list instead of full scans | 279 µs | 1,195 µs | 1,474 µs |
 | `d83d0cd` | empty overlay layers skipped, scene diff with common prefix | 201 µs | 1,195 µs | about 1,400 µs |
 | Step 4 | damage computed before planning, planning skips undamaged items | see below | see below | see below |
+| Step 5 | surfaces damage only what changed | see below | see below | see below |
 
 Step 4, median of 4 alternating pairs with 200 frames each, before is
 `d83d0cd`:
@@ -383,6 +384,18 @@ Step 4, median of 4 alternating pairs with 200 frames each, before is
 | `busy-plain` (no menus) | 205 µs | 226 µs | 1,662 µs | 574 µs | 1,867 µs | 802 µs |
 | `busy-menu-open` | 390 µs | 256 µs | 1,754 µs | 352 µs | 2,146 µs | 607 µs |
 | `busy-overlay-spin` (spinner in the overlay) | 92 µs | 94 µs | 573 µs | 228 µs | 666 µs | 322 µs |
+
+Step 5 lets scenes with surfaces redraw partially. A painted surface bumps
+its version only when it repaints, is resized, or is removed; a manually
+registered texture damages its own bounds in every frame, because the renderer
+cannot compare its content. Before, any surface in the scene forced a full
+redraw. Median of 4 alternating pairs with 200 frames each, before is the
+step 4 renderer with the same benchmark:
+
+| Scenario | render before | render after | total before | total after |
+| --- | --- | --- | --- | --- |
+| `busy-surface` (static painted surface) | 2,334 µs | 612 µs | 2,659 µs | 899 µs |
+| `busy-surface-repaint` (repaint every frame) | 2,614 µs | 2,616 µs | 2,970 µs | 2,996 µs |
 
 A profile with symbols showed why planning less helps so much: the draw runs
 of a frame merge thousands of instances, and cutting a run to the damage only
