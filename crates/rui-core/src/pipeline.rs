@@ -1393,17 +1393,7 @@ fn frame_root_inner(
     paint_bounds.evaluations = 0;
     state.paint_bounds = paint_bounds;
 
-    let cursor = snapshot
-        .hovered
-        .and_then(|id| tree.node(id))
-        .filter(|node| node.computed_style.display != Display::None)
-        .map(|node| map_cursor(node.computed_style.cursor))
-        .unwrap_or(Cursor::Default);
-    let cursor = if cursor == Cursor::Default && tree.shows_text_cursor(snapshot.hovered) {
-        Cursor::Text
-    } else {
-        cursor
-    };
+    let cursor = hovered_cursor(tree, snapshot.hovered);
     let ime_area = snapshot.focused.and_then(|id| {
         // Prefer the editor's caret-following IME area; fall back to the
         // painted bounds for text inputs without an editor.
@@ -6138,6 +6128,19 @@ fn editor_ime_area(
         max_y = max_y.max(mapped.y);
     }
     Some(Rect::new(min_x, min_y, max_x - min_x, max_y - min_y))
+}
+
+pub(crate) fn hovered_cursor(tree: &UiTree, hovered: Option<NodeId>) -> Cursor {
+    let cursor = hovered
+        .and_then(|id| tree.node(id))
+        .filter(|node| node.computed_style.display != Display::None)
+        .map(|node| map_cursor(node.computed_style.cursor))
+        .unwrap_or(Cursor::Default);
+    if cursor == Cursor::Default && tree.shows_text_cursor(hovered) {
+        Cursor::Text
+    } else {
+        cursor
+    }
 }
 
 fn map_cursor(cursor: CursorStyle) -> Cursor {

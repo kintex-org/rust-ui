@@ -1355,7 +1355,9 @@ other modules use safe wrappers.
   Hover chains yield `PointerEnter`/`PointerLeave`; drag starts after 3 px of movement
   (`DragStart`, `Drag`, `DragEnd`); the subsequent click is only suppressed if
   a `DragStart` handler actually ran, an unrelated node captured the pointer,
-  or an ancestor capture saw the pointer leave the drag slop.
+  or an ancestor capture saw the pointer leave the drag slop. After layout, a
+  resting pointer is hit-tested again and `FrameOutput::cursor` reflects the
+  result in the same frame, while hover styles follow in the next frame.
   File drop yields `DragStart`/`Drag`/`DragEnd` and `Drop`.
 - Focus: tab order sorts positive `tabindex` ascending before `0` in
   document order; negative, `disabled` and `display: none` are skipped.
