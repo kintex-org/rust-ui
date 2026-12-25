@@ -1129,7 +1129,24 @@ impl TreeHandle {
 
     /// Requests focus for a node and derives the focus ring from the last
     /// input, as browsers do for `element.focus()`.
-    pub(crate) fn request_programmatic_focus(&self, node: NodeId) {
+    ///
+    /// Unlike [`TreeHandle::request_focus`], the caller does not choose
+    /// whether the focus ring is visible: the ring follows the modality of
+    /// the last input (keyboard shows it, pointer hides it). The request is
+    /// applied at the next frame or at the end of [`UiTree::handle_event`]
+    /// and dispatches `Focus`/`Blur` handlers like any other focus change.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::tree::UiTree;
+    /// use rui_core::view::div;
+    ///
+    /// let mut tree = UiTree::new();
+    /// let root = tree.mount_view(div());
+    /// tree.handle().request_programmatic_focus(root);
+    /// ```
+    pub fn request_programmatic_focus(&self, node: NodeId) {
         if let Some(shared) = self.shared.upgrade() {
             notify_request(&shared, |state| {
                 state.focus_requests.push(FocusRequest::Focus(node, None));
