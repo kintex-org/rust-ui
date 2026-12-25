@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.4.2](https://github.com/kintex-org/rust-ui/compare/0.4.1...0.4.2) (2026-12-25)
+
+
+### Bug Fixes
+
+* **core:** recompute cursor after hovered node replacement ([#31](https://github.com/kintex-org/rust-ui/issues/31)) ([bc72911](https://github.com/kintex-org/rust-ui/commit/bc7291198fcd4b3c861e152966abbd2c4ee76efc))
+* **primitives:** keep tooltips closed on pointer focus and moves ([#34](https://github.com/kintex-org/rust-ui/issues/34)) ([73f3eb4](https://github.com/kintex-org/rust-ui/commit/73f3eb4a810692de99f9ef1ada7db17331781e31))
+
+
+### Performance Improvements
+
+* reduce CPU usage for small animations in large views ([#35](https://github.com/kintex-org/rust-ui/issues/35)) ([03b3952](https://github.com/kintex-org/rust-ui/commit/03b3952af4d3b90f2f861cc2a5d9f6aeb3fe1e4d))
+
 ## [0.4.1](https://github.com/kintex-org/rust-ui/compare/0.4.0...0.4.1) (2026-12-24)
 
 

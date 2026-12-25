@@ -430,7 +430,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bench-rui"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "rui",
 ]
@@ -553,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-rui"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "getrandom",
  "rui-style",
@@ -587,7 +587,7 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "chat"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "rui",
 ]
@@ -708,7 +708,7 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
 name = "cube"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "rui",
 ]
@@ -1132,7 +1132,7 @@ dependencies = [
 
 [[package]]
 name = "git-client"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "rui",
 ]
@@ -1230,7 +1230,7 @@ dependencies = [
 
 [[package]]
 name = "hello"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "rui",
  "rui-template",
@@ -1802,7 +1802,7 @@ dependencies = [
 
 [[package]]
 name = "notes"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "rui",
 ]
@@ -2302,7 +2302,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "perf"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "rui",
 ]
@@ -2611,7 +2611,7 @@ dependencies = [
 
 [[package]]
 name = "registry-fixture"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "rui",
 ]
@@ -2660,7 +2660,7 @@ dependencies = [
 
 [[package]]
 name = "rui"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "rui",
  "rui-code",
@@ -2681,11 +2681,11 @@ dependencies = [
 
 [[package]]
 name = "rui-code"
-version = "0.4.1"
+version = "0.4.2"
 
 [[package]]
 name = "rui-core"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "raw-window-handle",
  "rui-style",
@@ -2693,11 +2693,11 @@ dependencies = [
 
 [[package]]
 name = "rui-icons"
-version = "0.4.1"
+version = "0.4.2"
 
 [[package]]
 name = "rui-inspect"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "getrandom",
  "rui-core",
@@ -2707,7 +2707,7 @@ dependencies = [
 
 [[package]]
 name = "rui-layout"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "rui-core",
  "rui-style",
@@ -2716,7 +2716,7 @@ dependencies = [
 
 [[package]]
 name = "rui-macros"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2727,14 +2727,14 @@ dependencies = [
 
 [[package]]
 name = "rui-markdown"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "pulldown-cmark",
 ]
 
 [[package]]
 name = "rui-platform"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -2757,7 +2757,7 @@ dependencies = [
 
 [[package]]
 name = "rui-primitives"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "rui-core",
  "rui-style",
@@ -2766,7 +2766,7 @@ dependencies = [
 
 [[package]]
 name = "rui-render"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "image",
  "kurbo",
@@ -2781,14 +2781,14 @@ dependencies = [
 
 [[package]]
 name = "rui-style"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "toml",
 ]
 
 [[package]]
 name = "rui-template"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2797,7 +2797,7 @@ dependencies = [
 
 [[package]]
 name = "rui-test"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "rui-core",
  "rui-layout",
@@ -2808,7 +2808,7 @@ dependencies = [
 
 [[package]]
 name = "rui-text"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "fontique",
  "parley",
@@ -2974,7 +2974,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "showcase"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "rui",
 ]
@@ -3168,7 +3168,7 @@ dependencies = [
 
 [[package]]
 name = "system-monitor"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "rui",
 ]
@@ -3962,7 +3962,7 @@ dependencies = [
 
 [[package]]
 name = "window-story"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "rui",
 ]
