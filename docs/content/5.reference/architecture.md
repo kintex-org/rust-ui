@@ -858,10 +858,27 @@ its own (`retained.rs`): later frames clear and draw only the damaged rectangles
 there and copy the picture to the drawable, because a swapchain hands out
 drawables with undefined content. The result is identical to a full redraw. A
 frame is drawn completely and directly when the size or the scale factor
-changes, when an image it shows changed, when it shows app surfaces,
-when the damage is larger, or when the target format is not `Rgba8Unorm` or
-`Bgra8Unorm`. Scene content that reaches outside its bounds in a new way must be
-covered in `damage.rs`; `tests/partial.rs` compares random scenes drawn both ways.
+changes, when image availability changes or a file retry is due, when the
+damage is larger, or when the target format is outside the supported
+`Rgba8Unorm` and `Bgra8Unorm` formats. Each window remembers the latest surface
+version at draw time. A repaint, resize, or removal advances the affected
+surface's version. The next comparison for each window treats newer surfaces
+as changed items, including their clips and enclosing layers. Manually
+registered textures damage their bounds every frame because the renderer
+cannot observe writes to them. The renderer computes damage before planning.
+Then planning skips every item whose conservative bounds miss it (`DamageFilter` in
+`damage.rs`), so a small animation no longer encodes and uploads the whole
+scene; a layer with its own texture is planned fully or not at all, because a
+partial raster would shift its sampling grid. Partial frames do not advance
+the caches: evictions and the cancellation of pending image jobs run only on a
+full plan, which is forced after 120 partial frames, when the decoded image
+budget is exceeded, and when an image retry is due. Image availability is a
+version counter instead of a hash of the planned images, so it is known before
+planning; the loader clock of partial frames stays frozen so images outside
+the damage count as used. Scene content that reaches outside its bounds in a
+new way must be covered in `damage.rs`; `tests/partial.rs` compares random
+scenes drawn both ways, including sequences longer than the forced full plan
+interval.
 Instance buffers upload only the range that differs from the previous frame.
 `WgpuRenderer::frame_timings` and `redrawn_share` report the cost of the last
 frame.

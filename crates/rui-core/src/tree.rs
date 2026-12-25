@@ -2217,6 +2217,22 @@ pub struct UiTree {
     pub(crate) scroll_lock_count: usize,
     /// Monotonic counter bumped whenever a node's scroll offset changes.
     scroll_revision: u64,
+    /// Monotonic counter bumped whenever the tree structure changes: a
+    /// children list, the root list, the overlay root, or the node storage.
+    /// The frame pipeline caches each root's node list and rebuilds it only
+    /// when this revision changes.
+    pub(crate) structure_revision: u64,
+    /// Node visits while collecting subtree lists; a counter for tests that
+    /// measure the collection cost, not part of the behavior.
+    pub(crate) structure_scan_visits: Cell<u64>,
+    /// Nodes that currently carry dirty state: a non-empty `dirty` flag set,
+    /// `paint_subtree_dirty`, or `layout_style_dirty`. Every write to those
+    /// fields maintains this list, so the frame pipeline can iterate it
+    /// instead of scanning whole subtrees.
+    pub(crate) dirty_nodes: FastSet<NodeId>,
+    /// Nodes with a canvas draw closure, so the frame pipeline refreshes
+    /// canvases without scanning whole subtrees for the node kind.
+    pub(crate) canvas_nodes: FastSet<NodeId>,
     /// Number of nodes whose computed position is `sticky`. Zero lets the
     /// frame pipeline skip the sticky positioning pass entirely.
     sticky_node_count: usize,
@@ -2320,6 +2336,10 @@ impl UiTree {
             retired_signals: Vec::new(),
             scroll_lock_count: 0,
             scroll_revision: 0,
+            structure_revision: 0,
+            structure_scan_visits: Cell::new(0),
+            dirty_nodes: FastSet::default(),
+            canvas_nodes: FastSet::default(),
             sticky_node_count: 0,
             hit_test_visits: Cell::new(0),
             hit_test_slow_paths: Cell::new(0),
@@ -2404,8 +2424,10 @@ impl UiTree {
         if self.force_frame {
             return true;
         }
-        if self.nodes.iter().flatten().any(|node| {
-            (!node.dirty.is_empty() || node.paint_subtree_dirty) && self.is_framed(node.id)
+        if self.dirty_nodes.iter().any(|id| {
+            self.node(*id)
+                .is_some_and(|node| !node.dirty.is_empty() || node.paint_subtree_dirty)
+                && self.is_framed(*id)
         }) {
             return true;
         }
@@ -3377,6 +3399,7 @@ impl UiTree {
             untrack(|| view.mount(&mut cx))
         });
         self.roots.push(id);
+        self.bump_structure_revision();
         self.request_frame_internal();
         id
     }
@@ -3399,6 +3422,7 @@ impl UiTree {
             untrack(|| view.mount(&mut cx))
         });
         self.roots.push(id);
+        self.bump_structure_revision();
         id
     }
 
@@ -3411,6 +3435,8 @@ impl UiTree {
             }
         }
         self.roots.clear();
+        self.dirty_nodes.clear();
+        self.canvas_nodes.clear();
         self.focus = FocusManager::new();
         self.hovered = None;
         self.pressed = None;
@@ -3475,6 +3501,7 @@ impl UiTree {
         if let Some(signal) = focused_signal {
             let _ = signal.try_set(None);
         }
+        self.bump_structure_revision();
     }
 
     /// Returns the latent root of the overlay layer, if a portal was mounted.
@@ -3710,6 +3737,7 @@ impl UiTree {
         }
         let root = self.create_node(NodeKind::Fragment);
         self.overlay_root = Some(root);
+        self.bump_structure_revision();
         root
     }
 
@@ -3907,6 +3935,7 @@ impl UiTree {
         if let Some(node) = self.node_mut(root) {
             node.children = normal;
         }
+        self.bump_structure_revision();
         self.mark_node_dirty(root, DirtyFlags::PAINT | DirtyFlags::ACCESS);
     }
 
@@ -4210,11 +4239,11 @@ impl UiTree {
                 let style = Rc::make_mut(&mut node.computed_style);
                 style.max_width = max_width;
                 style.max_height = max_height;
-                node.layout_style_dirty = true;
                 changed.push(content);
             }
         }
         for id in changed {
+            self.set_layout_style_dirty(id, true);
             self.mark_node_dirty(id, DirtyFlags::LAYOUT);
         }
     }
@@ -4416,8 +4445,9 @@ impl UiTree {
     }
 
     pub(crate) fn mark_all_access_dirty(&mut self) {
-        for node in self.nodes.iter_mut().flatten() {
-            node.dirty = node.dirty.union(DirtyFlags::ACCESS);
+        let ids: Vec<NodeId> = self.nodes.iter().flatten().map(|node| node.id).collect();
+        for id in ids {
+            self.add_dirty_flags(id, DirtyFlags::ACCESS);
         }
     }
 
@@ -4648,6 +4678,7 @@ impl UiTree {
         if removed.is_empty() {
             return;
         }
+        self.bump_structure_revision();
         let mut removed_overlay_ids: Vec<OverlayId> = Vec::new();
         let mut removed_layers: Vec<NodeId> = Vec::new();
         loop {
@@ -4926,10 +4957,82 @@ impl UiTree {
         }
     }
 
-    pub(crate) fn mark_node_dirty(&mut self, id: NodeId, flags: DirtyFlags) {
-        if let Some(node) = self.node_mut(id) {
-            node.dirty = node.dirty.union(flags);
+    /// Returns whether the node carries any dirty state, the membership
+    /// condition of [`UiTree::dirty_nodes`].
+    fn node_is_dirty(node: &Node) -> bool {
+        !node.dirty.is_empty() || node.paint_subtree_dirty || node.layout_style_dirty
+    }
+
+    /// Adds `flags` to the node's dirty flags and updates the dirty list
+    /// membership.
+    pub(crate) fn add_dirty_flags(&mut self, id: NodeId, flags: DirtyFlags) {
+        let dirty = match self.node_mut(id) {
+            Some(node) => {
+                node.dirty = node.dirty.union(flags);
+                Self::node_is_dirty(node)
+            }
+            None => return,
+        };
+        if dirty {
+            self.dirty_nodes.insert(id);
+        } else {
+            self.dirty_nodes.remove(&id);
         }
+    }
+
+    /// Removes `flags` from the node's dirty flags and updates the dirty list
+    /// membership.
+    pub(crate) fn remove_dirty_flags(&mut self, id: NodeId, flags: DirtyFlags) {
+        let dirty = match self.node_mut(id) {
+            Some(node) => {
+                node.dirty = node.dirty.difference(flags);
+                Self::node_is_dirty(node)
+            }
+            None => return,
+        };
+        if dirty {
+            self.dirty_nodes.insert(id);
+        } else {
+            self.dirty_nodes.remove(&id);
+        }
+    }
+
+    /// Sets or clears the node's `paint_subtree_dirty` flag and updates the
+    /// dirty list membership.
+    pub(crate) fn set_paint_subtree_dirty(&mut self, id: NodeId, dirty: bool) {
+        let is_dirty = match self.node_mut(id) {
+            Some(node) => {
+                node.paint_subtree_dirty = dirty;
+                Self::node_is_dirty(node)
+            }
+            None => return,
+        };
+        if is_dirty {
+            self.dirty_nodes.insert(id);
+        } else {
+            self.dirty_nodes.remove(&id);
+        }
+    }
+
+    /// Sets or clears the node's `layout_style_dirty` flag and updates the
+    /// dirty list membership.
+    pub(crate) fn set_layout_style_dirty(&mut self, id: NodeId, dirty: bool) {
+        let is_dirty = match self.node_mut(id) {
+            Some(node) => {
+                node.layout_style_dirty = dirty;
+                Self::node_is_dirty(node)
+            }
+            None => return,
+        };
+        if is_dirty {
+            self.dirty_nodes.insert(id);
+        } else {
+            self.dirty_nodes.remove(&id);
+        }
+    }
+
+    pub(crate) fn mark_node_dirty(&mut self, id: NodeId, flags: DirtyFlags) {
+        self.add_dirty_flags(id, flags);
         if flags.intersects(DirtyFlags::LAYOUT | DirtyFlags::CHILDREN) {
             self.mark_rich_text_ancestor_layout_dirty(id);
         }
@@ -4952,9 +5055,7 @@ impl UiTree {
                 break;
             };
             if matches!(node.kind, NodeKind::RichText) {
-                if let Some(node) = self.node_mut(ancestor) {
-                    node.dirty = node.dirty.union(DirtyFlags::LAYOUT);
-                }
+                self.add_dirty_flags(ancestor, DirtyFlags::LAYOUT);
                 break;
             }
             current = node.parent;
@@ -4964,11 +5065,11 @@ impl UiTree {
     pub(crate) fn mark_paint_ancestors(&mut self, id: NodeId) {
         let mut current = Some(id);
         while let Some(node_id) = current {
-            let Some(node) = self.node_mut(node_id) else {
+            let Some(node) = self.node(node_id) else {
                 break;
             };
-            node.paint_subtree_dirty = true;
             current = node.parent;
+            self.set_paint_subtree_dirty(node_id, true);
         }
     }
 
@@ -5066,8 +5167,9 @@ impl UiTree {
     }
 
     fn mark_all_style_dirty(&mut self) {
-        for node in self.nodes.iter_mut().flatten() {
-            node.dirty = node.dirty.union(DirtyFlags::STYLE);
+        let ids: Vec<NodeId> = self.nodes.iter().flatten().map(|node| node.id).collect();
+        for id in ids {
+            self.add_dirty_flags(id, DirtyFlags::STYLE);
         }
     }
 
@@ -6193,7 +6295,7 @@ impl UiTree {
     /// subtree that is still being measured naturally are skipped until the
     /// constrained layout has run, so consumers never see the uncapped
     /// viewport.
-    pub(crate) fn publish_metrics(&mut self, subtree_ids: &[NodeId]) {
+    pub(crate) fn publish_metrics(&mut self, subtree_set: &FastSet<NodeId>) {
         let skip = self.content_subtree_set(&self.measuring_content());
         // Collect updates first to avoid holding the shared borrow while
         // setting signals (which may trigger effects).
@@ -6204,28 +6306,34 @@ impl UiTree {
         let mut size_updates: Vec<(crate::reactive::Signal<Size>, Size)> = Vec::new();
         {
             let shared = self.shared.borrow();
-            for &id in subtree_ids {
-                if skip.contains(&id) {
+            // Only nodes with registered consumers can publish, so the signal
+            // maps replace the walk over the whole subtree.
+            for (id, sig) in &shared.scroll_metrics_signals {
+                if !subtree_set.contains(id) || skip.contains(id) {
                     continue;
                 }
-                let Some(node) = self.node(id) else {
+                let Some(node) = self.node(*id) else {
                     continue;
                 };
-                if let Some(sig) = shared.scroll_metrics_signals.get(&id) {
-                    let metrics = crate::scroll::ScrollMetrics {
-                        offset: node.scroll_offset,
-                        viewport: self.scroll_viewport_size(id),
-                        content: node.scroll_content_size,
-                    };
-                    if sig.get_untracked() != metrics {
-                        metrics_updates.push((*sig, metrics));
-                    }
+                let metrics = crate::scroll::ScrollMetrics {
+                    offset: node.scroll_offset,
+                    viewport: self.scroll_viewport_size(*id),
+                    content: node.scroll_content_size,
+                };
+                if sig.get_untracked() != metrics {
+                    metrics_updates.push((*sig, metrics));
                 }
-                if let Some(sig) = shared.size_signals.get(&id) {
-                    let size = node.bounds.size;
-                    if sig.get_untracked() != size {
-                        size_updates.push((*sig, size));
-                    }
+            }
+            for (id, sig) in &shared.size_signals {
+                if !subtree_set.contains(id) || skip.contains(id) {
+                    continue;
+                }
+                let Some(node) = self.node(*id) else {
+                    continue;
+                };
+                let size = node.bounds.size;
+                if sig.get_untracked() != size {
+                    size_updates.push((*sig, size));
                 }
             }
         }
@@ -6277,10 +6385,10 @@ impl UiTree {
                 self.mark_node_dirty(id, DirtyFlags::PAINT);
             }
             while let Some(parent_id) = parent {
-                match self.node_mut(parent_id) {
-                    Some(node) => node.paint_subtree_dirty = true,
-                    None => break,
+                if self.node(parent_id).is_none() {
+                    break;
                 }
+                self.set_paint_subtree_dirty(parent_id, true);
                 parent = self.node(parent_id).and_then(|node| node.parent);
             }
         }
@@ -6445,6 +6553,12 @@ impl UiTree {
     /// Revision counter bumped whenever any scroll offset changes.
     pub(crate) fn scroll_revision(&self) -> u64 {
         self.scroll_revision
+    }
+
+    /// Bumps the structure revision, invalidating the node lists the frame
+    /// pipeline cached per root.
+    pub(crate) fn bump_structure_revision(&mut self) {
+        self.structure_revision = self.structure_revision.wrapping_add(1);
     }
 
     /// Returns the current scroll offset of a node.
@@ -7659,6 +7773,7 @@ impl UiTree {
         };
         let generation = self.node_generations[index];
         let id = NodeId(((u64::from(generation)) << 32) | (index as u64 + 1));
+        let is_canvas = matches!(kind, NodeKind::Canvas(_));
         let node = Node {
             id,
             parent: None,
@@ -7703,6 +7818,11 @@ impl UiTree {
             overlay: None,
         };
         self.nodes[index] = Some(node);
+        // A fresh node starts fully dirty.
+        self.dirty_nodes.insert(id);
+        if is_canvas {
+            self.canvas_nodes.insert(id);
+        }
         id
     }
 
@@ -7713,6 +7833,8 @@ impl UiTree {
         if self.node_generations.get(index).copied() != Some(generation) {
             return;
         }
+        self.dirty_nodes.remove(&id);
+        self.canvas_nodes.remove(&id);
         if let Some(slot) = self.nodes.get_mut(index)
             && let Some(mut taken) = slot.take()
         {
@@ -7902,6 +8024,7 @@ impl UiTree {
         if let Some(node) = self.node_mut(parent) {
             node.children = filtered;
         }
+        self.bump_structure_revision();
         self.mark_node_dirty(
             parent,
             DirtyFlags::CHILDREN | DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::ACCESS,
@@ -7930,6 +8053,7 @@ impl UiTree {
         {
             parent_node.children.push(child);
         }
+        self.bump_structure_revision();
         self.mark_node_dirty(
             parent,
             DirtyFlags::CHILDREN | DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::ACCESS,

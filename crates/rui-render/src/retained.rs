@@ -8,7 +8,8 @@
 
 use std::collections::HashMap;
 
-use rui_core::scene::Scene;
+use rui_core::hash::FastSet;
+use rui_core::scene::{Scene, SurfaceId};
 use wgpu::{
     BindGroup, Device, RenderPass, RenderPipeline, TextureDescriptor, TextureDimension,
     TextureFormat, TextureUsages, TextureView, TextureViewDescriptor,
@@ -41,18 +42,18 @@ pub(crate) struct FrameInputs {
     pub(crate) width_px: u32,
     pub(crate) height_px: u32,
     pub(crate) scale: f32,
-    /// Hash of the images drawn; an image can finish loading or be evicted
-    /// without a change to the scene.
+    /// Version of the image availability; an image can finish loading or be
+    /// evicted without a change to the scene. Counted before planning, not
+    /// hashed from the planned images.
     pub(crate) images: u64,
-    /// Whether the frame shows textures of the application, whose content the
-    /// renderer cannot compare.
-    pub(crate) surfaces: bool,
 }
 
 /// What the renderer remembers about the frames of one window.
 #[derive(Default)]
 pub(crate) struct WindowHistory {
     last: Option<(Scene, FrameInputs)>,
+    /// Last surface update seen by this window, across all surface IDs.
+    pub(crate) surface_version: u64,
     small_changes: u32,
     picture: Option<Picture>,
 }
@@ -60,8 +61,13 @@ pub(crate) struct WindowHistory {
 impl WindowHistory {
     /// Decides how to draw `scene` and says whether little changed. The answer
     /// holds for the frame drawn next; call [`WindowHistory::drawn`] once it is.
-    pub(crate) fn plan(&self, scene: &Scene, inputs: FrameInputs) -> (Redraw, bool) {
-        let Some(damage) = self.damage(scene, inputs) else {
+    pub(crate) fn plan(
+        &self,
+        scene: &Scene,
+        inputs: FrameInputs,
+        changed_surfaces: &FastSet<SurfaceId>,
+    ) -> (Redraw, bool) {
+        let Some(damage) = self.damage(scene, inputs, changed_surfaces) else {
             return (Redraw::Direct, false);
         };
         let redraw = if self.picture.is_some() {
@@ -75,13 +81,25 @@ impl WindowHistory {
     }
 
     /// Damage since the last frame, or `None` when it is large or unknown.
-    fn damage(&self, scene: &Scene, inputs: FrameInputs) -> Option<Damage> {
+    fn damage(
+        &self,
+        scene: &Scene,
+        inputs: FrameInputs,
+        changed_surfaces: &FastSet<SurfaceId>,
+    ) -> Option<Damage> {
         let (last_scene, last_inputs) = self.last.as_ref()?;
-        if *last_inputs != inputs || inputs.surfaces {
+        if *last_inputs != inputs {
             return None;
         }
         let (width, height) = (inputs.width_px, inputs.height_px);
-        let damage = scene_damage(last_scene, scene, width, height, inputs.scale)?;
+        let damage = scene_damage(
+            last_scene,
+            scene,
+            width,
+            height,
+            inputs.scale,
+            changed_surfaces,
+        )?;
         let limit = u64::from(width) * u64::from(height) * MAX_DAMAGE_PERCENT / 100;
         (damage.area() <= limit).then_some(damage)
     }

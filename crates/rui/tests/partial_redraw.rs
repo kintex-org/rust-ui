@@ -225,6 +225,133 @@ fn a_spinner_beside_static_content() {
     });
 }
 
+fn spinner_and_menu() -> impl View {
+    use rui::primitives::menu;
+    let item = menu::Item(
+        menu::ItemProps::builder()
+            .value("open")
+            .label("Open")
+            .child(text("Open"))
+            .build(),
+    );
+    let menu = menu::Root(
+        menu::RootProps::builder()
+            .child(menu::Trigger(
+                menu::TriggerProps::builder().label("Menu").build(),
+            ))
+            .child(menu::Content(
+                menu::ContentProps::builder().child(item).build(),
+            ))
+            .build(),
+    );
+    div()
+        .class(tw!("size-full bg-white"))
+        .child(ring())
+        .child(menu)
+        .child(backdrop())
+}
+
+#[test]
+fn spinner_with_closed_menu() {
+    animate("closed menu", spinner_and_menu);
+}
+
+#[test]
+fn keyboard_menu_focus_survives_exit_during_spin() {
+    use rui::test::{HeadlessApp, Query};
+    use rui::view::Presence;
+    let visible = signal(true);
+    let exiting = NodeRef::new();
+    let node = exiting.clone();
+    let root = div()
+        .child(spinner_and_menu())
+        .child(Presence::new(visible, move || {
+            div().node_ref(node.clone()).class(move || {
+                if visible.get() {
+                    tw!("size-4 bg-black transition-opacity duration-150 opacity-100")
+                } else {
+                    tw!("size-4 bg-black transition-opacity duration-150 opacity-0")
+                }
+            })
+        }));
+    let mut app = match HeadlessApp::new(Size::new(320.0, 240.0), 1.0, root) {
+        Ok(app) => app,
+        Err(error) => {
+            assert!(
+                std::env::var_os("CI").is_none() && std::env::var_os("RUI_REQUIRE_GPU").is_none(),
+                "{error}"
+            );
+            return;
+        }
+    };
+    app.advance_time(Duration::from_millis(32)).unwrap();
+    app.key("Tab").unwrap();
+    app.key("ArrowDown").unwrap();
+    assert!(app.query_one(&Query::by_name("Open")).unwrap().focused);
+    let id = exiting.id().unwrap();
+    visible.set(false);
+    app.advance_time(Duration::from_millis(32)).unwrap();
+    assert!(app.tree().node(id).is_some());
+    app.advance_time(Duration::from_millis(300)).unwrap();
+    assert!(app.tree().node(id).is_none());
+    assert!(app.query_one(&Query::by_name("Open")).unwrap().focused);
+    app.key("Escape").unwrap();
+    assert!(app.query_one(&Query::by_name("Menu")).unwrap().focused);
+    assert!(!app.animations_idle());
+}
+
+#[test]
+fn spinner_beside_repainted_surface() {
+    use rui::render::{surface_paint, wgpu};
+    let id = rui::scene::SurfaceId(4512);
+    let mut dark = false;
+    surface_paint::register_surface_paint(
+        id,
+        move |cx| {
+            dark = !dark;
+            let color = if dark {
+                wgpu::Color::BLACK
+            } else {
+                wgpu::Color::RED
+            };
+            let _pass = cx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: cx.target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(color),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            Ok(())
+        },
+        || {},
+    );
+    for scale in SCALES {
+        let view = div()
+            .class(tw!("size-full bg-white"))
+            .child(ring())
+            .child(rui::core::view::surface(id).class(tw!("size-10 shrink-0 ml-24")))
+            .child(backdrop());
+        let Some(mut stage) = Stage::new(scale, view) else {
+            break;
+        };
+        for step in 0..10 {
+            if step >= 5 {
+                surface_paint::request_surface_repaint(id);
+            }
+            let share = stage.frame(step * 37, "painted surface");
+            if step >= 5 {
+                assert!(share < 1.0);
+            }
+        }
+    }
+    assert!(surface_paint::unregister_surface_paint(id));
+}
+
 #[test]
 fn content_above_and_below_the_animation() {
     animate("overlap", || {

@@ -97,13 +97,12 @@ pub use wgpu;
 
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
-use std::hash::{Hash as _, Hasher as _};
 use std::sync::Arc;
 use std::task::Waker;
 use std::time::{Duration, Instant};
 
 use rui_core::geom::{Affine, Point, Rect, Size};
-use rui_core::hash::{FastHasher, FastSet};
+use rui_core::hash::FastSet;
 use rui_core::scene::{
     Brush, Clip, Gradient, GradientStop, Image, ImageLoadState, ImagePrimitive, ImageSource, Layer,
     Quad, Scene, SceneItem, Shadow, Surface, set_image_load_state,
@@ -125,7 +124,7 @@ use crate::blur::{
     composite_uniform, plan_chain, push_uniform, record_blur_command, texel_clamp_uv,
 };
 use crate::context::{SurfaceControl, SurfacePoll, WindowSurface, drive_surface};
-use crate::damage::restrict_plan;
+use crate::damage::{Damage, DamageFilter, restrict_plan};
 use crate::frame_cache::FrameCache;
 use crate::image_loader::{ImageLoadOutcome, ImageLoadResult, ImageLoader};
 use crate::layers::{
@@ -302,8 +301,29 @@ pub struct WgpuRenderer {
     retained_pipelines: RetainedPipelines,
     /// Last frame of every window, for drawing only what changed.
     history: HashMap<WindowId, WindowHistory>,
-    /// Hash of the images planned for the current frame, in drawing order.
-    image_hash: u64,
+    /// Version of the image availability, bumped when an image finishes
+    /// loading, fails, or leaves the cache. Unlike a hash of the planned
+    /// images it is known before planning, so the damage can be computed
+    /// first.
+    images_version: u64,
+    /// Frame the image loader last stamped. Partial frames keep it frozen:
+    /// items outside the damage are not planned, and the loader must still
+    /// see them as used so pending jobs survive and retries stay scheduled.
+    loader_frame: u64,
+    /// Partial frames since the last full plan. Partial frames neither stamp
+    /// nor evict cache entries, so a full plan is forced after a while.
+    partials_since_full: u32,
+    /// Surface IDs collected during glyph preparation, filtered before the diff.
+    scene_surfaces: FastSet<rui_core::scene::SurfaceId>,
+    /// Version of every surface, bumped when its content changes.
+    surface_versions: HashMap<rui_core::scene::SurfaceId, u64>,
+    next_surface_version: u64,
+    /// Surfaces registered by the application, whose content the renderer
+    /// cannot compare.
+    manual_surfaces: FastSet<rui_core::scene::SurfaceId>,
+    /// Whether the scene of the current frame contains a backdrop blur, which
+    /// reads pixels outside its own bounds.
+    scene_has_backdrop_blur: bool,
     /// Pixels the most recent window frame redrew, and pixels of the window.
     redrawn_pixels: (u64, u64),
 }
@@ -440,7 +460,14 @@ impl WgpuRenderer {
             frame_timings: FrameTimings::default(),
             retained_pipelines,
             history: HashMap::new(),
-            image_hash: 0,
+            images_version: 0,
+            loader_frame: 0,
+            partials_since_full: 0,
+            scene_surfaces: FastSet::default(),
+            surface_versions: HashMap::new(),
+            next_surface_version: 0,
+            manual_surfaces: FastSet::default(),
+            scene_has_backdrop_blur: false,
             redrawn_pixels: (0, 0),
         }
     }
@@ -583,6 +610,20 @@ impl WgpuRenderer {
         id: rui_core::scene::SurfaceId,
         texture: Arc<wgpu::Texture>,
     ) -> Result<(), RenderError> {
+        // Application textures cannot be compared by the renderer, so they
+        // damage their own bounds in every frame.
+        self.manual_surfaces.insert(id);
+        self.bump_surface(id);
+        self.register_surface_texture(id, texture)
+    }
+
+    /// Registers a texture without marking it as application-provided; used
+    /// for the renderer's own painted surfaces.
+    fn register_surface_texture(
+        &mut self,
+        id: rui_core::scene::SurfaceId,
+        texture: Arc<wgpu::Texture>,
+    ) -> Result<(), RenderError> {
         let frame = self.frame_index;
         let device = self.context.device().clone();
         let layouts = &self.layouts;
@@ -590,6 +631,13 @@ impl WgpuRenderer {
         self.surface_registry
             .register(id, texture, &device, layouts, sampler, frame)?;
         Ok(())
+    }
+
+    /// Marks a surface as changed, so the next damage computation redraws
+    /// it.
+    fn bump_surface(&mut self, id: rui_core::scene::SurfaceId) {
+        self.next_surface_version += 1;
+        self.surface_versions.insert(id, self.next_surface_version);
     }
 
     /// Removes a previously registered external texture.
@@ -606,6 +654,8 @@ impl WgpuRenderer {
     /// assert!(!renderer.remove_surface(SurfaceId(1)));
     /// ```
     pub fn remove_surface(&mut self, id: rui_core::scene::SurfaceId) -> bool {
+        self.manual_surfaces.remove(&id);
+        self.bump_surface(id);
         self.surface_registry.remove(id)
     }
 
@@ -791,7 +841,12 @@ impl WgpuRenderer {
     pub fn preload_scene_images(&mut self, scene: &Scene, now: Instant) -> bool {
         self.frame_index += 1;
         let frame = self.frame_index;
-        self.image_loader.process_completions(frame, now);
+        // Preloading walks every image of the scene, so it stamps them all and
+        // advances the loader clock like a full plan does.
+        self.loader_frame = frame;
+        if self.image_loader.process_completions(frame, now) {
+            self.images_version += 1;
+        }
         let mut sources = Vec::new();
         collect_scene_image_sources(scene, &mut sources);
         let mut changed = false;
@@ -828,6 +883,9 @@ impl WgpuRenderer {
         // stays.
         self.svg_cache.evict_before(frame.saturating_sub(1));
         self.image_loader.finish_frame(frame);
+        if changed {
+            self.images_version += 1;
+        }
         changed
     }
 
@@ -1221,6 +1279,7 @@ impl WgpuRenderer {
             {
                 self.surface_registry.remove(id);
             }
+            self.bump_surface(id);
         }
         for (id, rect) in targets {
             if !surface_paint::is_registered(id) {
@@ -1243,6 +1302,9 @@ impl WgpuRenderer {
             if !size_changed && !requested {
                 continue;
             }
+            // The content changes only when the surface is repainted, is
+            // resized, or is removed, so only then does it need a redraw.
+            self.bump_surface(id);
             if size_changed {
                 let texture = Arc::new(self.device().create_texture(&wgpu::TextureDescriptor {
                     label: Some("surface paint target"),
@@ -1260,7 +1322,7 @@ impl WgpuRenderer {
                     view_formats: &[],
                     texture_binding_view_dimension: None,
                 }));
-                if let Err(error) = self.register_surface(id, Arc::clone(&texture)) {
+                if let Err(error) = self.register_surface_texture(id, Arc::clone(&texture)) {
                     eprintln!("surface paint target for {id:?} rejected: {error}");
                     continue;
                 }
@@ -1319,40 +1381,66 @@ impl WgpuRenderer {
         scale: f32,
         text: &mut dyn TextSystem,
     ) -> Result<FramePlan, RenderError> {
+        let frame = self.begin_frame(scene, scale, text);
+        self.loader_frame = frame;
+        let pass = PassSize {
+            width_px,
+            height_px,
+        };
+        let plan = self.plan_scene(scene, pass, scale, frame, None)?;
+        self.finish_frame_plan(frame, true);
+        Ok(plan)
+    }
+
+    /// Starts a frame: applies completed image loads, paints the surfaces, and
+    /// rasterizes every glyph planning will look up. Returns the frame index.
+    fn begin_frame(&mut self, scene: &Scene, scale: f32, text: &mut dyn TextSystem) -> u64 {
         self.frame_index += 1;
         let frame = self.frame_index;
-        self.image_loader.process_completions(frame, Instant::now());
+        if self
+            .image_loader
+            .process_completions(self.loader_frame, Instant::now())
+        {
+            // An image became available or failed without a scene change, so
+            // the next damage computation must not compare against the last
+            // frame's inputs.
+            self.images_version += 1;
+        }
         self.requested_glyphs.clear();
         self.offscreen.begin_frame(frame);
         self.surface_bind_groups.clear();
-        self.image_hash = 0;
+        self.scene_surfaces.clear();
+        self.scene_has_backdrop_blur = false;
         self.paint_surfaces(scene, scale);
         // Rasterize every glyph at the scale planning will look it up, so the
         // atlas stays stable while instances are encoded. A growing atlas
         // repacks and moves earlier placements, so all inserts happen here,
         // before planning encodes anything.
         self.prepare_glyphs(scene, scale, frame, text);
+        frame
+    }
 
-        let pass = PassSize {
-            width_px,
-            height_px,
-        };
-        let plan = self.plan_scene(scene, pass, scale, frame);
-        self.path_cache.evict_before(frame);
-        self.svg_cache.evict_before(frame);
-        // Evict decoded images first: a texture whose image is gone can never
-        // be drawn again and drops in the same frame, even when no further
-        // frame comes.
-        self.image_loader.finish_frame(frame);
-        self.images
-            .retain_since(frame, |entry| entry.image.strong_count() > 0);
-        self.images.evict_before(frame);
-        let plan = plan?;
+    /// Uploads the glyph atlas and, after a full plan, advances the caches.
+    /// A partial plan leaves the caches untouched: items outside the damage
+    /// are not planned, so their entries would look unused, be evicted, or
+    /// have their pending image jobs cancelled even though they stay visible.
+    fn finish_frame_plan(&mut self, frame: u64, full_plan: bool) {
+        if full_plan {
+            self.path_cache.evict_before(frame);
+            self.svg_cache.evict_before(frame);
+            // Evict decoded images first: a texture whose image is gone can
+            // never be drawn again and drops in the same frame, even when no
+            // further frame comes.
+            self.image_loader.finish_frame(frame);
+            self.images
+                .retain_since(frame, |entry| entry.image.strong_count() > 0);
+            self.images.evict_before(frame);
+            self.partials_since_full = 0;
+        }
         let device = self.context.device().clone();
         let queue = self.context.queue().clone();
         self.atlas.upload(&device, &queue);
         self.rebuild_glyph_bind_groups();
-        Ok(plan)
     }
 
     /// Builds the instance bytes and draw runs for one frame.
@@ -1362,6 +1450,7 @@ impl WgpuRenderer {
         pass: PassSize,
         scale: f32,
         frame: u64,
+        damage: Option<&Damage>,
     ) -> Result<FramePlan, RenderError> {
         let mut plan = FramePlan::default();
         // Clip index 0 is always the empty block without rounded clips.
@@ -1382,6 +1471,7 @@ impl WgpuRenderer {
                 pass,
                 scale,
                 frame,
+                damage,
                 &mut target_runs,
                 &mut target_blurs,
             )?;
@@ -1437,6 +1527,10 @@ impl WgpuRenderer {
                 SceneItem::Layer(child) => {
                     self.prepare_layer_glyphs(child, render_scale, frame, text, final_scale);
                 }
+                SceneItem::Surface(surface) => {
+                    self.scene_surfaces.insert(surface.id);
+                }
+                SceneItem::Blur(blur) if blur.backdrop => self.scene_has_backdrop_blur = true,
                 _ => {}
             }
         }
@@ -1494,6 +1588,7 @@ impl WgpuRenderer {
         pass: PassSize,
         scale: f32,
         frame: u64,
+        damage: Option<&Damage>,
         runs_out: &mut Vec<Run>,
         blurs_out: &mut Vec<BlurAttachment>,
     ) -> Result<(), RenderError> {
@@ -1510,6 +1605,14 @@ impl WgpuRenderer {
         let Some(scissor) = intersect_scissor(parent_clip.scissor, clip_scissor) else {
             return Ok(());
         };
+        // A partial frame redraws only the damage; a layer whose clip does not
+        // reach it keeps its pixels in the kept picture.
+        if let Some(damage) = damage
+            && !DamageFilter::new(damage, scale, parent_offset_px, scissor)
+                .intersects_scissor(scissor)
+        {
+            return Ok(());
+        }
         // A lone quad cannot overlap anything else in its group, so fading its
         // color equals fading the group and saves an offscreen pass. A border
         // blends over its own fill and still needs the group.
@@ -1529,6 +1632,7 @@ impl WgpuRenderer {
                 pass,
                 scale,
                 frame,
+                damage,
                 runs_out,
                 blurs_out,
             );
@@ -1578,12 +1682,22 @@ impl WgpuRenderer {
                 pass,
                 scale,
                 frame,
+                damage,
                 None,
                 runs_out,
                 blurs_out,
             );
         }
 
+        // A layer with its own texture is planned fully or not at all: a
+        // partial raster would shift the grid the composite samples. The
+        // bounds include the blur margin of its own blurs.
+        if let Some(damage) = damage
+            && !DamageFilter::new(damage, scale, parent_offset_px, scissor)
+                .touches_layer(layer, scale)
+        {
+            return Ok(());
+        }
         // Scaled layers render offscreen at a quantized rasterization step so
         // the composite downscales instead of upscaling. The step stays
         // constant within its range, so scale animations do not re-raster.
@@ -1748,6 +1862,7 @@ impl WgpuRenderer {
             content_pass,
             render_scale,
             frame,
+            None,
             backdrop_draw.as_ref(),
             &mut content_runs,
             &mut content_blurs,
@@ -2035,13 +2150,23 @@ impl WgpuRenderer {
         pass: PassSize,
         scale: f32,
         frame: u64,
+        damage: Option<&Damage>,
         backdrop: Option<&BackdropDraw>,
         runs_out: &mut Vec<Run>,
         blurs_out: &mut Vec<BlurAttachment>,
     ) -> Result<(), RenderError> {
         let snapped = snap_offset_px(local_offset_px);
         let offset = (snapped.0 / scale, snapped.1 / scale);
+        let filter = damage.map(|damage| DamageFilter::new(damage, scale, snapped, clip.scissor));
         for item in &layer.items {
+            // Child layers test their own bounds in plan_layer; every other
+            // item is skipped when its conservative bounds miss the damage.
+            if let Some(filter) = filter
+                && !matches!(item, SceneItem::Layer(_))
+                && !filter.touches_item(item, scale)
+            {
+                continue;
+            }
             match item {
                 SceneItem::Quad(quad) => {
                     let instance = quad_instance(quad, clip.clip_index, offset);
@@ -2165,7 +2290,7 @@ impl WgpuRenderer {
                             img
                         }
                         ImageSource::File(path) => {
-                            let outcome = self.image_loader.load_file(path, frame, now);
+                            let outcome = self.image_loader.load_file(path, self.loader_frame, now);
                             match outcome {
                                 ImageLoadOutcome::Loaded(ImageLoadResult::Loaded(img)) => {
                                     set_image_load_state(&image.source, ImageLoadState::Loaded);
@@ -2195,7 +2320,9 @@ impl WgpuRenderer {
                             }
                         }
                         ImageSource::Encoded(encoded) => {
-                            let outcome = self.image_loader.load_encoded(encoded, frame, now);
+                            let outcome =
+                                self.image_loader
+                                    .load_encoded(encoded, self.loader_frame, now);
                             match outcome {
                                 ImageLoadOutcome::Loaded(ImageLoadResult::Loaded(img)) => {
                                     set_image_load_state(&image.source, ImageLoadState::Loaded);
@@ -2228,9 +2355,6 @@ impl WgpuRenderer {
                     let Some(key) = self.ensure_image(&source, frame)? else {
                         continue;
                     };
-                    let mut hasher = FastHasher::default();
-                    (self.image_hash, key, source.width, source.height).hash(&mut hasher);
-                    self.image_hash = hasher.finish();
                     let instance = image_instance(image, &source, clip.clip_index, offset);
                     let start = plan.image_count;
                     instance.encode(&mut plan.images);
@@ -2362,6 +2486,7 @@ impl WgpuRenderer {
                         pass,
                         scale,
                         frame,
+                        damage,
                         runs_out,
                         blurs_out,
                     )?;
@@ -3280,7 +3405,6 @@ impl Renderer for WgpuRenderer {
             .is_some_and(|surface| surface.config.usage.contains(TextureUsages::COPY_SRC));
         let started = Instant::now();
         let frame_size = FrameSize {
-            size: target.size,
             width_px,
             height_px,
             scale: target.scale,
@@ -3355,10 +3479,13 @@ impl Renderer for WgpuRenderer {
     }
 }
 
+/// Partial frames between two full plans. Partial frames skip cache
+/// maintenance, so this bounds how long entries can go unstamped.
+const MAX_PARTIAL_FRAMES: u32 = 120;
+
 /// Size of a window frame in logical and physical pixels.
 #[derive(Clone, Copy)]
 struct FrameSize {
-    size: Size,
     width_px: u32,
     height_px: u32,
     scale: f32,
@@ -3506,7 +3633,6 @@ impl WgpuRenderer {
         self.check_target_size(width_px, height_px)?;
         self.ensure_pipelines(target.format);
         let frame_size = FrameSize {
-            size,
             width_px,
             height_px,
             scale,
@@ -3550,24 +3676,71 @@ impl WgpuRenderer {
         text: &mut dyn TextSystem,
     ) -> Result<WindowFrame, RenderError> {
         let FrameSize {
-            size,
             width_px,
             height_px,
             scale,
+            ..
         } = frame;
-        let mut plan = self.prepare_frame(scene, size, width_px, height_px, scale, text)?;
+        let frame_index = self.begin_frame(scene, scale, text);
+        // The damage is computed before planning, so planning can skip what it
+        // does not touch. Image availability comes from a version counter
+        // instead of the planned images, which do not exist yet.
+        // A synchronous retry may make an image outside the damage visible
+        // during planning. Invalidate retained pictures before choosing a scissor.
+        if self
+            .image_loader
+            .next_retry_at()
+            .is_some_and(|retry| retry <= Instant::now())
+        {
+            self.images_version += 1;
+        }
         let inputs = FrameInputs {
             width_px,
             height_px,
             scale,
-            images: self.image_hash,
-            surfaces: !self.surface_bind_groups.is_empty(),
+            images: self.images_version,
         };
         let (mut redraw, small_change) = if supports_format(format) {
-            self.history.entry(window).or_default().plan(scene, inputs)
+            let history = self.history.entry(window).or_default();
+            self.scene_surfaces.retain(|id| {
+                self.manual_surfaces.contains(id)
+                    || self
+                        .surface_versions
+                        .get(id)
+                        .is_some_and(|version| *version > history.surface_version)
+            });
+            history.plan(scene, inputs, &self.scene_surfaces)
         } else {
             (Redraw::Direct, false)
         };
+        let damage = match &redraw {
+            Redraw::Partial(damage) => Some(damage.clone()),
+            _ => None,
+        };
+        // A backdrop blur reads pixels outside its bounds. A full plan is also
+        // forced when the caches need maintenance: partial frames neither
+        // stamp nor evict entries, and a pending image retry must run.
+        let full_plan = damage.is_none()
+            || self.scene_has_backdrop_blur
+            || self.partials_since_full >= MAX_PARTIAL_FRAMES
+            || self.image_loader.bytes() > self.image_loader.limit();
+        if full_plan {
+            self.loader_frame = frame_index;
+        } else {
+            self.partials_since_full += 1;
+        }
+        let pass = PassSize {
+            width_px,
+            height_px,
+        };
+        let mut plan = self.plan_scene(
+            scene,
+            pass,
+            scale,
+            frame_index,
+            if full_plan { None } else { damage.as_ref() },
+        )?;
+        self.finish_frame_plan(frame_index, full_plan);
         if let Redraw::Partial(damage) = &mut redraw {
             *damage = restrict_plan(&mut plan, std::mem::take(damage));
             plan.damage = Some(damage.rects().to_vec());
@@ -3647,6 +3820,7 @@ impl WgpuRenderer {
                 height_px,
             )?,
         }
+        history.surface_version = self.next_surface_version;
         history.drawn(scene, inputs, &prepared.redraw, prepared.small_change);
         self.history.insert(window, history);
         Ok(())
@@ -4722,6 +4896,282 @@ mod tests {
         render_frame(&mut renderer, &icon_scene(0..0));
         assert_eq!(renderer.images.len(), 0, "unmounted images are released");
         assert_eq!(renderer.image_loader.cache_bytes(), 0);
+    }
+
+    /// Renders one window frame into an offscreen texture.
+    fn render_window_frame(renderer: &mut WgpuRenderer, window: WindowId, scene: &Scene) {
+        let device = renderer.device().clone();
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 320,
+                height: 200,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let target = ExternalTarget {
+            texture: &texture,
+            view: &view,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            copy_src: false,
+        };
+        renderer
+            .render_window_to_texture(
+                window,
+                scene,
+                &target,
+                Size::new(320.0, 200.0),
+                1.0,
+                &mut NoText,
+            )
+            .expect("render window frame");
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll window frame");
+    }
+
+    #[test]
+    fn partial_frames_keep_undamaged_images_decoded() {
+        let Ok(mut renderer) = WgpuRenderer::try_new() else {
+            return;
+        };
+        renderer.set_image_loading_mode(ImageLoadingMode::Sync);
+        let paths: Vec<_> = (0..2)
+            .map(|index| write_png_file(&format!("partial_{index}"), 64, 64))
+            .collect();
+        let image_item = |path: &std::path::PathBuf, x: f32, y: f32| {
+            SceneItem::Image(ImagePrimitive {
+                rect: Rect::new(x, y, 16.0, 16.0),
+                radii: rui_core::geom::Corners::ZERO,
+                source: ImageSource::File(Arc::from(path.to_string_lossy().as_ref())),
+                fit: rui_style::ObjectFit::Fill,
+                tint: None,
+            })
+        };
+        let window = WindowId(931);
+        let mut root = Layer::new(LayerId::ROOT);
+        root.items.push(SceneItem::Quad(Quad {
+            rect: Rect::new(0.0, 0.0, 320.0, 200.0),
+            radii: rui_core::geom::Corners::ZERO,
+            fill: rui_core::scene::Brush::Solid(Rgba::WHITE),
+            border: None,
+        }));
+        root.items.push(image_item(&paths[0], 8.0, 8.0));
+        root.items.push(image_item(&paths[1], 280.0, 160.0));
+        root.items.push(SceneItem::Quad(Quad {
+            rect: Rect::new(0.0, 40.0, 10.0, 10.0),
+            radii: rui_core::geom::Corners::ZERO,
+            fill: rui_core::scene::Brush::Solid(Rgba::BLACK),
+            border: None,
+        }));
+        let moving = root.items.len() - 1;
+        let mut scene = Scene::new();
+        scene.push_layer(root.clone());
+        // Three warmup frames bring the window to partial redraws.
+        for _ in 0..3 {
+            render_window_frame(&mut renderer, window, &scene);
+        }
+        assert_eq!(renderer.image_loader.len(), 2, "both images are decoded");
+        let bytes = renderer.image_loader.cache_bytes();
+        assert!(bytes > 0);
+        for step in 0..130 {
+            if let Some(SceneItem::Quad(quad)) = root.items.get_mut(moving) {
+                quad.rect.origin.x = (step % 20) as f32;
+            }
+            let mut scene = Scene::new();
+            scene.push_layer(root.clone());
+            render_window_frame(&mut renderer, window, &scene);
+            assert!(
+                renderer.redrawn_share() < 1.0,
+                "frame {step} should only redraw the damage"
+            );
+            assert_eq!(
+                renderer.image_loader.len(),
+                2,
+                "frame {step}: the image outside the damage stays decoded"
+            );
+            assert_eq!(
+                renderer.image_loader.cache_bytes(),
+                bytes,
+                "frame {step}: no image is evicted or reloaded"
+            );
+        }
+        // Damage reaching the second image plans it again without a reload.
+        if let Some(SceneItem::Quad(quad)) = root.items.get_mut(moving) {
+            quad.rect.origin = Point::new(280.0, 160.0);
+        }
+        let mut scene = Scene::new();
+        scene.push_layer(root.clone());
+        render_window_frame(&mut renderer, window, &scene);
+        assert_eq!(renderer.image_loader.len(), 2);
+        assert_eq!(renderer.image_loader.cache_bytes(), bytes);
+        rui_core::traits::Renderer::window_closed(&mut renderer, window);
+    }
+
+    #[test]
+    fn partial_frames_evict_unmounted_images_over_budget() {
+        let Ok(mut renderer) = WgpuRenderer::try_new() else {
+            return;
+        };
+        renderer.set_image_loading_mode(ImageLoadingMode::Sync);
+        let files = [
+            write_png_file("budget_a", 16, 16),
+            write_png_file("budget_b", 16, 16),
+        ];
+        let window = WindowId(934);
+        let scene = file_image_scene(&files);
+        for _ in 0..4 {
+            render_window_frame(&mut renderer, window, &scene);
+        }
+        assert!(renderer.partials_since_full > 0);
+        renderer.set_image_cache_limit(16 * 16 * 4);
+        render_window_frame(&mut renderer, window, &file_image_scene(&files[..1]));
+        assert!(renderer.redrawn_share() < 1.0);
+        assert_eq!(renderer.image_loader.cache_bytes(), 16 * 16 * 4);
+        assert_eq!(renderer.image_loader.len(), 1);
+        for file in files {
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+
+    #[test]
+    fn due_retry_redraws_an_unchanged_image() {
+        let Ok(mut renderer) = WgpuRenderer::try_new() else {
+            return;
+        };
+        renderer.set_image_loading_mode(ImageLoadingMode::Sync);
+        let file = write_png_file("retry_partial", 16, 16);
+        let scene = file_image_scene(std::slice::from_ref(&file));
+        let window = WindowId(935);
+        std::fs::remove_file(&file).unwrap();
+        for _ in 0..4 {
+            render_window_frame(&mut renderer, window, &scene);
+        }
+        assert!(renderer.partials_since_full > 0);
+        // Seed the same failure with an expired deadline without sleeping.
+        renderer.image_loader = image_loader::ImageLoader::with_mode(ImageLoadingMode::Sync);
+        let past = Instant::now() - std::time::Duration::from_secs(2);
+        renderer
+            .image_loader
+            .load_file(file.to_str().unwrap(), renderer.loader_frame, past);
+        assert!(renderer.next_image_wakeup().unwrap() < Instant::now());
+        write_png_file("retry_partial", 16, 16);
+        render_window_frame(&mut renderer, window, &scene);
+        assert_eq!(renderer.redrawn_share(), 1.0);
+        assert_eq!(renderer.image_loader.cache_bytes(), 16 * 16 * 4);
+        assert!(renderer.next_image_wakeup().is_none());
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn completion_outside_damage_invalidates_the_picture() {
+        let Ok(mut renderer) = WgpuRenderer::try_new() else {
+            return;
+        };
+        let file = write_png_file("async_partial", 16, 16);
+        let scene = file_image_scene(std::slice::from_ref(&file));
+        let window = WindowId(936);
+        let (send, receive) = std::sync::mpsc::channel();
+        let gate = std::sync::Mutex::new(receive);
+        renderer.image_loader.set_test_hook(Arc::new(move |_| {
+            gate.lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            None
+        }));
+        for _ in 0..4 {
+            render_window_frame(&mut renderer, window, &scene);
+        }
+        assert!(renderer.partials_since_full > 0);
+        send.send(()).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while !renderer.take_image_wakeup() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        render_window_frame(&mut renderer, window, &scene);
+        assert_eq!(renderer.redrawn_share(), 1.0);
+        assert_eq!(renderer.image_loader.cache_bytes(), 16 * 16 * 4);
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn painted_surfaces_redraw_only_when_repainted() {
+        let Ok(mut renderer) = WgpuRenderer::try_new() else {
+            return;
+        };
+        let id = rui_core::scene::SurfaceId(9311);
+        surface_paint::register_surface_paint(id, |_cx| Ok(()), || {});
+        let window = WindowId(932);
+        let mut root = Layer::new(LayerId::ROOT);
+        root.items.push(SceneItem::Quad(Quad {
+            rect: Rect::new(0.0, 0.0, 320.0, 200.0),
+            radii: rui_core::geom::Corners::ZERO,
+            fill: rui_core::scene::Brush::Solid(Rgba::WHITE),
+            border: None,
+        }));
+        root.items
+            .push(SceneItem::Surface(rui_core::scene::Surface {
+                id,
+                rect: Rect::new(280.0, 160.0, 16.0, 16.0),
+                radii: rui_core::geom::Corners::ZERO,
+                opacity: 1.0,
+            }));
+        root.items.push(SceneItem::Quad(Quad {
+            rect: Rect::new(0.0, 40.0, 10.0, 10.0),
+            radii: rui_core::geom::Corners::ZERO,
+            fill: rui_core::scene::Brush::Solid(Rgba::BLACK),
+            border: None,
+        }));
+        let moving = root.items.len() - 1;
+        let mut scene = Scene::new();
+        scene.push_layer(root.clone());
+        for _ in 0..3 {
+            render_window_frame(&mut renderer, window, &scene);
+        }
+        for step in 0..10 {
+            if let Some(SceneItem::Quad(quad)) = root.items.get_mut(moving) {
+                quad.rect.origin.x = (step % 20) as f32;
+            }
+            let mut scene = Scene::new();
+            scene.push_layer(root.clone());
+            render_window_frame(&mut renderer, window, &scene);
+            assert!(
+                renderer.redrawn_share() < 1.0,
+                "frame {step}: an unchanged painted surface must not force a full redraw"
+            );
+        }
+        let other = WindowId(933);
+        let mut scene = Scene::new();
+        scene.push_layer(root.clone());
+        for _ in 0..4 {
+            render_window_frame(&mut renderer, other, &scene);
+        }
+        surface_paint::request_surface_repaint(id);
+        for target in [window, other] {
+            render_window_frame(&mut renderer, target, &scene);
+            let share = renderer.redrawn_share();
+            assert!((0.004..0.02).contains(&share), "surface damage: {share}");
+        }
+        rui_core::traits::Renderer::window_closed(&mut renderer, other);
+        if let Some(SceneItem::Quad(quad)) = root.items.get_mut(moving) {
+            quad.rect.origin.x = 5.0;
+        }
+        let mut scene = Scene::new();
+        scene.push_layer(root.clone());
+        render_window_frame(&mut renderer, window, &scene);
+        assert!(renderer.redrawn_share() < 1.0);
+        assert!(surface_paint::unregister_surface_paint(id));
+        rui_core::traits::Renderer::window_closed(&mut renderer, window);
     }
 
     #[test]

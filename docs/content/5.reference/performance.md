@@ -350,10 +350,91 @@ Cold start (79–94 ms) and idle (0 frames) are unchanged.
 - With `filter`, roughly 0.3 ms are spent on the example app itself,
   which searches 10,000 rows at every step.
 
+## Small animation in a large app 2026-12-25 (before/after)
+
+A single `animate-spin` icon used to keep the main thread busy in proportion
+to the size of the app, not to the size of the change. The binary
+`spinner_frame` in `bench/perf` measures this directly: `busy_app_view`
+builds about 5,000 nodes in the main tree plus 1,200 nodes of closed dropdown
+menus in the overlay root (6,308 nodes in total), one spinning icon, and draws
+into an offscreen texture through `render_window_to_texture`, so partial
+redraws are active. The GPU is drained outside the measured time. All values
+are mean microseconds per frame on the main thread, split into `tree`
+(`UiTree::frame`) and `render` (planning, uploads, encoding, submission).
+
+The machine used for these measurements is shared, so single runs scatter by
+up to several hundred percent. Every comparison below therefore alternates
+between two separately built binaries and reports medians of several pairs.
+
+| Step | Change | tree | render | total |
+| --- | --- | --- | --- | --- |
+| Baseline `4acfae9` | benchmark only | 632 µs | 1,445 µs | 2,084 µs |
+| `a041c29` | node list per root cached by structure revision | 431 µs | 1,445 µs | 1,800 µs |
+| `5b9a152` | dirty nodes tracked in a list instead of full scans | 279 µs | 1,195 µs | 1,474 µs |
+| `d83d0cd` | empty overlay layers skipped, scene diff with common prefix | 201 µs | 1,195 µs | about 1,400 µs |
+| Step 4 | damage computed before planning, planning skips undamaged items | see below | see below | see below |
+| Step 5 | surfaces damage only what changed | see below | see below | see below |
+
+Step 4, median of 4 alternating pairs with 200 frames each, before is
+`d83d0cd`:
+
+| Scenario | tree before | tree after | render before | render after | total before | total after |
+| --- | --- | --- | --- | --- | --- | --- |
+| `busy-menus` (closed menus) | 286 µs | 158 µs | 1,908 µs | 403 µs | 2,194 µs | 561 µs |
+| `busy-plain` (no menus) | 205 µs | 226 µs | 1,662 µs | 574 µs | 1,867 µs | 802 µs |
+| `busy-menu-open` | 390 µs | 256 µs | 1,754 µs | 352 µs | 2,146 µs | 607 µs |
+| `busy-overlay-spin` (spinner in the overlay) | 92 µs | 94 µs | 573 µs | 228 µs | 666 µs | 322 µs |
+
+Step 5 lets scenes with surfaces redraw partially. A painted surface bumps
+its version only when it repaints, is resized, or is removed; a manually
+registered texture damages its own bounds in every frame, because the renderer
+cannot compare its content. Before, any surface in the scene forced a full
+redraw. Median of 4 alternating pairs with 200 frames each, before is the
+step 4 renderer with the same benchmark:
+
+| Scenario | render before | render after | total before | total after |
+| --- | --- | --- | --- | --- |
+| `busy-surface` (static painted surface) | 2,334 µs | 612 µs | 2,659 µs | 899 µs |
+| `busy-surface-repaint` (repaint every frame) | 2,614 µs | 2,616 µs | 2,970 µs | 2,996 µs |
+
+### Repainted surfaces and window CPU
+
+At `a86973a` a repaint still invalidated the entire window. Tracking the
+last surface version seen by each window lets the scene diff limit damage to
+the changed surface. Four alternating pairs of 200 frames each gave these
+medians against `a86973a` (microseconds per frame). The p95 columns report
+the median of the four runs' 95th percentiles for total time.
+
+| Scenario | tree before / after | render before / after | total before / after | p95 before / after |
+| --- | --- | --- | --- | --- |
+| `busy-surface` | 256 / 243.5 | 583 / 574.5 | 838.5 / 818.5 | 1,211.5 / 1,183.5 |
+| `busy-surface-repaint` | 397.5 / 260.5 | 2,702 / 673 | 3,083 / 956.5 | 4,642.5 / 1,177 |
+
+With 420 cards and no menus, `spinner_frame` counted 4,627 main nodes and
+zero overlay nodes. Adding 40 closed menus produced 5,107 main nodes and
+1,201 overlay nodes. The mounted menu contents account for 30 nodes per menu
+plus one shared overlay root in this fixture.
+
+In a real 1,200 × 800 window, `PERF_CARDS=420 ./target/release/perf spinner 360`
+measured median process CPU of 18.45% at `bc72911` and 9.32% after the
+optimizations, at about 120 fps in both builds (four alternating pairs).
+This benchmark uses static cards and a spinner. Process CPU includes worker
+threads and cannot establish the main thread utilization of another app.
+
+A profile with symbols showed why planning less helps so much: the draw runs
+of a frame merge thousands of instances, and cutting a run to the damage only
+narrows its scissor rectangle, not its instance range. The CPU cost of
+`CommandEncoder::finish` scales with the instance count, so skipping
+undamaged items during planning reduces planning, uploads, and command
+encoding at once. Measurements that skipped instance buffer writes alone or
+reduced only the recorded passes did not move the submit cost.
+
 ## Reproduction
 
 ```bash
 cargo build --release -p perf
+./target/release/spinner_frame 200 busy-surface
+PERF_CARDS=420 ./target/release/perf spinner 360
 ./target/release/perf scroll 600     # scrolling, windowed, VSync-bound
 ./target/release/perf idle 5         # idle, windowed
 ./target/release/perf startup        # cold start, windowed

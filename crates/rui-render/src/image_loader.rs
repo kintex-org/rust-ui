@@ -697,6 +697,11 @@ impl ImageLoader {
         self.max_bytes
     }
 
+    /// Bytes of decoded images currently held.
+    pub(crate) fn bytes(&self) -> usize {
+        self.total_bytes
+    }
+
     pub(crate) fn with_mode_and_limit(mode: ImageLoadingMode, max_bytes: usize) -> Self {
         Self {
             mode,
@@ -895,9 +900,10 @@ impl ImageLoader {
     }
 
     /// Applies completed background decodes and records layout-invalidating changes.
-    pub(crate) fn process_completions(&mut self, frame: u64, now: Instant) {
+    pub(crate) fn process_completions(&mut self, frame: u64, now: Instant) -> bool {
         self.current_frame = self.current_frame.max(frame);
         let completions = self.pool.drain_results();
+        let mut applied = false;
         for completion in completions {
             let Some(result) = completion.result else {
                 continue;
@@ -934,6 +940,7 @@ impl ImageLoader {
                         }
                     }
                     self.record_change(completion.source);
+                    applied = true;
                 }
                 CompletionKey::Encoded(id) => {
                     let pending = self.encoded.get(&id).and_then(|entry| match entry.state {
@@ -953,9 +960,11 @@ impl ImageLoader {
                         self.set_encoded_loaded(id, result, last_used);
                     }
                     self.record_change(completion.source);
+                    applied = true;
                 }
             }
         }
+        applied
     }
 
     fn set_file_loaded(&mut self, path: &str, result: ImageLoadResult, last_used: u64) {
