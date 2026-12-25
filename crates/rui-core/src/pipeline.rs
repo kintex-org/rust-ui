@@ -300,6 +300,7 @@ pub(crate) struct RootState {
     snapshot: Option<PipelineSnapshot>,
     interaction: InteractionStyle,
     pub(crate) animations: FastMap<NodeId, NodeAnimations>,
+    animation_order: Vec<NodeId>,
     /// Pending `Presence` exits checked once per frame after the animation
     /// step.
     pub(crate) presence_exits: Vec<PresenceExit>,
@@ -1587,26 +1588,19 @@ fn step_animations(
     let mut transform_settled = false;
     let mut to_remove = Vec::new();
 
-    // An animation-only frame only samples nodes with animation state, so it
-    // iterates those entries instead of the whole subtree. A full frame walks
-    // the subtree to detect changed transition targets on every node.
-    let known: Vec<NodeId> = if only_known {
-        state
-            .animations
-            .keys()
-            .filter(|id| subtree_set.contains(*id))
-            .copied()
-            .collect()
+    // Children consult their ancestors' foreground transitions. Keep the
+    // order from style resolution when sampling only known animations.
+    let order = if only_known {
+        std::mem::take(&mut state.animation_order)
     } else {
+        state.animation_order.clear();
         Vec::new()
     };
-    let (first, second): (&[NodeId], &[NodeId]) = if only_known {
-        (&known, &[])
-    } else {
-        (&[], subtree_ids)
-    };
-
-    for &id in first.iter().chain(second.iter()) {
+    let ids = if only_known { &order[..] } else { subtree_ids };
+    for &id in ids {
+        if only_known && !subtree_set.contains(&id) {
+            continue;
+        }
         let Some(node) = tree.node(id) else {
             continue;
         };
@@ -1617,6 +1611,10 @@ fn step_animations(
 
         if !has_transition && !has_animation && !has_running {
             continue;
+        }
+
+        if !only_known {
+            state.animation_order.push(id);
         }
 
         // Nodes that are display:none (or inside such a subtree) must not keep
@@ -1768,6 +1766,12 @@ fn step_animations(
         state.animations.remove(&id);
     }
 
+    if only_known {
+        state.animation_order = order;
+    }
+    state
+        .animation_order
+        .retain(|id| state.animations.contains_key(id) && subtree_set.contains(id));
     state.animations_active = any_active;
     (next_wakeup, transform_settled)
 }
@@ -6424,6 +6428,26 @@ mod tests {
     fn stub_frame(tree: &mut UiTree, layout: &mut CountingLayout, text: &mut MonoText) {
         let mut services = FrameServices::new(layout, text);
         tree.frame(&mut services, Size::new(400.0, 200.0), 1.0, Instant::now());
+    }
+
+    #[test]
+    fn animation_steps_follow_document_order_after_reordering() {
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div().child(div()).child(div()));
+        let children = tree.node(root).unwrap().children();
+        let ids = [root, children[1], children[0]];
+        let set = ids.iter().copied().collect();
+        for id in ids {
+            Rc::make_mut(&mut tree.node_mut(id).unwrap().computed_style).animation = Some(
+                rui_style::Animation::new("spin", 600.0, rui_style::Easing::Linear),
+            );
+        }
+        let mut state = RootState::default();
+        let now = Instant::now();
+        for only_known in [false, true] {
+            step_animations(&mut tree, &mut state, &ids, &set, only_known, now);
+            assert_eq!(state.animation_order, ids);
+        }
     }
 
     #[test]
