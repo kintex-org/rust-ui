@@ -3,6 +3,7 @@
 
 use std::time::{Duration, Instant};
 
+use rui::core::view::For;
 use rui::prelude::*;
 use rui::render::wgpu::{
     BufferDescriptor, BufferUsages, CommandEncoderDescriptor, Extent3d, MapMode, PollType,
@@ -543,4 +544,91 @@ fn a_small_animation_redraws_a_small_share() {
     }
     let share = stage.frame(160, "spinner");
     assert!(share < 0.05, "redrew {share}");
+}
+
+#[test]
+fn shared_element_flight_matches_full_redraw() {
+    for scale in SCALES {
+        let on = signal(true);
+        let cover_a = NodeRef::new();
+        let cover_b = NodeRef::new();
+        let a = cover_a.clone();
+        let b = cover_b.clone();
+        let view = div().class(tw!("flex flex-col")).child(Show::new(
+            on,
+            move || {
+                div()
+                    .class(tw!(
+                        "transition-layout duration-100 ease-linear h-10 w-10 bg-red-500"
+                    ))
+                    .layout_id("cover")
+                    .node_ref(a.clone())
+            },
+            move || {
+                div()
+                    .class(tw!("flex flex-col"))
+                    .child(div().class(tw!("h-24 w-10")))
+                    .child(
+                        div()
+                            .class(tw!(
+                                "transition-layout duration-100 ease-linear h-10 w-10 bg-blue-500"
+                            ))
+                            .layout_id("cover")
+                            .node_ref(b.clone()),
+                    )
+            },
+        ));
+        let Some(mut stage) = Stage::new(scale, view) else {
+            return;
+        };
+        stage.frame(0, "flight mount");
+        stage.frame(37, "flight rest");
+        on.set(false);
+        stage.frame(74, "flight start");
+        stage.frame(111, "flight mid");
+        stage.frame(148, "flight late");
+        stage.frame(185, "flight end");
+        stage.frame(222, "flight rest");
+        assert!(
+            stage.partial_frames >= 1,
+            "flight at scale {scale}: no partial frame happened"
+        );
+    }
+}
+
+#[test]
+fn exit_animation_matches_full_redraw() {
+    for scale in SCALES {
+        let items = signal(vec![1_u32, 2, 3]);
+        let view = div().class(tw!("flex flex-col")).child(For::new(
+            items,
+            |item| *item,
+            |item| {
+                let row = div().class(tw!(
+                    "transition-opacity duration-100 exit:opacity-0 h-10 w-10"
+                ));
+                let row = match item {
+                    1 => row.class(tw!("bg-red-500")),
+                    2 => row.class(tw!("bg-green-500")),
+                    _ => row.class(tw!("bg-blue-500")),
+                };
+                row.child(text(format!("Row {item}")))
+            },
+        ));
+        let Some(mut stage) = Stage::new(scale, view) else {
+            return;
+        };
+        stage.frame(0, "exit mount");
+        stage.frame(37, "exit rest");
+        items.set(vec![2, 3]);
+        stage.frame(74, "exit start");
+        stage.frame(111, "exit mid");
+        stage.frame(148, "exit late");
+        stage.frame(185, "exit end");
+        stage.frame(222, "exit rest");
+        assert!(
+            stage.partial_frames >= 1,
+            "exit at scale {scale}: no partial frame happened"
+        );
+    }
 }
