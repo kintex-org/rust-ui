@@ -4,8 +4,8 @@ use rui_style::{
     Class, ComputedStyle, CursorStyle, Display, Easing, FlexDirection, FontStyle,
     GradientDirection, GridTemplate, Length, LineHeight, Overscroll, PointerEvents, Position, Prop,
     RUI1001_UNKNOWN_CLASS, RUI1002_UNKNOWN_TOKEN, RUI1003_UNKNOWN_VARIANT, RUI1004_INVALID_VALUE,
-    RUI1005_EMPTY_CLASS, ResolveCx, Rgba, States, TextAlign, TextDecoration, TextOverflow, Theme,
-    TransitionProperties, UserSelect, WhiteSpace, contrast_ratio, parse_class, resolve,
+    RUI1005_EMPTY_CLASS, ResolveCx, Rgba, Spring, States, TextAlign, TextDecoration, TextOverflow,
+    Theme, TransitionProperties, UserSelect, WhiteSpace, contrast_ratio, parse_class, resolve,
     utility_catalog,
 };
 
@@ -1504,4 +1504,75 @@ fn enter_and_exit_values_need_the_animation_utility() {
     assert_eq!(idle.animation, None);
     assert!(idle.animation_keyframes.is_none());
     assert!(parse_class("slide-in-from-top-nope", &Theme::default()).is_err());
+}
+
+// --- Spring easing classes and theme tokens ---
+
+#[test]
+fn ease_spring_class_uses_default_spring() {
+    let eased = style("ease-spring transition-opacity");
+    assert_eq!(
+        eased.transition.easing,
+        Easing::Spring(Spring::new(170.0, 26.0, 1.0))
+    );
+}
+
+#[test]
+fn ease_spring_bracket_parses_parameters() {
+    let eased = style("ease-[spring(300,30,1)] transition-opacity");
+    assert_eq!(
+        eased.transition.easing,
+        Easing::Spring(Spring::new(300.0, 30.0, 1.0))
+    );
+}
+
+#[test]
+fn ease_spring_rejects_invalid_parameters() {
+    for input in [
+        "ease-[spring(0,26,1)]",
+        "ease-[spring(170,-26,1)]",
+        "ease-[spring(170,26,0)]",
+        "ease-[spring(170,26)]",
+        "ease-[spring(170,26,1,2)]",
+        "ease-[spring(a,b,c)]",
+    ] {
+        assert!(
+            parse_class(input, &Theme::default()).is_err(),
+            "`{input}` must be rejected"
+        );
+    }
+}
+
+#[test]
+fn theme_ease_token_accepts_spring() {
+    let mut theme = Theme::default();
+    theme.ease.insert(
+        "snappy".to_string(),
+        Easing::Spring(Spring::new(300.0, 30.0, 1.0)),
+    );
+    let class = parse_class("ease-snappy transition-opacity", &theme).expect("ease-snappy parses");
+    let style = resolve(&[&class], &ResolveCx::default(), &ComputedStyle::default());
+    assert_eq!(
+        style.transition.easing,
+        Easing::Spring(Spring::new(300.0, 30.0, 1.0))
+    );
+}
+
+#[test]
+fn theme_toml_parses_spring_ease() {
+    let theme = Theme::from_toml("[ease]\nsnappy = \"spring(300,30,1)\"\n").expect("theme parses");
+    assert_eq!(
+        theme.get_ease("snappy"),
+        Some(Easing::Spring(Spring::new(300.0, 30.0, 1.0)))
+    );
+    assert!(Theme::from_toml("[ease]\nbad = \"spring(0,30,1)\"\n").is_err());
+}
+
+#[test]
+fn spring_easing_samples_unit_curve() {
+    let easing = Easing::Spring(Spring::default());
+    assert_eq!(easing.sample(0.0), 0.0);
+    assert_eq!(easing.sample(1.0), 1.0);
+    let mid = easing.sample(0.5);
+    assert!(mid > 0.0 && mid < 1.5, "unit spring mid value: {mid}");
 }

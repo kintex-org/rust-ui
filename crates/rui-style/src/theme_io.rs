@@ -8,7 +8,7 @@ use crate::color::{Rgba, ThemeColor};
 use crate::computed::ResolvedShadow;
 use crate::intern::{intern_keyframe_stops, intern_resolved_shadows, intern_shadows, intern_str};
 use crate::length::Length;
-use crate::prop::{Animation, Easing, LineHeight, Shadow};
+use crate::prop::{Animation, Easing, LineHeight, Shadow, Spring};
 use crate::theme::{
     FontSizeToken, Theme, ThemeKeyframeStop, ThemeKeyframeTransform, ThemeKeyframes,
 };
@@ -1385,8 +1385,30 @@ pub(crate) fn parse_ease(raw: &str) -> Result<Easing, ThemeError> {
             "invalid cubic-bezier `{raw}` (expected four numbers)"
         )));
     }
+    if lower == "spring" {
+        return Ok(Easing::Spring(Spring::default()));
+    }
+    if let Some(inner) = lower
+        .strip_prefix("spring(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        let numbers: Result<Vec<f32>, ThemeError> = inner.split(',').map(parse_num).collect();
+        let numbers = numbers?;
+        if numbers.len() == 3 {
+            let spring = Spring::new(numbers[0], numbers[1], numbers[2]);
+            if spring.is_valid() {
+                return Ok(Easing::Spring(spring));
+            }
+            return Err(ThemeError::new(format!(
+                "invalid spring `{raw}` (expected positive finite stiffness, damping, and mass)"
+            )));
+        }
+        return Err(ThemeError::new(format!(
+            "invalid spring `{raw}` (expected three numbers: stiffness, damping, mass)"
+        )));
+    }
     Err(ThemeError::new(format!(
-        "invalid easing `{raw}` (expected linear, ease, in, out, in-out, or cubic-bezier(...))"
+        "invalid easing `{raw}` (expected linear, ease, in, out, in-out, cubic-bezier(...), or spring(...))"
     )))
 }
 
@@ -1540,8 +1562,9 @@ fn is_easing_token(token: &str) -> bool {
     let lower = token.to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        "linear" | "ease" | "ease-in" | "ease-out" | "ease-in-out"
+        "linear" | "ease" | "ease-in" | "ease-out" | "ease-in-out" | "spring"
     ) || lower.starts_with("cubic-bezier(")
+        || lower.starts_with("spring(")
 }
 
 fn parse_time_token(token: &str) -> Option<f32> {

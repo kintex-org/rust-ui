@@ -655,6 +655,12 @@ const UTILITY_CATALOG: &[UtilityInfo] = &[
         description: "Sets an arbitrary timing function.",
     },
     UtilityInfo {
+        group: "transition",
+        pattern: "ease-spring | ease-[spring(<stiffness>,<damping>,<mass>)]",
+        example: "ease-spring",
+        description: "Sets a spring timing function; the duration comes from the spring's settling time.",
+    },
+    UtilityInfo {
         group: "animation",
         pattern: "animate-<token> | animate-none",
         example: "animate-spin",

@@ -199,6 +199,27 @@ fn tw_covers_new_prop_variants_in_const_context() {
 }
 
 #[test]
+fn tw_expands_spring_easing_classes() {
+    // The macro expansion must match the runtime parser for spring classes.
+    for (source, class) in [
+        ("ease-spring", tw!("ease-spring")),
+        ("ease-[spring(300,30,1)]", tw!("ease-[spring(300,30,1)]")),
+    ] {
+        let runtime = rui::parse_class(source, &rui::Theme::default()).expect("runtime parses");
+        assert_eq!(class.decls(), runtime.decls(), "declarations for {source}");
+    }
+    let style = rui::style::resolve(
+        &[&tw!("ease-[spring(300,30,1)] transition-opacity")],
+        &Default::default(),
+        &Default::default(),
+    );
+    assert_eq!(
+        style.transition.easing,
+        rui::Easing::Spring(rui::Spring::new(300.0, 30.0, 1.0))
+    );
+}
+
+#[test]
 fn view_builds_intrinsics_attributes_classes_and_location() {
     let mut tree = UiTree::new();
     let root = tree.mount_view(view! {

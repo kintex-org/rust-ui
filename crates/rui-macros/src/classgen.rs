@@ -152,6 +152,12 @@ fn easing_tokens(easing: &Easing) -> TokenStream {
             let values = points.iter().map(|v| f32_lit(*v));
             quote!(::rui::__rt::style::Easing::CubicBezier([#(#values),*]))
         }
+        Easing::Spring(spring) => {
+            let stiffness = f32_lit(spring.stiffness);
+            let damping = f32_lit(spring.damping);
+            let mass = f32_lit(spring.mass);
+            quote!(::rui::__rt::style::Easing::Spring(::rui::__rt::style::Spring::new(#stiffness, #damping, #mass)))
+        }
     }
 }
 

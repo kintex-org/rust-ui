@@ -110,7 +110,7 @@ pub use rui_style::{
     CursorStyle, Diagnostic, Display, Easing, FlexDirection, FlexWrap, FontSizeToken, FontStyle,
     GradientDirection, GridAutoFlow, GridTemplate, GridTrack, GridTrackSize, InlineStyle,
     JustifyContent, JustifyItems, JustifySelf, Length, LineHeight, LinearGradient, Overflow,
-    PointerEvents, Position, ResolveCx, ResolvedShadow, Rgba, States, StyleDecl, TextAlign,
+    PointerEvents, Position, ResolveCx, ResolvedShadow, Rgba, Spring, States, StyleDecl, TextAlign,
     TextDecoration, TextOverflow, Theme, ThemeColor, Transform, Transition, TransitionProperties,
     UserSelect, WhiteSpace, auto, parse_class, percent, px, rem,
 };
