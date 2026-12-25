@@ -1294,6 +1294,26 @@ impl LayoutMotion {
     }
 }
 
+/// Shared-element flight state of an arriving node.
+///
+/// The node flies from the window rect a removed node with the same
+/// `layout_id` occupied to its own layout bounds. Both rects are stored in
+/// the arriving node's parent space, so the flight rides along when an
+/// ancestor moves; the paint phase maps the sampled rect back to window
+/// space through the parent chain's affine, applying the ancestors'
+/// transforms but not their clips or opacity.
+#[derive(Clone, Debug)]
+pub(crate) struct FlightMotion {
+    /// Running transition toward the node's natural parent-space rect.
+    pub(crate) transition: RectTransition,
+    /// The node's natural rect in parent space (offset x, offset y, width,
+    /// height), kept current across relayouts so retargeting and the
+    /// geometry walks can derive the displayed delta.
+    pub(crate) target: [f32; 4],
+    /// Last sampled displayed rect in parent space.
+    pub(crate) sampled: [f32; 4],
+}
+
 /// A single keyframe within one property track of a keyframe animation.
 ///
 /// # Example
@@ -2023,6 +2043,8 @@ pub struct NodeAnimations {
     held_properties: u8,
     /// Layout motion state for nodes opted into `transition-layout`.
     pub(crate) layout: Option<LayoutMotion>,
+    /// Shared-element flight state for an arriving node with a `layout_id`.
+    pub(crate) flight: Option<FlightMotion>,
 }
 
 impl NodeAnimations {
@@ -2049,6 +2071,7 @@ impl NodeAnimations {
         self.transitions.iter().all(Option::is_none)
             && self.keyframe.is_none()
             && self.layout.as_ref().is_none_or(|layout| layout.is_idle())
+            && self.flight.is_none()
     }
 
     /// Returns whether any finite animation is still running.
@@ -2065,6 +2088,7 @@ impl NodeAnimations {
                 .layout
                 .as_ref()
                 .is_some_and(|layout| layout.transition.is_some())
+            || self.flight.is_some()
     }
 
     /// Returns whether any finite animation is still running at `now`.
@@ -2084,6 +2108,10 @@ impl NodeAnimations {
                 .layout
                 .as_ref()
                 .is_some_and(|layout| layout.transition.as_ref().is_some_and(|t| !t.is_done(now)))
+            || self
+                .flight
+                .as_ref()
+                .is_some_and(|flight| !flight.transition.is_done(now))
     }
 
     /// Records the resolved target for `property` without starting a
@@ -2402,6 +2430,10 @@ impl NodeAnimations {
                 .layout
                 .as_ref()
                 .is_some_and(|layout| layout.transition.as_ref().is_some_and(|t| !t.is_done(now)))
+            || self
+                .flight
+                .as_ref()
+                .is_some_and(|flight| !flight.transition.is_done(now))
     }
 
     /// Returns whether any animation is past its delay and still running at
@@ -2438,6 +2470,10 @@ impl NodeAnimations {
                 .layout
                 .as_ref()
                 .is_some_and(|layout| layout.transition.as_ref().is_some_and(|t| t.is_active(now)))
+            || self
+                .flight
+                .as_ref()
+                .is_some_and(|flight| flight.transition.is_active(now))
     }
 
     /// Returns whether `property` is currently driven by a running transition
@@ -2502,6 +2538,13 @@ impl NodeAnimations {
                 None => wakeup,
             });
         }
+        if let Some(flight) = self.flight.as_ref() {
+            let wakeup = flight.transition.wakeup_time(now);
+            earliest = Some(match earliest {
+                Some(current) => current.min(wakeup),
+                None => wakeup,
+            });
+        }
         earliest
     }
 
@@ -2527,6 +2570,7 @@ impl NodeAnimations {
         self.keyframe_properties = 0;
         self.held_properties = 0;
         self.layout = None;
+        self.flight = None;
     }
 
     /// Records the current targets without starting transitions.
@@ -2547,7 +2591,19 @@ impl NodeAnimations {
     /// the delta between the displayed and the layout position, and the
     /// displayed size of the node's own box. `None` when no layout motion is
     /// running, so callers use the layout bounds unchanged.
+    ///
+    /// A shared-element flight takes precedence over the layout slot: the
+    /// delta is the displayed parent-space rect minus the natural one, and
+    /// the painted size is the displayed size.
     pub(crate) fn layout_offset(&self) -> Option<(crate::geom::Point, Size)> {
+        if let Some(flight) = self.flight.as_ref() {
+            let delta = crate::geom::Point::new(
+                flight.sampled[0] - flight.target[0],
+                flight.sampled[1] - flight.target[1],
+            );
+            let size = Size::new(flight.sampled[2], flight.sampled[3]);
+            return Some((delta, size));
+        }
         let layout = self.layout.as_ref()?;
         let sampled = layout.sampled?;
         let delta =

@@ -330,6 +330,8 @@ pub struct Node {
     pub(crate) role_fallback: Option<AccessRole>,
     pub(crate) label: Option<Prop<String>>,
     pub(crate) test_id: Option<String>,
+    /// Shared-element identifier for layout motion flights.
+    pub(crate) layout_id: Option<String>,
     pub(crate) source_location: Option<SourceLocation>,
     pub(crate) component_name: Option<&'static str>,
     pub(crate) node_ref: Option<NodeRef>,
@@ -551,6 +553,20 @@ impl Node {
     /// ```
     pub fn test_id(&self) -> Option<&str> {
         self.test_id.as_deref()
+    }
+
+    /// Returns the shared-element identifier set with `layout_id`.
+    ///
+    /// ```rust
+    /// use rui_core::tree::UiTree;
+    /// use rui_core::view::div;
+    ///
+    /// let mut tree = UiTree::new();
+    /// let root = tree.mount_view(div().layout_id("cover"));
+    /// assert_eq!(tree.node(root).unwrap().layout_id(), Some("cover"));
+    /// ```
+    pub fn layout_id(&self) -> Option<&str> {
+        self.layout_id.as_deref()
     }
 
     /// Returns the source location attached by `view!`.
@@ -2194,6 +2210,18 @@ impl ColorScheme {
 /// roots in the tree; multiple roots are document roots inside the same window.
 ///
 /// # Example
+/// Window rect and velocity of a removed node carrying a `layout_id`,
+/// recorded so an arriving node with the same identifier can fly from these
+/// bounds to its own.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SharedElementRecord {
+    /// Painted window rect at removal.
+    pub(crate) window_rect: Rect,
+    /// Velocity per component (x, y, width, height) in window space, sampled
+    /// at the last frame before removal.
+    pub(crate) velocity: [f32; 4],
+}
+
 ///
 /// ```rust
 /// use rui_core::tree::UiTree;
@@ -2240,6 +2268,10 @@ pub struct UiTree {
     pub(crate) reduced_motion: bool,
     pub(crate) font_scale: f32,
     pub(crate) force_frame: bool,
+    /// Shared-element records of removed nodes, keyed by `layout_id`. An
+    /// arriving node with the same identifier claims its entry in the same
+    /// frame; unclaimed entries are dropped at the end of the frame.
+    pub(crate) shared_elements: FastMap<String, SharedElementRecord>,
     focus_dispatch_depth: usize,
     pub(crate) pipeline: PipelineState,
     /// Signals of removed nodes and overlays, released at the end of a frame.
@@ -2361,6 +2393,7 @@ impl UiTree {
             reduced_motion: false,
             font_scale: 1.0,
             force_frame: false,
+            shared_elements: FastMap::default(),
             focus_dispatch_depth: 0,
             pipeline: PipelineState::default(),
             retired_signals: Vec::new(),
@@ -4925,6 +4958,11 @@ impl UiTree {
                 let root_id = self.root_ancestor(*id);
                 self.pipeline.orphan_removed_root(root_id);
             }
+        }
+        // Record shared-element bounds before the nodes leave the tree, so an
+        // arriving node with the same `layout_id` can fly from them.
+        if !self.reduced_motion {
+            self.record_shared_elements(&subtree);
         }
         self.pipeline.record_removed_set(&subtree);
         {
@@ -7818,6 +7856,7 @@ impl UiTree {
             role_fallback: None,
             label: None,
             test_id: None,
+            layout_id: None,
             source_location: None,
             component_name: None,
             node_ref: None,
@@ -8393,6 +8432,113 @@ impl UiTree {
             }
         }
         None
+    }
+
+    /// Velocity of the node's running layout motion at the last frame, in
+    /// window-space components, or zero when no motion runs or the framed
+    /// root's state is checked out. Used to carry a removed shared element's
+    /// motion into the arriving node's flight.
+    pub(crate) fn layout_motion_velocity(&self, id: NodeId) -> [f32; 4] {
+        for state in self.pipeline.roots.values() {
+            if let Some(anims) = state.animations.get(&id) {
+                let Some(now) = state.last_now else {
+                    return [0.0; 4];
+                };
+                if let Some(flight) = anims.flight.as_ref() {
+                    return flight.transition.velocity_at(now);
+                }
+                if let Some(layout) = anims.layout.as_ref()
+                    && let Some(transition) = layout.transition.as_ref()
+                {
+                    return transition.velocity_at(now);
+                }
+            }
+        }
+        [0.0; 4]
+    }
+
+    /// Records the window rect and velocity of every removed node carrying a
+    /// `layout_id`, so an arriving node with the same identifier can fly from
+    /// these bounds. Runs while the nodes are still in the tree; a later
+    /// record for the same identifier replaces an earlier one.
+    fn record_shared_elements(&mut self, subtree: &[NodeId]) {
+        let mut records: Vec<(String, SharedElementRecord)> = Vec::new();
+        for id in subtree {
+            let Some(node) = self.node(*id) else {
+                continue;
+            };
+            let Some(layout_id) = node.layout_id.clone() else {
+                continue;
+            };
+            let Some(window_rect) = self.visual_bounds_with(*id, None) else {
+                continue;
+            };
+            let velocity = self.layout_motion_velocity(*id);
+            records.push((
+                layout_id,
+                SharedElementRecord {
+                    window_rect,
+                    velocity,
+                },
+            ));
+        }
+        for (layout_id, record) in records {
+            self.shared_elements.insert(layout_id, record);
+        }
+    }
+
+    /// Forward affine mapping the local space of `id`'s parent to window
+    /// space, composed like the transformed path of
+    /// [`UiTree::visual_bounds`] but excluding the node's own offset and
+    /// transform. Shared-element flights use it to convert a removed node's
+    /// window rect into the arriving node's parent space and to paint the
+    /// flight with the ancestors' transforms but without their clips or
+    /// opacity.
+    pub(crate) fn parent_chain_affine(
+        &self,
+        id: NodeId,
+        framing: Option<&FastMap<NodeId, NodeAnimations>>,
+    ) -> Option<Affine> {
+        let node = self.node(id)?;
+        let mut chain = Vec::new();
+        let mut current = node.parent;
+        let mut guard = 0_usize;
+        while let Some(node_id) = current {
+            guard += 1;
+            if guard > self.nodes.len() + 1 {
+                break;
+            }
+            let current_node = self.node(node_id)?;
+            chain.push(node_id);
+            current = current_node.parent;
+        }
+        let mut forward = Affine::IDENTITY;
+        let mut parent_origin = Point::ZERO;
+        for node_id in chain.iter().rev() {
+            let node = self.node(*node_id)?;
+            if node.is_fragment() {
+                continue;
+            }
+            let (motion_delta, motion_size) = self.layout_motion_offset(*node_id, framing).unzip();
+            let size = motion_size.unwrap_or(node.bounds.size);
+            let mut offset = visual_offset_from_parent_origin(node, parent_origin);
+            if let Some(delta) = motion_delta {
+                offset = Point::new(offset.x + delta.x, offset.y + delta.y);
+            }
+            let transform =
+                self.effective_transform(*node_id, &node.computed_style.transform, size, framing);
+            let map = if transform_is_identity(&transform) {
+                Affine::translate(offset.x, offset.y)
+            } else {
+                transform_to_affine(&transform, size).then(Affine::translate(offset.x, offset.y))
+            };
+            forward = map.then(forward);
+            parent_origin = Point::new(
+                node.bounds.origin.x + node.scroll_offset.x,
+                node.bounds.origin.y + node.scroll_offset.y,
+            );
+        }
+        Some(forward)
     }
 
     fn effective_transform(
@@ -9024,6 +9170,9 @@ impl<'a> BuildCx<'a> {
             }
             if let Some(test_id) = patch.test_id {
                 node.test_id = Some(test_id);
+            }
+            if let Some(layout_id) = patch.layout_id {
+                node.layout_id = Some(layout_id);
             }
             if let Some(location) = patch.source_location {
                 node.source_location = Some(location);

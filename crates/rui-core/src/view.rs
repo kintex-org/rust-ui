@@ -2158,6 +2158,7 @@ pub struct Element {
     role_fallback: Option<AccessRole>,
     label: Option<Prop<String>>,
     test_id: Option<String>,
+    layout_id: Option<String>,
     children: Vec<AnyView>,
     node_ref: Option<NodeRef>,
     source_location: Option<SourceLocation>,
@@ -2307,6 +2308,7 @@ impl Element {
             role_fallback: None,
             label: None,
             test_id: None,
+            layout_id: None,
             children: Vec::new(),
             node_ref: None,
             source_location: None,
@@ -2453,6 +2455,23 @@ impl Element {
         self
     }
 
+    /// Sets the shared-element identifier used by layout motion.
+    ///
+    /// When a node with this identifier unmounts in one place and another
+    /// node with the same identifier mounts in the same frame, the arriving
+    /// node flies from the old bounds to its new bounds when it carries the
+    /// `transition-layout` class, which supplies the timing.
+    ///
+    /// ```rust
+    /// use rui_core::view::div;
+    ///
+    /// let _element = div().layout_id("cover");
+    /// ```
+    pub fn layout_id(mut self, id: impl Into<String>) -> Self {
+        self.layout_id = Some(id.into());
+        self
+    }
+
     /// Registers a handler for a semantic event.
     ///
     /// ```rust
@@ -2573,6 +2592,7 @@ impl View for Element {
             node.role_fallback = self.role_fallback;
             node.label = self.label;
             node.test_id = self.test_id;
+            node.layout_id = self.layout_id;
             node.source_location = self.source_location;
         }
         if let Some(node_ref) = &self.node_ref {
@@ -2619,6 +2639,7 @@ pub struct ElementPatch {
     pub(crate) role: Option<AccessRole>,
     pub(crate) label: Option<Prop<String>>,
     pub(crate) test_id: Option<String>,
+    pub(crate) layout_id: Option<String>,
     pub(crate) source_location: Option<SourceLocation>,
     pub(crate) node_ref: Option<NodeRef>,
 }
@@ -2767,6 +2788,20 @@ impl ElementPatch {
     /// ```
     pub fn test_id(mut self, test_id: impl Into<String>) -> Self {
         self.test_id = Some(test_id.into());
+        self
+    }
+
+    /// Sets the shared-element identifier on the patched element.
+    ///
+    /// See [`Element::layout_id`] for the flight behavior.
+    ///
+    /// ```rust
+    /// use rui_core::view::ElementPatch;
+    ///
+    /// let _patch = ElementPatch::new().layout_id("cover");
+    /// ```
+    pub fn layout_id(mut self, layout_id: impl Into<String>) -> Self {
+        self.layout_id = Some(layout_id.into());
         self
     }
 

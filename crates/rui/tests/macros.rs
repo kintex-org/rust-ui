@@ -1203,3 +1203,20 @@ fn nested_view_components_create_one_scope_each() {
     assert!(names.contains(&Some("Outer")), "{names:?}");
     assert!(names.contains(&Some("Card")), "{names:?}");
 }
+
+#[test]
+fn view_macro_accepts_layout_id() {
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(view! {
+        <div layout_id="cover">"Content"</div>
+    });
+    let node = tree.node(root).expect("div is mounted");
+    assert_eq!(node.layout_id(), Some("cover"));
+
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(view! {
+        <div layout_id={"dynamic"}>"Content"</div>
+    });
+    let node = tree.node(root).expect("div is mounted");
+    assert_eq!(node.layout_id(), Some("dynamic"));
+}

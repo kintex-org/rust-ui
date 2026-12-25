@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use rui::core::view::For;
+use rui::core::view::{For, Show};
 use rui::prelude::*;
 use rui::tree::UiTree;
 use rui::view::NodeRef;
@@ -378,9 +378,9 @@ fn layout_motion_position_only_runs_no_layout_compute() {
     let size = Size::new(320.0, 240.0);
 
     let frame = |tree: &mut UiTree,
-                     layout: &mut CountingLayout,
-                     text: &mut ParleyTextSystem,
-                     now: &mut Instant| {
+                 layout: &mut CountingLayout,
+                 text: &mut ParleyTextSystem,
+                 now: &mut Instant| {
         *now += Duration::from_millis(16);
         let mut services = FrameServices::new(layout, text);
         tree.frame(&mut services, size, 1.0, *now)
@@ -538,4 +538,283 @@ fn layout_motion_first_mount_and_resize_do_not_animate() {
     );
     assert!(!stage.tree.needs_frame(), "resize must not start motion");
     assert!(stage.tree.animations_idle());
+}
+
+/// A shared element that unmounts at the top of a column and mounts 96px
+/// lower in the same frame: the `Show` children branch renders the cover at
+/// the top, the fallback renders a spacer and then the cover.
+fn shared_element_scene(on: Signal<bool>, cover_a: &NodeRef, cover_b: &NodeRef) -> impl View {
+    let cover_a = cover_a.clone();
+    let cover_b = cover_b.clone();
+    div().class(tw!("flex flex-col")).child(Show::new(
+        on,
+        move || {
+            div()
+                .class(tw!("transition-layout duration-100 ease-linear h-10 w-10"))
+                .layout_id("cover")
+                .node_ref(cover_a.clone())
+        },
+        move || {
+            div()
+                .class(tw!("flex flex-col"))
+                .child(div().class(tw!("h-24 w-10")))
+                .child(
+                    div()
+                        .class(tw!("transition-layout duration-100 ease-linear h-10 w-10"))
+                        .layout_id("cover")
+                        .node_ref(cover_b.clone()),
+                )
+        },
+    ))
+}
+
+/// Finds the shared-element flight layer in the frame's scene: the layer
+/// whose id carries the flight tag bit, nested in the root layer's items.
+fn flight_layer(scene: &rui::core::scene::Scene) -> Option<&rui::core::scene::Layer> {
+    fn find_in_items(items: &[rui::core::scene::SceneItem]) -> Option<&rui::core::scene::Layer> {
+        for item in items {
+            if let rui::core::scene::SceneItem::Layer(layer) = item {
+                if layer.id.0 & (1_u64 << 63) != 0 {
+                    return Some(layer);
+                }
+                if let Some(found) = find_in_items(&layer.items) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    for layer in scene.layers() {
+        if layer.id.0 & (1_u64 << 63) != 0 {
+            return Some(layer);
+        }
+        if let Some(found) = find_in_items(&layer.items) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[test]
+fn shared_element_flies_from_the_removed_bounds_to_the_new_ones() {
+    let on = signal(true);
+    let cover_a = NodeRef::new();
+    let cover_b = NodeRef::new();
+    let mut stage = Stage::new(shared_element_scene(on, &cover_a, &cover_b));
+    let id_a = cover_a.id().expect("cover mounted at the top");
+    let before = stage.tree.visual_bounds(id_a).expect("bounds");
+    assert_eq!(before.origin.y, 0.0);
+
+    // Toggle: the top cover unmounts and the lower cover mounts in the same
+    // frame, so the lower cover flies from the old bounds.
+    on.set(false);
+    let output = stage.frame();
+    let id_b = cover_b.id().expect("cover mounted below");
+    let start = stage.tree.visual_bounds(id_b).expect("bounds");
+    assert_eq!(
+        start.origin.y, before.origin.y,
+        "the flight must start at the removed node's bounds"
+    );
+    assert!(stage.tree.needs_frame(), "the flight keeps frames coming");
+    assert!(!stage.tree.animations_idle(), "the flight is an animation");
+    assert!(
+        flight_layer(&output.scene).is_some(),
+        "the flight paints in its own layer"
+    );
+
+    // Hit testing follows the painted box: the old position hits the arriving
+    // cover while the flight starts there.
+    assert_eq!(stage.tree.hit_test(Point::new(5.0, 5.0)), Some(id_b));
+
+    // Mid-flight the cover travels down (16ms into a 100ms linear move of
+    // 96px: ~15.4px).
+    stage.frame();
+    let mid = stage.tree.visual_bounds(id_b).expect("bounds");
+    let expected_mid = before.origin.y + 96.0 * 0.16;
+    assert!(
+        (mid.origin.y - expected_mid).abs() < 2.0,
+        "mid-flight y {} should be near {expected_mid}",
+        mid.origin.y
+    );
+    assert_ne!(
+        stage.tree.hit_test(Point::new(5.0, 5.0)),
+        Some(id_b),
+        "the old position must not hit mid-flight"
+    );
+
+    // The flight ends at the new layout bounds and the window rests.
+    stage.settle();
+    let end = stage.tree.visual_bounds(id_b).expect("bounds");
+    assert!(
+        (end.origin.y - 96.0).abs() < 0.5,
+        "the flight ends at the new bounds, got {}",
+        end.origin.y
+    );
+    assert!(
+        !stage.tree.needs_frame(),
+        "the window rests after the flight"
+    );
+    assert!(stage.tree.animations_idle());
+    let output = stage.frame();
+    assert!(
+        flight_layer(&output.scene).is_none(),
+        "the flight layer is gone after the flight"
+    );
+}
+
+#[test]
+fn shared_element_retarget_mid_flight_does_not_jump() {
+    let on = signal(true);
+    let cover_a = NodeRef::new();
+    let cover_b = NodeRef::new();
+    let mut stage = Stage::new(shared_element_scene(on, &cover_a, &cover_b));
+    let id_a = cover_a.id().expect("cover mounted at the top");
+
+    on.set(false);
+    stage.frame();
+    stage.frame();
+    let id_b = cover_b.id().expect("cover mounted below");
+    let mid = stage.tree.visual_bounds(id_b).expect("bounds").origin.y;
+    assert!(mid > 0.0 && mid < 96.0, "mid-flight, got {mid}");
+
+    // Toggle back mid-flight: the lower cover unmounts at its painted
+    // position and the top cover remounts, flying back from there.
+    on.set(true);
+    stage.frame();
+    let id_a2 = cover_a.id().expect("cover remounted at the top");
+    let start = stage.tree.visual_bounds(id_a2).expect("bounds").origin.y;
+    assert!(
+        (start - mid).abs() < 2.0,
+        "the reversed flight starts at the painted position: start {start}, mid {mid}"
+    );
+    assert!(stage.tree.needs_frame(), "the reversed flight keeps going");
+
+    stage.settle();
+    let end = stage.tree.visual_bounds(id_a2).expect("bounds").origin.y;
+    assert!(
+        (end - 0.0).abs() < 0.5,
+        "the flight ends at the top, got {end}"
+    );
+    assert!(!stage.tree.needs_frame());
+    assert!(stage.tree.animations_idle());
+    let _ = id_a;
+}
+
+#[test]
+fn shared_element_reduced_motion_jumps_to_the_new_bounds() {
+    let on = signal(true);
+    let cover_a = NodeRef::new();
+    let cover_b = NodeRef::new();
+    let mut stage = Stage::new(shared_element_scene(on, &cover_a, &cover_b));
+    stage.tree.set_reduced_motion(true);
+    stage.frame();
+
+    on.set(false);
+    stage.frame();
+    let id_b = cover_b.id().expect("cover mounted below");
+    let after = stage.tree.visual_bounds(id_b).expect("bounds").origin.y;
+    assert!(
+        (after - 96.0).abs() < 0.5,
+        "reduced motion jumps to the new bounds, got {after}"
+    );
+    assert!(!stage.tree.needs_frame(), "no flight under reduced motion");
+    assert!(stage.tree.animations_idle());
+}
+
+#[test]
+fn shared_element_without_transition_layout_does_not_fly() {
+    let on = signal(true);
+    let cover_a = NodeRef::new();
+    let cover_b = NodeRef::new();
+    let cover_a2 = cover_a.clone();
+    let cover_b2 = cover_b.clone();
+    let mut stage = Stage::new(div().class(tw!("flex flex-col")).child(Show::new(
+        on,
+        move || {
+            div()
+                .class(tw!("h-10 w-10"))
+                .layout_id("cover")
+                .node_ref(cover_a2.clone())
+        },
+        move || {
+            div()
+                .class(tw!("flex flex-col"))
+                .child(div().class(tw!("h-24 w-10")))
+                .child(
+                    div()
+                        .class(tw!("h-10 w-10"))
+                        .layout_id("cover")
+                        .node_ref(cover_b2.clone()),
+                )
+        },
+    )));
+    on.set(false);
+    stage.frame();
+    let id_b = cover_b.id().expect("cover mounted below");
+    let after = stage.tree.visual_bounds(id_b).expect("bounds").origin.y;
+    assert!(
+        (after - 96.0).abs() < 0.5,
+        "without transition-layout the cover jumps, got {after}"
+    );
+    assert!(!stage.tree.needs_frame(), "no flight without the opt-in");
+    assert!(stage.tree.animations_idle());
+}
+
+#[test]
+fn shared_element_flight_paints_outside_clipping_ancestors() {
+    let on = signal(true);
+    let cover_a = NodeRef::new();
+    let cover_b = NodeRef::new();
+    let cover_a2 = cover_a.clone();
+    let cover_b2 = cover_b.clone();
+    // The column clips at 80px; the cover flies from y=0 to y=96, so
+    // mid-flight and at the end it paints below the clip bottom.
+    let mut stage = Stage::new(div().class(tw!("h-20 overflow-hidden")).child(
+        div().class(tw!("flex flex-col")).child(Show::new(
+            on,
+            move || {
+                div()
+                    .class(tw!("transition-layout duration-100 ease-linear h-10 w-10"))
+                    .layout_id("cover")
+                    .node_ref(cover_a2.clone())
+            },
+            move || {
+                div()
+                    .class(tw!("flex flex-col"))
+                    .child(div().class(tw!("h-24 w-10")))
+                    .child(
+                        div()
+                            .class(tw!("transition-layout duration-100 ease-linear h-10 w-10"))
+                            .layout_id("cover")
+                            .node_ref(cover_b2.clone()),
+                    )
+            },
+        )),
+    ));
+    on.set(false);
+    let output = stage.frame();
+    let id_b = cover_b.id().expect("cover mounted below");
+
+    // The flight paints in its own layer without the ancestor's clip: the
+    // layer carries no clips, and the painted box already sits below the
+    // 80px clip bottom at the end of the flight.
+    let layer = flight_layer(&output.scene).expect("flight layer");
+    assert!(
+        layer.clips.is_empty(),
+        "the flight layer must not inherit ancestor clips"
+    );
+    stage.settle();
+    let end = stage.tree.visual_bounds(id_b).expect("bounds");
+    assert!(
+        end.origin.y >= 80.0,
+        "the cover paints below the clip bottom, got {}",
+        end.origin.y
+    );
+    // Hit testing still respects the clipping ancestor: below 80px the cover
+    // cannot be clicked even though it paints there.
+    assert_ne!(
+        stage.tree.hit_test(Point::new(5.0, 90.0)),
+        Some(id_b),
+        "the clipping ancestor still limits hit testing"
+    );
 }
