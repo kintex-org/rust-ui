@@ -18,7 +18,7 @@ rust-ui is distributed via GitHub releases and Git dependencies (`publish = fals
   Download a prebuilt binary for Linux (`x86_64`, `aarch64`), macOS (universal), or Windows (`x86_64`) from [GitHub Releases](https://github.com/kintex-org/rust-ui/releases), or install from Git:
 
   ```bash
-  cargo install --git https://github.com/kintex-org/rust-ui --tag 0.4.1 --locked cargo-rui
+  cargo install --git https://github.com/kintex-org/rust-ui --tag 0.4.2 --locked cargo-rui
   ```
   ::
 
@@ -27,7 +27,7 @@ rust-ui is distributed via GitHub releases and Git dependencies (`publish = fals
 
   ```toml
   [dependencies]
-  rui = { git = "https://github.com/kintex-org/rust-ui", tag = "0.4.1" }
+  rui = { git = "https://github.com/kintex-org/rust-ui", tag = "0.4.2" }
   ```
   ::
 
