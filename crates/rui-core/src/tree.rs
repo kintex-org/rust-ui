@@ -1490,6 +1490,31 @@ impl TreeHandle {
             .is_some_and(|shared| shared.borrow().focused_ancestors.contains(&root))
     }
 
+    /// Returns whether the current focus shows a focus ring, like the
+    /// `focus-visible:` variant.
+    ///
+    /// Keyboard focus is visible and pointer focus is not. Focus restored after
+    /// an overlay closes or the window regains focus keeps the visibility it
+    /// had before. Returns `false` when nothing is focused.
+    ///
+    /// ```rust
+    /// use rui_core::events::{InputEvent, Modifiers};
+    /// use rui_core::tree::UiTree;
+    /// use rui_core::view::div;
+    ///
+    /// let mut tree = UiTree::new();
+    /// let root = tree.mount_view(div());
+    /// assert!(!tree.handle().is_focus_visible());
+    /// tree.handle().request_focus(root, true);
+    /// tree.handle_event(InputEvent::ModifiersChanged(Modifiers::NONE));
+    /// assert!(tree.handle().is_focus_visible());
+    /// ```
+    pub fn is_focus_visible(&self) -> bool {
+        self.shared
+            .upgrade()
+            .is_some_and(|shared| shared.borrow().focus_visible)
+    }
+
     /// Requests that a node's scroll offset be set to `offset`, clamped to
     /// the scrollable range when applied. The request is processed at the
     /// next frame or at the end of `handle_event`.
@@ -1839,6 +1864,8 @@ pub(crate) struct TreeShared {
     pub(crate) branch_focus_requests: Vec<(NodeId, Option<NodeId>)>,
     /// The focused node followed by its ancestors, updated on focus changes.
     pub(crate) focused_ancestors: Vec<NodeId>,
+    /// Whether the current focus is visible, updated on focus changes.
+    pub(crate) focus_visible: bool,
     /// The tree owner, used to create long-lived signals.
     pub(crate) owner: Option<crate::reactive::Owner>,
     /// Mirror of `UiTree::scroll_lock_count` so `TreeHandle` can read it.
@@ -3442,6 +3469,7 @@ impl UiTree {
             shared.frame_requested = false;
             shared.frame_notified = false;
             shared.focused_ancestors.clear();
+            shared.focus_visible = false;
             shared.focused_node_signal
         };
         if let Some(signal) = focused_signal {
@@ -7248,7 +7276,7 @@ impl UiTree {
     }
 
     /// Publishes the focused node and its ancestor chain to the shared state
-    /// consumed by `focused_node` and `is_focused_within`.
+    /// consumed by `focused_node`, `is_focused_within`, and `is_focus_visible`.
     fn publish_focus_state(&self) {
         let focused = self.focus.focused();
         let mut ancestors = Vec::new();
@@ -7269,6 +7297,7 @@ impl UiTree {
         let signal = {
             let mut shared = self.shared.borrow_mut();
             shared.focused_ancestors = ancestors;
+            shared.focus_visible = focused.is_some() && self.focus.focus_visible();
             shared.focused_node_signal
         };
         if let Some(signal) = signal
@@ -8520,7 +8549,7 @@ impl UiTree {
                 .unwrap_or(Point::ZERO);
             match action {
                 AccessAction::Focus => {
-                    let input = synthetic_input();
+                    let input = InputEvent::Access(crate::events::AccessEvent { node, action });
                     self.set_focus(Some(node), false, &input)
                 }
                 AccessAction::Blur => {

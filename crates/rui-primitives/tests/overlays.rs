@@ -1014,6 +1014,109 @@ fn keyboard_focus_still_opens_the_tooltip_after_a_press() {
     assert_eq!(first_log.borrow().as_slice(), [true]);
 }
 
+/// Builds a tooltip below a spacer whose height moves the trigger.
+fn shifting_tooltip(shifted: Signal<bool>, log: &Rc<RefCell<Vec<bool>>>) -> impl View {
+    use rui_core::view::div;
+    div()
+        .class(class("flex flex-col"))
+        .child(div().class(move || {
+            if shifted.get() {
+                class("h-[200px] w-[80px] shrink-0")
+            } else {
+                class("h-[0px] w-[80px] shrink-0")
+            }
+        }))
+        .child(logged_tooltip("tip", log))
+}
+
+#[test]
+fn tooltip_closes_when_the_trigger_moves_away_from_a_resting_pointer() {
+    use rui_core::events::PointerPhase;
+
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let shifted = signal(false);
+    let mut harness = TreeHarness::new(shifting_tooltip(shifted, &log));
+    let trigger = harness.find("tip-trigger").expect("trigger");
+    let center = harness.tree.node(trigger).unwrap().bounds().center();
+    pointer_at(&mut harness, trigger, PointerPhase::Enter);
+    harness.advance(std::time::Duration::from_millis(800));
+    harness.frame();
+    assert!(harness.find("tip-content").is_some(), "hover opened it");
+
+    shifted.set(true);
+    for _ in 0..3 {
+        harness.frame();
+    }
+    // Moving on afterwards sends no further leave to the trigger.
+    harness.pointer(
+        PointerPhase::Move,
+        Point::new(center.x + 1.0, center.y),
+        false,
+    );
+    for _ in 0..3 {
+        harness.frame();
+    }
+    assert!(
+        harness.find("tip-content").is_none(),
+        "the tooltip closes once the trigger is no longer under the pointer"
+    );
+    assert_eq!(log.borrow().as_slice(), [true, false]);
+}
+
+#[test]
+fn trigger_moving_away_from_a_resting_pointer_cancels_the_pending_open() {
+    use rui_core::events::PointerPhase;
+
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let shifted = signal(false);
+    let mut harness = TreeHarness::new(shifting_tooltip(shifted, &log));
+    let trigger = harness.find("tip-trigger").expect("trigger");
+    pointer_at(&mut harness, trigger, PointerPhase::Enter);
+
+    shifted.set(true);
+    for _ in 0..3 {
+        harness.frame();
+    }
+    harness.advance(std::time::Duration::from_millis(800));
+    harness.frame();
+    assert!(harness.find("tip-content").is_none());
+    assert!(log.borrow().is_empty(), "the pending open never fires");
+}
+
+#[test]
+fn refocusing_the_window_after_a_press_keeps_the_tooltip_closed() {
+    use rui_core::events::{InputEvent, PointerPhase, WindowEvent};
+
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut harness = TreeHarness::new(logged_tooltip("tip", &log));
+    let trigger = harness.find("tip-trigger").expect("trigger");
+    let center = harness.tree.node(trigger).unwrap().bounds().center();
+    harness.pointer(PointerPhase::Down, center, true);
+    harness.pointer(PointerPhase::Up, center, false);
+    harness.pointer(PointerPhase::Leave, center, false);
+
+    for focused in [false, true] {
+        harness.dispatch(InputEvent::Window(WindowEvent::Focused(focused)));
+        harness.frame();
+    }
+    assert_eq!(harness.focused(), Some(trigger), "the focus is restored");
+    assert!(
+        harness.find("tip-content").is_none(),
+        "restoring a pointer focus does not open the tooltip"
+    );
+    assert!(log.borrow().is_empty());
+}
+
+#[test]
+fn assistive_technology_focus_opens_the_tooltip() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut harness = TreeHarness::new(logged_tooltip("tip", &log));
+    let trigger = harness.find("tip-trigger").expect("trigger");
+    harness.access_action(trigger, rui_core::access::AccessAction::Focus);
+    harness.frame();
+    assert!(harness.find("tip-content").is_some());
+}
+
 /// Returns a toast provider with a viewport and a short duration.
 fn toast_host(queue: &rui_primitives::toast::Queue, max_visible: usize) -> impl View {
     use rui_primitives::toast::{Provider, ProviderProps, Viewport, ViewportProps};

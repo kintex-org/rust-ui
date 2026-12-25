@@ -1792,7 +1792,8 @@ nested scopes still yield the outermost stored target.
 clearing of focus) and follows `logical_parent` with the physical parent as
 fallback: `is_focused_within` thus applies to portal content in its
 logical trigger environment in the main tree, not for the physical
-overlay layer or the overlay root. `begin_frame`/`end_frame` run
+overlay layer or the overlay root. It also publishes the visibility of the
+focus, which `TreeHandle::is_focus_visible` returns. `begin_frame`/`end_frame` run
 once per frame, even when main and overlay root are framed
 one after another; a `force_frame` of one root set by the layout loop
 survives the pass of the other. Layout, text, caret, animation,
