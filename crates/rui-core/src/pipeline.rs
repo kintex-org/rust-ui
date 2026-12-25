@@ -317,6 +317,13 @@ pub(crate) struct RootState {
     pub(crate) highlights: FastMap<NodeId, Vec<std::ops::Range<usize>>>,
     /// Paint bounds memoized across frames; see [`PaintBounds`].
     paint_bounds: PaintBounds,
+    /// Cached node list of this root in document order, rebuilt only when the
+    /// tree structure revision changes.
+    ids: Rc<Vec<NodeId>>,
+    /// Membership set of [`RootState::ids`].
+    set: Rc<FastSet<NodeId>>,
+    /// Tree structure revision the cached list was built at.
+    ids_revision: u64,
 }
 
 struct LayoutNodeState {
@@ -685,8 +692,16 @@ fn frame_root_inner(
     scale: f32,
     now: Instant,
 ) -> FrameOutput {
-    let mut subtree_ids = collect_subtree_ids(tree, root);
-    let mut subtree_set: FastSet<NodeId> = subtree_ids.iter().copied().collect();
+    // The node list of a root only changes when the tree structure changes,
+    // so it is cached per root and rebuilt solely at a new revision. A fresh
+    // root state has an empty list, which never matches a live root.
+    if state.ids_revision != tree.structure_revision || state.ids.is_empty() {
+        state.ids = Rc::new(collect_subtree_ids(tree, root));
+        state.set = Rc::new(state.ids.iter().copied().collect());
+        state.ids_revision = tree.structure_revision;
+    }
+    let mut subtree_ids = Rc::clone(&state.ids);
+    let mut subtree_set = Rc::clone(&state.set);
 
     let mut snapshot = PipelineSnapshot {
         focused: tree.focus.focused().filter(|id| subtree_set.contains(id)),
@@ -702,7 +717,7 @@ fn frame_root_inner(
     if snapshot_changed {
         let previous = state.snapshot;
         if previous.is_none_or(|previous| !previous.same_environment(&snapshot)) {
-            for id in &subtree_ids {
+            for id in subtree_ids.iter() {
                 tree.mark_node_dirty(*id, DirtyFlags::STYLE);
             }
         }
@@ -809,6 +824,8 @@ fn frame_root_inner(
     // animations and clean up finished ones; otherwise the flag would stay
     // stale and `needs_frame()` would never return to idle.
     if !changed && !animations_running && !state.animations_active {
+        #[cfg(debug_assertions)]
+        debug_check_subtree_cache(tree, root, subtree_ids.as_slice());
         return FrameOutput {
             scene: state.scene.clone().unwrap_or_default(),
             a11y: AccessUpdate::default(),
@@ -1107,7 +1124,7 @@ fn frame_root_inner(
             for id in fragment_changes {
                 tree.mark_node_dirty(id, DirtyFlags::PAINT | DirtyFlags::ACCESS);
             }
-            for id in &subtree_ids {
+            for id in subtree_ids.iter() {
                 if let Some(node) = tree.node_mut(*id) {
                     node.dirty = node
                         .dirty
@@ -1188,25 +1205,31 @@ fn frame_root_inner(
             shared.frame_requested = shared.frame_requested || saved_frame_requested;
         }
 
-        // Requests may have changed the tree structure; recompute the subtree.
-        let new_subtree_ids = collect_subtree_ids(tree, root);
-        if new_subtree_ids != subtree_ids {
-            structure_changed = true;
-            subtree_ids = new_subtree_ids;
-            subtree_set = subtree_ids.iter().copied().collect();
-            snapshot = PipelineSnapshot {
-                focused: tree.focus.focused().filter(|id| subtree_set.contains(id)),
-                focus_visible: tree.focus.focus_visible(),
-                hovered: tree.hovered.filter(|id| subtree_set.contains(id)),
-                pressed: tree.pressed.filter(|id| subtree_set.contains(id)),
-                dark: tree.dark_mode,
-                reduced_motion: tree.reduced_motion,
-                font_scale: tree.font_scale,
-                window_width: size.width,
-            };
-            state.snapshot = Some(snapshot);
-            work_remaining = true;
-            continue;
+        // Requests may have changed the tree structure; recompute the subtree
+        // only when the structure revision moved.
+        if tree.structure_revision != state.ids_revision {
+            let new_subtree_ids = collect_subtree_ids(tree, root);
+            state.ids_revision = tree.structure_revision;
+            if new_subtree_ids.as_slice() != subtree_ids.as_slice() {
+                structure_changed = true;
+                state.ids = Rc::new(new_subtree_ids);
+                state.set = Rc::new(state.ids.iter().copied().collect());
+                subtree_ids = Rc::clone(&state.ids);
+                subtree_set = Rc::clone(&state.set);
+                snapshot = PipelineSnapshot {
+                    focused: tree.focus.focused().filter(|id| subtree_set.contains(id)),
+                    focus_visible: tree.focus.focus_visible(),
+                    hovered: tree.hovered.filter(|id| subtree_set.contains(id)),
+                    pressed: tree.pressed.filter(|id| subtree_set.contains(id)),
+                    dark: tree.dark_mode,
+                    reduced_motion: tree.reduced_motion,
+                    font_scale: tree.font_scale,
+                    window_width: size.width,
+                };
+                state.snapshot = Some(snapshot);
+                work_remaining = true;
+                continue;
+            }
         }
         // Applying requests can restore focus (closing or exiting a layer).
         // Refresh the snapshot so focus styling and accessibility see it in
@@ -1223,7 +1246,7 @@ fn frame_root_inner(
         };
         if refreshed != snapshot {
             if !refreshed.same_environment(&snapshot) {
-                for id in &subtree_ids {
+                for id in subtree_ids.iter() {
                     tree.mark_node_dirty(*id, DirtyFlags::STYLE);
                 }
             }
@@ -1357,7 +1380,7 @@ fn frame_root_inner(
         }
         let mut scene = Scene::new();
         scene.push_layer(root_layer);
-        for id in &subtree_ids {
+        for id in subtree_ids.iter() {
             if let Some(node) = tree.node_mut(*id) {
                 node.repainted_last_frame =
                     node.paint_subtree_dirty || node.dirty.intersects(DirtyFlags::PAINT);
@@ -1432,6 +1455,8 @@ fn frame_root_inner(
     if !work_remaining && !presence_warmup_cleared {
         tree.force_frame = false;
     }
+    #[cfg(debug_assertions)]
+    debug_check_subtree_cache(tree, root, subtree_ids.as_slice());
     FrameOutput {
         scene,
         a11y,
@@ -1439,6 +1464,19 @@ fn frame_root_inner(
         cursor,
         ime_area,
     }
+}
+
+/// Verifies in debug builds that the cached node list of a root still matches
+/// a fresh collection, so a missed structure revision bump fails loudly in
+/// the test suite instead of silently corrupting a frame.
+#[cfg(debug_assertions)]
+fn debug_check_subtree_cache(tree: &UiTree, root: NodeId, ids: &[NodeId]) {
+    let fresh = collect_subtree_ids_uncached(tree, root);
+    debug_assert_eq!(
+        fresh.as_slice(),
+        ids,
+        "cached subtree list diverged from a fresh collection"
+    );
 }
 
 /// Advances all running animations by sampling them at `now`.
@@ -6164,6 +6202,18 @@ fn map_cursor(cursor: CursorStyle) -> Cursor {
 }
 
 fn collect_subtree_ids(tree: &UiTree, root: NodeId) -> Vec<NodeId> {
+    let out = collect_subtree_ids_uncached(tree, root);
+    tree.structure_scan_visits.set(
+        tree.structure_scan_visits
+            .get()
+            .wrapping_add(out.len() as u64),
+    );
+    out
+}
+
+/// Collects the subtree without touching the visit counter; the debug cache
+/// check uses this so the counter measures only production collections.
+fn collect_subtree_ids_uncached(tree: &UiTree, root: NodeId) -> Vec<NodeId> {
     let mut out = Vec::new();
     let mut stack = vec![root];
     while let Some(current) = stack.pop() {
@@ -6262,6 +6312,117 @@ mod tests {
         // left edge left of the padding box.
         let narrow = Rect::new(10.0, 10.0, 0.5, 20.0);
         assert_eq!(clamp_caret_left(10.5, 2.0, narrow), 10.0);
+    }
+
+    /// Frames the tree once with stub backends.
+    fn stub_frame(tree: &mut UiTree, layout: &mut CountingLayout, text: &mut MonoText) {
+        let mut services = FrameServices::new(layout, text);
+        tree.frame(&mut services, Size::new(400.0, 200.0), 1.0, Instant::now());
+    }
+
+    #[test]
+    fn resting_root_reuses_its_cached_node_list() {
+        let mut tree = UiTree::new();
+        tree.mount_view(
+            div()
+                .child(crate::view::text("a"))
+                .child(crate::view::text("b")),
+        );
+        let mut layout = CountingLayout::default();
+        let mut text_sys = MonoText::default();
+        stub_frame(&mut tree, &mut layout, &mut text_sys);
+        stub_frame(&mut tree, &mut layout, &mut text_sys);
+        let before = tree.structure_scan_visits.get();
+        stub_frame(&mut tree, &mut layout, &mut text_sys);
+        assert_eq!(
+            tree.structure_scan_visits.get(),
+            before,
+            "a frame without structure change collects no subtree"
+        );
+    }
+
+    #[test]
+    fn removing_a_subtree_rebuilds_the_cached_node_list() {
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(
+            div()
+                .child(crate::view::text("a"))
+                .child(crate::view::text("b")),
+        );
+        let mut layout = CountingLayout::default();
+        let mut text_sys = MonoText::default();
+        stub_frame(&mut tree, &mut layout, &mut text_sys);
+        let before = tree.structure_scan_visits.get();
+        let removed = tree.node(root).unwrap().children()[1];
+        tree.remove_subtrees(&[removed]);
+        stub_frame(&mut tree, &mut layout, &mut text_sys);
+        assert!(
+            tree.structure_scan_visits.get() > before,
+            "the removal recollects the subtree"
+        );
+        assert_eq!(tree.node(root).unwrap().children().len(), 1);
+        assert!(tree.node(removed).is_none());
+    }
+
+    #[test]
+    fn reordering_children_rebuilds_the_cached_node_list() {
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(
+            div()
+                .child(crate::view::text("a"))
+                .child(crate::view::text("b")),
+        );
+        let mut layout = CountingLayout::default();
+        let mut text_sys = MonoText::default();
+        stub_frame(&mut tree, &mut layout, &mut text_sys);
+        let before = tree.structure_scan_visits.get();
+        let children = tree.node(root).unwrap().children().to_vec();
+        tree.replace_children(root, &[children[1], children[0]]);
+        stub_frame(&mut tree, &mut layout, &mut text_sys);
+        assert!(
+            tree.structure_scan_visits.get() > before,
+            "the reorder recollects the subtree"
+        );
+        assert_eq!(
+            tree.node(root).unwrap().children(),
+            &[children[1], children[0]]
+        );
+    }
+
+    #[test]
+    fn mounting_a_portal_rebuilds_the_overlay_root_list() {
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div());
+        let mut layout = CountingLayout::default();
+        let mut text_sys = MonoText::default();
+        stub_frame(&mut tree, &mut layout, &mut text_sys);
+        assert!(tree.overlay_root().is_none());
+        let before = tree.structure_scan_visits.get();
+        tree.mount_child(
+            root,
+            crate::overlay::Portal::new().child(crate::view::text("overlay")),
+        );
+        stub_frame(&mut tree, &mut layout, &mut text_sys);
+        assert!(
+            tree.structure_scan_visits.get() > before,
+            "the portal mount recollects the subtrees"
+        );
+        let overlay_root = tree
+            .overlay_root()
+            .expect("the portal mounts an overlay root");
+        assert_eq!(
+            tree.node(overlay_root).unwrap().children().len(),
+            1,
+            "one portal layer hangs below the root"
+        );
+        // A resting frame keeps both cached lists.
+        let before = tree.structure_scan_visits.get();
+        stub_frame(&mut tree, &mut layout, &mut text_sys);
+        assert_eq!(
+            tree.structure_scan_visits.get(),
+            before,
+            "a resting frame collects no subtree, overlay root included"
+        );
     }
 
     /// Layout engine that only tracks which nodes are alive. Every node fills

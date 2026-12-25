@@ -2190,6 +2190,14 @@ pub struct UiTree {
     pub(crate) scroll_lock_count: usize,
     /// Monotonic counter bumped whenever a node's scroll offset changes.
     scroll_revision: u64,
+    /// Monotonic counter bumped whenever the tree structure changes: a
+    /// children list, the root list, the overlay root, or the node storage.
+    /// The frame pipeline caches each root's node list and rebuilds it only
+    /// when this revision changes.
+    pub(crate) structure_revision: u64,
+    /// Node visits while collecting subtree lists; a counter for tests that
+    /// measure the collection cost, not part of the behavior.
+    pub(crate) structure_scan_visits: Cell<u64>,
     /// Number of nodes whose computed position is `sticky`. Zero lets the
     /// frame pipeline skip the sticky positioning pass entirely.
     sticky_node_count: usize,
@@ -2293,6 +2301,8 @@ impl UiTree {
             retired_signals: Vec::new(),
             scroll_lock_count: 0,
             scroll_revision: 0,
+            structure_revision: 0,
+            structure_scan_visits: Cell::new(0),
             sticky_node_count: 0,
             hit_test_visits: Cell::new(0),
             hit_test_slow_paths: Cell::new(0),
@@ -3350,6 +3360,7 @@ impl UiTree {
             untrack(|| view.mount(&mut cx))
         });
         self.roots.push(id);
+        self.bump_structure_revision();
         self.request_frame_internal();
         id
     }
@@ -3372,6 +3383,7 @@ impl UiTree {
             untrack(|| view.mount(&mut cx))
         });
         self.roots.push(id);
+        self.bump_structure_revision();
         id
     }
 
@@ -3447,6 +3459,7 @@ impl UiTree {
         if let Some(signal) = focused_signal {
             let _ = signal.try_set(None);
         }
+        self.bump_structure_revision();
     }
 
     /// Returns the latent root of the overlay layer, if a portal was mounted.
@@ -3682,6 +3695,7 @@ impl UiTree {
         }
         let root = self.create_node(NodeKind::Fragment);
         self.overlay_root = Some(root);
+        self.bump_structure_revision();
         root
     }
 
@@ -3879,6 +3893,7 @@ impl UiTree {
         if let Some(node) = self.node_mut(root) {
             node.children = normal;
         }
+        self.bump_structure_revision();
         self.mark_node_dirty(root, DirtyFlags::PAINT | DirtyFlags::ACCESS);
     }
 
@@ -4620,6 +4635,7 @@ impl UiTree {
         if removed.is_empty() {
             return;
         }
+        self.bump_structure_revision();
         let mut removed_overlay_ids: Vec<OverlayId> = Vec::new();
         let mut removed_layers: Vec<NodeId> = Vec::new();
         loop {
@@ -6419,6 +6435,12 @@ impl UiTree {
         self.scroll_revision
     }
 
+    /// Bumps the structure revision, invalidating the node lists the frame
+    /// pipeline cached per root.
+    pub(crate) fn bump_structure_revision(&mut self) {
+        self.structure_revision = self.structure_revision.wrapping_add(1);
+    }
+
     /// Returns the current scroll offset of a node.
     pub fn scroll_offset(&self, id: NodeId) -> Point {
         self.node(id)
@@ -7873,6 +7895,7 @@ impl UiTree {
         if let Some(node) = self.node_mut(parent) {
             node.children = filtered;
         }
+        self.bump_structure_revision();
         self.mark_node_dirty(
             parent,
             DirtyFlags::CHILDREN | DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::ACCESS,
@@ -7901,6 +7924,7 @@ impl UiTree {
         {
             parent_node.children.push(child);
         }
+        self.bump_structure_revision();
         self.mark_node_dirty(
             parent,
             DirtyFlags::CHILDREN | DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::ACCESS,
