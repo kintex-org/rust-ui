@@ -571,6 +571,28 @@ fn shared_element_scene(on: Signal<bool>, cover_a: &NodeRef, cover_b: &NodeRef) 
     ))
 }
 
+/// Returns whether the scene paints a quad matching `predicate`, searching
+/// nested layers.
+fn scene_has_quad(
+    scene: &rui::core::scene::Scene,
+    predicate: impl Fn(&rui::core::scene::Quad) -> bool,
+) -> bool {
+    fn items_have(
+        items: &[rui::core::scene::SceneItem],
+        predicate: &impl Fn(&rui::core::scene::Quad) -> bool,
+    ) -> bool {
+        items.iter().any(|item| match item {
+            rui::core::scene::SceneItem::Quad(quad) => predicate(quad),
+            rui::core::scene::SceneItem::Layer(layer) => items_have(&layer.items, predicate),
+            _ => false,
+        })
+    }
+    scene
+        .layers()
+        .iter()
+        .any(|layer| items_have(&layer.items, &predicate))
+}
+
 /// Finds the shared-element flight layer in the frame's scene: the layer
 /// whose id carries the flight tag bit, nested in the root layer's items.
 fn flight_layer(scene: &rui::core::scene::Scene) -> Option<&rui::core::scene::Layer> {
@@ -845,6 +867,11 @@ fn exit_list(
                 tw!("h-10 w-10")
             };
             let row = div().class(class);
+            let row = match item {
+                1 => row.class(tw!("bg-red-500")),
+                2 => row.class(tw!("bg-green-500")),
+                _ => row.class(tw!("bg-blue-500")),
+            };
             match item {
                 1 => row.node_ref(first_row.clone()),
                 2 => row.node_ref(second_row.clone()),
@@ -868,10 +895,22 @@ fn exit_animation_keeps_the_removed_row_painted_until_its_exit_ends() {
 
     // Remove row 1: it leaves the layout at once but keeps painting.
     items.set(vec![2, 3]);
-    stage.frame();
+    let output = stage.frame();
     assert!(
         stage.tree.node(id1).is_some(),
         "the exiting row stays mounted"
+    );
+    // The exiting row still paints: its red background quad is in the scene
+    // (behind the sibling that moved into its slot).
+    let is_red = |quad: &rui::core::scene::Quad| {
+        let rui::core::scene::Brush::Solid(color) = quad.fill else {
+            return false;
+        };
+        color.r > 0.5 && color.g < 0.5 && color.b < 0.5
+    };
+    assert!(
+        scene_has_quad(&output.scene, is_red),
+        "the exiting row still paints its background"
     );
     let exiting = stage.tree.visual_bounds(id1).expect("bounds");
     assert_eq!(
@@ -903,6 +942,11 @@ fn exit_animation_keeps_the_removed_row_painted_until_its_exit_ends() {
     assert!(
         stage.tree.node(id1).is_none(),
         "the row is removed when the exit ends"
+    );
+    let output = stage.frame();
+    assert!(
+        !scene_has_quad(&output.scene, is_red),
+        "the removed row no longer paints"
     );
     assert_eq!(cleanups.get(), 1, "the owner is disposed exactly once");
     assert!(!stage.tree.needs_frame(), "the window rests after the exit");

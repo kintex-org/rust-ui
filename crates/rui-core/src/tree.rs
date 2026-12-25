@@ -2994,6 +2994,9 @@ impl UiTree {
             );
         }
         self.set_subtree_exiting(id, true);
+        // The node moved between the parent's child lists, so the cached
+        // subtree lists rebuild.
+        self.bump_structure_revision();
         self.add_exit_watch(ExitWatch {
             node: id,
             owner,
@@ -3019,6 +3022,8 @@ impl UiTree {
         }
         self.set_subtree_exiting(id, false);
         self.remove_exit_watch(id);
+        // The node moved back between the parent's child lists.
+        self.bump_structure_revision();
     }
 
     /// Installs a callback that is invoked once when a frame request turns the tree
@@ -8262,6 +8267,7 @@ impl UiTree {
             && let Some(old) = self.node_mut(old_parent)
         {
             old.children.retain(|existing| *existing != child);
+            old.exiting_children.retain(|existing| *existing != child);
             self.mark_node_dirty(
                 old_parent,
                 DirtyFlags::CHILDREN | DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::ACCESS,

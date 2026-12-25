@@ -1421,11 +1421,7 @@ fn frame_root_inner(
         paint_bounds.drop_dirty(tree);
         let mut root_layer = Layer::new(LayerId::ROOT);
         if tree.node(root).is_some_and(|node| node.is_fragment()) {
-            let mut children: Vec<NodeId> = tree
-                .effective_children(root)
-                .into_iter()
-                .filter(|child| tree.node(*child).is_some())
-                .collect();
+            let mut children: Vec<NodeId> = paint_children(tree, root);
             sort_paint_order(tree, &mut children);
             let root_foreground = tree
                 .node(root)
@@ -5684,6 +5680,57 @@ fn resolve_paint_foreground(
     }
 }
 
+/// Children to paint for `id`: the live children with fragments flattened,
+/// plus the exiting children of `id` and of flattened fragments, which paint
+/// behind the live nodes (the stable paint-order sort keeps them first among
+/// equal keys). Exiting nodes keep painting while their exit animation runs
+/// even when their parent is a flattened fragment, which `effective_children`
+/// would skip.
+fn paint_children(tree: &UiTree, id: NodeId) -> Vec<NodeId> {
+    fn collect_live(tree: &UiTree, id: NodeId, out: &mut Vec<NodeId>, depth: usize) {
+        if depth > 1024 {
+            return;
+        }
+        let Some(node) = tree.node(id) else {
+            return;
+        };
+        for child in &node.children {
+            match tree.node(*child) {
+                Some(child_node) if child_node.is_fragment() => {
+                    collect_live(tree, *child, out, depth + 1);
+                }
+                Some(_) => out.push(*child),
+                None => {}
+            }
+        }
+    }
+    fn collect_exiting(tree: &UiTree, id: NodeId, out: &mut Vec<NodeId>, depth: usize) {
+        if depth > 1024 {
+            return;
+        }
+        let Some(node) = tree.node(id) else {
+            return;
+        };
+        for child in &node.exiting_children {
+            if tree.node(*child).is_some() {
+                out.push(*child);
+            }
+        }
+        for child in &node.children {
+            if tree
+                .node(*child)
+                .is_some_and(|child_node| child_node.is_fragment())
+            {
+                collect_exiting(tree, *child, out, depth + 1);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    collect_exiting(tree, id, &mut out, 0);
+    collect_live(tree, id, &mut out, 0);
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_node(
     tree: &UiTree,
@@ -5950,20 +5997,7 @@ fn paint_node(
     let mut children: Vec<NodeId> = if matches!(node.kind, NodeKind::RichText) {
         Vec::new()
     } else {
-        // Exiting children paint behind their live siblings (the stable sort
-        // keeps them first among equal keys) while layout skips them.
-        let mut list: Vec<NodeId> = node
-            .exiting_children
-            .iter()
-            .copied()
-            .filter(|child| tree.node(*child).is_some())
-            .collect();
-        list.extend(
-            tree.effective_children(id)
-                .into_iter()
-                .filter(|child| tree.node(*child).is_some()),
-        );
-        list
+        paint_children(tree, id)
     };
     sort_paint_order(tree, &mut children);
     let child_inherited = if foreground_animated {
