@@ -151,7 +151,7 @@ impl View for Gallery {
                             <span class="flex h-6 w-6 items-center justify-center rounded-md bg-primary text-xs font-bold text-primary-foreground">"r"</span>
                             <span class="text-sm font-semibold tracking-tight">"rust-ui"</span>
                         </div>
-                        <span class="rounded-md border border-border bg-background px-1.5 py-0.5 font-mono text-xs text-muted-foreground">"v0.1"</span>
+                        <span class="rounded-md border border-border bg-background px-1.5 py-0.5 font-mono text-xs text-muted-foreground">"experimental"</span>
                     </div>
                     <div class="shrink-0 px-3 pb-3">
                         <Input
