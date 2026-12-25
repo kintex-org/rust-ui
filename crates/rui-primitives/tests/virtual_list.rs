@@ -2884,3 +2884,104 @@ fn reorder_with_keep_offset_animates_rows() {
     assert!(!app.needs_frame());
     assert!(app.tree().animations_idle());
 }
+
+#[test]
+fn delete_with_exit_class_animates_the_row() {
+    let items = signal((0_usize..50).collect::<Vec<_>>());
+    let row_exit_class = rui_style::parse_class(
+        "transition-opacity duration-100 exit:opacity-0",
+        &rui_style::Theme::default(),
+    )
+    .expect("exit class parses");
+    let Some(mut app) = make_app({
+        let container_class = style_class(|s| {
+            s.prop(StyleProp::Width(Length::Px(400.0)))
+                .prop(StyleProp::Height(Length::Px(300.0)))
+        });
+        VirtualList::new(
+            items,
+            |item| *item,
+            move |item, _index| {
+                div()
+                    .class(style_class(|s| s.prop(StyleProp::Height(Length::Px(24.0)))))
+                    .child(text(format!("Row {item}")))
+            },
+        )
+        .row_height(24.0)
+        .overscan(2)
+        .row_class(row_exit_class)
+        .class(container_class)
+    }) else {
+        return;
+    };
+    settle(&mut app);
+
+    let row = row_with_index(&app, 5).expect("row mounted");
+    // Delete the row's item from the data: the row exits instead of vanishing.
+    items.update(|items| {
+        items.remove(5);
+    });
+    pump(&mut app);
+    assert!(
+        app.tree().node(row).is_some(),
+        "the deleted row plays its exit animation"
+    );
+    assert!(!app.tree().animations_idle(), "the exit animates");
+    settle(&mut app);
+    assert!(
+        app.tree().node(row).is_none(),
+        "the row is removed when the exit ends"
+    );
+    assert!(!app.needs_frame());
+    assert!(app.tree().animations_idle());
+}
+
+#[test]
+fn scrolling_out_does_not_exit_rows() {
+    let items = signal((0_usize..100).collect::<Vec<_>>());
+    let row_exit_class = rui_style::parse_class(
+        "transition-opacity duration-100 exit:opacity-0",
+        &rui_style::Theme::default(),
+    )
+    .expect("exit class parses");
+    let Some(mut app) = make_app({
+        let container_class = style_class(|s| {
+            s.prop(StyleProp::Width(Length::Px(400.0)))
+                .prop(StyleProp::Height(Length::Px(300.0)))
+        });
+        VirtualList::new(
+            items,
+            |item| *item,
+            move |item, _index| {
+                div()
+                    .class(style_class(|s| s.prop(StyleProp::Height(Length::Px(24.0)))))
+                    .child(text(format!("Row {item}")))
+            },
+        )
+        .row_height(24.0)
+        .overscan(2)
+        .row_class(row_exit_class)
+        .class(container_class)
+    }) else {
+        return;
+    };
+    settle(&mut app);
+
+    let first = row_with_index(&app, 0).expect("row mounted");
+    let container = container_node(&app);
+    app.tree()
+        .handle()
+        .scroll_to(container, Point::new(0.0, 50.0 * 24.0));
+    // Rows that only left the mounted window are removed immediately; no exit
+    // animation may keep them mounted.
+    for _ in 0..3 {
+        pump(&mut app);
+    }
+    assert!(
+        app.tree().node(first).is_none(),
+        "scrolled-out rows are removed at once, not after an exit"
+    );
+    settle(&mut app);
+    assert!(!app.needs_frame());
+    assert!(app.tree().animations_idle());
+}

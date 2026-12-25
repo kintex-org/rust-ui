@@ -1778,10 +1778,16 @@ where
             }
         };
 
-        let rows_for = For::new(
+        let rows_for = For::with_exit_filter(
             entries_for_for,
             move |entry: &WindowEntry<K>| entry.key.clone(),
             row_wrapper,
+            {
+                // Only rows deleted from the data exit: a row that merely
+                // left the mounted window is removed immediately.
+                let snapshot_signal = items_snapshot;
+                move |key: &K| !snapshot_signal.get().keys.contains(key)
+            },
         );
 
         let rows_container = div()
