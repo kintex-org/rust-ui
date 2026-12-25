@@ -44,7 +44,7 @@ impl Damage {
         self.rects.iter().map(|rect| area(*rect)).sum()
     }
 
-    fn touches(&self, rect: [u32; 4]) -> bool {
+    pub(crate) fn touches(&self, rect: [u32; 4]) -> bool {
         self.rects
             .iter()
             .any(|damaged| intersect_scissor(*damaged, rect).is_some())
@@ -134,6 +134,87 @@ pub(crate) fn scene_damage(
         diff.add(layer_bounds(layer, scale), place);
     }
     (!diff.unbounded).then_some(diff.damage)
+}
+
+/// Tests whether planned items land inside the damage, in the coordinate
+/// space of one pass. Planning uses it to skip what a partial frame does not
+/// redraw; the kept picture already shows everything outside the damage.
+/// The bounds are the same conservative ones [`scene_damage`] uses, so an
+/// item is skipped only when it cannot touch a damaged pixel.
+#[derive(Clone, Copy)]
+pub(crate) struct DamageFilter<'a> {
+    damage: &'a Damage,
+    scale: f32,
+    offset_px: (f32, f32),
+    clip: [u32; 4],
+}
+
+impl<'a> DamageFilter<'a> {
+    pub(crate) fn new(
+        damage: &'a Damage,
+        scale: f32,
+        offset_px: (f32, f32),
+        clip: [u32; 4],
+    ) -> Self {
+        Self {
+            damage,
+            scale,
+            offset_px,
+            clip,
+        }
+    }
+
+    /// Whether anything drawn inside `scissor` can reach the damage.
+    pub(crate) fn intersects_scissor(&self, scissor: [u32; 4]) -> bool {
+        let Some(visible) = intersect_scissor(self.clip, scissor) else {
+            return false;
+        };
+        self.damage.touches(visible)
+    }
+
+    /// Whether the item's conservative bounds reach the damage.
+    pub(crate) fn touches_item(&self, item: &SceneItem, render_scale: f32) -> bool {
+        self.touches_bounds(item_bounds(item, render_scale))
+    }
+
+    /// Whether the layer's conservative bounds reach the damage.
+    pub(crate) fn touches_layer(&self, layer: &Layer, render_scale: f32) -> bool {
+        self.touches_bounds(layer_bounds(layer, render_scale))
+    }
+
+    fn touches_bounds(&self, bounds: Bounds) -> bool {
+        match bounds {
+            Bounds::Empty => false,
+            // Without finite bounds the item stays, like the damage
+            // computation itself treats such a change as unbounded.
+            Bounds::Unknown => true,
+            Bounds::Rect(_) => self
+                .to_pixels(bounds)
+                .is_some_and(|rect| self.damage.touches(rect)),
+        }
+    }
+
+    /// Rounds local bounds outwards to padded window pixels, like
+    /// [`SceneDiff::to_pixels`].
+    fn to_pixels(self, bounds: Bounds) -> Option<[u32; 4]> {
+        let rect = bounds_to_pixels(bounds, self.scale, self.offset_px)?;
+        intersect_scissor(rect, self.clip)
+    }
+}
+
+/// Rounding of local bounds to padded window pixels, shared by the damage
+/// computation and the planning filter.
+fn bounds_to_pixels(bounds: Bounds, scale: f32, offset_px: (f32, f32)) -> Option<[u32; 4]> {
+    let Bounds::Rect(bounds) = bounds else {
+        return None;
+    };
+    // The float to integer conversion saturates, which clamps to the window
+    // origin; the caller intersects with the clip on the far side.
+    let x0 = (bounds[0] * scale + offset_px.0 - PAD_PX).floor() as u32;
+    let y0 = (bounds[1] * scale + offset_px.1 - PAD_PX).floor() as u32;
+    let x1 = (bounds[2] * scale + offset_px.0 + PAD_PX).ceil() as u32;
+    let y1 = (bounds[3] * scale + offset_px.1 + PAD_PX).ceil() as u32;
+    (x1 > x0 && y1 > y0).then(|| [x0, y0, x1 - x0, y1 - y0])
 }
 
 /// Where the items of a layer land in the window.
@@ -250,16 +331,7 @@ impl SceneDiff {
 
     /// Rounds local bounds outwards to padded window pixels.
     fn to_pixels(&self, bounds: Bounds, place: Place) -> Option<[u32; 4]> {
-        let Bounds::Rect(bounds) = bounds else {
-            return None;
-        };
-        // The float to integer conversion saturates, which clamps to the window
-        // origin; the caller intersects with the clip on the far side.
-        let x0 = (bounds[0] * self.scale + place.offset_px.0 - PAD_PX).floor() as u32;
-        let y0 = (bounds[1] * self.scale + place.offset_px.1 - PAD_PX).floor() as u32;
-        let x1 = (bounds[2] * self.scale + place.offset_px.0 + PAD_PX).ceil() as u32;
-        let y1 = (bounds[3] * self.scale + place.offset_px.1 + PAD_PX).ceil() as u32;
-        (x1 > x0 && y1 > y0).then(|| [x0, y0, x1 - x0, y1 - y0])
+        bounds_to_pixels(bounds, self.scale, place.offset_px)
     }
 }
 
@@ -298,7 +370,7 @@ fn same_item(old: &SceneItem, new: &SceneItem) -> bool {
 
 /// Conservative bounds in the space of the enclosing layer.
 #[derive(Clone, Copy)]
-enum Bounds {
+pub(crate) enum Bounds {
     /// Draws nothing.
     Empty,
     /// `[left, top, right, bottom]`.
@@ -338,7 +410,7 @@ fn clip_bounds(clip: &Clip) -> Bounds {
     rect_bounds_of(clip.rect)
 }
 
-fn item_bounds(item: &SceneItem, render_scale: f32) -> Bounds {
+pub(crate) fn item_bounds(item: &SceneItem, render_scale: f32) -> Bounds {
     match item {
         SceneItem::Quad(quad) => rect_bounds_of(quad.rect),
         SceneItem::Image(image) => rect_bounds_of(image.rect),
@@ -362,7 +434,7 @@ fn item_bounds(item: &SceneItem, render_scale: f32) -> Bounds {
 
 /// Bounds of the ink of a glyph run. Glyphs may leave their advance box, so
 /// the box grows by a full em on every side.
-fn glyph_run_bounds(run: &GlyphRun) -> Bounds {
+pub(crate) fn glyph_run_bounds(run: &GlyphRun) -> Bounds {
     let em = run.font_size.max(0.0);
     let mut bounds: Option<[f32; 4]> = None;
     for glyph in &run.glyphs {
@@ -380,7 +452,7 @@ fn glyph_run_bounds(run: &GlyphRun) -> Bounds {
     Bounds::new(bounds)
 }
 
-fn layer_bounds(layer: &Layer, parent_render_scale: f32) -> Bounds {
+pub(crate) fn layer_bounds(layer: &Layer, parent_render_scale: f32) -> Bounds {
     let render_scale = parent_render_scale * quantize_scale_step(transform_scale(layer.transform));
     let mut bounds = Bounds::Empty;
     let mut spread = 0.0f32;

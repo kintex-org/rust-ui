@@ -13,6 +13,7 @@ use rui_core::scene::{
     Blur, Clip, GlyphRun, Image, ImagePrimitive, ImageSource, Layer, LayerId, LineCap, LineJoin,
     PathCommand, PathPrimitive, PositionedGlyph, Scene, SceneItem, Shadow, Stroke,
 };
+use rui_core::scene::{Surface, SurfaceId};
 use rui_core::traits::{FontId, GlyphBitmap, GlyphFormat, WindowId};
 use rui_render::wgpu::{
     BufferDescriptor, BufferUsages, CommandEncoderDescriptor, Extent3d, MapMode, PollType,
@@ -315,4 +316,175 @@ fn random_changes_match_full_redraws() {
         partial_frames * 5 > frames,
         "only {partial_frames} of {frames} frames were partial"
     );
+}
+
+/// Static text of four glyphs at `x`, `y`.
+fn text_run(x: f32, y: f32) -> SceneItem {
+    SceneItem::GlyphRun(GlyphRun {
+        font: FontId(0),
+        font_size: 12.0,
+        color: Rgba::BLACK,
+        glyphs: (0..4)
+            .map(|index| PositionedGlyph {
+                glyph_id: 1,
+                x: x + index as f32 * 8.0,
+                y,
+                advance: 8.0,
+                cluster: index,
+            })
+            .collect(),
+    })
+}
+
+fn text_with_glyph() -> DummyText {
+    DummyText::new().with_glyph(
+        1,
+        GlyphBitmap {
+            width: 7,
+            height: 9,
+            left: 0,
+            top: -9,
+            data: (0..63).map(|value| value * 4).collect(),
+            advance: 8.0,
+            format: GlyphFormat::Grayscale,
+        },
+    )
+}
+
+/// Compares one partial frame with a full redraw of a fresh window.
+fn expect_same_as_full(
+    renderer: &mut WgpuRenderer,
+    window: WindowId,
+    scene: &Scene,
+    text: &mut DummyText,
+    label: &str,
+) -> f32 {
+    let partial = draw(renderer, window, scene, 1.0, false, text);
+    let share = renderer.redrawn_share();
+    let fresh = WindowId(5000 + window.0);
+    let full = draw(renderer, fresh, scene, 1.0, false, text);
+    rui_core::traits::Renderer::window_closed(renderer, fresh);
+    let differs = full
+        .chunks(4)
+        .zip(partial.chunks(4))
+        .position(|(full, partial)| full != partial);
+    if let Some(index) = differs {
+        let width = SIZE as usize;
+        panic!(
+            "{label}: pixel ({}, {}) is {:?} instead of {:?} (redrawn share {share})",
+            index % width,
+            index / width,
+            &partial[index * 4..][..4],
+            &full[index * 4..][..4],
+        );
+    }
+    share
+}
+
+#[test]
+fn long_partial_sequences_match_full_redraws() {
+    // More frames than the forced full plan interval: static glyphs and
+    // images outside the damage must survive every partial frame.
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let mut text = text_with_glyph();
+    let image = Arc::new(Image::new(
+        4,
+        4,
+        (0..64).map(|value| (value * 3) | 1).collect(),
+    ));
+    let window = WindowId(77);
+    let mut root = Layer::new(LayerId::ROOT);
+    root.items
+        .push(SceneItem::Quad(quad(0.0, 0.0, SIZE, SIZE, Rgba::WHITE)));
+    for index in 0..6 {
+        root.items.push(text_run(8.0 + index as f32 * 24.0, 20.0));
+        root.items.push(text_run(8.0 + index as f32 * 24.0, 140.0));
+    }
+    root.items.push(SceneItem::Image(ImagePrimitive {
+        rect: Rect::new(120.0, 60.0, 16.0, 16.0),
+        radii: Corners::ZERO,
+        source: ImageSource::Rgba(image),
+        fit: rui_style::ObjectFit::Fill,
+        tint: None,
+    }));
+    root.items
+        .push(SceneItem::Quad(quad(0.0, 60.0, 10.0, 10.0, Rgba::BLACK)));
+    let moving = root.items.len() - 1;
+    let mut partial_frames = 0;
+    for step in 0..140 {
+        let x = (step % 100) as f32;
+        if let Some(SceneItem::Quad(quad)) = root.items.get_mut(moving) {
+            quad.rect.origin.x = x;
+        }
+        let mut scene = Scene::new();
+        scene.push_layer(root.clone());
+        let share = expect_same_as_full(
+            &mut renderer,
+            window,
+            &scene,
+            &mut text,
+            &format!("step {step}"),
+        );
+        partial_frames += u64::from(share < 1.0);
+    }
+    assert!(partial_frames > 100, "only {partial_frames} partial frames");
+    rui_core::traits::Renderer::window_closed(&mut renderer, window);
+}
+
+#[test]
+fn surfaces_still_force_full_redraws() {
+    // The renderer cannot compare external textures, so a scene with a
+    // surface keeps drawing fully even when only a small quad moves.
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let mut text = text_with_glyph();
+    let device = renderer.device().clone();
+    let texture = device.create_texture(&TextureDescriptor {
+        label: None,
+        size: Extent3d {
+            width: 8,
+            height: 8,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let id = SurfaceId(4242);
+    expect_ok(renderer.register_surface(id, Arc::new(texture)));
+    let window = WindowId(78);
+    let mut root = Layer::new(LayerId::ROOT);
+    root.items
+        .push(SceneItem::Quad(quad(0.0, 0.0, SIZE, SIZE, Rgba::WHITE)));
+    root.items.push(SceneItem::Surface(Surface {
+        id,
+        rect: Rect::new(100.0, 100.0, 8.0, 8.0),
+        radii: Corners::ZERO,
+        opacity: 1.0,
+    }));
+    root.items
+        .push(SceneItem::Quad(quad(0.0, 40.0, 10.0, 10.0, Rgba::BLACK)));
+    let moving = root.items.len() - 1;
+    for step in 0..6 {
+        if let Some(SceneItem::Quad(quad)) = root.items.get_mut(moving) {
+            quad.rect.origin.x = step as f32;
+        }
+        let mut scene = Scene::new();
+        scene.push_layer(root.clone());
+        let _ = draw(&mut renderer, window, &scene, 1.0, false, &mut text);
+        assert_eq!(
+            renderer.redrawn_share(),
+            1.0,
+            "step {step} must redraw fully with a surface in the scene"
+        );
+    }
+    assert!(renderer.remove_surface(id));
+    rui_core::traits::Renderer::window_closed(&mut renderer, window);
 }

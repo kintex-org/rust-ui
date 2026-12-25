@@ -41,8 +41,9 @@ pub(crate) struct FrameInputs {
     pub(crate) width_px: u32,
     pub(crate) height_px: u32,
     pub(crate) scale: f32,
-    /// Hash of the images drawn; an image can finish loading or be evicted
-    /// without a change to the scene.
+    /// Version of the image availability; an image can finish loading or be
+    /// evicted without a change to the scene. Counted before planning, not
+    /// hashed from the planned images.
     pub(crate) images: u64,
     /// Whether the frame shows textures of the application, whose content the
     /// renderer cannot compare.
