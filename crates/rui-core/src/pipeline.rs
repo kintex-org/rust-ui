@@ -324,6 +324,10 @@ pub(crate) struct RootState {
     set: Rc<FastSet<NodeId>>,
     /// Tree structure revision the cached list was built at.
     ids_revision: u64,
+    /// Nodes whose `repainted_last_frame` flag is set. The next painted frame
+    /// resets the flags of the nodes it does not repaint from this set, so
+    /// neither frame walks the whole subtree for the bookkeeping.
+    repainted: FastSet<NodeId>,
 }
 
 struct LayoutNodeState {
@@ -783,9 +787,11 @@ fn frame_root_inner(
         None
     };
 
-    let any_dirty = subtree_ids.iter().any(|id| {
-        tree.node(*id)
-            .is_some_and(|node| !node.dirty.is_empty() || node.paint_subtree_dirty)
+    let any_dirty = tree.dirty_nodes.iter().any(|id| {
+        subtree_set.contains(id)
+            && tree
+                .node(*id)
+                .is_some_and(|node| !node.dirty.is_empty() || node.paint_subtree_dirty)
     });
     let animations_running = state
         .animations
@@ -825,7 +831,10 @@ fn frame_root_inner(
     // stale and `needs_frame()` would never return to idle.
     if !changed && !animations_running && !state.animations_active {
         #[cfg(debug_assertions)]
-        debug_check_subtree_cache(tree, root, subtree_ids.as_slice());
+        {
+            debug_check_subtree_cache(tree, root, subtree_ids.as_slice());
+            debug_check_dirty_list(tree);
+        }
         return FrameOutput {
             scene: state.scene.clone().unwrap_or_default(),
             a11y: AccessUpdate::default(),
@@ -908,8 +917,14 @@ fn frame_root_inner(
         }
 
         if pass == 1 {
-            let (wakeup, settled) =
-                step_animations(tree, state, &subtree_ids, only_animations, now);
+            let (wakeup, settled) = step_animations(
+                tree,
+                state,
+                &subtree_ids,
+                &subtree_set,
+                only_animations,
+                now,
+            );
             anim_wakeup = wakeup;
             transform_settled = settled;
             presence_warmup_cleared = process_presence_exits(tree, state, now);
@@ -921,13 +936,14 @@ fn frame_root_inner(
             || has_orphans
             || state.last_size != Some(size)
             || state.last_scale != Some(scale)
-            || subtree_ids.iter().any(|id| {
-                tree.node(*id).is_some_and(|node| {
-                    node.layout_style_dirty
-                        || node
-                            .dirty
-                            .intersects(DirtyFlags::LAYOUT | DirtyFlags::CHILDREN)
-                })
+            || tree.dirty_nodes.iter().any(|id| {
+                subtree_set.contains(id)
+                    && tree.node(*id).is_some_and(|node| {
+                        node.layout_style_dirty
+                            || node
+                                .dirty
+                                .intersects(DirtyFlags::LAYOUT | DirtyFlags::CHILDREN)
+                    })
             });
 
         layout_ran |= layout_dirty;
@@ -1124,13 +1140,17 @@ fn frame_root_inner(
             for id in fragment_changes {
                 tree.mark_node_dirty(id, DirtyFlags::PAINT | DirtyFlags::ACCESS);
             }
-            for id in subtree_ids.iter() {
-                if let Some(node) = tree.node_mut(*id) {
-                    node.dirty = node
-                        .dirty
-                        .difference(DirtyFlags::LAYOUT | DirtyFlags::CHILDREN);
-                    node.layout_style_dirty = false;
-                }
+            // Only nodes carrying dirty state can hold these flags, so the
+            // dirty list replaces the walk over the whole subtree.
+            let layout_dirty_nodes: Vec<NodeId> = tree
+                .dirty_nodes
+                .iter()
+                .filter(|id| subtree_set.contains(*id))
+                .copied()
+                .collect();
+            for id in layout_dirty_nodes {
+                tree.remove_dirty_flags(id, DirtyFlags::LAYOUT | DirtyFlags::CHILDREN);
+                tree.set_layout_style_dirty(id, false);
             }
             state.last_size = Some(size);
             state.last_scale = Some(scale);
@@ -1190,7 +1210,7 @@ fn frame_root_inner(
             state.published_scroll_revision = tree.scroll_revision();
             structure_changed = false;
         }
-        tree.publish_metrics(&subtree_ids);
+        tree.publish_metrics(&subtree_set);
 
         // Flush effects scheduled by the signal updates, then apply any requests
         // they produced (child updates, invalidations, focus, scroll). This is
@@ -1257,13 +1277,14 @@ fn frame_root_inner(
         }
 
         // Check whether this pass produced new style or layout work.
-        let has_style_or_layout_work = subtree_ids.iter().any(|id| {
-            tree.node(*id).is_some_and(|node| {
-                node.layout_style_dirty
-                    || node
-                        .dirty
-                        .intersects(DirtyFlags::STYLE | DirtyFlags::LAYOUT | DirtyFlags::CHILDREN)
-            })
+        let has_style_or_layout_work = tree.dirty_nodes.iter().any(|id| {
+            subtree_set.contains(id)
+                && tree.node(*id).is_some_and(|node| {
+                    node.layout_style_dirty
+                        || node.dirty.intersects(
+                            DirtyFlags::STYLE | DirtyFlags::LAYOUT | DirtyFlags::CHILDREN,
+                        )
+                })
         });
         let has_pending_requests = {
             let shared = tree.shared.borrow();
@@ -1298,7 +1319,7 @@ fn frame_root_inner(
         state,
         services.text,
         scale,
-        &subtree_ids,
+        &subtree_set,
         &mut paint_bounds,
     );
 
@@ -1308,22 +1329,28 @@ fn frame_root_inner(
     }
 
     let paint_dirty = state.scene.is_none()
-        || subtree_ids.iter().any(|id| {
-            tree.node(*id).is_some_and(|node| {
-                node.dirty.intersects(DirtyFlags::PAINT) || node.paint_subtree_dirty
-            })
+        || tree.dirty_nodes.iter().any(|id| {
+            subtree_set.contains(id)
+                && tree.node(*id).is_some_and(|node| {
+                    node.dirty.intersects(DirtyFlags::PAINT) || node.paint_subtree_dirty
+                })
         });
     let scene = if paint_dirty {
         prepare_editors(tree, state, services.text, &subtree_ids, scale);
         let mut cache = std::mem::take(&mut tree.pipeline.paint);
         // Drop cached output of every paint-dirty node before painting, even
         // when the node is culled or clipped out this frame, so a stale entry
-        // cannot reappear when it scrolls or switches back into view.
-        cache.retain(|id, _| {
-            tree.node(*id).is_some_and(|node| {
-                !(node.dirty.intersects(DirtyFlags::PAINT) || node.paint_subtree_dirty)
-            })
-        });
+        // cannot reappear when it scrolls or switches back into view. Only
+        // dirty nodes can hold paint-dirty entries.
+        for id in tree.dirty_nodes.iter() {
+            let drop = match tree.node(*id) {
+                Some(node) => node.dirty.intersects(DirtyFlags::PAINT) || node.paint_subtree_dirty,
+                None => true,
+            };
+            if drop {
+                cache.remove(id);
+            }
+        }
         // Drop the memoized bounds of the same nodes for the same reason.
         paint_bounds.drop_dirty(tree);
         let mut root_layer = Layer::new(LayerId::ROOT);
@@ -1380,14 +1407,35 @@ fn frame_root_inner(
         }
         let mut scene = Scene::new();
         scene.push_layer(root_layer);
-        for id in subtree_ids.iter() {
-            if let Some(node) = tree.node_mut(*id) {
-                node.repainted_last_frame =
-                    node.paint_subtree_dirty || node.dirty.intersects(DirtyFlags::PAINT);
-                node.dirty = node.dirty.difference(DirtyFlags::PAINT);
-                node.paint_subtree_dirty = false;
+        // The nodes repainted this frame are exactly the dirty nodes of this
+        // root whose paint state was set when the paint ran. Nodes that
+        // repainted last frame but not this one are reset from the remembered
+        // set, so neither direction walks the whole subtree.
+        let mut repainted_now: FastSet<NodeId> = FastSet::default();
+        for id in tree.dirty_nodes.iter() {
+            if !subtree_set.contains(id) {
+                continue;
+            }
+            let repainted = tree.node(*id).is_some_and(|node| {
+                node.paint_subtree_dirty || node.dirty.intersects(DirtyFlags::PAINT)
+            });
+            if repainted {
+                repainted_now.insert(*id);
             }
         }
+        for id in state.repainted.difference(&repainted_now) {
+            if let Some(node) = tree.node_mut(*id) {
+                node.repainted_last_frame = false;
+            }
+        }
+        for id in &repainted_now {
+            if let Some(node) = tree.node_mut(*id) {
+                node.repainted_last_frame = true;
+            }
+            tree.remove_dirty_flags(*id, DirtyFlags::PAINT);
+            tree.set_paint_subtree_dirty(*id, false);
+        }
+        state.repainted = repainted_now;
         tree.pipeline.paint = cache;
         state.scene = Some(scene.clone());
         // A scroll request applied after the loop's publish (or a structure
@@ -1440,9 +1488,11 @@ fn frame_root_inner(
         && tree.scroll_revision() == start_scroll_revision
         && state.access_removed.is_empty()
         && tree.pipeline.orphan_access_removals.is_empty()
-        && !subtree_ids.iter().any(|id| {
-            tree.node(*id)
-                .is_some_and(|node| node.dirty.intersects(DirtyFlags::ACCESS))
+        && !tree.dirty_nodes.iter().any(|id| {
+            subtree_set.contains(id)
+                && tree
+                    .node(*id)
+                    .is_some_and(|node| node.dirty.intersects(DirtyFlags::ACCESS))
         });
     let a11y = if access_unchanged {
         AccessUpdate::default()
@@ -1456,7 +1506,10 @@ fn frame_root_inner(
         tree.force_frame = false;
     }
     #[cfg(debug_assertions)]
-    debug_check_subtree_cache(tree, root, subtree_ids.as_slice());
+    {
+        debug_check_subtree_cache(tree, root, subtree_ids.as_slice());
+        debug_check_dirty_list(tree);
+    }
     FrameOutput {
         scene,
         a11y,
@@ -1479,6 +1532,28 @@ fn debug_check_subtree_cache(tree: &UiTree, root: NodeId, ids: &[NodeId]) {
     );
 }
 
+/// Verifies in debug builds that the dirty list holds exactly the nodes
+/// carrying dirty state, so a write that bypasses the membership-maintaining
+/// methods fails loudly in the test suite.
+#[cfg(debug_assertions)]
+fn debug_check_dirty_list(tree: &UiTree) {
+    for node in tree.nodes.iter().flatten() {
+        let listed = tree.dirty_nodes.contains(&node.id);
+        let dirty = !node.dirty.is_empty() || node.paint_subtree_dirty || node.layout_style_dirty;
+        debug_assert_eq!(
+            listed, dirty,
+            "dirty list membership diverged for node {:?}",
+            node.id
+        );
+    }
+    for id in &tree.dirty_nodes {
+        debug_assert!(
+            tree.node(*id).is_some(),
+            "dirty list holds the dead node {id:?}"
+        );
+    }
+}
+
 /// Advances all running animations by sampling them at `now`.
 ///
 /// For each node in the subtree this detects changed transition targets in the
@@ -1495,6 +1570,7 @@ fn step_animations(
     tree: &mut UiTree,
     state: &mut RootState,
     subtree_ids: &[NodeId],
+    subtree_set: &FastSet<NodeId>,
     only_known: bool,
     now: Instant,
 ) -> (Option<Instant>, bool) {
@@ -1504,12 +1580,26 @@ fn step_animations(
     let mut transform_settled = false;
     let mut to_remove = Vec::new();
 
-    for &id in subtree_ids {
-        // Every shown node with a transition or an animation got its state in
-        // the frame that resolved its style.
-        if only_known && !state.animations.contains_key(&id) {
-            continue;
-        }
+    // An animation-only frame only samples nodes with animation state, so it
+    // iterates those entries instead of the whole subtree. A full frame walks
+    // the subtree to detect changed transition targets on every node.
+    let known: Vec<NodeId> = if only_known {
+        state
+            .animations
+            .keys()
+            .filter(|id| subtree_set.contains(*id))
+            .copied()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let (first, second): (&[NodeId], &[NodeId]) = if only_known {
+        (&known, &[])
+    } else {
+        (&[], subtree_ids)
+    };
+
+    for &id in first.iter().chain(second.iter()) {
         let Some(node) = tree.node(id) else {
             continue;
         };
@@ -1746,11 +1836,12 @@ fn inherited_foreground_animating(
 fn mark_subtree_paint_dirty(tree: &mut UiTree, id: NodeId) {
     let mut stack = vec![id];
     while let Some(current) = stack.pop() {
-        let Some(node) = tree.node_mut(current) else {
+        let Some(node) = tree.node(current) else {
             continue;
         };
-        node.paint_subtree_dirty = true;
-        stack.extend(node.children().iter().copied());
+        let children: Vec<NodeId> = node.children().to_vec();
+        tree.set_paint_subtree_dirty(current, true);
+        stack.extend(children);
     }
 }
 
@@ -2055,9 +2146,7 @@ fn update_access(
         update.remove(id);
     }
     for id in subtree_ids {
-        if let Some(node) = tree.node_mut(*id) {
-            node.dirty = node.dirty.difference(DirtyFlags::ACCESS);
-        }
+        tree.remove_dirty_flags(*id, DirtyFlags::ACCESS);
     }
     for id in state.access_removed.drain(..) {
         update.remove(id);
@@ -2132,8 +2221,8 @@ fn resolve_style_tree(
                 node_mut.computed_style = Rc::new(new_style);
             }
         }
-        if dirty_style && let Some(node_mut) = tree.node_mut(id) {
-            node_mut.dirty = node_mut.dirty.difference(DirtyFlags::STYLE);
+        if dirty_style {
+            tree.remove_dirty_flags(id, DirtyFlags::STYLE);
         }
         resolve_child_styles(tree, id, child_trigger, group_hover, hidden, ctx);
         return;
@@ -2191,6 +2280,10 @@ fn resolve_style_tree(
             let reset_y = old_style.overflow_y != rui_style::Overflow::Visible
                 && new_style.overflow_y == rui_style::Overflow::Visible;
             child_trigger = inheritable_changed(&old_style, &new_style);
+            let mut flags = DirtyFlags::PAINT;
+            if layout_changed {
+                flags = flags.union(DirtyFlags::LAYOUT | DirtyFlags::ACCESS);
+            }
             if let Some(node_mut) = tree.node_mut(id) {
                 node_mut.computed_style = Rc::new(new_style);
                 if was_sticky && !is_sticky {
@@ -2202,21 +2295,15 @@ fn resolve_style_tree(
                 if reset_y {
                     node_mut.scroll_offset.y = 0.0;
                 }
-                let mut flags = DirtyFlags::PAINT;
-                if layout_changed {
-                    flags = flags.union(DirtyFlags::LAYOUT | DirtyFlags::ACCESS);
-                    node_mut.layout_style_dirty = true;
-                }
-                node_mut.dirty = node_mut.dirty.union(flags);
             }
             if layout_changed {
+                tree.set_layout_style_dirty(id, true);
                 tree.mark_rich_text_ancestor_layout_dirty(id);
             }
+            tree.add_dirty_flags(id, flags);
             tree.mark_paint_ancestors(id);
         }
-        if let Some(node_mut) = tree.node_mut(id) {
-            node_mut.dirty = node_mut.dirty.difference(DirtyFlags::STYLE);
-        }
+        tree.remove_dirty_flags(id, DirtyFlags::STYLE);
         let child_group_hover = group_hover || (in_hover_chain && is_group);
         resolve_child_styles(tree, id, child_trigger, child_group_hover, hidden, ctx);
     } else {
@@ -2385,8 +2472,8 @@ impl LayoutSync<'_> {
             if let Some(state) = stored {
                 state.synced = style;
             }
-            if style_dirty && let Some(node) = self.tree.node_mut(id) {
-                node.layout_style_dirty = false;
+            if style_dirty {
+                self.tree.set_layout_style_dirty(id, false);
             }
             if measured && layout_dirty {
                 self.engine.mark_dirty(existing);
@@ -2409,9 +2496,7 @@ impl LayoutSync<'_> {
             if replaced {
                 self.engine.mark_replaced(created, true);
             }
-            if let Some(node) = self.tree.node_mut(id) {
-                node.layout_style_dirty = false;
-            }
+            self.tree.set_layout_style_dirty(id, false);
             created
         };
         if self
@@ -3335,10 +3420,18 @@ fn refresh_canvas_draws(
     state: &mut RootState,
     text: &mut dyn TextSystem,
     scale: f32,
-    subtree_ids: &[NodeId],
+    subtree_set: &FastSet<NodeId>,
     paint_bounds: &mut PaintBounds,
 ) {
-    for id in subtree_ids {
+    // Only canvas nodes can redraw, so the canvas list replaces the walk over
+    // the whole subtree.
+    let canvas_ids: Vec<NodeId> = tree
+        .canvas_nodes
+        .iter()
+        .filter(|id| subtree_set.contains(*id))
+        .copied()
+        .collect();
+    for id in canvas_ids.iter() {
         let extracted = tree.node(*id).and_then(|node| match &node.kind {
             NodeKind::Canvas(draw) if node.computed_style.display != Display::None => {
                 Some((draw.clone(), node.layout_content_size))
@@ -3909,16 +4002,22 @@ impl PaintBounds {
     /// Drops the cached bounds of every node that is gone or paint-dirty, so
     /// a stale entry cannot reappear when the node scrolls or switches back
     /// into view. Mirrors the drop of cached paint output before the paint
-    /// phase and uses the same dirty signal as [`paint_node`].
+    /// phase and uses the same dirty signal as [`paint_node`]. Only dirty
+    /// nodes can hold paint-dirty entries; dead nodes never match a stored
+    /// identifier because slots store the full id with its generation.
     fn drop_dirty(&mut self, tree: &UiTree) {
-        for entry in self.local.iter_mut() {
-            let drop = match entry {
-                Some((id, _, _)) => tree.node(*id).is_none_or(|node| {
-                    node.dirty.intersects(DirtyFlags::PAINT) || node.paint_subtree_dirty
-                }),
-                None => false,
+        for id in &tree.dirty_nodes {
+            let drop = match tree.node(*id) {
+                Some(node) => node.dirty.intersects(DirtyFlags::PAINT) || node.paint_subtree_dirty,
+                None => true,
             };
-            if drop {
+            if !drop {
+                continue;
+            }
+            let slot = Self::slot(*id);
+            if let Some(entry) = self.local.get_mut(slot)
+                && entry.as_ref().is_some_and(|(stored, _, _)| stored == id)
+            {
                 *entry = None;
             }
         }
@@ -6423,6 +6522,43 @@ mod tests {
             before,
             "a resting frame collects no subtree, overlay root included"
         );
+    }
+
+    #[test]
+    fn dirty_list_tracks_flag_writes() {
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div().child(crate::view::text("a")));
+        let child = tree.node(root).unwrap().children()[0];
+        assert!(
+            tree.dirty_nodes.contains(&child),
+            "a fresh node starts dirty"
+        );
+        let mut layout = CountingLayout::default();
+        let mut text_sys = MonoText::default();
+        stub_frame(&mut tree, &mut layout, &mut text_sys);
+        stub_frame(&mut tree, &mut layout, &mut text_sys);
+        assert!(
+            tree.dirty_nodes.is_empty(),
+            "a settled tree holds no dirty nodes"
+        );
+        tree.mark_node_dirty(child, DirtyFlags::STYLE);
+        assert!(
+            tree.dirty_nodes.contains(&child),
+            "marking a clean node enters the list"
+        );
+        tree.remove_dirty_flags(child, DirtyFlags::STYLE);
+        assert!(
+            !tree.dirty_nodes.contains(&child),
+            "clearing the last flag leaves the list"
+        );
+        tree.set_paint_subtree_dirty(child, true);
+        assert!(tree.dirty_nodes.contains(&child));
+        tree.set_paint_subtree_dirty(child, false);
+        assert!(!tree.dirty_nodes.contains(&child));
+        tree.set_layout_style_dirty(child, true);
+        assert!(tree.dirty_nodes.contains(&child));
+        tree.set_layout_style_dirty(child, false);
+        assert!(!tree.dirty_nodes.contains(&child));
     }
 
     /// Layout engine that only tracks which nodes are alive. Every node fills
