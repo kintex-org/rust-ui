@@ -2723,3 +2723,164 @@ fn remounting_a_measured_list_releases_its_row_signals() {
     handle.scroll_to_index(3, ScrollAlign::Nearest);
     handle.scroll_to_end();
 }
+
+#[test]
+fn insertion_above_the_viewport_does_not_start_layout_motion() {
+    let items = signal((0_usize..100).collect::<Vec<_>>());
+    let row_motion_class = rui_style::parse_class(
+        "transition-layout duration-100 ease-linear",
+        &rui_style::Theme::default(),
+    )
+    .expect("transition-layout parses");
+    let Some(mut app) = make_app({
+        let container_class = style_class(|s| {
+            s.prop(StyleProp::Width(Length::Px(400.0)))
+                .prop(StyleProp::Height(Length::Px(300.0)))
+        });
+        VirtualList::new(
+            items,
+            |item| *item,
+            move |item, _index| {
+                div()
+                    .class(style_class(|s| s.prop(StyleProp::Height(Length::Px(24.0)))))
+                    .child(text(format!("Row {item}")))
+            },
+        )
+        .row_height(24.0)
+        .overscan(2)
+        .row_class(row_motion_class)
+        .class(container_class)
+    }) else {
+        return;
+    };
+    settle(&mut app);
+
+    let container = container_node(&app);
+    app.tree()
+        .handle()
+        .scroll_to(container, Point::new(0.0, 50.0 * 24.0 + 8.0));
+    settle(&mut app);
+
+    let anchor = row_with_index(&app, 50).expect("anchor row mounted");
+    assert!(
+        app.tree().node(anchor).is_some_and(|node| {
+            node.computed_style()
+                .transition
+                .properties
+                .contains(rui_style::TransitionProperties::LAYOUT)
+        }),
+        "the row wrapper carries the layout motion class"
+    );
+    let before = app.tree().visual_bounds(anchor).expect("anchor bounds");
+
+    // Insert ten rows above the viewport, one frame at a time: the anchor
+    // correction moves the layout bounds and the scroll offset together, so
+    // no frame may start a layout motion or move the anchor's painted
+    // position.
+    let mut inserted: Vec<usize> = (1000..1010).collect();
+    inserted.extend(items.get());
+    items.set(inserted);
+    for step in 0..8 {
+        let _ = app
+            .advance_time(Duration::from_millis(16))
+            .expect("pump frame");
+        assert!(
+            app.tree().animations_idle(),
+            "frame {step} started a layout motion"
+        );
+        if let Some(bounds) = app.tree().visual_bounds(anchor) {
+            assert!(
+                (bounds.origin.y - before.origin.y).abs() <= 1.0,
+                "frame {step} moved the anchor from {} to {}",
+                before.origin.y,
+                bounds.origin.y
+            );
+        }
+        if !app.needs_frame() {
+            break;
+        }
+    }
+    settle(&mut app);
+    assert!(!app.needs_frame());
+    assert!(app.tree().animations_idle());
+}
+
+#[test]
+fn reorder_with_keep_offset_animates_rows() {
+    let items = signal((0_usize..20).collect::<Vec<_>>());
+    let row_motion_class = rui_style::parse_class(
+        "transition-layout duration-100 ease-linear",
+        &rui_style::Theme::default(),
+    )
+    .expect("transition-layout parses");
+    let Some(mut app) = make_app({
+        let container_class = style_class(|s| {
+            s.prop(StyleProp::Width(Length::Px(400.0)))
+                .prop(StyleProp::Height(Length::Px(300.0)))
+        });
+        VirtualList::new(
+            items,
+            |item| *item,
+            move |item, _index| {
+                div()
+                    .class(style_class(|s| s.prop(StyleProp::Height(Length::Px(24.0)))))
+                    .child(text(format!("Row {item}")))
+            },
+        )
+        .row_height(24.0)
+        .overscan(2)
+        .keep_offset(true)
+        .row_class(row_motion_class)
+        .class(container_class)
+    }) else {
+        return;
+    };
+    settle(&mut app);
+
+    // Swap the first two rows: row 0 moves down one slot, row 1 moves up.
+    let first = row_with_index(&app, 0).expect("row 0 mounted");
+    let second = row_with_index(&app, 1).expect("row 1 mounted");
+    for row in [first, second] {
+        assert!(
+            app.tree().node(row).is_some_and(|node| {
+                node.computed_style()
+                    .transition
+                    .properties
+                    .contains(rui_style::TransitionProperties::LAYOUT)
+            }),
+            "the row wrapper carries the layout motion class"
+        );
+    }
+    let first_before = app.tree().visual_bounds(first).expect("bounds").origin.y;
+    let second_before = app.tree().visual_bounds(second).expect("bounds").origin.y;
+
+    items.update(|items| items.swap(0, 1));
+    // The motion starts at the old positions in the same frame.
+    pump(&mut app);
+    assert!(
+        (app.tree().visual_bounds(first).expect("bounds").origin.y - first_before).abs() < 0.5,
+        "row 0 starts at its old slot"
+    );
+    assert!(!app.tree().animations_idle(), "the reorder animates");
+
+    // Mid-flight the row travels towards its new slot.
+    app.advance_time(Duration::from_millis(48))
+        .expect("pump frame");
+    let first_mid = app.tree().visual_bounds(first).expect("bounds").origin.y;
+    assert!(
+        first_mid > first_before && first_mid < second_before,
+        "row 0 travels down, got {first_mid}"
+    );
+
+    settle(&mut app);
+    assert!(
+        (app.tree().visual_bounds(first).expect("bounds").origin.y - second_before).abs() < 0.5,
+        "row 0 ends at row 1's old slot"
+    );
+    assert!(
+        (app.tree().visual_bounds(second).expect("bounds").origin.y - first_before).abs() < 0.5,
+        "row 1 ends at row 0's old slot"
+    );
+    assert!(!app.needs_frame());
+    assert!(app.tree().animations_idle());
+}
