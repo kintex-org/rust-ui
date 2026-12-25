@@ -6760,21 +6760,49 @@ impl UiTree {
     /// Re-runs the hover hit test at the last known pointer position after a
     /// frame. Layout or scroll changes can move nodes under a stationary
     /// pointer; without this, hover would stay on the old node until the mouse
-    /// moves again.
-    fn refresh_hover_after_frame(&mut self) {
+    /// moves again. Returns whether the hovered node changed so the caller can
+    /// recompute the frame's cursor from the new layout.
+    fn refresh_hover_after_frame(&mut self) -> bool {
         let Some(position) = self.last_pointer else {
-            return;
+            return false;
         };
         // Skip while a pointer is captured or pressed: hover is suppressed
         // during drags and captures.
         if self.pointer_capture.is_some() || self.pressed.is_some() {
-            return;
+            return false;
         }
         let target = self.hit_test(position);
-        if target != self.hovered {
+        let previous = self.hovered;
+        if target != previous {
             let input = synthetic_input();
             self.update_hover(target, &input);
         }
+        self.hovered != previous
+    }
+
+    /// Returns the hovered node when it lies below a root framed by this call.
+    /// `None` selects the first document root and the overlay root used by
+    /// `frame`. Physical `parent` links make portal content belong to the
+    /// overlay root rather than its logical parent.
+    fn hovered_in_framed_root(&self, root: Option<NodeId>) -> Option<NodeId> {
+        self.hovered.filter(|hovered| {
+            let mut current = Some(*hovered);
+            let mut guard = 0_usize;
+            while let Some(id) = current {
+                if root == Some(id)
+                    || (root.is_none()
+                        && (self.roots.first() == Some(&id) || self.overlay_root == Some(id)))
+                {
+                    return true;
+                }
+                guard += 1;
+                if guard > self.nodes.len() + 1 {
+                    return false;
+                }
+                current = self.node(id).and_then(|node| node.parent);
+            }
+            false
+        })
     }
 
     fn update_hover(&mut self, target: Option<NodeId>, input: &InputEvent) -> bool {
@@ -7547,8 +7575,11 @@ impl UiTree {
         scale: f32,
         now: Instant,
     ) -> FrameOutput {
-        let output = crate::pipeline::run_frame(self, services, size, scale, now);
-        self.refresh_hover_after_frame();
+        let mut output = crate::pipeline::run_frame(self, services, size, scale, now);
+        if self.refresh_hover_after_frame() {
+            let hovered = self.hovered_in_framed_root(None);
+            output.cursor = crate::pipeline::hovered_cursor(self, hovered);
+        }
         self.finish_selection_frame();
         crate::scene::prune_image_load_states();
         output
@@ -7577,8 +7608,12 @@ impl UiTree {
         scale: f32,
         now: Instant,
     ) -> FrameOutput {
-        let output = crate::pipeline::run_frame_root(self, Some(root), services, size, scale, now);
-        self.refresh_hover_after_frame();
+        let mut output =
+            crate::pipeline::run_frame_root(self, Some(root), services, size, scale, now);
+        if self.refresh_hover_after_frame() {
+            let hovered = self.hovered_in_framed_root(Some(root));
+            output.cursor = crate::pipeline::hovered_cursor(self, hovered);
+        }
         self.finish_selection_frame();
         crate::scene::prune_image_load_states();
         output

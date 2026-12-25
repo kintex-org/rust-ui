@@ -23,8 +23,8 @@ use rui_core::overlay::Portal;
 use rui_core::reactive::{Owner, effect, on_cleanup, provide_context, signal, use_context};
 use rui_core::scene::{Brush, Clip, GlyphRun, LayerId, PositionedGlyph, Quad, SceneItem};
 use rui_core::traits::{
-    Affinity, AvailableSpace, FontId, GlyphBitmap, GlyphRasterRequest, LayoutEngine, LayoutId,
-    LayoutOutput, LineMetrics, MeasureInput, NodeLayout, ParagraphStyle, SystemSettings,
+    Affinity, AvailableSpace, Cursor, FontId, GlyphBitmap, GlyphRasterRequest, LayoutEngine,
+    LayoutId, LayoutOutput, LineMetrics, MeasureInput, NodeLayout, ParagraphStyle, SystemSettings,
     TextDecorationLine, TextEditor, TextError, TextHit, TextLayout, TextSpan, TextSystem,
     WindowCommand,
 };
@@ -2523,6 +2523,174 @@ fn removing_the_hovered_node_keeps_the_hover_on_the_surviving_ancestor() {
         *log.borrow(),
         vec![String::from("leave:outer")],
         "the surviving ancestor still receives its PointerLeave"
+    );
+}
+
+#[test]
+fn replacing_the_hovered_node_keeps_its_cursor_in_the_same_frame() {
+    let version = signal(0_u32);
+    let child_ref = NodeRef::new();
+    let child = child_ref.clone();
+    let mut tree = UiTree::new();
+    tree.mount_view(div().class(cls("size-full")).child(move || {
+        let _ = version.get();
+        div()
+            .class(cls("size-full cursor-pointer"))
+            .node_ref(child.clone())
+    }));
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    let size = Size::new(200.0, 200.0);
+    frame_size(&mut tree, &mut layout, &mut text, size);
+    let first = child_ref.id().expect("first child");
+
+    tree.handle_event(pointer(PointerPhase::Move, 50.0, 50.0));
+    assert_eq!(
+        frame_size(&mut tree, &mut layout, &mut text, size).cursor,
+        Cursor::Pointer
+    );
+
+    version.set(1);
+    let output = frame_size(&mut tree, &mut layout, &mut text, size);
+    let second = child_ref.id().expect("replacement child");
+    assert_ne!(first, second);
+    assert_eq!(output.cursor, Cursor::Pointer);
+    assert_eq!(
+        frame_size(&mut tree, &mut layout, &mut text, size).cursor,
+        Cursor::Pointer
+    );
+}
+
+#[test]
+fn replacing_the_hovered_node_with_a_default_cursor_updates_in_the_same_frame() {
+    let version = signal(0_u32);
+    let child_ref = NodeRef::new();
+    let child = child_ref.clone();
+    let mut tree = UiTree::new();
+    tree.mount_view(div().class(cls("size-full")).child(move || {
+        let class = if version.get() == 0 {
+            "size-full cursor-pointer"
+        } else {
+            "size-full"
+        };
+        div().class(cls(class)).node_ref(child.clone())
+    }));
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    let size = Size::new(200.0, 200.0);
+    frame_size(&mut tree, &mut layout, &mut text, size);
+    let first = child_ref.id().expect("first child");
+
+    tree.handle_event(pointer(PointerPhase::Move, 50.0, 50.0));
+    assert_eq!(
+        frame_size(&mut tree, &mut layout, &mut text, size).cursor,
+        Cursor::Pointer
+    );
+
+    version.set(1);
+    let output = frame_size(&mut tree, &mut layout, &mut text, size);
+    let second = child_ref.id().expect("replacement child");
+    assert_ne!(first, second);
+    assert_eq!(output.cursor, Cursor::Default);
+    assert_eq!(
+        frame_size(&mut tree, &mut layout, &mut text, size).cursor,
+        Cursor::Default
+    );
+}
+
+#[test]
+fn replacing_the_hovered_node_through_frame_root_respects_the_framed_root() {
+    let first_version = signal(0_u32);
+    let second_version = signal(0_u32);
+    let first_ref = NodeRef::new();
+    let second_ref = NodeRef::new();
+    let first_child = first_ref.clone();
+    let second_child = second_ref.clone();
+    let mut tree = UiTree::new();
+    let first = tree.mount_root(div().class(cls("w-[200px] h-[200px]")).child(move || {
+        let _ = first_version.get();
+        div()
+            .class(cls("size-full cursor-pointer"))
+            .node_ref(first_child.clone())
+    }));
+    let second = tree.mount_root(div().class(cls("w-[40px] h-[40px]")).child(move || {
+        let _ = second_version.get();
+        div()
+            .class(cls("size-full cursor-pointer"))
+            .node_ref(second_child.clone())
+    }));
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    let size = Size::new(200.0, 200.0);
+    frame_root_size(&mut tree, first, &mut layout, &mut text, size);
+    frame_root_size(&mut tree, second, &mut layout, &mut text, size);
+
+    tree.handle_event(pointer(PointerPhase::Move, 100.0, 100.0));
+    assert_eq!(
+        frame_root_size(&mut tree, first, &mut layout, &mut text, size).cursor,
+        Cursor::Pointer
+    );
+    let first_initial = first_ref.id().expect("first root child");
+    first_version.set(1);
+    let output = frame_root_size(&mut tree, first, &mut layout, &mut text, size);
+    assert_ne!(first_ref.id(), Some(first_initial));
+    assert_eq!(output.cursor, Cursor::Pointer);
+
+    tree.handle_event(pointer(PointerPhase::Move, 20.0, 20.0));
+    assert_eq!(
+        frame_root_size(&mut tree, second, &mut layout, &mut text, size).cursor,
+        Cursor::Pointer
+    );
+    let second_initial = second_ref.id().expect("second root child");
+    second_version.set(1);
+    let output = frame_root_size(&mut tree, first, &mut layout, &mut text, size);
+    assert_ne!(second_ref.id(), Some(second_initial));
+    assert_eq!(
+        output.cursor,
+        Cursor::Default,
+        "framing the first root must not report the second root's cursor"
+    );
+    assert_eq!(
+        frame_root_size(&mut tree, second, &mut layout, &mut text, size).cursor,
+        Cursor::Pointer
+    );
+}
+
+#[test]
+fn replacing_the_hovered_node_in_a_portal_keeps_its_cursor_in_the_same_frame() {
+    let version = signal(0_u32);
+    let child_ref = NodeRef::new();
+    let child = child_ref.clone();
+    let mut tree = UiTree::new();
+    tree.mount_view(div().class(cls("size-full")).child(Portal::new().child(
+        div().class(cls("size-full")).child(move || {
+            let _ = version.get();
+            div()
+                .class(cls("size-full cursor-pointer"))
+                .node_ref(child.clone())
+        }),
+    )));
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    let size = Size::new(200.0, 200.0);
+    frame_size(&mut tree, &mut layout, &mut text, size);
+    let first = child_ref.id().expect("first portal child");
+    assert_eq!(tree.hit_test(Point::new(50.0, 50.0)), Some(first));
+
+    tree.handle_event(pointer(PointerPhase::Move, 50.0, 50.0));
+    assert_eq!(
+        frame_size(&mut tree, &mut layout, &mut text, size).cursor,
+        Cursor::Pointer
+    );
+
+    version.set(1);
+    let output = frame_size(&mut tree, &mut layout, &mut text, size);
+    let second = child_ref.id().expect("replacement portal child");
+    assert_ne!(first, second);
+    assert_eq!(output.cursor, Cursor::Pointer);
+    assert_eq!(
+        frame_size(&mut tree, &mut layout, &mut text, size).cursor,
+        Cursor::Pointer
     );
 }
 
