@@ -8,7 +8,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use rui::Children;
 use rui::prelude::*;
+use rui::primitives::menu;
 use rui::primitives::virtual_list::{RowHeightMode, VirtualList, VirtualListHandle};
 
 /// Number of rows in the measurement list.
@@ -178,4 +180,148 @@ fn card_view(index: usize) -> impl View {
         .child(text(format!("Card {index}")))
         .child(text("Static text line"))
         .child(badges)
+}
+
+/// Number of static cards in the default [`busy_app_view`].
+///
+/// # Example
+///
+/// ```rust
+/// assert_eq!(perf::BUSY_CARDS, 420);
+/// ```
+pub const BUSY_CARDS: usize = 420;
+
+/// Number of menu rows in the default [`busy_app_view`].
+///
+/// # Example
+///
+/// ```rust
+/// assert_eq!(perf::BUSY_MENUS, 40);
+/// ```
+pub const BUSY_MENUS: usize = 40;
+
+/// Number of items each dropdown menu of [`busy_app_view`] holds.
+///
+/// # Example
+///
+/// ```rust
+/// assert_eq!(perf::BUSY_MENU_ITEMS, 6);
+/// ```
+pub const BUSY_MENU_ITEMS: usize = 6;
+
+/// What [`busy_app_view`] builds.
+///
+/// # Example
+///
+/// ```rust
+/// let options = perf::BusyOptions {
+///     cards: perf::BUSY_CARDS,
+///     menus: perf::BUSY_MENUS,
+///     open_first_menu: false,
+///     spinner_in_menu: false,
+/// };
+/// let _view = perf::busy_app_view(options);
+/// ```
+#[derive(Clone, Copy)]
+pub struct BusyOptions {
+    /// Static cards in the main tree.
+    pub cards: usize,
+    /// Rows that each carry one dropdown menu.
+    pub menus: usize,
+    /// Opens the first menu on mount.
+    pub open_first_menu: bool,
+    /// Puts a turning ring inside the first menu instead of the header.
+    pub spinner_in_menu: bool,
+}
+
+/// Builds a large app view: a header with a turning ring, `cards` static
+/// cards, and `menus` rows that each carry a dropdown menu.
+///
+/// The menus stay closed unless `open_first_menu` is set. A closed menu keeps
+/// its content mounted in the overlay root, so the view fills both roots: the
+/// main tree with several thousand nodes and the overlay root with the menu
+/// contents. Only the ring changes between frames.
+///
+/// # Example
+///
+/// ```rust
+/// let _view = perf::busy_app_view(perf::BusyOptions {
+///     cards: perf::BUSY_CARDS,
+///     menus: perf::BUSY_MENUS,
+///     open_first_menu: false,
+///     spinner_in_menu: false,
+/// });
+/// ```
+pub fn busy_app_view(options: BusyOptions) -> impl View {
+    let mut grid = div().class(tw!("flex flex-1 flex-wrap content-start gap-3 p-3"));
+    for index in 0..options.cards {
+        grid = grid.child(card_view(index));
+    }
+    let mut rows = div().class(tw!("flex flex-col gap-1 border-t border-zinc-200 p-2"));
+    for index in 0..options.menus {
+        rows = rows.child(menu_row(
+            index,
+            options.open_first_menu && index == 0,
+            options.spinner_in_menu && index == 0,
+        ));
+    }
+    let spinner = div()
+        .class(tw!(
+            "size-6 shrink-0 animate-spin rounded-full border-2 border-zinc-900"
+        ))
+        .child(div().class(tw!("size-2 rounded-full bg-red-500")));
+    let placeholder = div().class(tw!("size-6 shrink-0"));
+    let header = div()
+        .class(tw!(
+            "flex items-center gap-3 border-b border-zinc-200 bg-white px-4 py-2 text-sm text-zinc-900"
+        ))
+        .child(if options.spinner_in_menu {
+            placeholder
+        } else {
+            spinner
+        })
+        .child(text("Loading"));
+    div()
+        .class(tw!("flex h-screen w-screen flex-col bg-zinc-100"))
+        .child(header)
+        .child(grid)
+        .child(rows)
+}
+
+/// Builds one row with a dropdown menu of [`BUSY_MENU_ITEMS`] entries.
+///
+/// The content stays mounted while the menu is closed; `open` opens it on
+/// mount and `spinner` adds a turning ring to the content.
+fn menu_row(index: usize, open: bool, spinner: bool) -> impl View {
+    let mut items = Children::new();
+    for item in 0..BUSY_MENU_ITEMS {
+        items = items.child(menu::Item(
+            menu::ItemProps::builder()
+                .value(format!("entry-{item}"))
+                .label(format!("Entry {item}"))
+                .child(text(format!("Entry {item}")))
+                .build(),
+        ));
+    }
+    if spinner {
+        items = items.child(div().class(tw!(
+            "size-4 animate-spin rounded-full border-2 border-zinc-900"
+        )));
+    }
+    let mut root = menu::RootProps::builder()
+        .child(menu::Trigger(
+            menu::TriggerProps::builder()
+                .label(format!("Menu {index}"))
+                .build(),
+        ))
+        .child(menu::Content(
+            menu::ContentProps::builder().children(items).build(),
+        ));
+    if open {
+        root = root.default_open(true);
+    }
+    div()
+        .class(tw!("flex items-center gap-2 text-sm text-zinc-900"))
+        .child(text(format!("Row {index}")))
+        .child(menu::Root(root.build()))
 }
