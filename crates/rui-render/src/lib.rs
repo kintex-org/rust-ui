@@ -3703,6 +3703,15 @@ impl WgpuRenderer {
         // The damage is computed before planning, so planning can skip what it
         // does not touch. Image availability comes from a version counter
         // instead of the planned images, which do not exist yet.
+        // A synchronous retry may make an image outside the damage visible
+        // during planning. Invalidate retained pictures before choosing a scissor.
+        if self
+            .image_loader
+            .next_retry_at()
+            .is_some_and(|retry| retry <= Instant::now())
+        {
+            self.images_version += 1;
+        }
         let inputs = FrameInputs {
             width_px,
             height_px,
@@ -3730,11 +3739,7 @@ impl WgpuRenderer {
         let full_plan = damage.is_none()
             || self.scene_has_backdrop_blur
             || self.partials_since_full >= MAX_PARTIAL_FRAMES
-            || self.image_loader.bytes() > self.image_loader.limit()
-            || self
-                .image_loader
-                .next_retry_at()
-                .is_some_and(|retry| retry <= Instant::now());
+            || self.image_loader.bytes() > self.image_loader.limit();
         if full_plan {
             self.loader_frame = frame_index;
         } else {
@@ -5024,6 +5029,94 @@ mod tests {
         assert_eq!(renderer.image_loader.len(), 2);
         assert_eq!(renderer.image_loader.cache_bytes(), bytes);
         rui_core::traits::Renderer::window_closed(&mut renderer, window);
+    }
+
+    #[test]
+    fn partial_frames_evict_unmounted_images_over_budget() {
+        let Ok(mut renderer) = WgpuRenderer::try_new() else {
+            return;
+        };
+        renderer.set_image_loading_mode(ImageLoadingMode::Sync);
+        let files = [
+            write_png_file("budget_a", 16, 16),
+            write_png_file("budget_b", 16, 16),
+        ];
+        let window = WindowId(934);
+        let scene = file_image_scene(&files);
+        for _ in 0..4 {
+            render_window_frame(&mut renderer, window, &scene);
+        }
+        assert!(renderer.partials_since_full > 0);
+        renderer.set_image_cache_limit(16 * 16 * 4);
+        render_window_frame(&mut renderer, window, &file_image_scene(&files[..1]));
+        assert!(renderer.redrawn_share() < 1.0);
+        assert_eq!(renderer.image_loader.cache_bytes(), 16 * 16 * 4);
+        assert_eq!(renderer.image_loader.len(), 1);
+        for file in files {
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+
+    #[test]
+    fn due_retry_redraws_an_unchanged_image() {
+        let Ok(mut renderer) = WgpuRenderer::try_new() else {
+            return;
+        };
+        renderer.set_image_loading_mode(ImageLoadingMode::Sync);
+        let file = write_png_file("retry_partial", 16, 16);
+        let scene = file_image_scene(std::slice::from_ref(&file));
+        let window = WindowId(935);
+        std::fs::remove_file(&file).unwrap();
+        for _ in 0..4 {
+            render_window_frame(&mut renderer, window, &scene);
+        }
+        assert!(renderer.partials_since_full > 0);
+        // Seed the same failure with an expired deadline without sleeping.
+        renderer.image_loader = image_loader::ImageLoader::with_mode(ImageLoadingMode::Sync);
+        let past = Instant::now() - std::time::Duration::from_secs(2);
+        renderer
+            .image_loader
+            .load_file(file.to_str().unwrap(), renderer.loader_frame, past);
+        assert!(renderer.next_image_wakeup().unwrap() < Instant::now());
+        write_png_file("retry_partial", 16, 16);
+        render_window_frame(&mut renderer, window, &scene);
+        assert_eq!(renderer.redrawn_share(), 1.0);
+        assert_eq!(renderer.image_loader.cache_bytes(), 16 * 16 * 4);
+        assert!(renderer.next_image_wakeup().is_none());
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn completion_outside_damage_invalidates_the_picture() {
+        let Ok(mut renderer) = WgpuRenderer::try_new() else {
+            return;
+        };
+        let file = write_png_file("async_partial", 16, 16);
+        let scene = file_image_scene(std::slice::from_ref(&file));
+        let window = WindowId(936);
+        let (send, receive) = std::sync::mpsc::channel();
+        let gate = std::sync::Mutex::new(receive);
+        renderer.image_loader.set_test_hook(Arc::new(move |_| {
+            gate.lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            None
+        }));
+        for _ in 0..4 {
+            render_window_frame(&mut renderer, window, &scene);
+        }
+        assert!(renderer.partials_since_full > 0);
+        send.send(()).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while !renderer.take_image_wakeup() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        render_window_frame(&mut renderer, window, &scene);
+        assert_eq!(renderer.redrawn_share(), 1.0);
+        assert_eq!(renderer.image_loader.cache_bytes(), 16 * 16 * 4);
+        std::fs::remove_file(file).unwrap();
     }
 
     #[test]
