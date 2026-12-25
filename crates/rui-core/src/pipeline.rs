@@ -651,7 +651,14 @@ fn merge_frame_outputs(main: FrameOutput, overlay: FrameOutput) -> FrameOutput {
         cursor: overlay_cursor,
         ime_area: overlay_ime,
     } = overlay;
+    // Layers without items or clips draw nothing. Appending them would copy
+    // the whole main scene through Arc::make_mut for no visual change, so
+    // they are skipped: an overlay whose menus are all closed merges for
+    // free instead of deep-copying the main scene every frame.
     for layer in overlay_scene.layers() {
+        if layer.items.is_empty() && layer.clips.is_empty() {
+            continue;
+        }
         scene.push_layer(layer.clone());
     }
     a11y.nodes.extend(overlay_a11y.nodes);

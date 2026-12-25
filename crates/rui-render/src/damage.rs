@@ -109,9 +109,6 @@ pub(crate) fn scene_damage(
     height_px: u32,
     scale: f32,
 ) -> Option<Damage> {
-    if old.layers().len() != new.layers().len() {
-        return None;
-    }
     let mut diff = SceneDiff {
         damage: Damage::default(),
         scale,
@@ -123,8 +120,18 @@ pub(crate) fn scene_damage(
         rounded_clips: 0,
         render_scale: scale,
     };
-    for (old, new) in old.layers().iter().zip(new.layers()) {
+    // Layers are appended and removed at the end, so the common prefix pairs
+    // up exactly and the extra layers on either side contribute their own
+    // bounds. A count mismatch alone is no reason for a full redraw.
+    let common = old.layers().len().min(new.layers().len());
+    for (old, new) in old.layers()[..common].iter().zip(&new.layers()[..common]) {
         diff.layers(old, new, place);
+    }
+    for layer in &old.layers()[common..] {
+        diff.add(layer_bounds(layer, scale), place);
+    }
+    for layer in &new.layers()[common..] {
+        diff.add(layer_bounds(layer, scale), place);
     }
     (!diff.unbounded).then_some(diff.damage)
 }
