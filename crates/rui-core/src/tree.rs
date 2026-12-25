@@ -8,8 +8,8 @@ use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use rui_style::{
-    Class, ComputedStyle, Display, InlineStyle, Length, Overflow, Overscroll, PointerEvents,
-    Position, Transform,
+    Class, ComputedStyle, Condition, Display, InlineStyle, Length, Overflow, Overscroll,
+    PointerEvents, Position, Transform,
 };
 
 use crate::access::{AccessAction, AccessRole, AccessTextPosition, AccessTextSelection};
@@ -317,6 +317,12 @@ pub struct Node {
     pub(crate) id: NodeId,
     pub(crate) parent: Option<NodeId>,
     pub(crate) children: Vec<NodeId>,
+    /// Children playing an exit animation after their `For`, `Show`, or
+    /// `Switch` item was removed. They are painted and style-resolved like
+    /// normal children but excluded from `effective_children`, so layout, hit
+    /// testing, Tab order, and accessibility skip them and siblings close the
+    /// gap while they fade.
+    pub(crate) exiting_children: Vec<NodeId>,
     pub(crate) kind: NodeKind,
     pub(crate) classes: Vec<ClassBinding>,
     pub(crate) inline_style: InlineStyle,
@@ -865,6 +871,16 @@ struct StickyContext {
 /// Clamps a sticky shift so the node's margin box stays inside the containing
 /// block without ever moving the node against its sticky direction: a positive
 /// shift stays positive and a negative shift stays negative.
+/// Returns whether a condition tree contains the `exit:` variant, including
+/// stacked prefixes such as `dark:exit:`.
+fn condition_has_exiting(condition: &Condition) -> bool {
+    match condition {
+        Condition::Exiting => true,
+        Condition::All(conditions) => conditions.iter().any(condition_has_exiting),
+        _ => false,
+    }
+}
+
 fn clamp_sticky_shift(shift: f32, origin: f32, min: f32, max: f32) -> f32 {
     if shift > 0.0 {
         shift.min((max - origin).max(0.0))
@@ -1987,6 +2003,21 @@ pub(crate) struct PresenceExit {
     pub(crate) visible: Option<Signal<bool>>,
 }
 
+/// A `For`, `Show`, or `Switch` item playing its exit animation, tracked by
+/// the frame pipeline like a [`PresenceExit`]: when the exiting subtree has no
+/// finite animation running, the pipeline removes the node and disposes the
+/// item's owner exactly once.
+pub(crate) struct ExitWatch {
+    /// The exiting subtree root, parked in its parent's `exiting_children`.
+    pub(crate) node: NodeId,
+    /// The removed item's owner, disposed when the exit ends. Owner disposal
+    /// is idempotent, so an external removal disposing it first is safe.
+    pub(crate) owner: Owner,
+    /// Skips the first check so the exit styles resolve and their
+    /// transitions start before the idle check can remove the node.
+    pub(crate) warmup: bool,
+}
+
 /// Mount configuration passed from a portal view into the tree.
 pub(crate) struct OverlayMountConfig {
     pub(crate) placeholder: NodeId,
@@ -2586,7 +2617,12 @@ impl UiTree {
                 node.presence_exiting = exiting;
                 (node.children.clone(), node.overlay)
             };
-            self.mark_node_dirty(current, DirtyFlags::PAINT | DirtyFlags::ACCESS);
+            // STYLE re-resolves so `exit:` classes apply while exiting and
+            // drop away when the exit ends or is revived.
+            self.mark_node_dirty(
+                current,
+                DirtyFlags::STYLE | DirtyFlags::PAINT | DirtyFlags::ACCESS,
+            );
             stack.extend(children);
             if let Some(overlay_id) = overlay
                 && let Some(entry) = self
@@ -2876,6 +2912,113 @@ impl UiTree {
                 .presence_exits
                 .retain(|exit| exit.fragment != fragment);
         }
+    }
+
+    /// Registers an item exit watch with the root that owns the node.
+    pub(crate) fn add_exit_watch(&mut self, watch: ExitWatch) {
+        let root = self.root_ancestor(watch.node);
+        self.pipeline
+            .roots
+            .entry(root)
+            .or_default()
+            .exit_watches
+            .push(watch);
+    }
+
+    /// Cancels the exit watch for `node`, if any (a revived item).
+    pub(crate) fn remove_exit_watch(&mut self, node: NodeId) {
+        self.pipeline.exit_removals.push(node);
+        for state in self.pipeline.roots.values_mut() {
+            state.exit_watches.retain(|watch| watch.node != node);
+        }
+    }
+
+    /// Returns whether the removed item's top element declares an `exit:`
+    /// variant, so its removal plays an exit animation instead of disappearing
+    /// immediately. A fragment root (a component scope) delegates to its first
+    /// element descendant, matching [`BuildCx::find_first_element`].
+    pub(crate) fn declares_exit(&self, id: NodeId) -> bool {
+        fn first_element(tree: &UiTree, id: NodeId, depth: usize) -> Option<NodeId> {
+            if depth > 1024 {
+                return None;
+            }
+            let node = tree.node(id)?;
+            if node.is_element() {
+                return Some(id);
+            }
+            for child in &node.children {
+                if let Some(found) = first_element(tree, *child, depth + 1) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        let Some(element) = first_element(self, id, 0) else {
+            return false;
+        };
+        let Some(node) = self.node(element) else {
+            return false;
+        };
+        node.classes
+            .iter()
+            .filter_map(ClassBinding::resolved)
+            .any(|class| {
+                class
+                    .decls
+                    .iter()
+                    .any(|decl| condition_has_exiting(&decl.condition))
+            })
+    }
+
+    /// Moves `id` into its parent's `exiting_children`, marks the subtree
+    /// exiting, and registers an exit watch that removes the node and
+    /// disposes `owner` once its exit animations finish. The node leaves the
+    /// layout immediately, so siblings close the gap while it fades.
+    pub(crate) fn begin_exit(&mut self, id: NodeId, owner: Owner) {
+        // Shared elements hand off their bounds at the exit start.
+        if !self.reduced_motion {
+            let mut subtree = Vec::new();
+            self.collect_subtree(id, &mut subtree);
+            self.record_shared_elements(&subtree);
+        }
+        if let Some(parent) = self.node(id).and_then(|node| node.parent) {
+            if let Some(parent_node) = self.node_mut(parent) {
+                parent_node.children.retain(|child| *child != id);
+                if !parent_node.exiting_children.contains(&id) {
+                    parent_node.exiting_children.push(id);
+                }
+            }
+            self.mark_node_dirty(
+                parent,
+                DirtyFlags::CHILDREN | DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::ACCESS,
+            );
+        }
+        self.set_subtree_exiting(id, true);
+        self.add_exit_watch(ExitWatch {
+            node: id,
+            owner,
+            warmup: true,
+        });
+    }
+
+    /// Revives an exiting node: moves it back into its parent's children,
+    /// clears the exiting flag, and cancels the exit watch. The node keeps
+    /// its id, and running transitions retarget from the displayed values.
+    pub(crate) fn revive_exit(&mut self, id: NodeId) {
+        if let Some(parent) = self.node(id).and_then(|node| node.parent) {
+            if let Some(parent_node) = self.node_mut(parent) {
+                parent_node.exiting_children.retain(|child| *child != id);
+                if !parent_node.children.contains(&id) {
+                    parent_node.children.push(id);
+                }
+            }
+            self.mark_node_dirty(
+                parent,
+                DirtyFlags::CHILDREN | DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::ACCESS,
+            );
+        }
+        self.set_subtree_exiting(id, false);
+        self.remove_exit_watch(id);
     }
 
     /// Installs a callback that is invoked once when a frame request turns the tree
@@ -4795,6 +4938,9 @@ impl UiTree {
                     parent_node
                         .children
                         .retain(|child| !removed_ids.contains(child));
+                    parent_node
+                        .exiting_children
+                        .retain(|child| !removed_ids.contains(child));
                     scanned
                 }
                 None => 0,
@@ -5003,6 +5149,9 @@ impl UiTree {
         for child in node.children.clone() {
             self.collect_subtree(child, out);
         }
+        for child in node.exiting_children.clone() {
+            self.collect_subtree(child, out);
+        }
     }
 
     /// Collects the subtree of `id` into `out`, skipping nodes already in
@@ -5021,6 +5170,9 @@ impl UiTree {
         }
         out.push(id);
         for child in node.children.clone() {
+            self.collect_subtree_unique(child, out, seen);
+        }
+        for child in node.exiting_children.clone() {
             self.collect_subtree_unique(child, out, seen);
         }
     }
@@ -7846,6 +7998,7 @@ impl UiTree {
             id,
             parent: None,
             children: Vec::new(),
+            exiting_children: Vec::new(),
             kind,
             classes: Vec::new(),
             inline_style: InlineStyle::new(),

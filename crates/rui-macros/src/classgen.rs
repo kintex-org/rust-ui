@@ -760,6 +760,7 @@ fn condition_tokens(condition: &Condition) -> TokenStream {
         Condition::Dark => simple_enum("Condition", "Dark"),
         Condition::GroupHover => simple_enum("Condition", "GroupHover"),
         Condition::MotionReduce => simple_enum("Condition", "MotionReduce"),
+        Condition::Exiting => simple_enum("Condition", "Exiting"),
         Condition::MinWidth(width) => {
             let width = f32_lit(*width);
             quote!(::rui::__rt::style::Condition::MinWidth(#width))

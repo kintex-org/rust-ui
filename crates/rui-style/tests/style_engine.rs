@@ -1631,3 +1631,43 @@ fn transition_and_transition_all_exclude_layout() {
         );
     }
 }
+
+#[test]
+fn exit_variant_applies_only_while_exiting() {
+    let class = parse("exit:opacity-0");
+    let resting = resolve(&[&class], &ResolveCx::default(), &ComputedStyle::default());
+    assert_eq!(resting.opacity, 1.0, "exit: classes rest unused");
+    let cx = ResolveCx {
+        states: States {
+            exiting: true,
+            ..States::default()
+        },
+        ..ResolveCx::default()
+    };
+    let exiting = resolve(&[&class], &cx, &ComputedStyle::default());
+    assert_eq!(exiting.opacity, 0.0, "exit: classes apply while exiting");
+}
+
+#[test]
+fn exit_variant_combines_with_stacked_prefixes() {
+    let class = parse("dark:exit:opacity-0");
+    let cx = ResolveCx {
+        states: States {
+            exiting: true,
+            ..States::default()
+        },
+        dark: true,
+        ..ResolveCx::default()
+    };
+    let style = resolve(&[&class], &cx, &ComputedStyle::default());
+    assert_eq!(style.opacity, 0.0);
+    let no_dark = ResolveCx {
+        states: States {
+            exiting: true,
+            ..States::default()
+        },
+        ..ResolveCx::default()
+    };
+    let style = resolve(&[&class], &no_dark, &ComputedStyle::default());
+    assert_eq!(style.opacity, 1.0, "dark:exit: needs both conditions");
+}

@@ -177,6 +177,7 @@ fn parse_variant(name: &str, span: &Range<usize>, theme: &Theme) -> Result<Condi
         "dark" => Ok(Condition::Dark),
         "group-hover" => Ok(Condition::GroupHover),
         "motion-reduce" => Ok(Condition::MotionReduce),
+        "exit" => Ok(Condition::Exiting),
         _ => {
             if let Some(min_width) = theme.get_breakpoint(name) {
                 return Ok(Condition::MinWidth(min_width));
@@ -204,6 +205,7 @@ fn parse_variant(name: &str, span: &Range<usize>, theme: &Theme) -> Result<Condi
                 "dark",
                 "group-hover",
                 "motion-reduce",
+                "exit",
                 "data-[state=open]",
             ];
             candidates.extend(theme.breakpoint.keys().map(String::as_str));

@@ -119,6 +119,9 @@ pub(crate) struct PipelineState {
     orphan_layout_removals: Vec<LayoutId>,
     orphan_access_removals: Vec<NodeId>,
     pub(crate) presence_removals: Vec<NodeId>,
+    /// Exit watches cancelled while a root is framed; applied in
+    /// `finish_root` like `presence_removals`.
+    pub(crate) exit_removals: Vec<NodeId>,
     /// Whether a root state is outside `roots` because its frame is running.
     framing: bool,
     /// Nodes removed while a root is framed. The frame owns that root's state,
@@ -202,6 +205,10 @@ impl PipelineState {
         state
             .presence_exits
             .retain(|exit| !removals.contains(&exit.fragment));
+        let exit_removals = std::mem::take(&mut self.exit_removals);
+        state
+            .exit_watches
+            .retain(|watch| !exit_removals.contains(&watch.node));
         if let Some(extra) = self.roots.remove(&root_id) {
             state.presence_exits.extend(extra.presence_exits);
         }
@@ -307,6 +314,9 @@ pub(crate) struct RootState {
     /// Pending `Presence` exits checked once per frame after the animation
     /// step.
     pub(crate) presence_exits: Vec<PresenceExit>,
+    /// Pending `For`/`Show`/`Switch` item exits checked once per frame after
+    /// the animation step.
+    pub(crate) exit_watches: Vec<crate::tree::ExitWatch>,
     /// Set by `step_animations`: true when any animation is past its delay and
     /// still running, meaning frames must keep coming.
     pub(crate) animations_active: bool,
@@ -947,6 +957,9 @@ fn frame_root_inner(
             anim_wakeup = wakeup;
             transform_settled = settled;
             presence_warmup_cleared = process_presence_exits(tree, state, now);
+            if process_exit_watches(tree, state, now) {
+                presence_warmup_cleared = true;
+            }
         }
 
         let has_orphans = !tree.pipeline.orphan_layout_removals.is_empty();
@@ -2548,6 +2561,43 @@ fn process_presence_exits(tree: &mut UiTree, state: &mut RootState, now: Instant
     warmup_cleared
 }
 
+/// Checks pending `For`/`Show`/`Switch` item exits once per frame after the
+/// animation step: when the exiting subtree has no finite animation running,
+/// the pipeline removes the node and disposes its owner exactly once.
+/// Returns whether a warmup frame was cleared, which keeps the root
+/// scheduled for one more frame like a `Presence` exit.
+fn process_exit_watches(tree: &mut UiTree, state: &mut RootState, now: Instant) -> bool {
+    let mut warmup_cleared = false;
+    let mut index = 0;
+    while index < state.exit_watches.len() {
+        let node = state.exit_watches[index].node;
+        if tree.node(node).is_none() {
+            // Removed by other means; the owner disposal is idempotent.
+            let watch = state.exit_watches.remove(index);
+            watch.owner.dispose();
+            continue;
+        }
+        if state.exit_watches[index].warmup {
+            // The exit styles resolve and their transitions start in this
+            // frame's style pass; check again in the next frame.
+            state.exit_watches[index].warmup = false;
+            state.pending_frame = true;
+            warmup_cleared = true;
+            index += 1;
+            continue;
+        }
+        if tree.reduced_motion || subtree_animations_idle_at(tree, state, node, now) {
+            let watch = state.exit_watches.remove(index);
+            tree.remove_subtree(node);
+            tree.pipeline.apply_deferred_removals(state);
+            watch.owner.dispose();
+            continue;
+        }
+        index += 1;
+    }
+    warmup_cleared
+}
+
 /// Returns whether no finite animation in the subtree rooted at `id` is still
 /// running at `now`, checking both the framed root state and the stored ones.
 fn subtree_animations_idle_at(tree: &UiTree, state: &RootState, id: NodeId, now: Instant) -> bool {
@@ -2914,6 +2964,7 @@ fn resolve_style_tree(
                 active: ctx.active_chain.contains(&id),
                 disabled: node.is_disabled(),
                 group_hover,
+                exiting: node.presence_exiting,
             };
             let cx = ResolveCx {
                 states,
@@ -2989,18 +3040,30 @@ fn resolve_child_styles(
     let Some(node) = tree.node(parent) else {
         return;
     };
-    if node.children.is_empty() {
+    if node.children.is_empty() && node.exiting_children.is_empty() {
         return;
     }
     let style = Rc::clone(&node.computed_style);
-    // Style resolution never changes the tree structure, so the child list can
-    // be read by index instead of being copied.
+    // Style resolution never changes the tree structure, so the child lists
+    // can be read by index instead of being copied. Exiting children resolve
+    // too, so their `exit:` classes apply while they fade.
     let mut index = 0;
-    while let Some(child) = tree
-        .node(parent)
-        .and_then(|node| node.children.get(index))
-        .copied()
-    {
+    loop {
+        let child = {
+            let Some(node) = tree.node(parent) else {
+                break;
+            };
+            match node.children.get(index) {
+                Some(child) => Some(*child),
+                None => node
+                    .exiting_children
+                    .get(index - node.children.len())
+                    .copied(),
+            }
+        };
+        let Some(child) = child else {
+            break;
+        };
         resolve_style_tree(
             tree,
             child,
@@ -5887,10 +5950,20 @@ fn paint_node(
     let mut children: Vec<NodeId> = if matches!(node.kind, NodeKind::RichText) {
         Vec::new()
     } else {
-        tree.effective_children(id)
-            .into_iter()
+        // Exiting children paint behind their live siblings (the stable sort
+        // keeps them first among equal keys) while layout skips them.
+        let mut list: Vec<NodeId> = node
+            .exiting_children
+            .iter()
+            .copied()
             .filter(|child| tree.node(*child).is_some())
-            .collect()
+            .collect();
+        list.extend(
+            tree.effective_children(id)
+                .into_iter()
+                .filter(|child| tree.node(*child).is_some()),
+        );
+        list
     };
     sort_paint_order(tree, &mut children);
     let child_inherited = if foreground_animated {
@@ -7003,6 +7076,9 @@ fn collect_subtree_ids_uncached(tree: &UiTree, root: NodeId) -> Vec<NodeId> {
         };
         out.push(current);
         for child in node.children.iter().rev().copied() {
+            stack.push(child);
+        }
+        for child in node.exiting_children.iter().rev().copied() {
             stack.push(child);
         }
     }

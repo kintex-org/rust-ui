@@ -1,8 +1,11 @@
 //! Layout motion: opt-in transitions of a node's bounds, driven by the real
 //! Taffy layout and an explicit clock.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use rui::core::on_cleanup;
 use rui::core::view::{For, Show};
 use rui::prelude::*;
 use rui::tree::UiTree;
@@ -817,4 +820,214 @@ fn shared_element_flight_paints_outside_clipping_ancestors() {
         Some(id_b),
         "the clipping ancestor still limits hit testing"
     );
+}
+
+/// A column of keyed rows whose top element declares an exit animation.
+/// `cleanups` counts owner disposals via `on_cleanup`.
+fn exit_list(
+    items: Signal<Vec<u32>>,
+    cleanups: Rc<Cell<u32>>,
+    first_row: &NodeRef,
+    second_row: &NodeRef,
+    with_exit: bool,
+) -> impl View {
+    let first_row = first_row.clone();
+    let second_row = second_row.clone();
+    div().class(tw!("flex flex-col")).child(For::new(
+        items,
+        |item| *item,
+        move |item| {
+            let cleanups = Rc::clone(&cleanups);
+            on_cleanup(move || cleanups.set(cleanups.get() + 1));
+            let class = if with_exit {
+                tw!("transition-opacity duration-100 exit:opacity-0 h-10 w-10")
+            } else {
+                tw!("h-10 w-10")
+            };
+            let row = div().class(class);
+            match item {
+                1 => row.node_ref(first_row.clone()),
+                2 => row.node_ref(second_row.clone()),
+                _ => row,
+            }
+        },
+    ))
+}
+
+#[test]
+fn exit_animation_keeps_the_removed_row_painted_until_its_exit_ends() {
+    let items = signal(vec![1_u32, 2, 3]);
+    let cleanups = Rc::new(Cell::new(0_u32));
+    let row1 = NodeRef::new();
+    let row2 = NodeRef::new();
+    let mut stage = Stage::new(exit_list(items, Rc::clone(&cleanups), &row1, &row2, true));
+    let id1 = row1.id().expect("row 1 mounted");
+    let id2 = row2.id().expect("row 2 mounted");
+    let row1_before = stage.tree.visual_bounds(id1).expect("bounds");
+    let row2_before = stage.tree.visual_bounds(id2).expect("bounds");
+
+    // Remove row 1: it leaves the layout at once but keeps painting.
+    items.set(vec![2, 3]);
+    stage.frame();
+    assert!(
+        stage.tree.node(id1).is_some(),
+        "the exiting row stays mounted"
+    );
+    let exiting = stage.tree.visual_bounds(id1).expect("bounds");
+    assert_eq!(
+        exiting.origin.y, row1_before.origin.y,
+        "the exiting row keeps its frozen position"
+    );
+    let row2_after = stage.tree.visual_bounds(id2).expect("bounds");
+    assert!(
+        row2_after.origin.y < row2_before.origin.y,
+        "the sibling closed the gap in layout"
+    );
+    // Hit testing skips the exiting row and hits the sibling that moved up.
+    assert_eq!(stage.tree.hit_test(Point::new(5.0, 5.0)), Some(id2));
+    // The exit animation keeps frames coming; the owner is not disposed yet.
+    assert!(stage.tree.needs_frame(), "the exit keeps frames coming");
+    assert!(!stage.tree.animations_idle(), "the exit is an animation");
+    assert_eq!(
+        cleanups.get(),
+        0,
+        "the owner is disposed when the exit ends"
+    );
+
+    // Mid-exit the row is still mounted.
+    stage.frame();
+    assert!(stage.tree.node(id1).is_some(), "mid-exit the row remains");
+
+    // After the exit ends the row is removed and the owner disposed once.
+    stage.settle();
+    assert!(
+        stage.tree.node(id1).is_none(),
+        "the row is removed when the exit ends"
+    );
+    assert_eq!(cleanups.get(), 1, "the owner is disposed exactly once");
+    assert!(!stage.tree.needs_frame(), "the window rests after the exit");
+    assert!(stage.tree.animations_idle());
+}
+
+#[test]
+fn exit_animation_revive_keeps_the_node_id() {
+    let items = signal(vec![1_u32, 2, 3]);
+    let cleanups = Rc::new(Cell::new(0_u32));
+    let row1 = NodeRef::new();
+    let row2 = NodeRef::new();
+    let mut stage = Stage::new(exit_list(items, Rc::clone(&cleanups), &row1, &row2, true));
+    let id1 = row1.id().expect("row 1 mounted");
+
+    items.set(vec![2, 3]);
+    stage.frame();
+    stage.frame();
+    assert!(stage.tree.node(id1).is_some(), "mid-exit the row remains");
+
+    // Re-add the key mid-exit: the same node revives.
+    items.set(vec![1, 2, 3]);
+    stage.frame();
+    assert!(
+        stage.tree.node(id1).is_some(),
+        "the revived row keeps its node id"
+    );
+    assert_eq!(
+        row1.id(),
+        Some(id1),
+        "the node ref still points at the revived row"
+    );
+    assert_eq!(
+        stage.tree.hit_test(Point::new(5.0, 5.0)),
+        Some(id1),
+        "the revived row is hit-testable again"
+    );
+    stage.settle();
+    assert!(
+        stage.tree.node(id1).is_some(),
+        "the revived row stays mounted"
+    );
+    assert_eq!(cleanups.get(), 0, "a revive disposes nothing");
+    assert!(!stage.tree.needs_frame());
+    assert!(stage.tree.animations_idle());
+}
+
+#[test]
+fn exit_animation_reduced_motion_removes_immediately() {
+    let items = signal(vec![1_u32, 2, 3]);
+    let cleanups = Rc::new(Cell::new(0_u32));
+    let row1 = NodeRef::new();
+    let row2 = NodeRef::new();
+    let mut stage = Stage::new(exit_list(items, Rc::clone(&cleanups), &row1, &row2, true));
+    let id1 = row1.id().expect("row 1 mounted");
+    stage.tree.set_reduced_motion(true);
+    stage.frame();
+
+    items.set(vec![2, 3]);
+    stage.frame();
+    assert!(
+        stage.tree.node(id1).is_none(),
+        "reduced motion removes the row in the same frame"
+    );
+    assert_eq!(cleanups.get(), 1, "the owner is disposed at once");
+    assert!(!stage.tree.needs_frame());
+    assert!(stage.tree.animations_idle());
+}
+
+#[test]
+fn removal_without_exit_class_removes_immediately() {
+    let items = signal(vec![1_u32, 2, 3]);
+    let cleanups = Rc::new(Cell::new(0_u32));
+    let row1 = NodeRef::new();
+    let row2 = NodeRef::new();
+    let mut stage = Stage::new(exit_list(items, Rc::clone(&cleanups), &row1, &row2, false));
+    let id1 = row1.id().expect("row 1 mounted");
+
+    items.set(vec![2, 3]);
+    stage.frame();
+    assert!(
+        stage.tree.node(id1).is_none(),
+        "without an exit: class the row is removed at once"
+    );
+    assert_eq!(cleanups.get(), 1);
+    assert!(!stage.tree.needs_frame());
+}
+
+#[test]
+fn show_exit_animation_keeps_the_branch_until_its_exit_ends() {
+    let on = signal(true);
+    let cleanups = Rc::new(Cell::new(0_u32));
+    let branch = NodeRef::new();
+    let branch_ref = branch.clone();
+    let cleanups_clone = Rc::clone(&cleanups);
+    let mut stage = Stage::new(div().class(tw!("flex flex-col")).child(Show::new(
+        on,
+        move || {
+            let cleanups = Rc::clone(&cleanups_clone);
+            on_cleanup(move || cleanups.set(cleanups.get() + 1));
+            div()
+                .class(tw!(
+                    "transition-opacity duration-100 exit:opacity-0 h-10 w-10"
+                ))
+                .node_ref(branch_ref.clone())
+        },
+        || div().class(tw!("h-10 w-10")),
+    )));
+    let id = branch.id().expect("branch mounted");
+
+    on.set(false);
+    stage.frame();
+    assert!(
+        stage.tree.node(id).is_some(),
+        "the exiting branch stays mounted"
+    );
+    assert!(stage.tree.needs_frame(), "the exit keeps frames coming");
+    assert_eq!(cleanups.get(), 0);
+
+    stage.settle();
+    assert!(
+        stage.tree.node(id).is_none(),
+        "the branch is removed when the exit ends"
+    );
+    assert_eq!(cleanups.get(), 1, "the owner is disposed exactly once");
+    assert!(!stage.tree.needs_frame());
+    assert!(stage.tree.animations_idle());
 }

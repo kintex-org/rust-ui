@@ -1220,3 +1220,15 @@ fn view_macro_accepts_layout_id() {
     let node = tree.node(root).expect("div is mounted");
     assert_eq!(node.layout_id(), Some("dynamic"));
 }
+
+#[test]
+fn tw_expands_exit_variant_classes() {
+    for source in ["exit:opacity-0", "dark:exit:opacity-0"] {
+        let class = match source {
+            "exit:opacity-0" => tw!("exit:opacity-0"),
+            _ => tw!("dark:exit:opacity-0"),
+        };
+        let runtime = rui::parse_class(source, &rui::Theme::default()).expect("runtime parses");
+        assert_eq!(class.decls(), runtime.decls(), "declarations for {source}");
+    }
+}
