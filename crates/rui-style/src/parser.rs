@@ -1031,6 +1031,7 @@ fn fixed_props(util: &str) -> Option<Vec<Prop>> {
         "transition-colors" => vec![Prop::TransitionProperties(TransitionProperties::COLOR)],
         "transition-opacity" => vec![Prop::TransitionProperties(TransitionProperties::OPACITY)],
         "transition-shadow" => vec![Prop::TransitionProperties(TransitionProperties::SHADOW)],
+        "transition-layout" => vec![Prop::TransitionProperties(TransitionProperties::LAYOUT)],
         "transition-transform" => {
             vec![Prop::TransitionProperties(TransitionProperties::TRANSFORM)]
         }
@@ -3310,6 +3311,7 @@ fn parse_transition_properties(
             "color" | "background-color" | "border-color" => TransitionProperties::COLOR,
             "opacity" => TransitionProperties::OPACITY,
             "box-shadow" => TransitionProperties::SHADOW,
+            "layout" => TransitionProperties::LAYOUT,
             "transform" | "translate" | "scale" | "rotate" => TransitionProperties::TRANSFORM,
             _ => {
                 return Err(invalid_value(

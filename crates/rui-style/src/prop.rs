@@ -1226,6 +1226,10 @@ impl TransitionProperties {
     pub const TRANSFORM: Self = Self(1 << 2);
     /// Transitions box shadow values.
     pub const SHADOW: Self = Self(1 << 3);
+    /// Transitions layout bounds: the node animates from its previous to its
+    /// new position and size (`transition-layout`). Not part of `transition`
+    /// or `transition-all`; opt in explicitly.
+    pub const LAYOUT: Self = Self(1 << 4);
 
     /// Returns the union of two property sets.
     ///

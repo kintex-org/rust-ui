@@ -193,6 +193,10 @@ fn transition_properties_tokens(properties: &TransitionProperties) -> TokenStrea
             TransitionProperties::SHADOW,
             quote!(::rui::__rt::style::TransitionProperties::SHADOW),
         ),
+        (
+            TransitionProperties::LAYOUT,
+            quote!(::rui::__rt::style::TransitionProperties::LAYOUT),
+        ),
     ] {
         if properties.contains(flag) {
             tokens = quote!(#tokens.union(#flag_tokens));

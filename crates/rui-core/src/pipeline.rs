@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rui_style::{
-    Class, ComputedStyle, CursorStyle, Display, GradientDirection, Length, LineHeight, Position,
-    ResolveCx, Rgba, States, TextAlign, TextOverflow, WhiteSpace,
+    Class, ComputedStyle, CursorStyle, Display, GradientDirection, Length, LineHeight, Overflow,
+    Position, ResolveCx, Rgba, States, TextAlign, TextOverflow, TransitionProperties, WhiteSpace,
 };
 
 use crate::access::{
@@ -15,8 +15,8 @@ use crate::access::{
     AccessTextPosition, AccessTextSelection, AccessUpdate,
 };
 use crate::anim::{
-    AnimProperty, AnimValue, NodeAnimations, anim_keyframes_with_theme, extract_targets,
-    warn_unknown_animation,
+    AnimProperty, AnimValue, LayoutMotion, NodeAnimations, RectTransition,
+    anim_keyframes_with_theme, duration_from_ms, extract_targets, warn_unknown_animation,
 };
 use crate::canvas::{CanvasCommand, CanvasContext};
 use crate::events::Event;
@@ -864,6 +864,10 @@ fn frame_root_inner(
     let mut anim_wakeup: Option<Instant> = None;
     let mut presence_warmup_cleared = false;
     let mut transform_settled = false;
+    // Window resize or scale change: layout motion records a fresh baseline
+    // instead of animating from the old bounds. Captured before the loop,
+    // which updates last_size and last_scale when layout runs.
+    let environment_changed = state.last_size != Some(size) || state.last_scale != Some(scale);
 
     // Tailwind's preflight sets line-height 1.5 on the root element; nodes
     // without their own text-* or leading-* class inherit this multiplier.
@@ -1314,6 +1318,28 @@ fn frame_root_inner(
     }
 
     tree.pipeline.apply_deferred_removals(state);
+
+    // Layout motion runs after the layout loop and before paint: the bounds
+    // are final, and the painted offset and size derive from the fresh
+    // layout. Its wakeup joins the animation wakeup, and an active layout
+    // transition keeps frames coming like any other animation.
+    let (layout_wakeup, layout_active) = step_layout_motion(
+        tree,
+        state,
+        &subtree_ids,
+        now,
+        environment_changed,
+        layout_ran,
+    );
+    anim_wakeup = match (anim_wakeup, layout_wakeup) {
+        (Some(current), Some(layout)) => Some(current.min(layout)),
+        (None, layout) => layout,
+        (current, None) => current,
+    };
+    if layout_active {
+        state.animations_active = true;
+    }
+
     sync_selection(tree, state, root, layout_ran);
 
     // Re-run canvas draw closures whose content size or tracked signals
@@ -1776,6 +1802,264 @@ fn step_animations(
     (next_wakeup, transform_settled)
 }
 
+/// Advances layout motion for nodes opted into `transition-layout`.
+///
+/// Runs once per frame after the layout loop and before paint: each opted-in
+/// node's bounds are compared with its last measured bounds relative to its
+/// motion origin, a transition is started or retargeted when they differ, and
+/// running transitions are sampled. Sampling marks only [`DirtyFlags::PAINT`],
+/// never layout: position changes dirty the placing ancestor so the node's
+/// cached paint is reused at the new offset, and size changes also dirty the
+/// node itself.
+///
+/// Returns the earliest wakeup across running layout transitions and whether
+/// any is past its delay and still running.
+fn step_layout_motion(
+    tree: &mut UiTree,
+    state: &mut RootState,
+    subtree_ids: &[NodeId],
+    now: Instant,
+    environment_changed: bool,
+    layout_ran: bool,
+) -> (Option<Instant>, bool) {
+    let reduced_motion = tree.reduced_motion;
+    let mut next_wakeup: Option<Instant> = None;
+    let mut any_active = false;
+    for &id in subtree_ids {
+        let (opted_in, transition_style) = {
+            let Some(node) = tree.node(id) else {
+                continue;
+            };
+            let style = &node.computed_style;
+            (
+                style
+                    .transition
+                    .properties
+                    .contains(TransitionProperties::LAYOUT),
+                style.transition,
+            )
+        };
+        let has_state = state
+            .animations
+            .get(&id)
+            .is_some_and(|anims| anims.layout.is_some());
+        if !opted_in && !has_state {
+            continue;
+        }
+        // Hidden subtrees, reduced motion, and a removed opt-in jump to the
+        // layout bounds: drop the motion state so a re-show, re-enable, or
+        // re-add records a fresh baseline instead of animating from stale
+        // bounds.
+        if reduced_motion || !opted_in || node_is_hidden(tree, id) {
+            if let Some(anims) = state.animations.get_mut(&id) {
+                let had_sampled = anims
+                    .layout
+                    .as_ref()
+                    .is_some_and(|layout| layout.sampled.is_some());
+                anims.layout = None;
+                if had_sampled {
+                    mark_layout_motion_dirty(tree, id, true, true);
+                }
+            }
+            continue;
+        }
+        let origin = motion_origin(tree, id);
+        let origin_scroll_now = origin
+            .and_then(|ancestor| tree.node(ancestor))
+            .map(|ancestor| ancestor.scroll_offset)
+            .unwrap_or(Point::ZERO);
+        let raw = relative_bounds(tree, id, origin);
+        let anims = state.animations.entry(id).or_default();
+        let layout = anims.layout.get_or_insert_with(LayoutMotion::default);
+        if layout.origin != origin {
+            layout.origin = origin;
+            layout.origin_scroll = origin_scroll_now;
+            layout.scroll_correction = Point::ZERO;
+            layout.needs_baseline = true;
+        }
+        // A scroll correction applied in the same frame as a reflow (a
+        // VirtualList keeping its keyed anchor) moves the layout bounds and
+        // the scroll offset by the same amount. Absorbing the delta into the
+        // measurement space keeps anchored rows still; the adjusted
+        // measurement never goes past zero.
+        if layout_ran && origin.is_some() {
+            layout.scroll_correction = Point::new(
+                layout.scroll_correction.x + (origin_scroll_now.x - layout.origin_scroll.x),
+                layout.scroll_correction.y + (origin_scroll_now.y - layout.origin_scroll.y),
+            );
+        }
+        layout.origin_scroll = origin_scroll_now;
+        let mut measured = raw;
+        measured[0] = (raw[0] - layout.scroll_correction.x).max(0.0);
+        measured[1] = (raw[1] - layout.scroll_correction.y).max(0.0);
+        if environment_changed || layout.needs_baseline || transition_style.duration_ms <= 0.0 {
+            let had_sampled = layout.sampled.is_some();
+            layout.target = measured;
+            layout.transition = None;
+            layout.sampled = None;
+            layout.needs_baseline = false;
+            if had_sampled {
+                mark_layout_motion_dirty(tree, id, true, true);
+            }
+            continue;
+        }
+        if measured != layout.target {
+            let duration = duration_from_ms(transition_style.duration_ms);
+            let delay = duration_from_ms(transition_style.delay_ms.max(0.0));
+            match layout.transition.as_mut() {
+                // Retargeting keeps the displayed value and carries velocity
+                // over when the new timing is a spring without delay.
+                Some(running) => {
+                    running.retarget(measured, now, duration, delay, transition_style.easing);
+                }
+                None => {
+                    let from = layout.sampled.unwrap_or(layout.target);
+                    layout.transition = Some(
+                        RectTransition::new(
+                            from,
+                            measured,
+                            now,
+                            duration,
+                            delay,
+                            transition_style.easing,
+                        )
+                        .with_initial_velocity([0.0; 4]),
+                    );
+                }
+            }
+            layout.target = measured;
+        }
+        let Some(transition) = layout.transition.as_ref() else {
+            continue;
+        };
+        if transition.is_done(now) {
+            let had_sampled = layout.sampled.take().is_some();
+            layout.transition = None;
+            if had_sampled {
+                // The displayed rect snaps the last rest delta to the layout
+                // bounds; repaint once at the final position.
+                mark_layout_motion_dirty(tree, id, true, true);
+            }
+            continue;
+        }
+        let value = transition.sample(now);
+        let previous = layout.sampled.replace(value);
+        if previous != Some(value) {
+            let position_changed =
+                previous.is_none_or(|old| old[0] != value[0] || old[1] != value[1]);
+            let size_changed = previous.is_none_or(|old| old[2] != value[2] || old[3] != value[3]);
+            mark_layout_motion_dirty(tree, id, position_changed, size_changed);
+        }
+        if transition.is_active(now) {
+            any_active = true;
+        }
+        let wakeup = transition.wakeup_time(now);
+        next_wakeup = Some(match next_wakeup {
+            Some(current) => current.min(wakeup),
+            None => wakeup,
+        });
+    }
+    (next_wakeup, any_active)
+}
+
+/// Returns the ancestor a node's layout motion is measured against: the
+/// nearest ancestor opted into `transition-layout` or scrollable by style, so
+/// user scrolling never triggers motion and nested motion does not add up
+/// twice. `None` means root space (absolute bounds).
+fn motion_origin(tree: &UiTree, id: NodeId) -> Option<NodeId> {
+    let mut current = tree.node(id).and_then(|node| node.parent());
+    let mut guard = 0_usize;
+    while let Some(ancestor) = current {
+        guard += 1;
+        if guard > 1024 {
+            break;
+        }
+        let Some(node) = tree.node(ancestor) else {
+            break;
+        };
+        let style = &node.computed_style;
+        if style
+            .transition
+            .properties
+            .contains(TransitionProperties::LAYOUT)
+        {
+            return Some(ancestor);
+        }
+        if matches!(style.overflow_x, Overflow::Scroll | Overflow::Auto)
+            || matches!(style.overflow_y, Overflow::Scroll | Overflow::Auto)
+        {
+            return Some(ancestor);
+        }
+        current = node.parent();
+    }
+    None
+}
+
+/// Measures `id`'s bounds relative to its motion origin as components
+/// (origin x, origin y, width, height). Root space measures absolute bounds.
+fn relative_bounds(tree: &UiTree, id: NodeId, origin: Option<NodeId>) -> [f32; 4] {
+    let Some(node) = tree.node(id) else {
+        return [0.0; 4];
+    };
+    let base = origin
+        .and_then(|ancestor| tree.node(ancestor))
+        .map(|ancestor| ancestor.bounds.origin)
+        .unwrap_or(Point::ZERO);
+    [
+        node.bounds.origin.x - base.x,
+        node.bounds.origin.y - base.y,
+        node.bounds.size.width,
+        node.bounds.size.height,
+    ]
+}
+
+/// Marks the paint dirty for a layout motion change: the placing ancestor
+/// (the nearest non-fragment ancestor, whose paint loop places the node) for
+/// position changes, and the node itself for size changes.
+fn mark_layout_motion_dirty(
+    tree: &mut UiTree,
+    id: NodeId,
+    position_changed: bool,
+    size_changed: bool,
+) {
+    if size_changed {
+        tree.mark_node_dirty(id, DirtyFlags::PAINT);
+    }
+    if !position_changed && !size_changed {
+        return;
+    }
+    let mut current = tree.node(id).and_then(|node| node.parent());
+    let mut guard = 0_usize;
+    while let Some(ancestor) = current {
+        guard += 1;
+        if guard > 1024 {
+            break;
+        }
+        let Some(node) = tree.node(ancestor) else {
+            break;
+        };
+        if !node.is_fragment() {
+            tree.mark_node_dirty(ancestor, DirtyFlags::PAINT);
+            break;
+        }
+        current = node.parent();
+    }
+}
+
+/// Returns the offset and painted size of `id` including any running layout
+/// motion: the motion delta is added to `offset`, and the painted size
+/// replaces the layout `size` of the node's own box.
+fn motion_adjusted(state: &RootState, id: NodeId, offset: Point, size: Size) -> (Point, Size) {
+    match state
+        .animations
+        .get(&id)
+        .and_then(|anims| anims.layout_offset())
+    {
+        Some((delta, painted)) => (Point::new(offset.x + delta.x, offset.y + delta.y), painted),
+        None => (offset, size),
+    }
+}
+
 /// Returns whether the node is inside a subtree marked as exiting by
 /// `Presence`, checking ancestors so nodes mounted after the exit began are
 /// covered too.
@@ -2053,10 +2337,20 @@ fn update_access(
             None => (VisualAccum::default(), None, Point::ZERO),
         };
         // The painted box composes the same transform walk painting and hit
-        // testing use; without a transform it is the scrolled rect.
-        let offset = visual_offset_from_parent_origin(node, parent_origin);
-        let transform =
-            effective_node_transform(state, *id, &node.computed_style, node.bounds.size);
+        // testing use; without a transform it is the scrolled rect. Layout
+        // motion moves the painted box, and the accessibility bounds follow
+        // it like hit testing does.
+        let (motion_delta, motion_size) = state
+            .animations
+            .get(id)
+            .and_then(|anims| anims.layout_offset())
+            .unzip();
+        let size = motion_size.unwrap_or(node.bounds.size);
+        let mut offset = visual_offset_from_parent_origin(node, parent_origin);
+        if let Some(delta) = motion_delta {
+            offset = Point::new(offset.x + delta.x, offset.y + delta.y);
+        }
+        let transform = effective_node_transform(state, *id, &node.computed_style, size);
         let identity = transform_is_identity(&transform);
         let forward = match parent_forward {
             None if identity => None,
@@ -2064,9 +2358,12 @@ fn update_access(
                 // First transform in the chain: seed the map with the scrolled
                 // origin, so the composition starts from the position the
                 // untransformed walk would publish.
-                let origin = offsets.rect(node).origin;
+                let mut origin = offsets.rect(node).origin;
+                if let Some(delta) = motion_delta {
+                    origin = Point::new(origin.x + delta.x, origin.y + delta.y);
+                }
                 Some(
-                    transform_to_affine(&transform, node.bounds.size)
+                    transform_to_affine(&transform, size)
                         .then(Affine::translate(origin.x, origin.y)),
                 )
             }
@@ -2074,14 +2371,21 @@ fn update_access(
                 let step = if identity {
                     Affine::translate(offset.x, offset.y)
                 } else {
-                    transform_to_affine(&transform, node.bounds.size)
+                    transform_to_affine(&transform, size)
                         .then(Affine::translate(offset.x, offset.y))
                 };
                 Some(step.then(map))
             }
         };
         if !node.children.is_empty() {
-            scrolled.push((*id, offsets.descend(node), forward));
+            let mut child_offsets = offsets.descend(node);
+            if let Some(delta) = motion_delta {
+                child_offsets.motion = Point::new(
+                    child_offsets.motion.x + delta.x,
+                    child_offsets.motion.y + delta.y,
+                );
+            }
+            scrolled.push((*id, child_offsets, forward));
         }
         if hidden.contains(id) || suppressed.contains(id) {
             if state.access_nodes.remove(id).is_some() {
@@ -2090,10 +2394,20 @@ fn update_access(
             continue;
         }
         let bounds = match forward {
-            None => offsets.rect(node),
-            Some(map) => {
-                transform_rect_affine(Rect::from_origin_size(Point::ZERO, node.bounds.size), map)
+            None => {
+                let mut rect = offsets.rect(node);
+                if let Some(painted) = motion_size {
+                    rect = Rect::from_origin_size(rect.origin, painted);
+                }
+                if let Some(delta) = motion_delta {
+                    rect = Rect::from_origin_size(
+                        Point::new(rect.origin.x + delta.x, rect.origin.y + delta.y),
+                        rect.size,
+                    );
+                }
+                rect
             }
+            Some(map) => transform_rect_affine(Rect::from_origin_size(Point::ZERO, size), map),
         };
         if !stale.contains(id)
             && let Some(cached) = state.access_nodes.get_mut(id)
@@ -4211,7 +4525,8 @@ fn compute_paint_local_bounds(
     paint_bounds: &mut PaintBounds,
 ) -> Option<Rect> {
     let node = tree.node(id)?;
-    let size = node.bounds.size;
+    // Layout motion paints the node's own box at the animated size.
+    let (_, size) = motion_adjusted(state, id, Point::ZERO, node.bounds.size);
     let mut animated_style;
     let style = if let Some(anims) = state.animations.get(&id) {
         animated_style = ComputedStyle::clone(&node.computed_style);
@@ -4447,7 +4762,7 @@ fn node_incoming_clip(tree: &UiTree, state: &RootState, id: NodeId) -> Option<Op
     let mut incoming: Option<Rect> = None;
     for (index, &cur) in chain.iter().enumerate() {
         let node = tree.node(cur)?;
-        let size = node.bounds.size;
+        let (_, size) = motion_adjusted(state, cur, Point::ZERO, node.bounds.size);
         let mut animated_style;
         let style = if let Some(anims) = state.animations.get(&cur) {
             animated_style = ComputedStyle::clone(&node.computed_style);
@@ -4484,8 +4799,12 @@ fn node_incoming_clip(tree: &UiTree, state: &RootState, id: NodeId) -> Option<Op
             return None;
         }
         let child_node = tree.node(next)?;
-        let offset = child_visual_offset(node, child_node);
-        let child_size = child_node.bounds.size;
+        let (offset, child_size) = motion_adjusted(
+            state,
+            next,
+            child_visual_offset(node, child_node),
+            child_node.bounds.size,
+        );
         let transform =
             effective_node_transform(state, next, &child_node.computed_style, child_size);
         let map =
@@ -4978,7 +5297,9 @@ fn paint_node(
         return;
     };
     let base_style = &node.computed_style;
-    let size = node.bounds.size;
+    // Layout motion moves the node at paint time: the placement offset gains
+    // the motion delta and the node's own box uses the painted size.
+    let (offset, size) = motion_adjusted(state, id, offset, node.bounds.size);
     let anims = state.animations.get(&id);
     let resolved_foreground = resolve_paint_foreground(base_style, anims, size, foreground);
     let effective_foreground = resolved_foreground.effective;
@@ -5265,11 +5586,12 @@ fn paint_node(
             };
             let offset = child_visual_offset(node, child_node);
             let child_clip = children_clip.and_then(|parent_clip| {
-                let child_size = child_node.bounds.size;
+                let (child_offset, child_size) =
+                    motion_adjusted(state, child, offset, child_node.bounds.size);
                 let transform =
                     effective_node_transform(state, child, &child_node.computed_style, child_size);
                 let map = transform_to_affine(&transform, child_size)
-                    .then(Affine::translate(offset.x, offset.y));
+                    .then(Affine::translate(child_offset.x, child_offset.y));
                 map.inverse()
                     .map(|inverse| transform_rect_affine(parent_clip, inverse))
             });

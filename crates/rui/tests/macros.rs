@@ -220,6 +220,31 @@ fn tw_expands_spring_easing_classes() {
 }
 
 #[test]
+fn tw_expands_transition_layout_classes() {
+    for (source, class) in [
+        ("transition-layout", tw!("transition-layout")),
+        (
+            "transition-[layout,opacity]",
+            tw!("transition-[layout,opacity]"),
+        ),
+    ] {
+        let runtime = rui::parse_class(source, &rui::Theme::default()).expect("runtime parses");
+        assert_eq!(class.decls(), runtime.decls(), "declarations for {source}");
+    }
+    let style = rui::style::resolve(
+        &[&tw!("transition-layout duration-100")],
+        &Default::default(),
+        &Default::default(),
+    );
+    assert!(
+        style
+            .transition
+            .properties
+            .contains(rui::TransitionProperties::LAYOUT)
+    );
+}
+
+#[test]
 fn view_builds_intrinsics_attributes_classes_and_location() {
     let mut tree = UiTree::new();
     let root = tree.mount_view(view! {

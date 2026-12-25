@@ -788,15 +788,26 @@ pub(crate) struct VisualAccum {
     pub(crate) scroll: Point,
     /// Sum of the sticky offsets of all ancestors.
     pub(crate) sticky: Point,
+    /// Sum of the layout motion deltas of all ancestors. Walks that have tree
+    /// access add each ancestor's delta after descending past it; walks in
+    /// layout space (scroll requests, published bounds) leave it zero.
+    pub(crate) motion: Point,
 }
 
 impl VisualAccum {
     /// Visual origin of `node` given its ancestors' offsets. Includes the
-    /// node's own sticky shift.
+    /// node's own sticky shift, but not its own layout motion delta, which
+    /// the walk applies separately.
     pub(crate) fn origin(&self, node: &Node) -> Point {
         Point::new(
-            node.bounds.origin.x - self.scroll.x + self.sticky.x + node.sticky_offset.x,
-            node.bounds.origin.y - self.scroll.y + self.sticky.y + node.sticky_offset.y,
+            node.bounds.origin.x - self.scroll.x
+                + self.sticky.x
+                + self.motion.x
+                + node.sticky_offset.x,
+            node.bounds.origin.y - self.scroll.y
+                + self.sticky.y
+                + self.motion.y
+                + node.sticky_offset.y,
         )
     }
 
@@ -805,7 +816,8 @@ impl VisualAccum {
         Rect::from_origin_size(self.origin(node), node.bounds.size)
     }
 
-    /// Offsets carried by the children of `node`.
+    /// Offsets carried by the children of `node`. The node's own layout
+    /// motion delta is added by the walk, which has tree access.
     pub(crate) fn descend(&self, node: &Node) -> Self {
         Self {
             scroll: Point::new(
@@ -816,6 +828,7 @@ impl VisualAccum {
                 self.sticky.x + node.sticky_offset.x,
                 self.sticky.y + node.sticky_offset.y,
             ),
+            motion: self.motion,
         }
     }
 }
@@ -8142,6 +8155,10 @@ impl UiTree {
             chain.push(node_id);
             if node_id != id {
                 offsets = offsets.descend(current_node);
+                if let Some((delta, _)) = self.layout_motion_offset(node_id, framing) {
+                    offsets.motion =
+                        Point::new(offsets.motion.x + delta.x, offsets.motion.y + delta.y);
+                }
             }
             if !current_node.is_fragment() {
                 let transform = self.effective_transform(
@@ -8156,8 +8173,19 @@ impl UiTree {
         }
         if !transformed {
             // No transform anywhere in the chain: the scrolled rect,
-            // bit-identical to the layout-space walk.
-            return Some(offsets.rect(node));
+            // bit-identical to the layout-space walk, plus any layout motion.
+            let (own_delta, own_size) = self.layout_motion_offset(id, framing).unzip();
+            let mut rect = offsets.rect(node);
+            if let Some(painted) = own_size {
+                rect = Rect::from_origin_size(rect.origin, painted);
+            }
+            if let Some(own) = own_delta {
+                rect = Rect::from_origin_size(
+                    Point::new(rect.origin.x + own.x, rect.origin.y + own.y),
+                    rect.size,
+                );
+            }
+            return Some(rect);
         }
         // Compose the forward map from the node's border-box local space to
         // window space down from the root, the same walk hit testing uses.
@@ -8168,18 +8196,18 @@ impl UiTree {
             if node.is_fragment() {
                 continue;
             }
-            let offset = visual_offset_from_parent_origin(node, parent_origin);
-            let transform = self.effective_transform(
-                *node_id,
-                &node.computed_style.transform,
-                node.bounds.size,
-                framing,
-            );
+            let (motion_delta, motion_size) = self.layout_motion_offset(*node_id, framing).unzip();
+            let size = motion_size.unwrap_or(node.bounds.size);
+            let mut offset = visual_offset_from_parent_origin(node, parent_origin);
+            if let Some(delta) = motion_delta {
+                offset = Point::new(offset.x + delta.x, offset.y + delta.y);
+            }
+            let transform =
+                self.effective_transform(*node_id, &node.computed_style.transform, size, framing);
             let map = if transform_is_identity(&transform) {
                 Affine::translate(offset.x, offset.y)
             } else {
-                transform_to_affine(&transform, node.bounds.size)
-                    .then(Affine::translate(offset.x, offset.y))
+                transform_to_affine(&transform, size).then(Affine::translate(offset.x, offset.y))
             };
             forward = map.then(forward);
             parent_origin = Point::new(
@@ -8187,8 +8215,9 @@ impl UiTree {
                 node.bounds.origin.y + node.scroll_offset.y,
             );
         }
+        let (_, target_size) = self.layout_motion_offset(id, framing).unzip();
         Some(crate::pipeline::transform_rect_affine(
-            Rect::from_origin_size(Point::ZERO, node.bounds.size),
+            Rect::from_origin_size(Point::ZERO, target_size.unwrap_or(node.bounds.size)),
             forward,
         ))
     }
@@ -8342,6 +8371,30 @@ impl UiTree {
     /// While a frame runs, the root being framed is taken out of
     /// `pipeline.roots`, so callers inside the frame pass its animations as
     /// `framing`; everyone else passes `None`.
+    /// Returns the layout motion offset and painted size of `id`, consulting
+    /// the framing root's animations first and then every root's, like
+    /// [`UiTree::effective_transform`] does for transforms. `None` when no
+    /// layout motion is running for the node.
+    pub(crate) fn layout_motion_offset(
+        &self,
+        id: NodeId,
+        framing: Option<&FastMap<NodeId, NodeAnimations>>,
+    ) -> Option<(Point, Size)> {
+        if let Some(anims) = framing.and_then(|animations| animations.get(&id))
+            && let Some(motion) = anims.layout_offset()
+        {
+            return Some(motion);
+        }
+        for state in self.pipeline.roots.values() {
+            if let Some(anims) = state.animations.get(&id)
+                && let Some(motion) = anims.layout_offset()
+            {
+                return Some(motion);
+            }
+        }
+        None
+    }
+
     fn effective_transform(
         &self,
         id: NodeId,
@@ -8423,8 +8476,12 @@ impl UiTree {
         if style.display == Display::None || exiting {
             return None;
         }
-        let size = node.bounds.size;
-        let offset = visual_offset_from_parent_origin(node, parent_origin);
+        let (motion_delta, motion_size) = self.layout_motion_offset(id, None).unzip();
+        let size = motion_size.unwrap_or(node.bounds.size);
+        let mut offset = visual_offset_from_parent_origin(node, parent_origin);
+        if let Some(delta) = motion_delta {
+            offset = Point::new(offset.x + delta.x, offset.y + delta.y);
+        }
         let transform = self.effective_transform(id, &style.transform, size, None);
         let needs_transform = !transform_is_identity(&transform);
         let needs_clip = style_has_clip(style);
@@ -8530,20 +8587,21 @@ impl UiTree {
             if node.is_fragment() {
                 continue;
             }
-            let offset = visual_offset_from_parent_origin(node, parent_origin);
+            let (motion_delta, motion_size) = self.layout_motion_offset(*node_id, framing).unzip();
+            let size = motion_size.unwrap_or(node.bounds.size);
+            let mut offset = visual_offset_from_parent_origin(node, parent_origin);
+            if let Some(delta) = motion_delta {
+                offset = Point::new(offset.x + delta.x, offset.y + delta.y);
+            }
             let translate = Affine::translate(offset.x, offset.y);
             // The same effective transform hit_test_node uses, so pointer
             // mapping follows running transform animations like painting does.
-            let transform = self.effective_transform(
-                *node_id,
-                &node.computed_style.transform,
-                node.bounds.size,
-                framing,
-            );
+            let transform =
+                self.effective_transform(*node_id, &node.computed_style.transform, size, framing);
             let map = if transform_is_identity(&transform) {
                 translate
             } else {
-                transform_to_affine(&transform, node.bounds.size).then(translate)
+                transform_to_affine(&transform, size).then(translate)
             };
             acc = acc.then(map.inverse()?);
             // Children are visually shifted by this node's scroll offset;

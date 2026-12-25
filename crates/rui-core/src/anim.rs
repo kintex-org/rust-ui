@@ -1086,6 +1086,214 @@ impl Transition {
     }
 }
 
+/// A running transition of a rectangle's four scalar components (origin x,
+/// origin y, width, height), used for layout motion. It mirrors
+/// [`Transition`] over plain scalars, so position and size carry velocity
+/// per component without the style-value clamping: layout motion may
+/// overshoot, opacity may not.
+#[derive(Clone, Debug)]
+pub(crate) struct RectTransition {
+    from: [f32; 4],
+    to: [f32; 4],
+    v0: [f32; 4],
+    start: Instant,
+    duration: Duration,
+    delay: Duration,
+    easing: Easing,
+}
+
+impl RectTransition {
+    /// Creates a transition between two component sets with zero initial
+    /// velocity.
+    pub(crate) fn new(
+        from: [f32; 4],
+        to: [f32; 4],
+        start: Instant,
+        duration: Duration,
+        delay: Duration,
+        easing: Easing,
+    ) -> Self {
+        Self {
+            from,
+            to,
+            v0: [0.0; 4],
+            start,
+            duration,
+            delay,
+            easing,
+        }
+    }
+
+    /// Sets the initial velocity per component and, for a spring easing,
+    /// replaces the duration with the slowest component's settling time.
+    pub(crate) fn with_initial_velocity(mut self, v0: [f32; 4]) -> Self {
+        self.v0 = v0;
+        if let Easing::Spring(spring) = self.easing {
+            let mut worst = Duration::ZERO;
+            for index in 0..4 {
+                let time = spring.settling_time(self.from[index] - self.to[index], v0[index]);
+                if time > worst {
+                    worst = time;
+                }
+            }
+            self.duration = worst;
+        }
+        self
+    }
+
+    /// Samples the components at `now`.
+    pub(crate) fn sample(&self, now: Instant) -> [f32; 4] {
+        let elapsed = now.saturating_duration_since(self.start);
+        if elapsed < self.delay {
+            return self.from;
+        }
+        let active = elapsed - self.delay;
+        if self.duration.is_zero() || active >= self.duration {
+            return self.to;
+        }
+        let mut out = [0.0; 4];
+        if let Easing::Spring(spring) = self.easing {
+            let (a, b) = spring.basis(active.as_secs_f32());
+            for index in 0..4 {
+                out[index] =
+                    self.to[index] + a * (self.from[index] - self.to[index]) + b * self.v0[index];
+            }
+        } else {
+            let t = active.as_secs_f32() / self.duration.as_secs_f32();
+            let eased = self.easing.sample(t);
+            for index in 0..4 {
+                out[index] = self.from[index] + (self.to[index] - self.from[index]) * eased;
+            }
+        }
+        out
+    }
+
+    /// Returns the velocity per component at `now`, measured by sampling
+    /// around `now` like [`Transition::velocity_at`].
+    pub(crate) fn velocity_at(&self, now: Instant) -> [f32; 4] {
+        let elapsed = now.saturating_duration_since(self.start);
+        let end = self.end_time();
+        if elapsed < self.delay || now >= end || self.duration.is_zero() {
+            return [0.0; 4];
+        }
+        let active_start = self.start + self.delay;
+        let window = Duration::from_millis(1);
+        let t0 = now.checked_sub(window).unwrap_or(now).max(active_start);
+        let t1 = now.checked_add(window).unwrap_or(now).min(end);
+        let span = t1.saturating_duration_since(t0).as_secs_f32();
+        if span <= 0.0 {
+            return [0.0; 4];
+        }
+        let a = self.sample(t0);
+        let b = self.sample(t1);
+        let mut out = [0.0; 4];
+        for index in 0..4 {
+            out[index] = (b[index] - a[index]) / span;
+        }
+        out
+    }
+
+    /// Retargets toward `new_to` from the currently displayed components,
+    /// carrying velocity over when the new timing is a spring without delay.
+    pub(crate) fn retarget(
+        &mut self,
+        new_to: [f32; 4],
+        now: Instant,
+        duration: Duration,
+        delay: Duration,
+        easing: Easing,
+    ) {
+        let current = self.sample(now);
+        let velocity = self.velocity_at(now);
+        let carry = matches!(easing, Easing::Spring(_)) && delay.is_zero();
+        let v0 = if carry { velocity } else { [0.0; 4] };
+        *self = RectTransition::new(current, new_to, now, duration, delay, easing)
+            .with_initial_velocity(v0);
+    }
+
+    /// Returns whether the transition has finished (delay plus duration).
+    pub(crate) fn is_done(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.start) >= self.delay + self.duration
+    }
+
+    /// Returns whether the transition is past its delay and still running.
+    pub(crate) fn is_active(&self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.start);
+        elapsed >= self.delay && elapsed < self.delay + self.duration
+    }
+
+    /// Returns the absolute time at which this transition finishes.
+    pub(crate) fn end_time(&self) -> Instant {
+        self.start + self.delay + self.duration
+    }
+
+    /// Returns the time at which the platform should wake next.
+    pub(crate) fn wakeup_time(&self, now: Instant) -> Instant {
+        let elapsed = now.saturating_duration_since(self.start);
+        if elapsed < self.delay {
+            self.start + self.delay
+        } else {
+            self.end_time()
+        }
+    }
+}
+
+/// Layout motion state of a node opted into `transition-layout`.
+///
+/// Bounds are measured relative to a motion origin (the nearest opted-in or
+/// scroll-container ancestor, or root space), so user scrolling never
+/// triggers motion and nested motion does not add up twice. The displayed
+/// rect is the sampled transition value; the geometry walks derive the paint
+/// offset as `displayed - target` and the painted size from `displayed`.
+#[derive(Clone, Debug)]
+pub(crate) struct LayoutMotion {
+    /// The ancestor the bounds are measured against, or `None` for root
+    /// space. A change forces a new baseline.
+    pub(crate) origin: Option<crate::tree::NodeId>,
+    /// The origin's scroll offset at the last measurement.
+    pub(crate) origin_scroll: crate::geom::Point,
+    /// Cumulative scroll correction absorbed into the measurement space: when
+    /// layout runs in the same frame as a scroll correction (a VirtualList
+    /// keeping its keyed anchor), the scroll delta is added here and
+    /// subtracted from every later measurement, so anchored rows stay still
+    /// while genuine layout changes still animate.
+    pub(crate) scroll_correction: crate::geom::Point,
+    /// Last recorded layout target, in origin-relative components.
+    pub(crate) target: [f32; 4],
+    /// Running transition toward the target.
+    pub(crate) transition: Option<RectTransition>,
+    /// Last sampled displayed rect, in origin-relative components, while a
+    /// transition runs.
+    pub(crate) sampled: Option<[f32; 4]>,
+    /// The next measurement only records a baseline: first mount, window
+    /// resize, scale change, return from `display: none`, or reduced motion.
+    pub(crate) needs_baseline: bool,
+}
+
+impl Default for LayoutMotion {
+    fn default() -> Self {
+        Self {
+            origin: None,
+            origin_scroll: crate::geom::Point::ZERO,
+            scroll_correction: crate::geom::Point::ZERO,
+            target: [0.0; 4],
+            transition: None,
+            sampled: None,
+            // A fresh state has never measured bounds: the first measurement
+            // only records a baseline instead of animating from zero.
+            needs_baseline: true,
+        }
+    }
+}
+
+impl LayoutMotion {
+    /// Returns whether no transition is running and nothing is displayed
+    /// away from the layout target.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.transition.is_none() && self.sampled.is_none()
+    }
+}
+
 /// A single keyframe within one property track of a keyframe animation.
 ///
 /// # Example
@@ -1762,7 +1970,7 @@ fn duration_mul(duration: Duration, factor: f32) -> Duration {
 
 /// Converts milliseconds to a [`Duration`] without floating-point drift for
 /// whole-millisecond values.
-fn duration_from_ms(ms: f32) -> Duration {
+pub(crate) fn duration_from_ms(ms: f32) -> Duration {
     if ms <= 0.0 || !ms.is_finite() {
         return Duration::ZERO;
     }
@@ -1813,6 +2021,8 @@ pub struct NodeAnimations {
     /// value while the node is inside an exiting subtree, so the exit never
     /// flashes back to the computed style before removal.
     held_properties: u8,
+    /// Layout motion state for nodes opted into `transition-layout`.
+    pub(crate) layout: Option<LayoutMotion>,
 }
 
 impl NodeAnimations {
@@ -1836,7 +2046,9 @@ impl NodeAnimations {
     /// assert!(NodeAnimations::new().is_empty());
     /// ```
     pub fn is_empty(&self) -> bool {
-        self.transitions.iter().all(Option::is_none) && self.keyframe.is_none()
+        self.transitions.iter().all(Option::is_none)
+            && self.keyframe.is_none()
+            && self.layout.as_ref().is_none_or(|layout| layout.is_idle())
     }
 
     /// Returns whether any finite animation is still running.
@@ -1849,6 +2061,10 @@ impl NodeAnimations {
                 .keyframe
                 .as_ref()
                 .is_some_and(|k| k.end_time().is_some())
+            || self
+                .layout
+                .as_ref()
+                .is_some_and(|layout| layout.transition.is_some())
     }
 
     /// Returns whether any finite animation is still running at `now`.
@@ -1864,6 +2080,10 @@ impl NodeAnimations {
                 .keyframe
                 .as_ref()
                 .is_some_and(|k| k.end_time().is_some_and(|end| end > now) && !k.is_done(now))
+            || self
+                .layout
+                .as_ref()
+                .is_some_and(|layout| layout.transition.as_ref().is_some_and(|t| !t.is_done(now)))
     }
 
     /// Records the resolved target for `property` without starting a
@@ -2178,6 +2398,10 @@ impl NodeAnimations {
             .iter()
             .any(|t| t.as_ref().is_some_and(|t| !t.is_done(now)))
             || self.keyframe.as_ref().is_some_and(|k| !k.is_done(now))
+            || self
+                .layout
+                .as_ref()
+                .is_some_and(|layout| layout.transition.as_ref().is_some_and(|t| !t.is_done(now)))
     }
 
     /// Returns whether any animation is past its delay and still running at
@@ -2210,6 +2434,10 @@ impl NodeAnimations {
             .iter()
             .any(|t| t.as_ref().is_some_and(|t| t.is_active(now)))
             || self.keyframe.as_ref().is_some_and(|k| k.is_active(now))
+            || self
+                .layout
+                .as_ref()
+                .is_some_and(|layout| layout.transition.as_ref().is_some_and(|t| t.is_active(now)))
     }
 
     /// Returns whether `property` is currently driven by a running transition
@@ -2263,6 +2491,17 @@ impl NodeAnimations {
                 None => wakeup,
             });
         }
+        if let Some(transition) = self
+            .layout
+            .as_ref()
+            .and_then(|layout| layout.transition.as_ref())
+        {
+            let wakeup = transition.wakeup_time(now);
+            earliest = Some(match earliest {
+                Some(current) => current.min(wakeup),
+                None => wakeup,
+            });
+        }
         earliest
     }
 
@@ -2287,6 +2526,7 @@ impl NodeAnimations {
         self.finished_keyframe = None;
         self.keyframe_properties = 0;
         self.held_properties = 0;
+        self.layout = None;
     }
 
     /// Records the current targets without starting transitions.
@@ -2301,6 +2541,19 @@ impl NodeAnimations {
     /// Returns whether any sampled values are stored.
     pub(crate) fn has_samples(&self) -> bool {
         self.sampled.iter().any(Option::is_some)
+    }
+
+    /// Returns the layout motion offset and painted size for geometry walks:
+    /// the delta between the displayed and the layout position, and the
+    /// displayed size of the node's own box. `None` when no layout motion is
+    /// running, so callers use the layout bounds unchanged.
+    pub(crate) fn layout_offset(&self) -> Option<(crate::geom::Point, Size)> {
+        let layout = self.layout.as_ref()?;
+        let sampled = layout.sampled?;
+        let delta =
+            crate::geom::Point::new(sampled[0] - layout.target[0], sampled[1] - layout.target[1]);
+        let size = Size::new(sampled[2], sampled[3]);
+        Some((delta, size))
     }
 
     /// Applies the last sampled values to `style`, overriding the corresponding

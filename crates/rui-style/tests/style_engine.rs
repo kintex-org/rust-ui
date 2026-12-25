@@ -1576,3 +1576,58 @@ fn spring_easing_samples_unit_curve() {
     let mid = easing.sample(0.5);
     assert!(mid > 0.0 && mid < 1.5, "unit spring mid value: {mid}");
 }
+
+#[test]
+fn transition_layout_class_opts_into_layout_motion() {
+    let style = style("transition-layout duration-100");
+    assert!(
+        style
+            .transition
+            .properties
+            .contains(TransitionProperties::LAYOUT)
+    );
+    // The opt-in is exclusive: no style property flags come along.
+    assert!(
+        !style
+            .transition
+            .properties
+            .contains(TransitionProperties::OPACITY)
+    );
+    assert!(
+        !style
+            .transition
+            .properties
+            .contains(TransitionProperties::COLOR)
+    );
+}
+
+#[test]
+fn transition_layout_combines_in_arbitrary_lists() {
+    let style = style("transition-[layout,opacity] duration-100");
+    assert!(
+        style
+            .transition
+            .properties
+            .contains(TransitionProperties::LAYOUT)
+    );
+    assert!(
+        style
+            .transition
+            .properties
+            .contains(TransitionProperties::OPACITY)
+    );
+}
+
+#[test]
+fn transition_and_transition_all_exclude_layout() {
+    for source in ["transition", "transition-all"] {
+        let style = style(source);
+        assert!(
+            !style
+                .transition
+                .properties
+                .contains(TransitionProperties::LAYOUT),
+            "{source} must not include layout"
+        );
+    }
+}
