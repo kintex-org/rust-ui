@@ -3275,3 +3275,335 @@ fn theme_keyframe_overrides_builtin_of_same_name() {
         "override spin must animate opacity to 0.5 at 500ms instead of rotating, got {opacity}"
     );
 }
+
+// ============================================================================
+// Spring easing: closed-form regimes, settling time, velocity carry-over.
+// ============================================================================
+
+use rui_core::events::{Key, KeyEvent, KeyState, MouseButton, PointerEvent, PointerPhase};
+use rui_style::Spring;
+
+/// A spring transition descriptor for the opacity property.
+fn spring_transition(spring: Spring) -> StyleTransition {
+    StyleTransition::new(150.0, 0.0, Easing::Spring(spring))
+        .with_properties(TransitionProperties::OPACITY)
+}
+
+/// Samples the horizontal translation of a transform value.
+fn sample_translate_x(value: &AnimValue) -> f32 {
+    let AnimValue::Transform(transform) = value else {
+        panic!("expected transform, got {value:?}");
+    };
+    transform.translate_x.px
+}
+
+#[test]
+fn spring_basis_starts_at_identity_and_decays() {
+    for spring in [
+        Spring::new(100.0, 2.0, 1.0),  // under-damped
+        Spring::new(100.0, 20.0, 1.0), // critically damped
+        Spring::new(100.0, 40.0, 1.0), // over-damped
+    ] {
+        assert_eq!(spring.basis(0.0), (1.0, 0.0));
+        assert_eq!(spring.basis_velocity(0.0), (0.0, 1.0));
+        let (a, b) = spring.basis(10.0);
+        assert!(
+            a.abs() < 0.01 && b.abs() < 0.01,
+            "spring must decay: {spring:?}"
+        );
+    }
+}
+
+#[test]
+fn spring_regimes_overshoot_only_when_under_damped() {
+    // Under-damped: the basis crosses zero, so the value overshoots its target.
+    let under = Spring::new(100.0, 2.0, 1.0);
+    let overshoots = (1..1000).any(|i| under.basis(i as f32 * 0.001).0 < 0.0);
+    assert!(overshoots, "under-damped spring must overshoot");
+
+    // Critically and over-damped springs released from rest never cross zero.
+    for spring in [Spring::new(100.0, 20.0, 1.0), Spring::new(100.0, 40.0, 1.0)] {
+        for i in 1..1000 {
+            let (a, _) = spring.basis(i as f32 * 0.001);
+            assert!(a > 0.0, "{spring:?} crossed zero at {}ms", i);
+        }
+    }
+}
+
+#[test]
+fn spring_settling_time_scales_and_caps() {
+    let spring = Spring::default();
+    assert_eq!(spring.settling_time(0.0, 0.0), Duration::ZERO);
+    let settled = spring.settling_time(100.0, 0.0);
+    assert!(settled > ms(50) && settled <= Duration::from_secs(10));
+
+    // A stiffer spring with the same damping ratio settles faster.
+    let soft = Spring::new(100.0, 20.0, 1.0).settling_time(100.0, 0.0);
+    let stiff = Spring::new(400.0, 40.0, 1.0).settling_time(100.0, 0.0);
+    assert!(stiff < soft, "stiffer spring must settle faster");
+
+    // A very soft spring hits the 10 s cap instead of running forever.
+    let very_soft = Spring::new(1.0, 0.1, 1.0).settling_time(100.0, 0.0);
+    assert_eq!(very_soft, Duration::from_secs(10));
+}
+
+#[test]
+fn spring_transition_uses_settling_time_not_duration() {
+    let mut anims = NodeAnimations::new();
+    let start = t0();
+    // The style asks for 5 s, but the spring settles much earlier.
+    let tr = StyleTransition::new(5000.0, 0.0, Easing::Spring(Spring::default()))
+        .with_properties(TransitionProperties::OPACITY);
+    anims.set_target(AnimProperty::Opacity, AnimValue::Scalar(1.0), &tr, start);
+    anims.set_target(AnimProperty::Opacity, AnimValue::Scalar(0.0), &tr, start);
+    let expected = Spring::default().settling_time(1.0, 0.0);
+    assert!(
+        expected < Duration::from_secs(5),
+        "test premise: default spring settles within 5 s"
+    );
+    assert_eq!(anims.next_wakeup(start), Some(start + expected));
+    assert!(!anims.is_animating(start + expected));
+}
+
+#[test]
+fn spring_transition_duration_zero_still_disables() {
+    let mut anims = NodeAnimations::new();
+    let start = t0();
+    let tr = StyleTransition::new(0.0, 0.0, Easing::Spring(Spring::default()))
+        .with_properties(TransitionProperties::OPACITY);
+    anims.set_target(AnimProperty::Opacity, AnimValue::Scalar(1.0), &tr, start);
+    anims.set_target(AnimProperty::Opacity, AnimValue::Scalar(0.0), &tr, start);
+    assert!(anims.is_empty(), "duration-0 must disable even a spring");
+}
+
+#[test]
+fn spring_samples_closed_form_and_clamps_opacity() {
+    let start = t0();
+    // Under-damped spring on opacity: the raw solution overshoots past 1,
+    // but the sampled opacity is clamped to [0, 1].
+    let tr = Transition::new(
+        AnimValue::Scalar(0.0),
+        AnimValue::Scalar(1.0),
+        start,
+        ms(150),
+        Duration::ZERO,
+        Easing::Spring(Spring::new(100.0, 2.0, 1.0)),
+    )
+    .with_initial_velocity(AnimValue::Scalar(0.0));
+    let mut max = 0.0_f32;
+    for i in 0..200 {
+        let AnimValue::Scalar(v) = tr.sample(start + ms(i)) else {
+            panic!("expected scalar");
+        };
+        assert!((0.0..=1.0).contains(&v), "opacity out of range: {v}");
+        max = max.max(v);
+    }
+    assert!(max > 0.9, "spring must approach its target, got max {max}");
+    assert_eq!(tr.sample(start + ms(10_000)), AnimValue::Scalar(1.0));
+}
+
+#[test]
+fn spring_transform_overshoots_without_clamping() {
+    let start = t0();
+    let from = AnimValue::Transform(AnimTransform::IDENTITY);
+    let to = AnimValue::Transform(AnimTransform {
+        translate_x: CalcLength::px(100.0),
+        ..AnimTransform::IDENTITY
+    });
+    let tr = Transition::new(
+        from,
+        to,
+        start,
+        ms(150),
+        Duration::ZERO,
+        Easing::Spring(Spring::new(100.0, 2.0, 1.0)),
+    )
+    .with_initial_velocity(AnimValue::Transform(AnimTransform {
+        translate_x: CalcLength::ZERO,
+        translate_y: CalcLength::ZERO,
+        scale_x: 0.0,
+        scale_y: 0.0,
+        rotate_deg: 0.0,
+    }));
+    let mut max = 0.0_f32;
+    for i in 0..200 {
+        max = max.max(sample_translate_x(&tr.sample(start + ms(i))));
+    }
+    assert!(
+        max > 100.0,
+        "under-damped spring must overshoot the 100px target, got max {max}"
+    );
+}
+
+#[test]
+fn spring_retarget_keeps_value_and_velocity_continuous() {
+    let start = t0();
+    let from = AnimValue::Transform(AnimTransform::IDENTITY);
+    let to = AnimValue::Transform(AnimTransform {
+        translate_x: CalcLength::px(100.0),
+        ..AnimTransform::IDENTITY
+    });
+    let back = AnimValue::Transform(AnimTransform::IDENTITY);
+    let spring = Easing::Spring(Spring::default());
+    let mut tr = Transition::new(from, to, start, ms(150), Duration::ZERO, spring)
+        .with_initial_velocity(AnimValue::Transform(AnimTransform {
+            translate_x: CalcLength::ZERO,
+            translate_y: CalcLength::ZERO,
+            scale_x: 0.0,
+            scale_y: 0.0,
+            rotate_deg: 0.0,
+        }));
+
+    // Retarget mid-flight while the spring moves fast.
+    let mid = start + ms(120);
+    let value_before = sample_translate_x(&tr.sample(mid));
+    let velocity_before = sample_translate_x(&tr.velocity_at(mid));
+    assert!(
+        velocity_before.abs() > 1.0,
+        "test premise: spring is moving"
+    );
+
+    tr.retarget(back, mid, ms(150), Duration::ZERO, spring);
+
+    // Value is continuous exactly at the retarget point.
+    assert_eq!(sample_translate_x(&tr.sample(mid)), value_before);
+    // Velocity carries over: the new spring starts with the old speed.
+    let velocity_after = sample_translate_x(&tr.velocity_at(mid + ms(1)));
+    assert!(
+        (velocity_after - velocity_before).abs() <= 0.1 * velocity_before.abs() + 1.0,
+        "velocity must carry over: before {velocity_before}, after {velocity_after}"
+    );
+}
+
+#[test]
+fn spring_retarget_carries_velocity_from_curve_transition() {
+    let start = t0();
+    let from = AnimValue::Transform(AnimTransform::IDENTITY);
+    let to = AnimValue::Transform(AnimTransform {
+        translate_x: CalcLength::px(100.0),
+        ..AnimTransform::IDENTITY
+    });
+    // A linear 0 -> 100 px over 200 ms moves at exactly 500 px/s.
+    let mut tr = Transition::new(from, to, start, ms(200), Duration::ZERO, Easing::Linear);
+    let mid = start + ms(100);
+    assert_eq!(sample_translate_x(&tr.sample(mid)), 50.0);
+
+    // Retarget to a spring: the 500 px/s carry over, so one millisecond
+    // later the value has moved ~0.5 px instead of restarting from rest.
+    tr.retarget(
+        AnimValue::Transform(AnimTransform::IDENTITY),
+        mid,
+        ms(150),
+        Duration::ZERO,
+        Easing::Spring(Spring::default()),
+    );
+    let stepped = sample_translate_x(&tr.sample(mid + ms(1))) - sample_translate_x(&tr.sample(mid));
+    assert!(
+        (stepped - 0.5).abs() < 0.15,
+        "carried velocity must move ~0.5px in 1ms, got {stepped}"
+    );
+}
+
+#[test]
+fn spring_retarget_with_delay_starts_from_rest() {
+    let start = t0();
+    let from = AnimValue::Transform(AnimTransform::IDENTITY);
+    let to = AnimValue::Transform(AnimTransform {
+        translate_x: CalcLength::px(100.0),
+        ..AnimTransform::IDENTITY
+    });
+    let mut tr = Transition::new(from, to, start, ms(200), Duration::ZERO, Easing::Linear);
+    let mid = start + ms(100);
+    // Spring with a delay: no velocity carry-over, and the delay holds.
+    tr.retarget(
+        AnimValue::Transform(AnimTransform::IDENTITY),
+        mid,
+        ms(150),
+        ms(50),
+        Easing::Spring(Spring::default()),
+    );
+    assert_eq!(sample_translate_x(&tr.sample(mid + ms(25))), 50.0);
+    let stepped =
+        sample_translate_x(&tr.sample(mid + ms(51))) - sample_translate_x(&tr.sample(mid + ms(50)));
+    assert!(
+        stepped.abs() < 0.15,
+        "delayed spring must start from rest, moved {stepped}px in 1ms"
+    );
+}
+
+#[test]
+fn spring_node_animations_retarget_keeps_value_continuous() {
+    let mut anims = NodeAnimations::new();
+    let start = t0();
+    let tr = spring_transition(Spring::default());
+    anims.set_target(AnimProperty::Opacity, AnimValue::Scalar(1.0), &tr, start);
+    anims.set_target(AnimProperty::Opacity, AnimValue::Scalar(0.0), &tr, start);
+    anims.sample(start + ms(100), false);
+    let AnimValue::Scalar(before) = anims.sampled(AnimProperty::Opacity).expect("sampled") else {
+        panic!("expected scalar");
+    };
+    // Reverse mid-flight: no jump at the retarget frame.
+    anims.set_target(
+        AnimProperty::Opacity,
+        AnimValue::Scalar(1.0),
+        &tr,
+        start + ms(100),
+    );
+    anims.sample(start + ms(100), false);
+    let AnimValue::Scalar(after) = anims.sampled(AnimProperty::Opacity).expect("sampled") else {
+        panic!("expected scalar");
+    };
+    assert!(
+        (after - before).abs() < 1e-4,
+        "retarget must not jump: before {before}, after {after}"
+    );
+    // The spring settles and the window rests afterwards.
+    anims.sample(start + ms(10_000), false);
+    assert!(anims.is_empty());
+    assert_eq!(anims.next_wakeup(start + ms(10_000)), None);
+}
+
+// --- Programmatic focus derives the ring from the input modality ---
+
+fn pointer_down(x: f32, y: f32) -> InputEvent {
+    let mut event = PointerEvent::new(PointerPhase::Down, Point::new(x, y));
+    event.button = Some(MouseButton::Left);
+    event.buttons.left = true;
+    InputEvent::Pointer(event)
+}
+
+#[test]
+fn programmatic_focus_follows_pointer_and_keyboard_modality() {
+    let mut tree = UiTree::new();
+    let mut layout = CountingLayout::default();
+    let mut text = StubText;
+    let start = t0();
+
+    let node_ref = rui_core::view::NodeRef::new();
+    tree.mount_view(div().node_ref(node_ref.clone()).class(cls("w-20 h-20")));
+    frame_at(&mut tree, &mut layout, &mut text, start);
+    let node = node_ref.id().expect("node bound");
+
+    // Pointer modality: the programmatic focus request shows no focus ring.
+    tree.handle_event(pointer_down(500.0, 500.0));
+    tree.handle().request_programmatic_focus(node);
+    frame_at(&mut tree, &mut layout, &mut text, start + ms(16));
+    assert_eq!(tree.focus().focused(), Some(node));
+    assert!(
+        !tree.focus().focus_visible(),
+        "pointer modality must not show the focus ring"
+    );
+
+    // Keyboard modality: the same request shows the focus ring.
+    tree.handle_event(InputEvent::Key(KeyEvent::new(
+        Key::Named(rui_core::events::NamedKey::Tab),
+        KeyState::Pressed,
+    )));
+    tree.handle().request_programmatic_focus(node);
+    frame_at(&mut tree, &mut layout, &mut text, start + ms(32));
+    assert_eq!(tree.focus().focused(), Some(node));
+    assert!(
+        tree.focus().focus_visible(),
+        "keyboard modality must show the focus ring"
+    );
+}

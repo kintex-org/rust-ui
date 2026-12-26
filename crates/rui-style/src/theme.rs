@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use crate::color::{Rgba, ThemeColor};
 use crate::computed::ResolvedShadow;
 use crate::length::Length;
-use crate::prop::{Animation, Easing, LineHeight, Shadow};
+use crate::prop::{Animation, Easing, LineHeight, Shadow, Spring};
 
 /// Font-size token with an optional paired line height.
 ///
@@ -710,6 +710,7 @@ impl Default for Theme {
         ease.insert("in".into(), Easing::EaseIn);
         ease.insert("out".into(), Easing::EaseOut);
         ease.insert("in-out".into(), Easing::EaseInOut);
+        ease.insert("spring".into(), Easing::Spring(Spring::default()));
 
         let mut animate = BTreeMap::new();
         animate.insert(

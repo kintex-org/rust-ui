@@ -47,7 +47,7 @@ pub use prop::{
     AlignContent, AlignItems, AlignSelf, Animation, AnimationMotion, CursorStyle, Display, Easing,
     FlexDirection, FlexWrap, FontStyle, GradientDirection, GridAutoFlow, GridTemplate, GridTrack,
     GridTrackSize, JustifyContent, JustifyItems, JustifySelf, LineHeight, LinearGradient,
-    ObjectFit, Overflow, Overscroll, PointerEvents, Position, Prop, Shadow, TextAlign,
+    ObjectFit, Overflow, Overscroll, PointerEvents, Position, Prop, Shadow, Spring, TextAlign,
     TextDecoration, TextOverflow, Transform, Transition, TransitionProperties, UserSelect,
     WhiteSpace,
 };

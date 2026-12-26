@@ -152,6 +152,12 @@ fn easing_tokens(easing: &Easing) -> TokenStream {
             let values = points.iter().map(|v| f32_lit(*v));
             quote!(::rui::__rt::style::Easing::CubicBezier([#(#values),*]))
         }
+        Easing::Spring(spring) => {
+            let stiffness = f32_lit(spring.stiffness);
+            let damping = f32_lit(spring.damping);
+            let mass = f32_lit(spring.mass);
+            quote!(::rui::__rt::style::Easing::Spring(::rui::__rt::style::Spring::new(#stiffness, #damping, #mass)))
+        }
     }
 }
 
@@ -186,6 +192,10 @@ fn transition_properties_tokens(properties: &TransitionProperties) -> TokenStrea
         (
             TransitionProperties::SHADOW,
             quote!(::rui::__rt::style::TransitionProperties::SHADOW),
+        ),
+        (
+            TransitionProperties::LAYOUT,
+            quote!(::rui::__rt::style::TransitionProperties::LAYOUT),
         ),
     ] {
         if properties.contains(flag) {
@@ -750,6 +760,7 @@ fn condition_tokens(condition: &Condition) -> TokenStream {
         Condition::Dark => simple_enum("Condition", "Dark"),
         Condition::GroupHover => simple_enum("Condition", "GroupHover"),
         Condition::MotionReduce => simple_enum("Condition", "MotionReduce"),
+        Condition::Exiting => simple_enum("Condition", "Exiting"),
         Condition::MinWidth(width) => {
             let width = f32_lit(*width);
             quote!(::rui::__rt::style::Condition::MinWidth(#width))

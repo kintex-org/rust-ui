@@ -219,7 +219,10 @@ transition fields are not inherited.
   running scaling animation remains equally sharp.
 - `transition`/`transition-all` set all four supported property flags
   (`color`, `opacity`, `transform`, `shadow`); `transition-colors`,
-  `-opacity`, `-shadow`, and `-transform` each set one flag.
+  `-opacity`, `-shadow`, and `-transform` each set one flag. Layout motion
+  is opt-in only: `transition-layout` (or `layout` in a
+  `transition-[...]` list) animates a node from its previous to its new
+  bounds, which Tailwind does not have.
   `transition-[<properties>]` accepts lists of `color`, `background-color`,
   `border-color`, `opacity`, `box-shadow`,
   `transform`/`translate`/`scale`/`rotate`, and `all`; unsupported names
@@ -233,8 +236,16 @@ transition fields are not inherited.
   300 ms).
 - `duration-*`/`delay-*` accept milliseconds as a number or
   `[200ms]`/`[0.2s]`. `ease-*` uses theme tokens (`linear`, `ease`, `in`,
-  `out`, `in-out`, own) or arbitrary `ease-[cubic-bezier(...)]`/
-  `ease-[linear]` values.
+  `out`, `in-out`, `spring`, own) or arbitrary `ease-[cubic-bezier(...)]`/
+  `ease-[spring(...)]`/`ease-[linear]` values. Springs (`ease-spring`,
+  `ease-[spring(stiffness,damping,mass)]`, `Easing::Spring`) are a rust-ui
+  extension: Tailwind has no spring timings. They ignore `duration-*`,
+  settle within a cap of 10 s, and carry the velocity over when a running
+  transition is retargeted.
+- The `exit:` variant is a rust-ui extension (Tailwind has no exit
+  variant): `exit:opacity-0` applies while a removed `For`/`Show`/`Switch`
+  item plays its exit animation. The item leaves the layout immediately
+  and is removed once no finite animation runs in its subtree.
 - `animate-in`/`animate-out` (tailwindcss-animate) start an animation of
   150 ms with `ease`; `duration-*`, `delay-*`, and `ease-*` change it.
   Start and end
