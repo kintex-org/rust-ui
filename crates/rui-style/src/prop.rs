@@ -707,6 +707,46 @@ const SPRING_REST_SPEED: f32 = 0.1;
 /// Longest time a spring transition runs before it snaps to its target.
 const SPRING_MAX_SECS: f32 = 10.0;
 
+/// How the rest envelope of a spring decays over time.
+enum EnvelopeDecay {
+    /// `e^(-rate * t)`, for the under-damped and over-damped regimes.
+    Exp(f32),
+    /// `(1 + omega0 * t) * e^(-omega0 * t)`, for the critically damped regime.
+    Critical(f32),
+}
+
+impl EnvelopeDecay {
+    fn factor(&self, t: f32) -> f32 {
+        match *self {
+            Self::Exp(rate) => (-rate * t).exp(),
+            Self::Critical(omega0) => (1.0 + omega0 * t) * (-omega0 * t).exp(),
+        }
+    }
+}
+
+/// Decaying upper bounds for the distance from the target and the speed of a
+/// spring started with `|from - to| = displacement` and `|v0| = velocity`.
+///
+/// Each regime bounds its four basis functions by a monotone decreasing
+/// factor times a constant, so once both bounds fall below the rest
+/// thresholds no later step can leave the rest band either.
+/// `Spring::settling_time` stops its scan there, which keeps the result
+/// identical to scanning to the cap.
+struct RestEnvelope {
+    decay: EnvelopeDecay,
+    /// Coefficient of the distance bound.
+    distance: f32,
+    /// Coefficient of the speed bound.
+    speed: f32,
+}
+
+impl RestEnvelope {
+    fn bounds(&self, t: f32) -> (f32, f32) {
+        let factor = self.decay.factor(t);
+        (factor * self.distance, factor * self.speed)
+    }
+}
+
 /// Parameters of a damped spring oscillator used as a transition timing.
 ///
 /// A spring moves a value toward its target with a stiffness, a damping
@@ -891,6 +931,47 @@ impl Spring {
         }
     }
 
+    /// Returns the rest envelope for a spring started with the given absolute
+    /// displacement and velocity. The regime conditions match `basis` and
+    /// `basis_velocity` exactly.
+    fn rest_envelope(&self, displacement: f32, velocity: f32) -> RestEnvelope {
+        let (k, c, m) = self.sanitized();
+        let omega0 = (k / m).sqrt();
+        let zeta = c / (2.0 * (k * m).sqrt());
+        if (zeta - 1.0).abs() < 1e-4 {
+            // With g = (1 + omega0 t) e^(-omega0 t): |A| = g,
+            // |B| = t e^(-omega0 t) <= g / omega0, |A'| <= omega0 g, |B'| <= g.
+            RestEnvelope {
+                decay: EnvelopeDecay::Critical(omega0),
+                distance: displacement + velocity / omega0,
+                speed: omega0 * displacement + velocity,
+            }
+        } else if zeta < 1.0 {
+            // With a = zeta * omega0 and w = omega_d, e^(-a t) bounds all four
+            // basis functions times a constant.
+            let a = zeta * omega0;
+            let w = omega0 * (1.0 - zeta * zeta).sqrt();
+            let amplitude = (1.0 + (a / w) * (a / w)).sqrt();
+            RestEnvelope {
+                decay: EnvelopeDecay::Exp(a),
+                distance: amplitude * displacement + velocity / w,
+                speed: (omega0 * omega0 / w) * displacement + amplitude * velocity,
+            }
+        } else {
+            // With the slower root l1 = omega0 (zeta - s) and
+            // s = sqrt(zeta^2 - 1), e^(-l1 t) bounds all four basis functions
+            // times a constant.
+            let s = (zeta * zeta - 1.0).sqrt();
+            let l1 = omega0 * (zeta - s);
+            let zeta_over_s = zeta / s;
+            RestEnvelope {
+                decay: EnvelopeDecay::Exp(l1),
+                distance: zeta_over_s * displacement + velocity / (omega0 * s),
+                speed: (omega0 / s) * displacement + zeta_over_s * velocity,
+            }
+        }
+    }
+
     /// Returns the time after which the oscillator stays within the rest
     /// thresholds of its target, capped at 10 seconds.
     ///
@@ -919,11 +1000,19 @@ impl Spring {
             return Duration::ZERO;
         }
         const STEP_SECS: f32 = 0.001;
+        let envelope = self.rest_envelope(displacement.abs(), velocity.abs());
         // The last time the true signal leaves the rest band; the scan tracks
         // it because an oscillation can cross the band several times.
         let mut last_exceed: Option<f32> = None;
         let mut t = 0.0;
         while t <= SPRING_MAX_SECS {
+            // Both bounds decay monotonically, so once they stay below half
+            // the rest band no later step can leave the band either. Stopping
+            // here gives the same result as scanning to the cap.
+            let (bound_distance, bound_speed) = envelope.bounds(t);
+            if bound_distance <= SPRING_REST_DELTA * 0.5 && bound_speed <= SPRING_REST_SPEED * 0.5 {
+                break;
+            }
             let (a, b) = self.basis(t);
             let (da, db) = self.basis_velocity(t);
             let d = a * displacement + b * velocity;
@@ -1848,4 +1937,68 @@ pub enum Prop {
     UserSelect(UserSelect),
     /// Sets the foreground (text) color from a theme token.
     Foreground(ThemeColor),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Reference scan over the full cap, without the envelope early exit.
+    fn scanned_settling_time(spring: &Spring, displacement: f32, velocity: f32) -> Duration {
+        if displacement == 0.0 && velocity == 0.0 {
+            return Duration::ZERO;
+        }
+        if !displacement.is_finite() || !velocity.is_finite() {
+            return Duration::ZERO;
+        }
+        const STEP_SECS: f32 = 0.001;
+        let mut last_exceed: Option<f32> = None;
+        let mut t = 0.0;
+        while t <= SPRING_MAX_SECS {
+            let (a, b) = spring.basis(t);
+            let (da, db) = spring.basis_velocity(t);
+            let d = a * displacement + b * velocity;
+            let v = da * displacement + db * velocity;
+            if d.abs() > SPRING_REST_DELTA || v.abs() > SPRING_REST_SPEED {
+                last_exceed = Some(t);
+            }
+            t += STEP_SECS;
+        }
+        match last_exceed {
+            Some(last) => Duration::from_secs_f32((last + STEP_SECS).min(SPRING_MAX_SECS)),
+            None => Duration::ZERO,
+        }
+    }
+
+    #[test]
+    fn settling_time_matches_the_full_scan() {
+        // All three regimes, both sides of the critical boundary, and
+        // parameters that fall back to the defaults when sanitized.
+        let springs = [
+            Spring::new(170.0, 26.0, 1.0),
+            Spring::new(100.0, 20.0, 1.0),
+            Spring::new(100.0, 10.0, 1.0),
+            Spring::new(100.0, 60.0, 1.0),
+            Spring::new(10.0, 1.0, 1.0),
+            Spring::new(1000.0, 200.0, 2.0),
+            Spring::new(30.0, 12.0, 3.0),
+            Spring::new(100.0, 19.998, 1.0),
+            Spring::new(100.0, 20.002, 1.0),
+            Spring::new(0.0, -5.0, f32::NAN),
+        ];
+        let displacements = [0.0, 0.005, -0.05, 1.0, -100.0, 10000.0];
+        let velocities = [0.0, 0.05, -5.0, 500.0, -20000.0];
+        for spring in &springs {
+            for displacement in displacements {
+                for velocity in velocities {
+                    assert_eq!(
+                        spring.settling_time(displacement, velocity),
+                        scanned_settling_time(spring, displacement, velocity),
+                        "spring {spring:?} with displacement {displacement} and velocity {velocity}",
+                    );
+                }
+            }
+        }
+    }
 }
