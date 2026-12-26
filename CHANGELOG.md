@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.5.0](https://github.com/kintex-org/rust-ui/compare/0.4.2...0.5.0) (2026-12-26)
+
+
+### ⚠ BREAKING CHANGES
+
+* Easing has a new Spring variant and Spring moved from rui-core to rui-style (re-exported from rui_core::anim). Exhaustive matches on Easing need a new arm.
+
+### Features
+
+* add layout motion with spring easing, layout transitions, shared elements, and exit animations ([#37](https://github.com/kintex-org/rust-ui/issues/37)) ([9d60b81](https://github.com/kintex-org/rust-ui/commit/9d60b8155dc399efd8cfa952f36ca7ce385c336f))
+
 ## [0.4.2](https://github.com/kintex-org/rust-ui/compare/0.4.1...0.4.2) (2026-12-25)
 
 
