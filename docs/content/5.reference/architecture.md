@@ -1732,6 +1732,43 @@ targets and marks `PAINT` dirty on deleted samples so that the cache shows the
 end state. The hit test uses the animated transform (`effective_transform`
 in tree.rs).
 
+### Layout Motion, Shared Elements, and Item Exits (M1)
+
+Layout motion runs after the layout loop and before paint, when the bounds
+are final. `step_layout_motion` (pipeline.rs) compares every node opted into
+`transition-layout` with its last bounds, measured against the nearest
+`transition-layout` or scroll ancestor (`motion_origin`), so user scrolling
+never triggers motion. Sampling marks only `PAINT`: position-only motion
+changes the offset at which the parent places the node, reusing its cached
+paint without a layout pass. A scroll correction applied in the same frame
+as a reflow (a `VirtualList` keeping its keyed anchor) is absorbed
+cumulatively into the measurement space, so anchored rows stay still. The
+paint offset and painted size flow through one helper into paint, paint
+bounds, incoming clips, hit test, `visual_bounds`, the window-to-local
+affine, and accessibility bounds; published bounds stay layout-based.
+
+Shared elements record their painted window rect and velocity per
+`layout_id` when `remove_subtrees` (or an item exit) takes the node; the
+arriving node claims the record in `step_shared_flights` in the same frame,
+and unclaimed records are dropped at the end of the frame. The flight
+transition lives in the arriving node's parent space, so it rides along
+when an ancestor moves, and paints last in the root layer through a layer
+that applies the ancestors' transforms but not their clips or opacity.
+
+Item exits park the removed node in the parent's `exiting_children` list:
+style resolution, paint, and subtree removal include the list, while
+`effective_children` excludes it, so layout, hit test, Tab order, and
+accessibility skip the node and siblings close the gap. `For`, `Show`, and
+`Switch` start an exit only when the removed item's top element declares
+`exit:` classes (`UiTree::declares_exit`); `For::with_exit_filter` lets a
+virtualized list exclude rows that only left the mounted window. The
+pipeline removes the node and disposes its owner once no finite animation
+runs in the subtree (`process_exit_watches`, with a warmup frame like
+`Presence`); a returning key or branch revives the same node
+(`UiTree::revive_exit`). Reduced motion jumps all three: layout slots
+record the new bounds, flights are skipped, and exits remove in the same
+frame.
+
 ### Presence
 
 `Presence` (view.rs) keeps a subtree mounted as long as `when` is true, and

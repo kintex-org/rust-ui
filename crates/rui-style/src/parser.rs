@@ -177,6 +177,7 @@ fn parse_variant(name: &str, span: &Range<usize>, theme: &Theme) -> Result<Condi
         "dark" => Ok(Condition::Dark),
         "group-hover" => Ok(Condition::GroupHover),
         "motion-reduce" => Ok(Condition::MotionReduce),
+        "exit" => Ok(Condition::Exiting),
         _ => {
             if let Some(min_width) = theme.get_breakpoint(name) {
                 return Ok(Condition::MinWidth(min_width));
@@ -204,6 +205,7 @@ fn parse_variant(name: &str, span: &Range<usize>, theme: &Theme) -> Result<Condi
                 "dark",
                 "group-hover",
                 "motion-reduce",
+                "exit",
                 "data-[state=open]",
             ];
             candidates.extend(theme.breakpoint.keys().map(String::as_str));
@@ -1031,6 +1033,7 @@ fn fixed_props(util: &str) -> Option<Vec<Prop>> {
         "transition-colors" => vec![Prop::TransitionProperties(TransitionProperties::COLOR)],
         "transition-opacity" => vec![Prop::TransitionProperties(TransitionProperties::OPACITY)],
         "transition-shadow" => vec![Prop::TransitionProperties(TransitionProperties::SHADOW)],
+        "transition-layout" => vec![Prop::TransitionProperties(TransitionProperties::LAYOUT)],
         "transition-transform" => {
             vec![Prop::TransitionProperties(TransitionProperties::TRANSFORM)]
         }
@@ -3310,6 +3313,7 @@ fn parse_transition_properties(
             "color" | "background-color" | "border-color" => TransitionProperties::COLOR,
             "opacity" => TransitionProperties::OPACITY,
             "box-shadow" => TransitionProperties::SHADOW,
+            "layout" => TransitionProperties::LAYOUT,
             "transform" | "translate" | "scale" | "rotate" => TransitionProperties::TRANSFORM,
             _ => {
                 return Err(invalid_value(

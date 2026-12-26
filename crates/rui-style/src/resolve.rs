@@ -231,6 +231,7 @@ fn collect_variant_keys(condition: &Condition, keys: &mut Vec<VariantKey>) {
             });
         }
         Condition::Dark => keys.push(VariantKey::plain(10)),
+        Condition::Exiting => keys.push(VariantKey::plain(11)),
         Condition::All(conditions) => {
             for condition in *conditions {
                 collect_variant_keys(condition, keys);

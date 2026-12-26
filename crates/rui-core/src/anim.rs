@@ -114,67 +114,10 @@ impl AnimationState {
 
 /// Parameters of a damped spring oscillator.
 ///
-/// # Example
-///
-/// ```rust
-/// use rui_core::anim::Spring;
-///
-/// let spring = Spring::new(170.0, 26.0, 1.0);
-/// assert_eq!(spring.mass, 1.0);
-/// ```
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Spring {
-    /// Spring stiffness.
-    pub stiffness: f32,
-    /// Damping coefficient.
-    pub damping: f32,
-    /// Moving mass.
-    pub mass: f32,
-}
-
-impl Spring {
-    /// Creates spring parameters.
-    ///
-    /// ```rust
-    /// use rui_core::anim::Spring;
-    ///
-    /// let spring = Spring::new(100.0, 20.0, 2.0);
-    /// assert_eq!(spring.stiffness, 100.0);
-    /// ```
-    pub const fn new(stiffness: f32, damping: f32, mass: f32) -> Self {
-        Self {
-            stiffness,
-            damping,
-            mass,
-        }
-    }
-
-    /// Computes acceleration for a displacement from rest and current velocity.
-    ///
-    /// ```rust
-    /// use rui_core::anim::Spring;
-    ///
-    /// let spring = Spring::new(100.0, 20.0, 1.0);
-    /// let accel = spring.acceleration(1.0, 0.0);
-    /// assert_eq!(accel, -100.0);
-    /// ```
-    pub fn acceleration(&self, displacement: f32, velocity: f32) -> f32 {
-        if self.mass <= f32::EPSILON {
-            return 0.0;
-        }
-        (-(self.stiffness * displacement) - self.damping * velocity) / self.mass
-    }
-}
-
-impl Default for Spring {
-    fn default() -> Self {
-        Self {
-            stiffness: 170.0,
-            damping: 26.0,
-            mass: 1.0,
-        }
-    }
-}
+/// The type is defined in `rui-style` (where the `Easing::Spring` timing
+/// lives) and re-exported here so animation code can name
+/// `rui_core::anim::Spring`.
+pub use rui_style::Spring;
 
 /// Which style property an animation drives.
 ///
@@ -463,6 +406,22 @@ impl AnimValue {
             }
         }
     }
+
+    /// Returns a zero value of the same kind, used as a neutral velocity.
+    pub(crate) fn zero_like(&self) -> Self {
+        match self {
+            Self::Color(_) => Self::Color(Rgba::new(0.0, 0.0, 0.0, 0.0)),
+            Self::Scalar(_) => Self::Scalar(0.0),
+            Self::Transform(_) => Self::Transform(AnimTransform {
+                translate_x: CalcLength::ZERO,
+                translate_y: CalcLength::ZERO,
+                scale_x: 0.0,
+                scale_y: 0.0,
+                rotate_deg: 0.0,
+            }),
+            Self::Shadows(list) => Self::Shadows(list.iter().map(|_| zero_shadow()).collect()),
+        }
+    }
 }
 
 /// Interpolates two shadow lists pairwise, padding the shorter list with a
@@ -502,6 +461,255 @@ fn lerp_shadow(a: ResolvedShadow, b: ResolvedShadow, t: f32) -> ResolvedShadow {
     }
 }
 
+/// A shadow with all-zero geometry and a transparent color, used as a neutral
+/// velocity and padding entry.
+fn zero_shadow() -> ResolvedShadow {
+    ResolvedShadow {
+        offset_x: 0.0,
+        offset_y: 0.0,
+        blur: 0.0,
+        spread: 0.0,
+        color: Rgba::new(0.0, 0.0, 0.0, 0.0),
+        inset: false,
+    }
+}
+
+/// Pads three shadow lists to a common length for component-wise math:
+/// missing `from`/`to` entries become transparent shadows of the other side
+/// (like `lerp_shadow_lists`), missing velocities become zero shadows.
+fn shadow_triplet(
+    from: &[ResolvedShadow],
+    to: &[ResolvedShadow],
+    v0: &[ResolvedShadow],
+    index: usize,
+) -> (ResolvedShadow, ResolvedShadow, ResolvedShadow) {
+    let f_raw = from.get(index).copied();
+    let t_raw = to.get(index).copied();
+    let f = f_raw.unwrap_or_else(|| transparent_shadow(t_raw.unwrap_or_else(zero_shadow)));
+    let t = t_raw.unwrap_or_else(|| transparent_shadow(f_raw.unwrap_or_else(zero_shadow)));
+    let v = v0.get(index).copied().unwrap_or_else(zero_shadow);
+    (f, t, v)
+}
+
+/// Component-wise velocity `(newer - older) / dt_secs` between two sampled
+/// values of the same kind.
+fn anim_velocity(older: &AnimValue, newer: &AnimValue, dt_secs: f32) -> AnimValue {
+    if dt_secs <= 0.0 || !dt_secs.is_finite() {
+        return older.zero_like();
+    }
+    let inv = 1.0 / dt_secs;
+    match (older, newer) {
+        (AnimValue::Scalar(a), AnimValue::Scalar(b)) => AnimValue::Scalar((b - a) * inv),
+        (AnimValue::Color(a), AnimValue::Color(b)) => AnimValue::Color(Rgba::new(
+            (b.r - a.r) * inv,
+            (b.g - a.g) * inv,
+            (b.b - a.b) * inv,
+            (b.a - a.a) * inv,
+        )),
+        (AnimValue::Transform(a), AnimValue::Transform(b)) => AnimValue::Transform(AnimTransform {
+            translate_x: CalcLength {
+                px: (b.translate_x.px - a.translate_x.px) * inv,
+                percent: (b.translate_x.percent - a.translate_x.percent) * inv,
+            },
+            translate_y: CalcLength {
+                px: (b.translate_y.px - a.translate_y.px) * inv,
+                percent: (b.translate_y.percent - a.translate_y.percent) * inv,
+            },
+            scale_x: (b.scale_x - a.scale_x) * inv,
+            scale_y: (b.scale_y - a.scale_y) * inv,
+            rotate_deg: (b.rotate_deg - a.rotate_deg) * inv,
+        }),
+        (AnimValue::Shadows(a), AnimValue::Shadows(b)) => {
+            let len = a.len().max(b.len());
+            let empty: &[ResolvedShadow] = &[];
+            let shadows = (0..len)
+                .map(|index| {
+                    let (a, b, _) = shadow_triplet(a, b, empty, index);
+                    ResolvedShadow {
+                        offset_x: (b.offset_x - a.offset_x) * inv,
+                        offset_y: (b.offset_y - a.offset_y) * inv,
+                        blur: (b.blur - a.blur) * inv,
+                        spread: (b.spread - a.spread) * inv,
+                        color: Rgba::new(
+                            (b.color.r - a.color.r) * inv,
+                            (b.color.g - a.color.g) * inv,
+                            (b.color.b - a.color.b) * inv,
+                            (b.color.a - a.color.a) * inv,
+                        ),
+                        inset: false,
+                    }
+                })
+                .collect();
+            AnimValue::Shadows(shadows)
+        }
+        _ => older.zero_like(),
+    }
+}
+
+/// Combines a spring transition's endpoints and initial velocity with the
+/// closed-form basis values: `x = to + a * (from - to) + b * v0`, applied per
+/// component. Opacity and color channels are clamped to `[0, 1]`; transform
+/// and shadow geometry may overshoot, which is the visible spring effect.
+fn spring_combine(from: &AnimValue, to: &AnimValue, v0: &AnimValue, a: f32, b: f32) -> AnimValue {
+    match (from, to) {
+        (AnimValue::Scalar(f), AnimValue::Scalar(t)) => {
+            let v = match v0 {
+                AnimValue::Scalar(v) => *v,
+                _ => 0.0,
+            };
+            AnimValue::Scalar((t + a * (f - t) + b * v).clamp(0.0, 1.0))
+        }
+        (AnimValue::Color(f), AnimValue::Color(t)) => {
+            let v = match v0 {
+                AnimValue::Color(v) => *v,
+                _ => Rgba::new(0.0, 0.0, 0.0, 0.0),
+            };
+            let channel = |f: f32, t: f32, v: f32| (t + a * (f - t) + b * v).clamp(0.0, 1.0);
+            AnimValue::Color(Rgba::new(
+                channel(f.r, t.r, v.r),
+                channel(f.g, t.g, v.g),
+                channel(f.b, t.b, v.b),
+                channel(f.a, t.a, v.a),
+            ))
+        }
+        (AnimValue::Transform(f), AnimValue::Transform(t)) => {
+            let v = match v0 {
+                AnimValue::Transform(v) => *v,
+                _ => AnimTransform {
+                    translate_x: CalcLength::ZERO,
+                    translate_y: CalcLength::ZERO,
+                    scale_x: 0.0,
+                    scale_y: 0.0,
+                    rotate_deg: 0.0,
+                },
+            };
+            let component = |f: f32, t: f32, v: f32| t + a * (f - t) + b * v;
+            AnimValue::Transform(AnimTransform {
+                translate_x: CalcLength {
+                    px: component(f.translate_x.px, t.translate_x.px, v.translate_x.px),
+                    percent: component(
+                        f.translate_x.percent,
+                        t.translate_x.percent,
+                        v.translate_x.percent,
+                    ),
+                },
+                translate_y: CalcLength {
+                    px: component(f.translate_y.px, t.translate_y.px, v.translate_y.px),
+                    percent: component(
+                        f.translate_y.percent,
+                        t.translate_y.percent,
+                        v.translate_y.percent,
+                    ),
+                },
+                scale_x: component(f.scale_x, t.scale_x, v.scale_x),
+                scale_y: component(f.scale_y, t.scale_y, v.scale_y),
+                rotate_deg: component(f.rotate_deg, t.rotate_deg, v.rotate_deg),
+            })
+        }
+        (AnimValue::Shadows(f), AnimValue::Shadows(t)) => {
+            let empty: &[ResolvedShadow] = &[];
+            let v = match v0 {
+                AnimValue::Shadows(v) => v.as_slice(),
+                _ => empty,
+            };
+            let len = f.len().max(t.len());
+            let shadows = (0..len)
+                .map(|index| {
+                    let (f, t, v) = shadow_triplet(f, t, v, index);
+                    let component = |f: f32, t: f32, v: f32| t + a * (f - t) + b * v;
+                    let channel =
+                        |f: f32, t: f32, v: f32| (t + a * (f - t) + b * v).clamp(0.0, 1.0);
+                    ResolvedShadow {
+                        offset_x: component(f.offset_x, t.offset_x, v.offset_x),
+                        offset_y: component(f.offset_y, t.offset_y, v.offset_y),
+                        blur: component(f.blur, t.blur, v.blur),
+                        spread: component(f.spread, t.spread, v.spread),
+                        color: Rgba::new(
+                            channel(f.color.r, t.color.r, v.color.r),
+                            channel(f.color.g, t.color.g, v.color.g),
+                            channel(f.color.b, t.color.b, v.color.b),
+                            channel(f.color.a, t.color.a, v.color.a),
+                        ),
+                        // An inset mismatch cannot interpolate; it follows the
+                        // nearer endpoint like the curve lerp does.
+                        inset: if a >= 0.5 { f.inset } else { t.inset },
+                    }
+                })
+                .collect();
+            AnimValue::Shadows(shadows)
+        }
+        // Mismatched kinds cannot interpolate; snap at the midpoint of the
+        // decaying basis, like `AnimValue::lerp` does.
+        _ => {
+            if a >= 0.5 {
+                from.clone()
+            } else {
+                to.clone()
+            }
+        }
+    }
+}
+
+/// Returns the settling time of a spring transition from `from` to `to` with
+/// initial velocity `v0`: the slowest component decides, so every component
+/// has settled when the transition ends.
+fn spring_settling_duration(
+    spring: &Spring,
+    from: &AnimValue,
+    to: &AnimValue,
+    v0: &AnimValue,
+) -> Duration {
+    let mut worst = Duration::ZERO;
+    let mut consider = |displacement: f32, velocity: f32| {
+        let time = spring.settling_time(displacement, velocity);
+        if time > worst {
+            worst = time;
+        }
+    };
+    match (from, to, v0) {
+        (AnimValue::Scalar(f), AnimValue::Scalar(t), AnimValue::Scalar(v)) => {
+            consider(f - t, *v);
+        }
+        (AnimValue::Color(f), AnimValue::Color(t), AnimValue::Color(v)) => {
+            consider(f.r - t.r, v.r);
+            consider(f.g - t.g, v.g);
+            consider(f.b - t.b, v.b);
+            consider(f.a - t.a, v.a);
+        }
+        (AnimValue::Transform(f), AnimValue::Transform(t), AnimValue::Transform(v)) => {
+            consider(f.translate_x.px - t.translate_x.px, v.translate_x.px);
+            consider(
+                f.translate_x.percent - t.translate_x.percent,
+                v.translate_x.percent,
+            );
+            consider(f.translate_y.px - t.translate_y.px, v.translate_y.px);
+            consider(
+                f.translate_y.percent - t.translate_y.percent,
+                v.translate_y.percent,
+            );
+            consider(f.scale_x - t.scale_x, v.scale_x);
+            consider(f.scale_y - t.scale_y, v.scale_y);
+            consider(f.rotate_deg - t.rotate_deg, v.rotate_deg);
+        }
+        (AnimValue::Shadows(f), AnimValue::Shadows(t), AnimValue::Shadows(v)) => {
+            let len = f.len().max(t.len());
+            for index in 0..len {
+                let (f, t, v) = shadow_triplet(f, t, v, index);
+                consider(f.offset_x - t.offset_x, v.offset_x);
+                consider(f.offset_y - t.offset_y, v.offset_y);
+                consider(f.blur - t.blur, v.blur);
+                consider(f.spread - t.spread, v.spread);
+                consider(f.color.r - t.color.r, v.color.r);
+                consider(f.color.g - t.color.g, v.color.g);
+                consider(f.color.b - t.color.b, v.color.b);
+                consider(f.color.a - t.color.a, v.color.a);
+            }
+        }
+        _ => {}
+    }
+    worst
+}
+
 /// A running transition for a single animatable property.
 ///
 /// Transitions support clean reversal: calling [`Transition::retarget`] while a
@@ -534,6 +742,9 @@ fn lerp_shadow(a: ResolvedShadow, b: ResolvedShadow, t: f32) -> ResolvedShadow {
 pub struct Transition {
     from: AnimValue,
     to: AnimValue,
+    /// Initial velocity per component, carried over on retargeting when the
+    /// new timing is a spring without delay. Zero otherwise.
+    v0: AnimValue,
     start: Instant,
     duration: Duration,
     delay: Duration,
@@ -542,6 +753,11 @@ pub struct Transition {
 
 impl Transition {
     /// Creates a new transition from `from` to `to`.
+    ///
+    /// The initial velocity is zero; use
+    /// [`Transition::with_initial_velocity`] to carry velocity over into a
+    /// spring. When `easing` is a spring, `duration` is replaced by the
+    /// spring's settling time there.
     ///
     /// ```rust
     /// use std::time::{Duration, Instant};
@@ -566,14 +782,51 @@ impl Transition {
         delay: Duration,
         easing: Easing,
     ) -> Self {
+        let v0 = from.zero_like();
         Self {
             from,
             to,
+            v0,
             start,
             duration,
             delay,
             easing,
         }
+    }
+
+    /// Sets the initial velocity and, for a spring easing, replaces the
+    /// duration with the settling time of the slowest component.
+    ///
+    /// Springs ignore the requested `duration-*`: the end comes from the
+    /// spring's settling time (capped at 10 s). Passing a velocity lets a
+    /// retargeted spring continue with the speed the interrupted transition
+    /// had, so the motion stays continuous in value and velocity.
+    ///
+    /// ```rust
+    /// use std::time::{Duration, Instant};
+    /// use rui_core::anim::{AnimValue, Transition};
+    /// use rui_style::{Easing, Spring};
+    ///
+    /// let start = Instant::now();
+    /// let t = Transition::new(
+    ///     AnimValue::Scalar(0.0),
+    ///     AnimValue::Scalar(1.0),
+    ///     start,
+    ///     Duration::from_millis(150),
+    ///     Duration::ZERO,
+    ///     Easing::Spring(Spring::default()),
+    /// )
+    /// .with_initial_velocity(AnimValue::Scalar(2.0));
+    /// // The duration is the settling time, not the requested 150 ms.
+    /// assert!(t.end_time() > start + Duration::from_millis(150));
+    /// assert_eq!(t.sample(start), AnimValue::Scalar(0.0));
+    /// ```
+    pub fn with_initial_velocity(mut self, velocity: AnimValue) -> Self {
+        self.v0 = velocity;
+        if let Easing::Spring(spring) = self.easing {
+            self.duration = spring_settling_duration(&spring, &self.from, &self.to, &self.v0);
+        }
+        self
     }
 
     /// Returns the target value of this transition.
@@ -627,6 +880,13 @@ impl Transition {
         let active = elapsed - self.delay;
         if self.duration.is_zero() || active >= self.duration {
             return self.to.clone();
+        }
+        if let Easing::Spring(spring) = self.easing {
+            // Springs run on the closed-form solution in seconds; the
+            // duration is the settling time computed at start.
+            let seconds = active.as_secs_f32();
+            let (a, b) = spring.basis(seconds);
+            return spring_combine(&self.from, &self.to, &self.v0, a, b);
         }
         let t = active.as_secs_f32() / self.duration.as_secs_f32();
         let eased = self.easing.sample(t);
@@ -741,7 +1001,11 @@ impl Transition {
     /// is currently displayed at `now`.
     ///
     /// This is what makes reversal clean: instead of jumping to the new target,
-    /// the transition continues from the current interpolated value.
+    /// the transition continues from the current interpolated value. When the
+    /// new timing is a spring without delay, the current velocity carries over
+    /// per component (also when the interrupted transition used a Bezier
+    /// curve), so the motion stays continuous in value and velocity. For a
+    /// spring the `duration` argument is ignored; the settling time is used.
     ///
     /// ```rust
     /// use std::time::{Duration, Instant};
@@ -770,13 +1034,284 @@ impl Transition {
         easing: Easing,
     ) {
         let current = self.sample(now);
-        self.from = current;
-        self.to = new_to;
-        self.start = now;
-        self.duration = duration;
-        self.delay = delay;
-        self.easing = easing;
+        let velocity = self.velocity_at(now);
+        let carry = matches!(easing, Easing::Spring(_)) && delay.is_zero();
+        let v0 = if carry { velocity } else { current.zero_like() };
+        *self = Transition::new(current, new_to, now, duration, delay, easing)
+            .with_initial_velocity(v0);
     }
+
+    /// Returns the velocity of the displayed value at `now`, per component.
+    ///
+    /// The velocity is zero during the delay phase and after the end. It is
+    /// measured by sampling the transition around `now`, so it works for
+    /// spring and curve timings alike.
+    ///
+    /// ```rust
+    /// use std::time::{Duration, Instant};
+    /// use rui_core::anim::{AnimValue, Transition};
+    /// use rui_style::Easing;
+    ///
+    /// let start = Instant::now();
+    /// let t = Transition::new(
+    ///     AnimValue::Scalar(0.0),
+    ///     AnimValue::Scalar(1.0),
+    ///     start,
+    ///     Duration::from_millis(100),
+    ///     Duration::ZERO,
+    ///     Easing::Linear,
+    /// );
+    /// // Linear 0 -> 1 over 100 ms moves at 10 units per second.
+    /// let AnimValue::Scalar(v) = t.velocity_at(start + Duration::from_millis(50)) else {
+    ///     panic!("expected a scalar velocity");
+    /// };
+    /// assert!((v - 10.0).abs() < 0.01);
+    /// assert_eq!(t.velocity_at(start + Duration::from_millis(200)), AnimValue::Scalar(0.0));
+    /// ```
+    pub fn velocity_at(&self, now: Instant) -> AnimValue {
+        let elapsed = now.saturating_duration_since(self.start);
+        let end = self.end_time();
+        if elapsed < self.delay || now >= end || self.duration.is_zero() {
+            return self.from.zero_like();
+        }
+        let active_start = self.start + self.delay;
+        let window = Duration::from_millis(1);
+        let t0 = now.checked_sub(window).unwrap_or(now).max(active_start);
+        let t1 = now.checked_add(window).unwrap_or(now).min(end);
+        let span = t1.saturating_duration_since(t0).as_secs_f32();
+        if span <= 0.0 {
+            return self.from.zero_like();
+        }
+        anim_velocity(&self.sample(t0), &self.sample(t1), span)
+    }
+}
+
+/// A running transition of a rectangle's four scalar components (origin x,
+/// origin y, width, height), used for layout motion. It mirrors
+/// [`Transition`] over plain scalars, so position and size carry velocity
+/// per component without the style-value clamping: layout motion may
+/// overshoot, opacity may not.
+#[derive(Clone, Debug)]
+pub(crate) struct RectTransition {
+    from: [f32; 4],
+    to: [f32; 4],
+    v0: [f32; 4],
+    start: Instant,
+    duration: Duration,
+    delay: Duration,
+    easing: Easing,
+}
+
+impl RectTransition {
+    /// Creates a transition between two component sets with zero initial
+    /// velocity.
+    pub(crate) fn new(
+        from: [f32; 4],
+        to: [f32; 4],
+        start: Instant,
+        duration: Duration,
+        delay: Duration,
+        easing: Easing,
+    ) -> Self {
+        Self {
+            from,
+            to,
+            v0: [0.0; 4],
+            start,
+            duration,
+            delay,
+            easing,
+        }
+    }
+
+    /// Sets the initial velocity per component and, for a spring easing,
+    /// replaces the duration with the slowest component's settling time.
+    pub(crate) fn with_initial_velocity(mut self, v0: [f32; 4]) -> Self {
+        self.v0 = v0;
+        if let Easing::Spring(spring) = self.easing {
+            let mut worst = Duration::ZERO;
+            for index in 0..4 {
+                let time = spring.settling_time(self.from[index] - self.to[index], v0[index]);
+                if time > worst {
+                    worst = time;
+                }
+            }
+            self.duration = worst;
+        }
+        self
+    }
+
+    /// Samples the components at `now`.
+    pub(crate) fn sample(&self, now: Instant) -> [f32; 4] {
+        let elapsed = now.saturating_duration_since(self.start);
+        if elapsed < self.delay {
+            return self.from;
+        }
+        let active = elapsed - self.delay;
+        if self.duration.is_zero() || active >= self.duration {
+            return self.to;
+        }
+        let mut out = [0.0; 4];
+        if let Easing::Spring(spring) = self.easing {
+            let (a, b) = spring.basis(active.as_secs_f32());
+            for index in 0..4 {
+                out[index] =
+                    self.to[index] + a * (self.from[index] - self.to[index]) + b * self.v0[index];
+            }
+        } else {
+            let t = active.as_secs_f32() / self.duration.as_secs_f32();
+            let eased = self.easing.sample(t);
+            for index in 0..4 {
+                out[index] = self.from[index] + (self.to[index] - self.from[index]) * eased;
+            }
+        }
+        out
+    }
+
+    /// Returns the velocity per component at `now`, measured by sampling
+    /// around `now` like [`Transition::velocity_at`].
+    pub(crate) fn velocity_at(&self, now: Instant) -> [f32; 4] {
+        let elapsed = now.saturating_duration_since(self.start);
+        let end = self.end_time();
+        if elapsed < self.delay || now >= end || self.duration.is_zero() {
+            return [0.0; 4];
+        }
+        let active_start = self.start + self.delay;
+        let window = Duration::from_millis(1);
+        let t0 = now.checked_sub(window).unwrap_or(now).max(active_start);
+        let t1 = now.checked_add(window).unwrap_or(now).min(end);
+        let span = t1.saturating_duration_since(t0).as_secs_f32();
+        if span <= 0.0 {
+            return [0.0; 4];
+        }
+        let a = self.sample(t0);
+        let b = self.sample(t1);
+        let mut out = [0.0; 4];
+        for index in 0..4 {
+            out[index] = (b[index] - a[index]) / span;
+        }
+        out
+    }
+
+    /// Retargets toward `new_to` from the currently displayed components,
+    /// carrying velocity over when the new timing is a spring without delay.
+    pub(crate) fn retarget(
+        &mut self,
+        new_to: [f32; 4],
+        now: Instant,
+        duration: Duration,
+        delay: Duration,
+        easing: Easing,
+    ) {
+        let current = self.sample(now);
+        let velocity = self.velocity_at(now);
+        let carry = matches!(easing, Easing::Spring(_)) && delay.is_zero();
+        let v0 = if carry { velocity } else { [0.0; 4] };
+        *self = RectTransition::new(current, new_to, now, duration, delay, easing)
+            .with_initial_velocity(v0);
+    }
+
+    /// Returns whether the transition has finished (delay plus duration).
+    pub(crate) fn is_done(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.start) >= self.delay + self.duration
+    }
+
+    /// Returns whether the transition is past its delay and still running.
+    pub(crate) fn is_active(&self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.start);
+        elapsed >= self.delay && elapsed < self.delay + self.duration
+    }
+
+    /// Returns the absolute time at which this transition finishes.
+    pub(crate) fn end_time(&self) -> Instant {
+        self.start + self.delay + self.duration
+    }
+
+    /// Returns the time at which the platform should wake next.
+    pub(crate) fn wakeup_time(&self, now: Instant) -> Instant {
+        let elapsed = now.saturating_duration_since(self.start);
+        if elapsed < self.delay {
+            self.start + self.delay
+        } else {
+            self.end_time()
+        }
+    }
+}
+
+/// Layout motion state of a node opted into `transition-layout`.
+///
+/// Bounds are measured relative to a motion origin (the nearest opted-in or
+/// scroll-container ancestor, or root space), so user scrolling never
+/// triggers motion and nested motion does not add up twice. The displayed
+/// rect is the sampled transition value; the geometry walks derive the paint
+/// offset as `displayed - target` and the painted size from `displayed`.
+#[derive(Clone, Debug)]
+pub(crate) struct LayoutMotion {
+    /// The ancestor the bounds are measured against, or `None` for root
+    /// space. A change forces a new baseline.
+    pub(crate) origin: Option<crate::tree::NodeId>,
+    /// The origin's scroll offset at the last measurement.
+    pub(crate) origin_scroll: crate::geom::Point,
+    /// Cumulative scroll correction absorbed into the measurement space: when
+    /// layout runs in the same frame as a scroll correction (a VirtualList
+    /// keeping its keyed anchor), the scroll delta is added here and
+    /// subtracted from every later measurement, so anchored rows stay still
+    /// while genuine layout changes still animate.
+    pub(crate) scroll_correction: crate::geom::Point,
+    /// Last recorded layout target, in origin-relative components.
+    pub(crate) target: [f32; 4],
+    /// Running transition toward the target.
+    pub(crate) transition: Option<RectTransition>,
+    /// Last sampled displayed rect, in origin-relative components, while a
+    /// transition runs.
+    pub(crate) sampled: Option<[f32; 4]>,
+    /// The next measurement only records a baseline: first mount, window
+    /// resize, scale change, return from `display: none`, or reduced motion.
+    pub(crate) needs_baseline: bool,
+}
+
+impl Default for LayoutMotion {
+    fn default() -> Self {
+        Self {
+            origin: None,
+            origin_scroll: crate::geom::Point::ZERO,
+            scroll_correction: crate::geom::Point::ZERO,
+            target: [0.0; 4],
+            transition: None,
+            sampled: None,
+            // A fresh state has never measured bounds: the first measurement
+            // only records a baseline instead of animating from zero.
+            needs_baseline: true,
+        }
+    }
+}
+
+impl LayoutMotion {
+    /// Returns whether no transition is running and nothing is displayed
+    /// away from the layout target.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.transition.is_none() && self.sampled.is_none()
+    }
+}
+
+/// Shared-element flight state of an arriving node.
+///
+/// The node flies from the window rect a removed node with the same
+/// `layout_id` occupied to its own layout bounds. Both rects are stored in
+/// the arriving node's parent space, so the flight rides along when an
+/// ancestor moves; the paint phase maps the sampled rect back to window
+/// space through the parent chain's affine, applying the ancestors'
+/// transforms but not their clips or opacity.
+#[derive(Clone, Debug)]
+pub(crate) struct FlightMotion {
+    /// Running transition toward the node's natural parent-space rect.
+    pub(crate) transition: RectTransition,
+    /// The node's natural rect in parent space (offset x, offset y, width,
+    /// height), kept current across relayouts so retargeting and the
+    /// geometry walks can derive the displayed delta.
+    pub(crate) target: [f32; 4],
+    /// Last sampled displayed rect in parent space.
+    pub(crate) sampled: [f32; 4],
 }
 
 /// A single keyframe within one property track of a keyframe animation.
@@ -1455,7 +1990,7 @@ fn duration_mul(duration: Duration, factor: f32) -> Duration {
 
 /// Converts milliseconds to a [`Duration`] without floating-point drift for
 /// whole-millisecond values.
-fn duration_from_ms(ms: f32) -> Duration {
+pub(crate) fn duration_from_ms(ms: f32) -> Duration {
     if ms <= 0.0 || !ms.is_finite() {
         return Duration::ZERO;
     }
@@ -1506,6 +2041,10 @@ pub struct NodeAnimations {
     /// value while the node is inside an exiting subtree, so the exit never
     /// flashes back to the computed style before removal.
     held_properties: u8,
+    /// Layout motion state for nodes opted into `transition-layout`.
+    pub(crate) layout: Option<LayoutMotion>,
+    /// Shared-element flight state for an arriving node with a `layout_id`.
+    pub(crate) flight: Option<FlightMotion>,
 }
 
 impl NodeAnimations {
@@ -1529,7 +2068,10 @@ impl NodeAnimations {
     /// assert!(NodeAnimations::new().is_empty());
     /// ```
     pub fn is_empty(&self) -> bool {
-        self.transitions.iter().all(Option::is_none) && self.keyframe.is_none()
+        self.transitions.iter().all(Option::is_none)
+            && self.keyframe.is_none()
+            && self.layout.as_ref().is_none_or(|layout| layout.is_idle())
+            && self.flight.is_none()
     }
 
     /// Returns whether any finite animation is still running.
@@ -1542,6 +2084,11 @@ impl NodeAnimations {
                 .keyframe
                 .as_ref()
                 .is_some_and(|k| k.end_time().is_some())
+            || self
+                .layout
+                .as_ref()
+                .is_some_and(|layout| layout.transition.is_some())
+            || self.flight.is_some()
     }
 
     /// Returns whether any finite animation is still running at `now`.
@@ -1557,6 +2104,14 @@ impl NodeAnimations {
                 .keyframe
                 .as_ref()
                 .is_some_and(|k| k.end_time().is_some_and(|end| end > now) && !k.is_done(now))
+            || self
+                .layout
+                .as_ref()
+                .is_some_and(|layout| layout.transition.as_ref().is_some_and(|t| !t.is_done(now)))
+            || self
+                .flight
+                .as_ref()
+                .is_some_and(|flight| !flight.transition.is_done(now))
     }
 
     /// Records the resolved target for `property` without starting a
@@ -1625,18 +2180,21 @@ impl NodeAnimations {
         }
         let duration = duration_from_ms(style_transition.duration_ms);
         let delay = duration_from_ms(style_transition.delay_ms.max(0.0));
-        let from = match self.transitions[index].as_ref() {
-            Some(existing) => existing.sample(now),
-            None => previous,
+        let (from, velocity) = match self.transitions[index].as_ref() {
+            Some(existing) => (existing.sample(now), existing.velocity_at(now)),
+            None => {
+                let zero = previous.zero_like();
+                (previous, zero)
+            }
         };
-        self.transitions[index] = Some(Transition::new(
-            from,
-            target,
-            now,
-            duration,
-            delay,
-            style_transition.easing,
-        ));
+        // Velocity carries over per component when the new timing is a spring
+        // without delay, also when the interrupted transition used a curve.
+        let carry = matches!(style_transition.easing, Easing::Spring(_)) && delay.is_zero();
+        let v0 = if carry { velocity } else { from.zero_like() };
+        self.transitions[index] = Some(
+            Transition::new(from, target, now, duration, delay, style_transition.easing)
+                .with_initial_velocity(v0),
+        );
     }
 
     /// Starts a keyframe animation, replacing any running one.
@@ -1868,6 +2426,14 @@ impl NodeAnimations {
             .iter()
             .any(|t| t.as_ref().is_some_and(|t| !t.is_done(now)))
             || self.keyframe.as_ref().is_some_and(|k| !k.is_done(now))
+            || self
+                .layout
+                .as_ref()
+                .is_some_and(|layout| layout.transition.as_ref().is_some_and(|t| !t.is_done(now)))
+            || self
+                .flight
+                .as_ref()
+                .is_some_and(|flight| !flight.transition.is_done(now))
     }
 
     /// Returns whether any animation is past its delay and still running at
@@ -1900,6 +2466,14 @@ impl NodeAnimations {
             .iter()
             .any(|t| t.as_ref().is_some_and(|t| t.is_active(now)))
             || self.keyframe.as_ref().is_some_and(|k| k.is_active(now))
+            || self
+                .layout
+                .as_ref()
+                .is_some_and(|layout| layout.transition.as_ref().is_some_and(|t| t.is_active(now)))
+            || self
+                .flight
+                .as_ref()
+                .is_some_and(|flight| flight.transition.is_active(now))
     }
 
     /// Returns whether `property` is currently driven by a running transition
@@ -1953,6 +2527,24 @@ impl NodeAnimations {
                 None => wakeup,
             });
         }
+        if let Some(transition) = self
+            .layout
+            .as_ref()
+            .and_then(|layout| layout.transition.as_ref())
+        {
+            let wakeup = transition.wakeup_time(now);
+            earliest = Some(match earliest {
+                Some(current) => current.min(wakeup),
+                None => wakeup,
+            });
+        }
+        if let Some(flight) = self.flight.as_ref() {
+            let wakeup = flight.transition.wakeup_time(now);
+            earliest = Some(match earliest {
+                Some(current) => current.min(wakeup),
+                None => wakeup,
+            });
+        }
         earliest
     }
 
@@ -1977,6 +2569,8 @@ impl NodeAnimations {
         self.finished_keyframe = None;
         self.keyframe_properties = 0;
         self.held_properties = 0;
+        self.layout = None;
+        self.flight = None;
     }
 
     /// Records the current targets without starting transitions.
@@ -1991,6 +2585,31 @@ impl NodeAnimations {
     /// Returns whether any sampled values are stored.
     pub(crate) fn has_samples(&self) -> bool {
         self.sampled.iter().any(Option::is_some)
+    }
+
+    /// Returns the layout motion offset and painted size for geometry walks:
+    /// the delta between the displayed and the layout position, and the
+    /// displayed size of the node's own box. `None` when no layout motion is
+    /// running, so callers use the layout bounds unchanged.
+    ///
+    /// A shared-element flight takes precedence over the layout slot: the
+    /// delta is the displayed parent-space rect minus the natural one, and
+    /// the painted size is the displayed size.
+    pub(crate) fn layout_offset(&self) -> Option<(crate::geom::Point, Size)> {
+        if let Some(flight) = self.flight.as_ref() {
+            let delta = crate::geom::Point::new(
+                flight.sampled[0] - flight.target[0],
+                flight.sampled[1] - flight.target[1],
+            );
+            let size = Size::new(flight.sampled[2], flight.sampled[3]);
+            return Some((delta, size));
+        }
+        let layout = self.layout.as_ref()?;
+        let sampled = layout.sampled?;
+        let delta =
+            crate::geom::Point::new(sampled[0] - layout.target[0], sampled[1] - layout.target[1]);
+        let size = Size::new(sampled[2], sampled[3]);
+        Some((delta, size))
     }
 
     /// Applies the last sampled values to `style`, overriding the corresponding

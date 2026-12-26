@@ -700,15 +700,267 @@ pub enum LineHeight {
     Rem(f32),
 }
 
+/// Displacement below which a spring counts as settled, in value units.
+const SPRING_REST_DELTA: f32 = 0.01;
+/// Speed below which a spring counts as settled, in value units per second.
+const SPRING_REST_SPEED: f32 = 0.1;
+/// Longest time a spring transition runs before it snaps to its target.
+const SPRING_MAX_SECS: f32 = 10.0;
+
+/// Parameters of a damped spring oscillator used as a transition timing.
+///
+/// A spring moves a value toward its target with a stiffness, a damping
+/// coefficient, and a mass instead of following a fixed-duration curve. The
+/// runtime samples the closed-form solution of the oscillator, so a spring
+/// transition can be retargeted mid-flight while keeping its velocity.
+///
+/// The class and theme parsers reject zero, negative, or non-finite
+/// parameters. A `Spring` constructed directly with invalid parameters falls
+/// back to the default parameters when sampled.
+///
+/// # Example
+///
+/// ```rust
+/// use rui_style::Spring;
+///
+/// let spring = Spring::new(170.0, 26.0, 1.0);
+/// assert_eq!(spring.mass, 1.0);
+/// assert_eq!(Spring::default(), spring);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spring {
+    /// Spring stiffness.
+    pub stiffness: f32,
+    /// Damping coefficient.
+    pub damping: f32,
+    /// Moving mass.
+    pub mass: f32,
+}
+
+impl Spring {
+    /// Creates spring parameters.
+    ///
+    /// ```rust
+    /// use rui_style::Spring;
+    ///
+    /// let spring = Spring::new(100.0, 20.0, 2.0);
+    /// assert_eq!(spring.stiffness, 100.0);
+    /// ```
+    pub const fn new(stiffness: f32, damping: f32, mass: f32) -> Self {
+        Self {
+            stiffness,
+            damping,
+            mass,
+        }
+    }
+
+    /// Computes acceleration for a displacement from rest and current velocity.
+    ///
+    /// ```rust
+    /// use rui_style::Spring;
+    ///
+    /// let spring = Spring::new(100.0, 20.0, 1.0);
+    /// let accel = spring.acceleration(1.0, 0.0);
+    /// assert_eq!(accel, -100.0);
+    /// ```
+    pub fn acceleration(&self, displacement: f32, velocity: f32) -> f32 {
+        if self.mass <= f32::EPSILON {
+            return 0.0;
+        }
+        (-(self.stiffness * displacement) - self.damping * velocity) / self.mass
+    }
+
+    /// Returns whether all parameters are finite and greater than zero.
+    pub(crate) fn is_valid(&self) -> bool {
+        self.stiffness.is_finite()
+            && self.damping.is_finite()
+            && self.mass.is_finite()
+            && self.stiffness > 0.0
+            && self.damping > 0.0
+            && self.mass > 0.0
+    }
+
+    /// Returns the parameters used for sampling, replacing invalid values
+    /// with the defaults.
+    fn sanitized(&self) -> (f32, f32, f32) {
+        let positive = |value: f32, default: f32| {
+            if value.is_finite() && value > 0.0 {
+                value
+            } else {
+                default
+            }
+        };
+        (
+            positive(self.stiffness, 170.0),
+            positive(self.damping, 26.0),
+            positive(self.mass, 1.0),
+        )
+    }
+
+    /// Evaluates the closed-form basis functions `A(t)` and `B(t)` of the
+    /// oscillator at `t` seconds, so that the displacement from the target is
+    /// `x(t) - to = A(t) * (from - to) + B(t) * v0`.
+    ///
+    /// `A(0) = 1` and `B(0) = 0`; both decay to zero as `t` grows. The
+    /// solution covers the under-damped, critically damped, and over-damped
+    /// regimes.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_style::Spring;
+    ///
+    /// let spring = Spring::new(170.0, 26.0, 1.0);
+    /// let (a, b) = spring.basis(0.0);
+    /// assert_eq!((a, b), (1.0, 0.0));
+    /// let (a, b) = spring.basis(10.0);
+    /// assert!(a.abs() < 0.01 && b.abs() < 0.01);
+    /// ```
+    pub fn basis(&self, t: f32) -> (f32, f32) {
+        let (k, c, m) = self.sanitized();
+        let t = t.max(0.0);
+        let omega0 = (k / m).sqrt();
+        let zeta = c / (2.0 * (k * m).sqrt());
+        if (zeta - 1.0).abs() < 1e-4 {
+            // Critically damped: d(t) = (d0 + (v0 + omega0 * d0) * t) * e^(-omega0 * t).
+            let e = (-omega0 * t).exp();
+            ((1.0 + omega0 * t) * e, t * e)
+        } else if zeta < 1.0 {
+            // Under-damped: oscillation with frequency omega_d inside an
+            // exponentially decaying envelope.
+            let omega_d = omega0 * (1.0 - zeta * zeta).sqrt();
+            let e = (-zeta * omega0 * t).exp();
+            let cos = (omega_d * t).cos();
+            let sin = (omega_d * t).sin();
+            (
+                e * (cos + (zeta * omega0 / omega_d) * sin),
+                e * sin / omega_d,
+            )
+        } else {
+            // Over-damped: two exponential roots, the slower one dominates
+            // the tail.
+            let s = (zeta * zeta - 1.0).sqrt();
+            let r1 = -omega0 * (zeta - s);
+            let r2 = -omega0 * (zeta + s);
+            let e1 = (r1 * t).exp();
+            let e2 = (r2 * t).exp();
+            ((r1 * e2 - r2 * e1) / (r1 - r2), (e1 - e2) / (r1 - r2))
+        }
+    }
+
+    /// Evaluates the derivatives `A'(t)` and `B'(t)` of the basis functions at
+    /// `t` seconds, so that the velocity is
+    /// `x'(t) = A'(t) * (from - to) + B'(t) * v0`.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_style::Spring;
+    ///
+    /// let spring = Spring::new(170.0, 26.0, 1.0);
+    /// let (da, db) = spring.basis_velocity(0.0);
+    /// assert_eq!((da, db), (0.0, 1.0));
+    /// ```
+    pub fn basis_velocity(&self, t: f32) -> (f32, f32) {
+        let (k, c, m) = self.sanitized();
+        let t = t.max(0.0);
+        let omega0 = (k / m).sqrt();
+        let zeta = c / (2.0 * (k * m).sqrt());
+        if (zeta - 1.0).abs() < 1e-4 {
+            let e = (-omega0 * t).exp();
+            (-(omega0 * omega0) * t * e, (1.0 - omega0 * t) * e)
+        } else if zeta < 1.0 {
+            let omega_d = omega0 * (1.0 - zeta * zeta).sqrt();
+            let e = (-zeta * omega0 * t).exp();
+            let cos = (omega_d * t).cos();
+            let sin = (omega_d * t).sin();
+            (
+                -e * (omega0 * omega0 / omega_d) * sin,
+                e * (cos - (zeta * omega0 / omega_d) * sin),
+            )
+        } else {
+            let s = (zeta * zeta - 1.0).sqrt();
+            let r1 = -omega0 * (zeta - s);
+            let r2 = -omega0 * (zeta + s);
+            let e1 = (r1 * t).exp();
+            let e2 = (r2 * t).exp();
+            (
+                r1 * r2 * (e2 - e1) / (r1 - r2),
+                (r1 * e1 - r2 * e2) / (r1 - r2),
+            )
+        }
+    }
+
+    /// Returns the time after which the oscillator stays within the rest
+    /// thresholds of its target, capped at 10 seconds.
+    ///
+    /// `displacement` is the initial distance from the target (`from - to`)
+    /// and `velocity` the initial speed, both in value units. The result is
+    /// zero when the oscillator starts at rest at the target. A transition
+    /// uses this as its duration, so `is_done`, `end_time`, and the idle
+    /// checks work unchanged.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_style::Spring;
+    ///
+    /// let spring = Spring::new(170.0, 26.0, 1.0);
+    /// assert_eq!(spring.settling_time(0.0, 0.0).as_secs_f32(), 0.0);
+    /// let settled = spring.settling_time(100.0, 0.0);
+    /// assert!(settled.as_secs_f32() > 0.1 && settled.as_secs_f32() <= 10.0);
+    /// ```
+    pub fn settling_time(&self, displacement: f32, velocity: f32) -> std::time::Duration {
+        use std::time::Duration;
+        if displacement == 0.0 && velocity == 0.0 {
+            return Duration::ZERO;
+        }
+        if !displacement.is_finite() || !velocity.is_finite() {
+            return Duration::ZERO;
+        }
+        const STEP_SECS: f32 = 0.001;
+        // The last time the true signal leaves the rest band; the scan tracks
+        // it because an oscillation can cross the band several times.
+        let mut last_exceed: Option<f32> = None;
+        let mut t = 0.0;
+        while t <= SPRING_MAX_SECS {
+            let (a, b) = self.basis(t);
+            let (da, db) = self.basis_velocity(t);
+            let d = a * displacement + b * velocity;
+            let v = da * displacement + db * velocity;
+            if d.abs() > SPRING_REST_DELTA || v.abs() > SPRING_REST_SPEED {
+                last_exceed = Some(t);
+            }
+            t += STEP_SECS;
+        }
+        match last_exceed {
+            Some(last) => Duration::from_secs_f32((last + STEP_SECS).min(SPRING_MAX_SECS)),
+            None => Duration::ZERO,
+        }
+    }
+}
+
+impl Default for Spring {
+    fn default() -> Self {
+        Self {
+            stiffness: 170.0,
+            damping: 26.0,
+            mass: 1.0,
+        }
+    }
+}
+
 /// Timing function for transitions and animations.
 ///
 /// # Example
 ///
 /// ```rust
-/// use rui_style::Easing;
+/// use rui_style::{Easing, Spring};
 ///
 /// assert_eq!(Easing::Linear.sample(0.5), 0.5);
 /// assert!((Easing::EaseIn.sample(0.5) - 0.5).abs() > 0.01);
+/// assert_eq!(Easing::Spring(Spring::default()).sample(0.0), 0.0);
+/// assert_eq!(Easing::Spring(Spring::default()).sample(1.0), 1.0);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub enum Easing {
@@ -725,6 +977,14 @@ pub enum Easing {
     EaseInOut,
     /// Custom cubic Bezier control points `[x1, y1, x2, y2]`.
     CubicBezier([f32; 4]),
+    /// A damped spring oscillator.
+    ///
+    /// Transitions sample the closed-form solution in seconds and take the
+    /// spring's settling time as their duration, ignoring `duration-*`.
+    /// Keyframe segments and scalar animations use [`Easing::sample`], which
+    /// stretches a unit spring (from 0 to 1, starting at rest) over the
+    /// normalized progress.
+    Spring(Spring),
 }
 
 impl Easing {
@@ -745,8 +1005,43 @@ impl Easing {
             Self::EaseOut => cubic_bezier(0.0, 0.0, 0.58, 1.0, t),
             Self::EaseInOut => cubic_bezier(0.42, 0.0, 0.58, 1.0, t),
             Self::CubicBezier([x1, y1, x2, y2]) => cubic_bezier(x1, y1, x2, y2, t),
+            Self::Spring(spring) => spring_easing_sample(spring, t),
         }
     }
+}
+
+/// Samples a spring as a normalized easing curve: a unit spring from 0 to 1
+/// starting at rest, stretched so that `t = 1` reaches its settling time.
+/// The curve can overshoot above 1 for under-damped springs, like the
+/// cubic-bezier curves with y control points outside `[0, 1]`.
+fn spring_easing_sample(spring: Spring, t: f32) -> f32 {
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let settle = unit_spring_settling_secs(&spring);
+    if settle <= 0.0 {
+        return t;
+    }
+    1.0 - spring.basis(t * settle).0
+}
+
+/// Returns the cached settling time of the unit spring (from 0 to 1, starting
+/// at rest) for these parameters, in seconds.
+fn unit_spring_settling_secs(spring: &Spring) -> f32 {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type Cache = HashMap<(u32, u32, u32), f32>;
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    let key = (
+        spring.stiffness.to_bits(),
+        spring.damping.to_bits(),
+        spring.mass.to_bits(),
+    );
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *guard
+        .entry(key)
+        .or_insert_with(|| spring.settling_time(-1.0, 0.0).as_secs_f32())
 }
 
 fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
@@ -931,6 +1226,10 @@ impl TransitionProperties {
     pub const TRANSFORM: Self = Self(1 << 2);
     /// Transitions box shadow values.
     pub const SHADOW: Self = Self(1 << 3);
+    /// Transitions layout bounds: the node animates from its previous to its
+    /// new position and size (`transition-layout`). Not part of `transition`
+    /// or `transition-all`; opt in explicitly.
+    pub const LAYOUT: Self = Self(1 << 4);
 
     /// Returns the union of two property sets.
     ///

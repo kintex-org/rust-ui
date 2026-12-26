@@ -140,6 +140,15 @@ vertically automatically); `row_height`, `row_height_mode`, `overscan`,
 `class`, `role` (default `List`, with `ListBox` rows become `Option`),
 `label`, `handle`, `follow_end` and `keep_offset` are builder methods.
 
+Row motion uses `row_class`: the row content is a child of the absolutely
+positioned row wrapper, so layout classes belong on the wrapper, not on
+the content. `row_class` with `transition-layout` lets reordered rows
+glide, and the anchor correction absorbs its scroll delta so anchored rows
+stay still when items are inserted above the viewport. With `exit:`
+classes in `row_class`, rows deleted from the data play their exit
+animation; rows that only scrolled out of the mounted window are removed
+immediately (see [Animation](/guide/animation)).
+
 ### `VirtualList::new`
 
 The builder is a pure function `|item, index| view`; the item needs

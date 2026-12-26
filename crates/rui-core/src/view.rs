@@ -955,13 +955,53 @@ impl For {
         K: Eq + std::hash::Hash + 'static,
         V: View,
     {
+        Self::with_exit_filter(each, key, children, |_| true)
+    }
+
+    /// Creates a keyed list whose removed rows play their `exit:` animation
+    /// only when `exit_filter` returns true for the row's key.
+    ///
+    /// Without a filter every removed row whose top element declares `exit:`
+    /// classes plays its exit animation. A virtualized list uses the filter
+    /// to exclude rows that only left the mounted window: they are removed
+    /// immediately, while rows deleted from the data exit.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::view::{text, For};
+    ///
+    /// let data = vec![1_u32, 2, 3];
+    /// let list = For::with_exit_filter(
+    ///     data.clone(),
+    ///     |item| *item,
+    ///     |item| text(item.to_string()),
+    ///     move |key| !data.contains(key),
+    /// );
+    /// let _ = list;
+    /// ```
+    pub fn with_exit_filter<T, K, V, M>(
+        each: impl IntoProp<Vec<T>, M>,
+        key: impl Fn(&T) -> K + 'static,
+        children: impl Fn(&T) -> V + 'static,
+        exit_filter: impl Fn(&K) -> bool + 'static,
+    ) -> Self
+    where
+        T: Clone + 'static,
+        K: Eq + std::hash::Hash + 'static,
+        V: View,
+    {
         let each = each.into_prop();
         let key: Rc<dyn Fn(&T) -> K> = Rc::new(key);
         let children: Rc<dyn Fn(&T) -> V> = Rc::new(children);
+        let exit_filter: Rc<dyn Fn(&K) -> bool> = Rc::new(exit_filter);
         let mount = Box::new(move |cx: &mut BuildCx<'_>| {
             let id = cx.create_node(NodeKind::Fragment);
             let owner = cx.child_owner(id);
             let entries: Rc<RefCell<Vec<(K, NodeId, Owner)>>> = Rc::new(RefCell::new(Vec::new()));
+            // Items playing an exit animation, keyed for revival: a key that
+            // returns while its row exits reuses the same node.
+            let exiting: Rc<RefCell<Vec<(K, NodeId, Owner)>>> = Rc::new(RefCell::new(Vec::new()));
             let initial: ForQueue<T, K> = Rc::new(RefCell::new(None));
             let pending: ForQueue<T, K> = Rc::new(RefCell::new(None));
             let scheduled = Rc::new(Cell::new(false));
@@ -973,6 +1013,8 @@ impl For {
             let scheduled_for_effect = Rc::clone(&scheduled);
             let children_for_update = Rc::clone(&children);
             let entries_for_update = Rc::clone(&entries);
+            let exiting_for_update = Rc::clone(&exiting);
+            let exit_filter_for_update = Rc::clone(&exit_filter);
             let pending_for_update = Rc::clone(&pending);
             let scheduled_for_update = Rc::clone(&scheduled);
             let owner_for_update = owner.clone();
@@ -1003,6 +1045,8 @@ impl For {
                     }
                     let pending = Rc::clone(&pending_for_update);
                     let entries = Rc::clone(&entries_for_update);
+                    let exiting = Rc::clone(&exiting_for_update);
+                    let exit_filter = Rc::clone(&exit_filter_for_update);
                     let scheduled = Rc::clone(&scheduled_for_update);
                     let children = Rc::clone(&children_for_update);
                     let owner = owner_for_update.clone();
@@ -1017,6 +1061,11 @@ impl For {
                                 return;
                             };
                             cx.in_owner(owner.clone(), |cx| {
+                                // Drop exiting entries whose node is gone (the
+                                // exit finished and the pipeline removed it).
+                                exiting
+                                    .borrow_mut()
+                                    .retain(|(_, node_id, _)| cx.tree().node(*node_id).is_some());
                                 let old_entries = std::mem::take(&mut *entries.borrow_mut());
                                 // Keep old node IDs and row owners in original
                                 // order for deterministic removal.
@@ -1033,10 +1082,12 @@ impl For {
                                 // first occurrence of a key reuses the old node;
                                 // subsequent duplicates mount fresh nodes. This
                                 // is deterministic, never panics, and never
-                                // loses a node silently.
-                                let mut key_map: std::collections::HashMap<K, usize> =
+                                // loses a node silently. The map borrows the
+                                // entries so the keys can move into the exiting
+                                // list at removal time.
+                                let mut key_map: std::collections::HashMap<&K, usize> =
                                     std::collections::HashMap::with_capacity(old_entries.len());
-                                for (index, (k, _, _)) in old_entries.into_iter().enumerate() {
+                                for (index, (k, _, _)) in old_entries.iter().enumerate() {
                                     key_map.entry(k).or_insert(index);
                                 }
                                 let mut reused = vec![false; old_node_ids.len()];
@@ -1050,16 +1101,33 @@ impl For {
                                             (old_node_ids[old_index], old_owners[old_index].clone())
                                         }
                                         _ => {
-                                            // Each row mounts in its own child
-                                            // owner of the list owner, so the
-                                            // row's signals, effects, and
-                                            // cleanups are released when the
-                                            // row is removed.
-                                            let row_owner = owner.child();
-                                            let child_id = cx.in_owner(row_owner.clone(), |cx| {
-                                                untrack(|| children(item).mount(cx))
-                                            });
-                                            (child_id, row_owner)
+                                            // A key returning while its row
+                                            // exits revives the same node.
+                                            let revived = {
+                                                let mut map = exiting.borrow_mut();
+                                                map.iter()
+                                                    .position(|(k, _, _)| k == &key_value)
+                                                    .map(|index| map.remove(index))
+                                            };
+                                            match revived {
+                                                Some((_, node_id, row_owner)) => {
+                                                    cx.tree_mut().revive_exit(node_id);
+                                                    (node_id, row_owner)
+                                                }
+                                                None => {
+                                                    // Each row mounts in its own child
+                                                    // owner of the list owner, so the
+                                                    // row's signals, effects, and
+                                                    // cleanups are released when the
+                                                    // row is removed.
+                                                    let row_owner = owner.child();
+                                                    let child_id = cx
+                                                        .in_owner(row_owner.clone(), |cx| {
+                                                            untrack(|| children(item).mount(cx))
+                                                        });
+                                                    (child_id, row_owner)
+                                                }
+                                            }
                                         }
                                     };
                                     child_ids.push(child_id);
@@ -1067,15 +1135,31 @@ impl For {
                                 }
                                 // Remove old entries that were not reused, in
                                 // their original order for deterministic
-                                // cleanup: detach the nodes in one batch, then
-                                // dispose the row owners like Show disposes a
-                                // replaced branch.
+                                // cleanup. A row whose top element declares
+                                // `exit:` plays an exit animation: it leaves
+                                // the layout at once, keeps painting until its
+                                // exit animations finish, and its owner is
+                                // disposed then. Reduced motion removes
+                                // immediately.
+                                drop(key_map);
+                                let reduced_motion = cx.tree().reduced_motion;
                                 let mut removed_ids: Vec<NodeId> = Vec::new();
                                 let mut removed_owners: Vec<Owner> = Vec::new();
-                                for (index, node_id) in old_node_ids.iter().enumerate() {
-                                    if !reused[index] {
-                                        removed_ids.push(*node_id);
-                                        removed_owners.push(old_owners[index].clone());
+                                for (index, (key, node_id, row_owner)) in
+                                    old_entries.into_iter().enumerate()
+                                {
+                                    if reused[index] {
+                                        continue;
+                                    }
+                                    let plays_exit = !reduced_motion
+                                        && untrack(|| exit_filter(&key))
+                                        && untrack(|| cx.tree().declares_exit(node_id));
+                                    if plays_exit {
+                                        cx.tree_mut().begin_exit(node_id, row_owner.clone());
+                                        exiting.borrow_mut().push((key, node_id, row_owner));
+                                    } else {
+                                        removed_ids.push(node_id);
+                                        removed_owners.push(row_owner);
                                     }
                                 }
                                 cx.tree_mut().remove_subtrees(&removed_ids);
@@ -1205,6 +1289,9 @@ impl View for Show {
         let pending: Rc<RefCell<Option<Mounted>>> = Rc::new(RefCell::new(None));
         let current: Rc<RefCell<Option<NodeId>>> = Rc::new(RefCell::new(None));
         let mounted_owner: Rc<RefCell<Option<Owner>>> = Rc::new(RefCell::new(None));
+        // The branch playing its exit animation, with the desired value it
+        // was mounted for: toggling back to that value revives the node.
+        let exiting: Rc<RefCell<Option<(bool, NodeId, Owner)>>> = Rc::new(RefCell::new(None));
         let applied: Rc<Cell<Option<bool>>> = Rc::new(Cell::new(None));
         let scheduled = Rc::new(Cell::new(false));
         let first = Rc::new(Cell::new(true));
@@ -1219,6 +1306,7 @@ impl View for Show {
             let pending = Rc::clone(&pending);
             let current = Rc::clone(&current);
             let mounted_owner = Rc::clone(&mounted_owner);
+            let exiting = Rc::clone(&exiting);
             let applied = Rc::clone(&applied);
             let scheduled = Rc::clone(&scheduled);
             let first = Rc::clone(&first);
@@ -1258,6 +1346,7 @@ impl View for Show {
                 let pending = Rc::clone(&pending);
                 let current = Rc::clone(&current);
                 let mounted_owner = Rc::clone(&mounted_owner);
+                let exiting = Rc::clone(&exiting);
                 let applied = Rc::clone(&applied);
                 let scheduled = Rc::clone(&scheduled);
                 let handle = handle.clone();
@@ -1268,14 +1357,63 @@ impl View for Show {
                         if cx.tree().node(id).is_none() {
                             return;
                         }
+                        // Drop a stale exiting slot whose node is gone (the
+                        // exit finished and the pipeline removed it).
+                        let stale_node = exiting.borrow().as_ref().map(|(_, node_id, _)| *node_id);
+                        if let Some(node_id) = stale_node
+                            && cx.tree().node(node_id).is_none()
+                            && let Some((_, _, owner)) = exiting.borrow_mut().take()
+                        {
+                            owner.dispose();
+                        }
                         let next = pending.borrow_mut().take();
                         let Some((desired, view, value_owner)) = next else {
                             return;
                         };
-                        if let Some(old) = current.borrow_mut().take() {
-                            cx.tree_mut().remove_subtree(old);
+                        // Toggling back to the branch that is exiting revives
+                        // its node instead of mounting a fresh one.
+                        let revived = {
+                            let mut slot = exiting.borrow_mut();
+                            match slot.as_ref() {
+                                Some((exit_desired, node_id, _))
+                                    if *exit_desired == desired
+                                        && cx.tree().node(*node_id).is_some() =>
+                                {
+                                    slot.take().map(|(_, node_id, owner)| (node_id, owner))
+                                }
+                                _ => None,
+                            }
+                        };
+                        if let Some((node_id, owner)) = revived {
+                            // The freshly built view is dropped; the revived
+                            // node keeps its id and running transitions.
+                            value_owner.dispose();
+                            cx.tree_mut().revive_exit(node_id);
+                            *mounted_owner.borrow_mut() = Some(owner);
+                            *current.borrow_mut() = Some(node_id);
+                            applied.set(Some(desired));
+                            cx.set_children(id, &[node_id]);
+                            return;
                         }
-                        if let Some(old_owner) = mounted_owner.borrow_mut().take() {
+                        if let Some(old) = current.borrow_mut().take() {
+                            let old_owner = mounted_owner.borrow_mut().take();
+                            let plays_exit = !cx.tree().reduced_motion
+                                && untrack(|| cx.tree().declares_exit(old));
+                            if plays_exit {
+                                if let Some(owner) = old_owner {
+                                    let old_desired = applied.get().unwrap_or(!desired);
+                                    cx.tree_mut().begin_exit(old, owner.clone());
+                                    *exiting.borrow_mut() = Some((old_desired, old, owner));
+                                } else {
+                                    cx.tree_mut().remove_subtree(old);
+                                }
+                            } else {
+                                cx.tree_mut().remove_subtree(old);
+                                if let Some(owner) = old_owner {
+                                    owner.dispose();
+                                }
+                            }
+                        } else if let Some(old_owner) = mounted_owner.borrow_mut().take() {
                             old_owner.dispose();
                         }
                         let child =
@@ -1535,6 +1673,9 @@ impl<K: PartialEq + Clone + 'static> View for Switch<K> {
         let current: Rc<RefCell<Option<NodeId>>> = Rc::new(RefCell::new(None));
         let mounted_owner: Rc<RefCell<Option<Owner>>> = Rc::new(RefCell::new(None));
         let applied: Rc<RefCell<Option<K>>> = Rc::new(RefCell::new(None));
+        // The branch playing its exit animation, with the key it was mounted
+        // for: switching back to that key revives the node.
+        let exiting: Rc<RefCell<Option<(K, NodeId, Owner)>>> = Rc::new(RefCell::new(None));
         let scheduled = Rc::new(Cell::new(false));
         let first = Rc::new(Cell::new(true));
         let handle = cx.handle();
@@ -1551,6 +1692,7 @@ impl<K: PartialEq + Clone + 'static> View for Switch<K> {
             let current = Rc::clone(&current);
             let mounted_owner = Rc::clone(&mounted_owner);
             let applied = Rc::clone(&applied);
+            let exiting = Rc::clone(&exiting);
             let cache = Rc::clone(&cache);
             let scheduled = Rc::clone(&scheduled);
             let first = Rc::clone(&first);
@@ -1612,6 +1754,7 @@ impl<K: PartialEq + Clone + 'static> View for Switch<K> {
                 let current = Rc::clone(&current);
                 let mounted_owner = Rc::clone(&mounted_owner);
                 let applied = Rc::clone(&applied);
+                let exiting = Rc::clone(&exiting);
                 let cache = Rc::clone(&cache);
                 let scheduled = Rc::clone(&scheduled);
                 let handle = handle.clone();
@@ -1626,6 +1769,42 @@ impl<K: PartialEq + Clone + 'static> View for Switch<K> {
                         let Some((desired, branch)) = next else {
                             return;
                         };
+                        // Drop a stale exiting slot whose node is gone (the
+                        // exit finished and the pipeline removed it).
+                        let stale_node = exiting.borrow().as_ref().map(|(_, node_id, _)| *node_id);
+                        if let Some(node_id) = stale_node
+                            && cx.tree().node(node_id).is_none()
+                            && let Some((_, _, owner)) = exiting.borrow_mut().take()
+                        {
+                            owner.dispose();
+                        }
+                        // Switching back to the branch that is exiting revives
+                        // its node instead of mounting a fresh one.
+                        let revived = {
+                            let mut slot = exiting.borrow_mut();
+                            match slot.as_ref() {
+                                Some((key, node_id, _))
+                                    if *key == desired && cx.tree().node(*node_id).is_some() =>
+                                {
+                                    slot.take().map(|(_, node_id, owner)| (node_id, owner))
+                                }
+                                _ => None,
+                            }
+                        };
+                        if let Some((node_id, owner)) = revived {
+                            // The freshly built branch is dropped; the
+                            // revived node keeps its id and transitions.
+                            if let PendingBranch::Fresh(_, value_owner) = &branch {
+                                value_owner.dispose();
+                            }
+                            cx.tree_mut().revive_exit(node_id);
+                            *mounted_owner.borrow_mut() = Some(owner);
+                            *current.borrow_mut() = Some(node_id);
+                            *applied.borrow_mut() = Some(desired);
+                            cx.set_children(id, &[node_id]);
+                            cx.tree_mut().set_branch_live_announcement(node_id);
+                            return;
+                        }
                         let old_root = *current.borrow();
                         // The focus condition is evaluated before the old
                         // branch is hidden or removed: focus was inside the
@@ -1674,9 +1853,27 @@ impl<K: PartialEq + Clone + 'static> View for Switch<K> {
                                     }
                                 } else {
                                     if let Some(old) = current.borrow_mut().take() {
-                                        cx.tree_mut().remove_subtree(old);
-                                    }
-                                    if let Some(old_owner) = mounted_owner.borrow_mut().take() {
+                                        let old_owner = mounted_owner.borrow_mut().take();
+                                        let plays_exit = !cx.tree().reduced_motion
+                                            && untrack(|| cx.tree().declares_exit(old));
+                                        match (plays_exit, old_owner) {
+                                            (true, Some(owner)) => {
+                                                let old_key = applied.borrow().clone();
+                                                cx.tree_mut().begin_exit(old, owner.clone());
+                                                if let Some(key) = old_key {
+                                                    *exiting.borrow_mut() = Some((key, old, owner));
+                                                }
+                                            }
+                                            (_, old_owner) => {
+                                                cx.tree_mut().remove_subtree(old);
+                                                if let Some(owner) = old_owner {
+                                                    owner.dispose();
+                                                }
+                                            }
+                                        }
+                                    } else if let Some(old_owner) =
+                                        mounted_owner.borrow_mut().take()
+                                    {
                                         old_owner.dispose();
                                     }
                                     let child = cx.in_owner(value_owner.clone(), |cx| {
@@ -1716,9 +1913,27 @@ impl<K: PartialEq + Clone + 'static> View for Switch<K> {
                                     }
                                 } else {
                                     if let Some(old) = current.borrow_mut().take() {
-                                        cx.tree_mut().remove_subtree(old);
-                                    }
-                                    if let Some(old_owner) = mounted_owner.borrow_mut().take() {
+                                        let old_owner = mounted_owner.borrow_mut().take();
+                                        let plays_exit = !cx.tree().reduced_motion
+                                            && untrack(|| cx.tree().declares_exit(old));
+                                        match (plays_exit, old_owner) {
+                                            (true, Some(owner)) => {
+                                                let old_key = applied.borrow().clone();
+                                                cx.tree_mut().begin_exit(old, owner.clone());
+                                                if let Some(key) = old_key {
+                                                    *exiting.borrow_mut() = Some((key, old, owner));
+                                                }
+                                            }
+                                            (_, old_owner) => {
+                                                cx.tree_mut().remove_subtree(old);
+                                                if let Some(owner) = old_owner {
+                                                    owner.dispose();
+                                                }
+                                            }
+                                        }
+                                    } else if let Some(old_owner) =
+                                        mounted_owner.borrow_mut().take()
+                                    {
                                         old_owner.dispose();
                                     }
                                     cx.set_children(id, &[]);
@@ -2158,6 +2373,7 @@ pub struct Element {
     role_fallback: Option<AccessRole>,
     label: Option<Prop<String>>,
     test_id: Option<String>,
+    layout_id: Option<String>,
     children: Vec<AnyView>,
     node_ref: Option<NodeRef>,
     source_location: Option<SourceLocation>,
@@ -2307,6 +2523,7 @@ impl Element {
             role_fallback: None,
             label: None,
             test_id: None,
+            layout_id: None,
             children: Vec::new(),
             node_ref: None,
             source_location: None,
@@ -2453,6 +2670,23 @@ impl Element {
         self
     }
 
+    /// Sets the shared-element identifier used by layout motion.
+    ///
+    /// When a node with this identifier unmounts in one place and another
+    /// node with the same identifier mounts in the same frame, the arriving
+    /// node flies from the old bounds to its new bounds when it carries the
+    /// `transition-layout` class, which supplies the timing.
+    ///
+    /// ```rust
+    /// use rui_core::view::div;
+    ///
+    /// let _element = div().layout_id("cover");
+    /// ```
+    pub fn layout_id(mut self, id: impl Into<String>) -> Self {
+        self.layout_id = Some(id.into());
+        self
+    }
+
     /// Registers a handler for a semantic event.
     ///
     /// ```rust
@@ -2573,6 +2807,7 @@ impl View for Element {
             node.role_fallback = self.role_fallback;
             node.label = self.label;
             node.test_id = self.test_id;
+            node.layout_id = self.layout_id;
             node.source_location = self.source_location;
         }
         if let Some(node_ref) = &self.node_ref {
@@ -2619,6 +2854,7 @@ pub struct ElementPatch {
     pub(crate) role: Option<AccessRole>,
     pub(crate) label: Option<Prop<String>>,
     pub(crate) test_id: Option<String>,
+    pub(crate) layout_id: Option<String>,
     pub(crate) source_location: Option<SourceLocation>,
     pub(crate) node_ref: Option<NodeRef>,
 }
@@ -2767,6 +3003,20 @@ impl ElementPatch {
     /// ```
     pub fn test_id(mut self, test_id: impl Into<String>) -> Self {
         self.test_id = Some(test_id.into());
+        self
+    }
+
+    /// Sets the shared-element identifier on the patched element.
+    ///
+    /// See [`Element::layout_id`] for the flight behavior.
+    ///
+    /// ```rust
+    /// use rui_core::view::ElementPatch;
+    ///
+    /// let _patch = ElementPatch::new().layout_id("cover");
+    /// ```
+    pub fn layout_id(mut self, layout_id: impl Into<String>) -> Self {
+        self.layout_id = Some(layout_id.into());
         self
     }
 

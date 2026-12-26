@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rui_style::{
-    Class, ComputedStyle, CursorStyle, Display, GradientDirection, Length, LineHeight, Position,
-    ResolveCx, Rgba, States, TextAlign, TextOverflow, WhiteSpace,
+    Class, ComputedStyle, CursorStyle, Display, GradientDirection, Length, LineHeight, Overflow,
+    Position, ResolveCx, Rgba, States, TextAlign, TextOverflow, TransitionProperties, WhiteSpace,
 };
 
 use crate::access::{
@@ -15,8 +15,8 @@ use crate::access::{
     AccessTextPosition, AccessTextSelection, AccessUpdate,
 };
 use crate::anim::{
-    AnimProperty, AnimValue, NodeAnimations, anim_keyframes_with_theme, extract_targets,
-    warn_unknown_animation,
+    AnimProperty, AnimValue, FlightMotion, LayoutMotion, NodeAnimations, RectTransition,
+    anim_keyframes_with_theme, duration_from_ms, extract_targets, warn_unknown_animation,
 };
 use crate::canvas::{CanvasCommand, CanvasContext};
 use crate::events::Event;
@@ -119,6 +119,9 @@ pub(crate) struct PipelineState {
     orphan_layout_removals: Vec<LayoutId>,
     orphan_access_removals: Vec<NodeId>,
     pub(crate) presence_removals: Vec<NodeId>,
+    /// Exit watches cancelled while a root is framed; applied in
+    /// `finish_root` like `presence_removals`.
+    pub(crate) exit_removals: Vec<NodeId>,
     /// Whether a root state is outside `roots` because its frame is running.
     framing: bool,
     /// Nodes removed while a root is framed. The frame owns that root's state,
@@ -202,6 +205,10 @@ impl PipelineState {
         state
             .presence_exits
             .retain(|exit| !removals.contains(&exit.fragment));
+        let exit_removals = std::mem::take(&mut self.exit_removals);
+        state
+            .exit_watches
+            .retain(|watch| !exit_removals.contains(&watch.node));
         if let Some(extra) = self.roots.remove(&root_id) {
             state.presence_exits.extend(extra.presence_exits);
         }
@@ -291,6 +298,9 @@ pub(crate) struct RootState {
     pending_layout_removals: Vec<LayoutId>,
     last_size: Option<Size>,
     last_scale: Option<f32>,
+    /// The timestamp of the last frame, so removals between frames can
+    /// sample animation velocities at a meaningful time.
+    pub(crate) last_now: Option<Instant>,
     scene: Option<Scene>,
     cursor: Cursor,
     ime_area: Option<Rect>,
@@ -304,6 +314,9 @@ pub(crate) struct RootState {
     /// Pending `Presence` exits checked once per frame after the animation
     /// step.
     pub(crate) presence_exits: Vec<PresenceExit>,
+    /// Pending `For`/`Show`/`Switch` item exits checked once per frame after
+    /// the animation step.
+    pub(crate) exit_watches: Vec<crate::tree::ExitWatch>,
     /// Set by `step_animations`: true when any animation is past its delay and
     /// still running, meaning frames must keep coming.
     pub(crate) animations_active: bool,
@@ -714,6 +727,7 @@ fn frame_root_inner(
     }
     let mut subtree_ids = Rc::clone(&state.ids);
     let mut subtree_set = Rc::clone(&state.set);
+    state.last_now = Some(now);
 
     let mut snapshot = PipelineSnapshot {
         focused: tree.focus.focused().filter(|id| subtree_set.contains(id)),
@@ -838,6 +852,9 @@ fn frame_root_inner(
     // animations and clean up finished ones; otherwise the flag would stay
     // stale and `needs_frame()` would never return to idle.
     if !changed && !animations_running && !state.animations_active {
+        // No arriving node claimed the shared-element records left by
+        // removals; drop them so a later mount does not fly from stale bounds.
+        tree.shared_elements.clear();
         #[cfg(debug_assertions)]
         {
             debug_check_subtree_cache(tree, root, subtree_ids.as_slice());
@@ -864,6 +881,10 @@ fn frame_root_inner(
     let mut anim_wakeup: Option<Instant> = None;
     let mut presence_warmup_cleared = false;
     let mut transform_settled = false;
+    // Window resize or scale change: layout motion records a fresh baseline
+    // instead of animating from the old bounds. Captured before the loop,
+    // which updates last_size and last_scale when layout runs.
+    let environment_changed = state.last_size != Some(size) || state.last_scale != Some(scale);
 
     // Tailwind's preflight sets line-height 1.5 on the root element; nodes
     // without their own text-* or leading-* class inherit this multiplier.
@@ -936,6 +957,9 @@ fn frame_root_inner(
             anim_wakeup = wakeup;
             transform_settled = settled;
             presence_warmup_cleared = process_presence_exits(tree, state, now);
+            if process_exit_watches(tree, state, now) {
+                presence_warmup_cleared = true;
+            }
         }
 
         let has_orphans = !tree.pipeline.orphan_layout_removals.is_empty();
@@ -1314,6 +1338,40 @@ fn frame_root_inner(
     }
 
     tree.pipeline.apply_deferred_removals(state);
+
+    // Layout motion runs after the layout loop and before paint: the bounds
+    // are final, and the painted offset and size derive from the fresh
+    // layout. Its wakeup joins the animation wakeup, and an active layout
+    // transition keeps frames coming like any other animation.
+    let (layout_wakeup, layout_active) = step_layout_motion(
+        tree,
+        state,
+        &subtree_ids,
+        now,
+        environment_changed,
+        layout_ran,
+    );
+    anim_wakeup = match (anim_wakeup, layout_wakeup) {
+        (Some(current), Some(layout)) => Some(current.min(layout)),
+        (None, layout) => layout,
+        (current, None) => current,
+    };
+    if layout_active {
+        state.animations_active = true;
+    }
+
+    // Shared-element flights claim records left by removed nodes and keep
+    // frames coming like any other animation.
+    let (flight_wakeup, flight_active) = step_shared_flights(tree, state, &subtree_ids, now);
+    anim_wakeup = match (anim_wakeup, flight_wakeup) {
+        (Some(current), Some(flight)) => Some(current.min(flight)),
+        (None, flight) => flight,
+        (current, None) => current,
+    };
+    if flight_active {
+        state.animations_active = true;
+    }
+
     sync_selection(tree, state, root, layout_ran);
 
     // Re-run canvas draw closures whose content size or tracked signals
@@ -1363,17 +1421,21 @@ fn frame_root_inner(
         paint_bounds.drop_dirty(tree);
         let mut root_layer = Layer::new(LayerId::ROOT);
         if tree.node(root).is_some_and(|node| node.is_fragment()) {
-            let mut children: Vec<NodeId> = tree
-                .effective_children(root)
-                .into_iter()
-                .filter(|child| tree.node(*child).is_some())
-                .collect();
+            let mut children: Vec<NodeId> = paint_children(tree, root);
             sort_paint_order(tree, &mut children);
             let root_foreground = tree
                 .node(root)
                 .map(|node| node.computed_style.foreground)
                 .unwrap_or(Rgba::BLACK);
             for child in children {
+                // Shared-element flights paint last in the root layer.
+                if state
+                    .animations
+                    .get(&child)
+                    .is_some_and(|anims| anims.flight.is_some())
+                {
+                    continue;
+                }
                 let offset = tree
                     .node(child)
                     .map(root_visual_offset)
@@ -1412,6 +1474,57 @@ fn frame_root_inner(
                 offset,
                 &mut root_layer.items,
             );
+        }
+        // Shared-element flights paint last in the root layer: above the
+        // tree content but below overlay layers, so a dialog still covers a
+        // flight in the main tree. The flight uses the ancestors' transforms
+        // but not their clips or opacity, so the node flies over clipping
+        // ancestors.
+        let root_foreground = tree
+            .node(root)
+            .map(|node| node.computed_style.foreground)
+            .unwrap_or(Rgba::BLACK);
+        let flying: Vec<NodeId> = state
+            .animations
+            .iter()
+            .filter(|(id, anims)| {
+                anims.flight.is_some() && subtree_set.contains(*id) && tree.node(**id).is_some()
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in flying {
+            let Some(affine) = tree.parent_chain_affine(id, Some(&state.animations)) else {
+                continue;
+            };
+            let Some(flight) = state
+                .animations
+                .get(&id)
+                .and_then(|anims| anims.flight.as_ref())
+            else {
+                continue;
+            };
+            // The natural parent-space offset; motion_adjusted adds the
+            // flight delta, so the node paints at the sampled rect.
+            let offset = Point::new(flight.target[0], flight.target[1]);
+            let mut layer = Layer::new(LayerId(id.0 | (1_u64 << 63)));
+            if affine != Affine::IDENTITY {
+                layer.transform = affine;
+            }
+            paint_node(
+                tree,
+                state,
+                &mut cache,
+                &mut paint_bounds,
+                id,
+                PaintForeground {
+                    inherited: None,
+                    parent: root_foreground,
+                },
+                None,
+                offset,
+                &mut layer.items,
+            );
+            root_layer.items.push(SceneItem::Layer(layer));
         }
         let mut scene = Scene::new();
         scene.push_layer(root_layer);
@@ -1518,6 +1631,8 @@ fn frame_root_inner(
         debug_check_subtree_cache(tree, root, subtree_ids.as_slice());
         debug_check_dirty_list(tree);
     }
+    // Drop shared-element records no arriving node claimed this frame.
+    tree.shared_elements.clear();
     FrameOutput {
         scene,
         a11y,
@@ -1776,6 +1891,524 @@ fn step_animations(
     (next_wakeup, transform_settled)
 }
 
+/// Advances layout motion for nodes opted into `transition-layout`.
+///
+/// Runs once per frame after the layout loop and before paint: each opted-in
+/// node's bounds are compared with its last measured bounds relative to its
+/// motion origin, a transition is started or retargeted when they differ, and
+/// running transitions are sampled. Sampling marks only [`DirtyFlags::PAINT`],
+/// never layout: position changes dirty the placing ancestor so the node's
+/// cached paint is reused at the new offset, and size changes also dirty the
+/// node itself.
+///
+/// Returns the earliest wakeup across running layout transitions and whether
+/// any is past its delay and still running.
+fn step_layout_motion(
+    tree: &mut UiTree,
+    state: &mut RootState,
+    subtree_ids: &[NodeId],
+    now: Instant,
+    environment_changed: bool,
+    layout_ran: bool,
+) -> (Option<Instant>, bool) {
+    let reduced_motion = tree.reduced_motion;
+    let mut next_wakeup: Option<Instant> = None;
+    let mut any_active = false;
+    for &id in subtree_ids {
+        // A shared-element flight takes over the node's geometry; the layout
+        // slot records a fresh baseline when the flight ends.
+        if state
+            .animations
+            .get(&id)
+            .is_some_and(|anims| anims.flight.is_some())
+        {
+            continue;
+        }
+        let (opted_in, transition_style) = {
+            let Some(node) = tree.node(id) else {
+                continue;
+            };
+            let style = &node.computed_style;
+            (
+                style
+                    .transition
+                    .properties
+                    .contains(TransitionProperties::LAYOUT),
+                style.transition,
+            )
+        };
+        let has_state = state
+            .animations
+            .get(&id)
+            .is_some_and(|anims| anims.layout.is_some());
+        if !opted_in && !has_state {
+            continue;
+        }
+        // Hidden subtrees, reduced motion, and a removed opt-in jump to the
+        // layout bounds: drop the motion state so a re-show, re-enable, or
+        // re-add records a fresh baseline instead of animating from stale
+        // bounds.
+        if reduced_motion || !opted_in || node_is_hidden(tree, id) {
+            if let Some(anims) = state.animations.get_mut(&id) {
+                let had_sampled = anims
+                    .layout
+                    .as_ref()
+                    .is_some_and(|layout| layout.sampled.is_some());
+                anims.layout = None;
+                if had_sampled {
+                    mark_layout_motion_dirty(tree, id, true, true);
+                }
+            }
+            continue;
+        }
+        let origin = motion_origin(tree, id);
+        let origin_scroll_now = origin
+            .and_then(|ancestor| tree.node(ancestor))
+            .map(|ancestor| ancestor.scroll_offset)
+            .unwrap_or(Point::ZERO);
+        let raw = relative_bounds(tree, id, origin);
+        let anims = state.animations.entry(id).or_default();
+        let layout = anims.layout.get_or_insert_with(LayoutMotion::default);
+        if layout.origin != origin {
+            layout.origin = origin;
+            layout.origin_scroll = origin_scroll_now;
+            layout.scroll_correction = Point::ZERO;
+            layout.needs_baseline = true;
+        }
+        // A scroll correction applied in the same frame as a reflow (a
+        // VirtualList keeping its keyed anchor) moves the layout bounds and
+        // the scroll offset by the same amount. Absorbing the delta into the
+        // measurement space keeps anchored rows still; the adjusted
+        // measurement never goes past zero.
+        if layout_ran && origin.is_some() {
+            layout.scroll_correction = Point::new(
+                layout.scroll_correction.x + (origin_scroll_now.x - layout.origin_scroll.x),
+                layout.scroll_correction.y + (origin_scroll_now.y - layout.origin_scroll.y),
+            );
+        }
+        layout.origin_scroll = origin_scroll_now;
+        let mut measured = raw;
+        measured[0] = (raw[0] - layout.scroll_correction.x).max(0.0);
+        measured[1] = (raw[1] - layout.scroll_correction.y).max(0.0);
+        if environment_changed || layout.needs_baseline || transition_style.duration_ms <= 0.0 {
+            let had_sampled = layout.sampled.is_some();
+            layout.target = measured;
+            layout.transition = None;
+            layout.sampled = None;
+            layout.needs_baseline = false;
+            if had_sampled {
+                mark_layout_motion_dirty(tree, id, true, true);
+            }
+            continue;
+        }
+        if measured != layout.target {
+            let duration = duration_from_ms(transition_style.duration_ms);
+            let delay = duration_from_ms(transition_style.delay_ms.max(0.0));
+            match layout.transition.as_mut() {
+                // Retargeting keeps the displayed value and carries velocity
+                // over when the new timing is a spring without delay.
+                Some(running) => {
+                    running.retarget(measured, now, duration, delay, transition_style.easing);
+                }
+                None => {
+                    let from = layout.sampled.unwrap_or(layout.target);
+                    layout.transition = Some(
+                        RectTransition::new(
+                            from,
+                            measured,
+                            now,
+                            duration,
+                            delay,
+                            transition_style.easing,
+                        )
+                        .with_initial_velocity([0.0; 4]),
+                    );
+                }
+            }
+            layout.target = measured;
+        }
+        let Some(transition) = layout.transition.as_ref() else {
+            continue;
+        };
+        if transition.is_done(now) {
+            let had_sampled = layout.sampled.take().is_some();
+            layout.transition = None;
+            if had_sampled {
+                // The displayed rect snaps the last rest delta to the layout
+                // bounds; repaint once at the final position.
+                mark_layout_motion_dirty(tree, id, true, true);
+            }
+            continue;
+        }
+        let value = transition.sample(now);
+        let previous = layout.sampled.replace(value);
+        if previous != Some(value) {
+            let position_changed =
+                previous.is_none_or(|old| old[0] != value[0] || old[1] != value[1]);
+            let size_changed = previous.is_none_or(|old| old[2] != value[2] || old[3] != value[3]);
+            mark_layout_motion_dirty(tree, id, position_changed, size_changed);
+        }
+        if transition.is_active(now) {
+            any_active = true;
+        }
+        let wakeup = transition.wakeup_time(now);
+        next_wakeup = Some(match next_wakeup {
+            Some(current) => current.min(wakeup),
+            None => wakeup,
+        });
+    }
+    (next_wakeup, any_active)
+}
+
+/// Logs once per identifier when two live nodes share a `layout_id`; the
+/// last mounted node wins the shared-element flight.
+fn warn_duplicate_layout_id(layout_id: &str) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let warned = WARNED.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = warned.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.insert(layout_id.to_string()) {
+        eprintln!(
+            "rust-ui: duplicate layout_id `{layout_id}` on two live nodes; \
+             the last mounted node wins the shared-element flight"
+        );
+    }
+}
+
+/// Shared-element flights: an arriving node carrying a `layout_id` and the
+/// `transition-layout` class claims the record a removed node with the same
+/// identifier left this frame and flies from those window bounds to its own.
+/// Runs after the layout loop like layout motion, so the bounds are final.
+/// The flight rect lives in the arriving node's parent space and rides along
+/// when an ancestor moves; the paint phase maps it back to window space
+/// through the parent chain's affine.
+fn step_shared_flights(
+    tree: &mut UiTree,
+    state: &mut RootState,
+    subtree_ids: &[NodeId],
+    now: Instant,
+) -> (Option<Instant>, bool) {
+    let reduced_motion = tree.reduced_motion;
+    let mut next_wakeup: Option<Instant> = None;
+    let mut any_active = false;
+
+    // Duplicate live identifiers: the last mounted node (largest id) claims
+    // the record and a warning is logged once per identifier.
+    let mut claimants: FastMap<String, (usize, NodeId)> = FastMap::default();
+    if !reduced_motion {
+        for &id in subtree_ids {
+            let Some(node) = tree.node(id) else {
+                continue;
+            };
+            let Some(layout_id) = node.layout_id.as_ref() else {
+                continue;
+            };
+            if !node
+                .computed_style
+                .transition
+                .properties
+                .contains(TransitionProperties::LAYOUT)
+            {
+                continue;
+            }
+            if state
+                .animations
+                .get(&id)
+                .is_some_and(|anims| anims.flight.is_some())
+            {
+                continue;
+            }
+            let entry = claimants.entry(layout_id.clone()).or_insert((0, id));
+            entry.0 += 1;
+            if id.0 > entry.1.0 {
+                entry.1 = id;
+            }
+        }
+        for (layout_id, (count, _)) in &claimants {
+            if *count > 1 {
+                warn_duplicate_layout_id(layout_id);
+            }
+        }
+    }
+
+    for &id in subtree_ids {
+        if reduced_motion {
+            // Reduced motion jumps: drop any flight and repaint at the
+            // layout bounds.
+            let had_flight = state
+                .animations
+                .get_mut(&id)
+                .and_then(|anims| anims.flight.take())
+                .is_some();
+            if had_flight {
+                tree.mark_node_dirty(id, DirtyFlags::PAINT);
+            }
+            continue;
+        }
+
+        // Claim a record left by a removed node with the same identifier.
+        let claim = {
+            let Some(node) = tree.node(id) else {
+                continue;
+            };
+            let Some(layout_id) = node.layout_id.clone() else {
+                continue;
+            };
+            if state
+                .animations
+                .get(&id)
+                .is_some_and(|anims| anims.flight.is_some())
+            {
+                None
+            } else {
+                match claimants.get(&layout_id) {
+                    Some((_, winner)) if *winner == id => tree
+                        .shared_elements
+                        .get(&layout_id)
+                        .copied()
+                        .map(|record| (layout_id, record)),
+                    _ => None,
+                }
+            }
+        };
+        if let Some((layout_id, record)) = claim {
+            tree.shared_elements.remove(&layout_id);
+            let Some(affine) = tree.parent_chain_affine(id, Some(&state.animations)) else {
+                continue;
+            };
+            let Some(inverse) = affine.inverse() else {
+                continue;
+            };
+            let Some(node) = tree.node(id) else {
+                continue;
+            };
+            let Some(parent) = node.parent.and_then(|parent| tree.node(parent)) else {
+                continue;
+            };
+            let style = node.computed_style.transition;
+            if style.duration_ms <= 0.0 {
+                // `duration-0` turns the transition off: no flight, and the
+                // unclaimed record drops at the end of the frame.
+                continue;
+            }
+            let old = transform_rect_affine(record.window_rect, inverse);
+            let from = [old.origin.x, old.origin.y, old.size.width, old.size.height];
+            let offset = child_visual_offset(parent, node);
+            let to = [
+                offset.x,
+                offset.y,
+                node.bounds.size.width,
+                node.bounds.size.height,
+            ];
+            // Carry the removed node's velocity into the parent space
+            // through the inverse affine's linear part.
+            let origin = inverse.transform_point(Point::ZERO);
+            let velocity = record.velocity;
+            let v_xy = inverse.transform_point(Point::new(velocity[0], velocity[1]));
+            let v_wh = inverse.transform_point(Point::new(velocity[2], velocity[3]));
+            let duration = duration_from_ms(style.duration_ms);
+            let delay = duration_from_ms(style.delay_ms.max(0.0));
+            let transition = RectTransition::new(from, to, now, duration, delay, style.easing)
+                .with_initial_velocity([
+                    v_xy.x - origin.x,
+                    v_xy.y - origin.y,
+                    v_wh.x - origin.x,
+                    v_wh.y - origin.y,
+                ]);
+            let anims = state.animations.entry(id).or_default();
+            anims.flight = Some(FlightMotion {
+                transition,
+                target: to,
+                sampled: from,
+            });
+            // The flight takes over from any running layout motion; when it
+            // ends, the layout slot records a fresh baseline.
+            if let Some(layout) = anims.layout.as_mut() {
+                layout.transition = None;
+                layout.sampled = None;
+                layout.needs_baseline = true;
+            }
+            tree.mark_node_dirty(id, DirtyFlags::PAINT);
+        }
+
+        // Sample a running flight, retarget when layout moved the natural
+        // rect, and finish when the transition ends.
+        let has_flight = state
+            .animations
+            .get(&id)
+            .is_some_and(|anims| anims.flight.is_some());
+        if !has_flight {
+            continue;
+        }
+        let Some(node) = tree.node(id) else {
+            continue;
+        };
+        let Some(parent) = node.parent.and_then(|parent| tree.node(parent)) else {
+            continue;
+        };
+        let offset = child_visual_offset(parent, node);
+        let natural = [
+            offset.x,
+            offset.y,
+            node.bounds.size.width,
+            node.bounds.size.height,
+        ];
+        let style = node.computed_style.transition;
+        let (done, previous) = {
+            let anims = state.animations.get(&id).expect("flight checked above");
+            let flight = anims.flight.as_ref().expect("flight checked above");
+            (flight.transition.is_done(now), flight.sampled)
+        };
+        if done {
+            if let Some(anims) = state.animations.get_mut(&id) {
+                anims.flight = None;
+                if let Some(layout) = anims.layout.as_mut() {
+                    layout.needs_baseline = true;
+                }
+            }
+            // The node returns to its normal place: repaint it and its
+            // ancestors so the normal traversal picks it up again.
+            tree.mark_node_dirty(id, DirtyFlags::PAINT);
+            continue;
+        }
+        if let Some(anims) = state.animations.get_mut(&id)
+            && let Some(flight) = anims.flight.as_mut()
+            && natural != flight.target
+        {
+            let duration = duration_from_ms(style.duration_ms);
+            let delay = duration_from_ms(style.delay_ms.max(0.0));
+            flight
+                .transition
+                .retarget(natural, now, duration, delay, style.easing);
+            flight.target = natural;
+        }
+        let (value, active, wakeup) = {
+            let anims = state.animations.get(&id).expect("flight checked above");
+            let flight = anims.flight.as_ref().expect("flight checked above");
+            (
+                flight.transition.sample(now),
+                flight.transition.is_active(now),
+                flight.transition.wakeup_time(now),
+            )
+        };
+        if let Some(anims) = state.animations.get_mut(&id)
+            && let Some(flight) = anims.flight.as_mut()
+        {
+            flight.sampled = value;
+        }
+        if value != previous {
+            tree.mark_node_dirty(id, DirtyFlags::PAINT);
+        }
+        if active {
+            any_active = true;
+        }
+        next_wakeup = Some(match next_wakeup {
+            Some(current) => current.min(wakeup),
+            None => wakeup,
+        });
+    }
+    (next_wakeup, any_active)
+}
+
+/// Returns the ancestor a node's layout motion is measured against: the
+/// nearest ancestor opted into `transition-layout` or scrollable by style, so
+/// user scrolling never triggers motion and nested motion does not add up
+/// twice. `None` means root space (absolute bounds).
+fn motion_origin(tree: &UiTree, id: NodeId) -> Option<NodeId> {
+    let mut current = tree.node(id).and_then(|node| node.parent());
+    let mut guard = 0_usize;
+    while let Some(ancestor) = current {
+        guard += 1;
+        if guard > 1024 {
+            break;
+        }
+        let Some(node) = tree.node(ancestor) else {
+            break;
+        };
+        let style = &node.computed_style;
+        if style
+            .transition
+            .properties
+            .contains(TransitionProperties::LAYOUT)
+        {
+            return Some(ancestor);
+        }
+        if matches!(style.overflow_x, Overflow::Scroll | Overflow::Auto)
+            || matches!(style.overflow_y, Overflow::Scroll | Overflow::Auto)
+        {
+            return Some(ancestor);
+        }
+        current = node.parent();
+    }
+    None
+}
+
+/// Measures `id`'s bounds relative to its motion origin as components
+/// (origin x, origin y, width, height). Root space measures absolute bounds.
+fn relative_bounds(tree: &UiTree, id: NodeId, origin: Option<NodeId>) -> [f32; 4] {
+    let Some(node) = tree.node(id) else {
+        return [0.0; 4];
+    };
+    let base = origin
+        .and_then(|ancestor| tree.node(ancestor))
+        .map(|ancestor| ancestor.bounds.origin)
+        .unwrap_or(Point::ZERO);
+    [
+        node.bounds.origin.x - base.x,
+        node.bounds.origin.y - base.y,
+        node.bounds.size.width,
+        node.bounds.size.height,
+    ]
+}
+
+/// Marks the paint dirty for a layout motion change: the placing ancestor
+/// (the nearest non-fragment ancestor, whose paint loop places the node) for
+/// position changes, and the node itself for size changes.
+fn mark_layout_motion_dirty(
+    tree: &mut UiTree,
+    id: NodeId,
+    position_changed: bool,
+    size_changed: bool,
+) {
+    if size_changed {
+        tree.mark_node_dirty(id, DirtyFlags::PAINT);
+    }
+    if !position_changed && !size_changed {
+        return;
+    }
+    let mut current = tree.node(id).and_then(|node| node.parent());
+    let mut guard = 0_usize;
+    while let Some(ancestor) = current {
+        guard += 1;
+        if guard > 1024 {
+            break;
+        }
+        let Some(node) = tree.node(ancestor) else {
+            break;
+        };
+        if !node.is_fragment() {
+            tree.mark_node_dirty(ancestor, DirtyFlags::PAINT);
+            break;
+        }
+        current = node.parent();
+    }
+}
+
+/// Returns the offset and painted size of `id` including any running layout
+/// motion: the motion delta is added to `offset`, and the painted size
+/// replaces the layout `size` of the node's own box.
+fn motion_adjusted(state: &RootState, id: NodeId, offset: Point, size: Size) -> (Point, Size) {
+    match state
+        .animations
+        .get(&id)
+        .and_then(|anims| anims.layout_offset())
+    {
+        Some((delta, painted)) => (Point::new(offset.x + delta.x, offset.y + delta.y), painted),
+        None => (offset, size),
+    }
+}
+
 /// Returns whether the node is inside a subtree marked as exiting by
 /// `Presence`, checking ancestors so nodes mounted after the exit began are
 /// covered too.
@@ -1924,6 +2557,43 @@ fn process_presence_exits(tree: &mut UiTree, state: &mut RootState, now: Instant
     warmup_cleared
 }
 
+/// Checks pending `For`/`Show`/`Switch` item exits once per frame after the
+/// animation step: when the exiting subtree has no finite animation running,
+/// the pipeline removes the node and disposes its owner exactly once.
+/// Returns whether a warmup frame was cleared, which keeps the root
+/// scheduled for one more frame like a `Presence` exit.
+fn process_exit_watches(tree: &mut UiTree, state: &mut RootState, now: Instant) -> bool {
+    let mut warmup_cleared = false;
+    let mut index = 0;
+    while index < state.exit_watches.len() {
+        let node = state.exit_watches[index].node;
+        if tree.node(node).is_none() {
+            // Removed by other means; the owner disposal is idempotent.
+            let watch = state.exit_watches.remove(index);
+            watch.owner.dispose();
+            continue;
+        }
+        if state.exit_watches[index].warmup {
+            // The exit styles resolve and their transitions start in this
+            // frame's style pass; check again in the next frame.
+            state.exit_watches[index].warmup = false;
+            state.pending_frame = true;
+            warmup_cleared = true;
+            index += 1;
+            continue;
+        }
+        if tree.reduced_motion || subtree_animations_idle_at(tree, state, node, now) {
+            let watch = state.exit_watches.remove(index);
+            tree.remove_subtree(node);
+            tree.pipeline.apply_deferred_removals(state);
+            watch.owner.dispose();
+            continue;
+        }
+        index += 1;
+    }
+    warmup_cleared
+}
+
 /// Returns whether no finite animation in the subtree rooted at `id` is still
 /// running at `now`, checking both the framed root state and the stored ones.
 fn subtree_animations_idle_at(tree: &UiTree, state: &RootState, id: NodeId, now: Instant) -> bool {
@@ -2053,10 +2723,20 @@ fn update_access(
             None => (VisualAccum::default(), None, Point::ZERO),
         };
         // The painted box composes the same transform walk painting and hit
-        // testing use; without a transform it is the scrolled rect.
-        let offset = visual_offset_from_parent_origin(node, parent_origin);
-        let transform =
-            effective_node_transform(state, *id, &node.computed_style, node.bounds.size);
+        // testing use; without a transform it is the scrolled rect. Layout
+        // motion moves the painted box, and the accessibility bounds follow
+        // it like hit testing does.
+        let (motion_delta, motion_size) = state
+            .animations
+            .get(id)
+            .and_then(|anims| anims.layout_offset())
+            .unzip();
+        let size = motion_size.unwrap_or(node.bounds.size);
+        let mut offset = visual_offset_from_parent_origin(node, parent_origin);
+        if let Some(delta) = motion_delta {
+            offset = Point::new(offset.x + delta.x, offset.y + delta.y);
+        }
+        let transform = effective_node_transform(state, *id, &node.computed_style, size);
         let identity = transform_is_identity(&transform);
         let forward = match parent_forward {
             None if identity => None,
@@ -2064,9 +2744,12 @@ fn update_access(
                 // First transform in the chain: seed the map with the scrolled
                 // origin, so the composition starts from the position the
                 // untransformed walk would publish.
-                let origin = offsets.rect(node).origin;
+                let mut origin = offsets.rect(node).origin;
+                if let Some(delta) = motion_delta {
+                    origin = Point::new(origin.x + delta.x, origin.y + delta.y);
+                }
                 Some(
-                    transform_to_affine(&transform, node.bounds.size)
+                    transform_to_affine(&transform, size)
                         .then(Affine::translate(origin.x, origin.y)),
                 )
             }
@@ -2074,14 +2757,21 @@ fn update_access(
                 let step = if identity {
                     Affine::translate(offset.x, offset.y)
                 } else {
-                    transform_to_affine(&transform, node.bounds.size)
+                    transform_to_affine(&transform, size)
                         .then(Affine::translate(offset.x, offset.y))
                 };
                 Some(step.then(map))
             }
         };
         if !node.children.is_empty() {
-            scrolled.push((*id, offsets.descend(node), forward));
+            let mut child_offsets = offsets.descend(node);
+            if let Some(delta) = motion_delta {
+                child_offsets.motion = Point::new(
+                    child_offsets.motion.x + delta.x,
+                    child_offsets.motion.y + delta.y,
+                );
+            }
+            scrolled.push((*id, child_offsets, forward));
         }
         if hidden.contains(id) || suppressed.contains(id) {
             if state.access_nodes.remove(id).is_some() {
@@ -2090,10 +2780,20 @@ fn update_access(
             continue;
         }
         let bounds = match forward {
-            None => offsets.rect(node),
-            Some(map) => {
-                transform_rect_affine(Rect::from_origin_size(Point::ZERO, node.bounds.size), map)
+            None => {
+                let mut rect = offsets.rect(node);
+                if let Some(painted) = motion_size {
+                    rect = Rect::from_origin_size(rect.origin, painted);
+                }
+                if let Some(delta) = motion_delta {
+                    rect = Rect::from_origin_size(
+                        Point::new(rect.origin.x + delta.x, rect.origin.y + delta.y),
+                        rect.size,
+                    );
+                }
+                rect
             }
+            Some(map) => transform_rect_affine(Rect::from_origin_size(Point::ZERO, size), map),
         };
         if !stale.contains(id)
             && let Some(cached) = state.access_nodes.get_mut(id)
@@ -2260,6 +2960,7 @@ fn resolve_style_tree(
                 active: ctx.active_chain.contains(&id),
                 disabled: node.is_disabled(),
                 group_hover,
+                exiting: node.presence_exiting,
             };
             let cx = ResolveCx {
                 states,
@@ -2335,18 +3036,30 @@ fn resolve_child_styles(
     let Some(node) = tree.node(parent) else {
         return;
     };
-    if node.children.is_empty() {
+    if node.children.is_empty() && node.exiting_children.is_empty() {
         return;
     }
     let style = Rc::clone(&node.computed_style);
-    // Style resolution never changes the tree structure, so the child list can
-    // be read by index instead of being copied.
+    // Style resolution never changes the tree structure, so the child lists
+    // can be read by index instead of being copied. Exiting children resolve
+    // too, so their `exit:` classes apply while they fade.
     let mut index = 0;
-    while let Some(child) = tree
-        .node(parent)
-        .and_then(|node| node.children.get(index))
-        .copied()
-    {
+    loop {
+        let child = {
+            let Some(node) = tree.node(parent) else {
+                break;
+            };
+            match node.children.get(index) {
+                Some(child) => Some(*child),
+                None => node
+                    .exiting_children
+                    .get(index - node.children.len())
+                    .copied(),
+            }
+        };
+        let Some(child) = child else {
+            break;
+        };
         resolve_style_tree(
             tree,
             child,
@@ -4211,7 +4924,8 @@ fn compute_paint_local_bounds(
     paint_bounds: &mut PaintBounds,
 ) -> Option<Rect> {
     let node = tree.node(id)?;
-    let size = node.bounds.size;
+    // Layout motion paints the node's own box at the animated size.
+    let (_, size) = motion_adjusted(state, id, Point::ZERO, node.bounds.size);
     let mut animated_style;
     let style = if let Some(anims) = state.animations.get(&id) {
         animated_style = ComputedStyle::clone(&node.computed_style);
@@ -4447,7 +5161,7 @@ fn node_incoming_clip(tree: &UiTree, state: &RootState, id: NodeId) -> Option<Op
     let mut incoming: Option<Rect> = None;
     for (index, &cur) in chain.iter().enumerate() {
         let node = tree.node(cur)?;
-        let size = node.bounds.size;
+        let (_, size) = motion_adjusted(state, cur, Point::ZERO, node.bounds.size);
         let mut animated_style;
         let style = if let Some(anims) = state.animations.get(&cur) {
             animated_style = ComputedStyle::clone(&node.computed_style);
@@ -4484,8 +5198,12 @@ fn node_incoming_clip(tree: &UiTree, state: &RootState, id: NodeId) -> Option<Op
             return None;
         }
         let child_node = tree.node(next)?;
-        let offset = child_visual_offset(node, child_node);
-        let child_size = child_node.bounds.size;
+        let (offset, child_size) = motion_adjusted(
+            state,
+            next,
+            child_visual_offset(node, child_node),
+            child_node.bounds.size,
+        );
         let transform =
             effective_node_transform(state, next, &child_node.computed_style, child_size);
         let map =
@@ -4962,6 +5680,57 @@ fn resolve_paint_foreground(
     }
 }
 
+/// Children to paint for `id`: the live children with fragments flattened,
+/// plus the exiting children of `id` and of flattened fragments, which paint
+/// behind the live nodes (the stable paint-order sort keeps them first among
+/// equal keys). Exiting nodes keep painting while their exit animation runs
+/// even when their parent is a flattened fragment, which `effective_children`
+/// would skip.
+fn paint_children(tree: &UiTree, id: NodeId) -> Vec<NodeId> {
+    fn collect_live(tree: &UiTree, id: NodeId, out: &mut Vec<NodeId>, depth: usize) {
+        if depth > 1024 {
+            return;
+        }
+        let Some(node) = tree.node(id) else {
+            return;
+        };
+        for child in &node.children {
+            match tree.node(*child) {
+                Some(child_node) if child_node.is_fragment() => {
+                    collect_live(tree, *child, out, depth + 1);
+                }
+                Some(_) => out.push(*child),
+                None => {}
+            }
+        }
+    }
+    fn collect_exiting(tree: &UiTree, id: NodeId, out: &mut Vec<NodeId>, depth: usize) {
+        if depth > 1024 {
+            return;
+        }
+        let Some(node) = tree.node(id) else {
+            return;
+        };
+        for child in &node.exiting_children {
+            if tree.node(*child).is_some() {
+                out.push(*child);
+            }
+        }
+        for child in &node.children {
+            if tree
+                .node(*child)
+                .is_some_and(|child_node| child_node.is_fragment())
+            {
+                collect_exiting(tree, *child, out, depth + 1);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    collect_exiting(tree, id, &mut out, 0);
+    collect_live(tree, id, &mut out, 0);
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_node(
     tree: &UiTree,
@@ -4978,7 +5747,9 @@ fn paint_node(
         return;
     };
     let base_style = &node.computed_style;
-    let size = node.bounds.size;
+    // Layout motion moves the node at paint time: the placement offset gains
+    // the motion delta and the node's own box uses the painted size.
+    let (offset, size) = motion_adjusted(state, id, offset, node.bounds.size);
     let anims = state.animations.get(&id);
     let resolved_foreground = resolve_paint_foreground(base_style, anims, size, foreground);
     let effective_foreground = resolved_foreground.effective;
@@ -5226,10 +5997,7 @@ fn paint_node(
     let mut children: Vec<NodeId> = if matches!(node.kind, NodeKind::RichText) {
         Vec::new()
     } else {
-        tree.effective_children(id)
-            .into_iter()
-            .filter(|child| tree.node(*child).is_some())
-            .collect()
+        paint_children(tree, id)
     };
     sort_paint_order(tree, &mut children);
     let child_inherited = if foreground_animated {
@@ -5263,13 +6031,23 @@ fn paint_node(
             let Some(child_node) = tree.node(child) else {
                 continue;
             };
+            // Shared-element flights paint last in the root layer instead of
+            // at their normal place.
+            if state
+                .animations
+                .get(&child)
+                .is_some_and(|anims| anims.flight.is_some())
+            {
+                continue;
+            }
             let offset = child_visual_offset(node, child_node);
             let child_clip = children_clip.and_then(|parent_clip| {
-                let child_size = child_node.bounds.size;
+                let (child_offset, child_size) =
+                    motion_adjusted(state, child, offset, child_node.bounds.size);
                 let transform =
                     effective_node_transform(state, child, &child_node.computed_style, child_size);
                 let map = transform_to_affine(&transform, child_size)
-                    .then(Affine::translate(offset.x, offset.y));
+                    .then(Affine::translate(child_offset.x, child_offset.y));
                 map.inverse()
                     .map(|inverse| transform_rect_affine(parent_clip, inverse))
             });
@@ -6332,6 +7110,9 @@ fn collect_subtree_ids_uncached(tree: &UiTree, root: NodeId) -> Vec<NodeId> {
         };
         out.push(current);
         for child in node.children.iter().rev().copied() {
+            stack.push(child);
+        }
+        for child in node.exiting_children.iter().rev().copied() {
             stack.push(child);
         }
     }

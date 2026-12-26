@@ -1367,6 +1367,7 @@ struct VirtualListInner<T, K, V> {
     row_height_mode: RowHeightMode,
     overscan: usize,
     class: Option<Class>,
+    row_class: Option<Class>,
     role: Option<AccessRole>,
     label: Option<String>,
     handle_slot: Option<Rc<RefCell<Option<VirtualListHandle>>>>,
@@ -1385,6 +1386,7 @@ where
         let handle = cx.handle();
         let key_fn = Rc::clone(&self.key);
         let row_kind = self.row;
+        let row_class = self.row_class.clone();
         let mode = self.row_height_mode;
         let overscan = self.overscan;
         let items_prop = self.items.clone();
@@ -1583,6 +1585,7 @@ where
         // Row wrapper builder: wraps the user's row view with reactive
         // positioning, ARIA attributes, focus tracking, and measurement.
         let row_kind_for_wrapper = row_kind.clone();
+        let row_class_for_wrapper = row_class.clone();
         let placements_for_wrapper = placements;
         let focused_key_for_wrapper = focused_key;
         let snapshot_for_wrapper = items_snapshot;
@@ -1608,6 +1611,7 @@ where
             let measure_signal_for_row = measure_signal_for_wrapper;
             let handle_for_row = handle_for_wrapper.clone();
             let row_kind_for_row = row_kind_for_wrapper.clone();
+            let row_class_for_row = row_class_for_wrapper.clone();
             let mounted_for_row = Rc::clone(&mounted_for_wrapper);
             component(
                 "VirtualListRow",
@@ -1713,6 +1717,10 @@ where
                             map.get(&key_for_data_index).map(|p| p.index.to_string())
                         })
                         .attr("data-virtual-list-row", "");
+                    let row_div = match row_class_for_row {
+                        Some(class) => row_div.class(class),
+                        None => row_div,
+                    };
                     let content: AnyView = match &row_kind_for_row {
                         RowKind::Simple(build) => {
                             let build = Rc::clone(build);
@@ -1770,10 +1778,16 @@ where
             }
         };
 
-        let rows_for = For::new(
+        let rows_for = For::with_exit_filter(
             entries_for_for,
             move |entry: &WindowEntry<K>| entry.key.clone(),
             row_wrapper,
+            {
+                // Only rows deleted from the data exit: a row that merely
+                // left the mounted window is removed immediately.
+                let snapshot_signal = items_snapshot;
+                move |key: &K| !snapshot_signal.get().keys.contains(key)
+            },
         );
 
         let rows_container = div()
@@ -2144,6 +2158,7 @@ pub struct VirtualList<T, K, V> {
     row_height_mode: RowHeightMode,
     overscan: usize,
     class: Option<Class>,
+    row_class: Option<Class>,
     role: Option<AccessRole>,
     label: Option<String>,
     handle_slot: Option<Rc<RefCell<Option<VirtualListHandle>>>>,
@@ -2203,6 +2218,7 @@ where
             row_height_mode: RowHeightMode::Fixed(32.0),
             overscan: 3,
             class: None,
+            row_class: None,
             role: None,
             label: None,
             handle_slot: None,
@@ -2270,6 +2286,7 @@ where
             row_height_mode: RowHeightMode::Fixed(32.0),
             overscan: 3,
             class: None,
+            row_class: None,
             role: None,
             label: None,
             handle_slot: None,
@@ -2299,6 +2316,33 @@ where
     /// Sets the class applied to the list container.
     pub fn class(mut self, class: Class) -> Self {
         self.class = Some(class);
+        self
+    }
+
+    /// Sets the class applied to every row wrapper.
+    ///
+    /// The wrapper is the absolutely positioned element that the list moves
+    /// when rows reorder or the window changes, so layout motion classes such
+    /// as `transition-layout` belong here rather than on the row content.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::view::{div, text};
+    /// use rui_primitives::virtual_list::VirtualList;
+    /// use rui_style::{Theme, parse_class};
+    ///
+    /// let row_class = parse_class("transition-layout", &Theme::default()).unwrap();
+    /// let list = VirtualList::new(
+    ///     vec![1_u32, 2, 3],
+    ///     |item| *item,
+    ///     |item, _index| div().child(text(format!("Row {item}"))),
+    /// )
+    /// .row_class(row_class);
+    /// let _ = list;
+    /// ```
+    pub fn row_class(mut self, class: Class) -> Self {
+        self.row_class = Some(class);
         self
     }
 
@@ -2442,6 +2486,7 @@ where
             row_height_mode: self.row_height_mode,
             overscan: self.overscan,
             class: self.class,
+            row_class: self.row_class,
             role: self.role,
             label: self.label,
             handle_slot: self.handle_slot,

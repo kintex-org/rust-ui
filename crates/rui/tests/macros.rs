@@ -199,6 +199,52 @@ fn tw_covers_new_prop_variants_in_const_context() {
 }
 
 #[test]
+fn tw_expands_spring_easing_classes() {
+    // The macro expansion must match the runtime parser for spring classes.
+    for (source, class) in [
+        ("ease-spring", tw!("ease-spring")),
+        ("ease-[spring(300,30,1)]", tw!("ease-[spring(300,30,1)]")),
+    ] {
+        let runtime = rui::parse_class(source, &rui::Theme::default()).expect("runtime parses");
+        assert_eq!(class.decls(), runtime.decls(), "declarations for {source}");
+    }
+    let style = rui::style::resolve(
+        &[&tw!("ease-[spring(300,30,1)] transition-opacity")],
+        &Default::default(),
+        &Default::default(),
+    );
+    assert_eq!(
+        style.transition.easing,
+        rui::Easing::Spring(rui::Spring::new(300.0, 30.0, 1.0))
+    );
+}
+
+#[test]
+fn tw_expands_transition_layout_classes() {
+    for (source, class) in [
+        ("transition-layout", tw!("transition-layout")),
+        (
+            "transition-[layout,opacity]",
+            tw!("transition-[layout,opacity]"),
+        ),
+    ] {
+        let runtime = rui::parse_class(source, &rui::Theme::default()).expect("runtime parses");
+        assert_eq!(class.decls(), runtime.decls(), "declarations for {source}");
+    }
+    let style = rui::style::resolve(
+        &[&tw!("transition-layout duration-100")],
+        &Default::default(),
+        &Default::default(),
+    );
+    assert!(
+        style
+            .transition
+            .properties
+            .contains(rui::TransitionProperties::LAYOUT)
+    );
+}
+
+#[test]
 fn view_builds_intrinsics_attributes_classes_and_location() {
     let mut tree = UiTree::new();
     let root = tree.mount_view(view! {
@@ -1156,4 +1202,33 @@ fn nested_view_components_create_one_scope_each() {
     let names: Vec<_> = scopes.iter().map(|scope| scope.0).collect();
     assert!(names.contains(&Some("Outer")), "{names:?}");
     assert!(names.contains(&Some("Card")), "{names:?}");
+}
+
+#[test]
+fn view_macro_accepts_layout_id() {
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(view! {
+        <div layout_id="cover">"Content"</div>
+    });
+    let node = tree.node(root).expect("div is mounted");
+    assert_eq!(node.layout_id(), Some("cover"));
+
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(view! {
+        <div layout_id={"dynamic"}>"Content"</div>
+    });
+    let node = tree.node(root).expect("div is mounted");
+    assert_eq!(node.layout_id(), Some("dynamic"));
+}
+
+#[test]
+fn tw_expands_exit_variant_classes() {
+    for source in ["exit:opacity-0", "dark:exit:opacity-0"] {
+        let class = match source {
+            "exit:opacity-0" => tw!("exit:opacity-0"),
+            _ => tw!("dark:exit:opacity-0"),
+        };
+        let runtime = rui::parse_class(source, &rui::Theme::default()).expect("runtime parses");
+        assert_eq!(class.decls(), runtime.decls(), "declarations for {source}");
+    }
 }
