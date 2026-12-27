@@ -827,6 +827,81 @@ fn idle_after_animation_completes() {
     assert!(!tree.has_pending_animations());
 }
 
+#[test]
+fn frame_changed_separates_state_work_from_animation_frames() {
+    let mut tree = UiTree::new();
+    let mut layout = CountingLayout::default();
+    let mut text = StubText;
+    let start = t0();
+    let faded = signal(false);
+    tree.mount_view(
+        div()
+            .class(cls("transition-opacity duration-100"))
+            .class_if(faded, cls("opacity-0")),
+    );
+
+    assert!(frame_at(&mut tree, &mut layout, &mut text, start).changed);
+    assert!(!frame_at(&mut tree, &mut layout, &mut text, start).changed);
+    faded.set(true);
+    let trigger = frame_at(&mut tree, &mut layout, &mut text, start + ms(16));
+    assert!(trigger.changed, "the style change is real work");
+    assert!(
+        tree.needs_hidden_frame(),
+        "a finite transition stays pending"
+    );
+    let sampling = frame_at(&mut tree, &mut layout, &mut text, start + ms(32));
+    assert!(!sampling.changed, "animation sampling is not real work");
+    assert!(tree.needs_hidden_frame());
+    let final_frame = frame_at(&mut tree, &mut layout, &mut text, start + ms(200));
+    assert!(!final_frame.changed);
+    assert!(!tree.needs_hidden_frame(), "the finite transition settled");
+
+    let mut spinner = UiTree::new();
+    spinner.mount_view(div().class(cls("animate-spin")));
+    assert!(frame_at(&mut spinner, &mut layout, &mut text, start).changed);
+    let spin = frame_at(&mut spinner, &mut layout, &mut text, start + ms(16));
+    assert!(!spin.changed);
+    assert!(spinner.needs_frame());
+    assert!(
+        !spinner.needs_hidden_frame(),
+        "infinite animations stay excluded"
+    );
+    spinner.handle().request_frame();
+    let bare = frame_at(&mut spinner, &mut layout, &mut text, start + ms(32));
+    assert!(!bare.changed, "a bare redraw request is not a tree change");
+}
+
+#[test]
+fn hidden_finite_delay_waits_for_activation() {
+    let mut tree = UiTree::new();
+    let mut layout = CountingLayout::default();
+    let mut text = StubText;
+    let start = t0();
+    let faded = signal(false);
+    tree.mount_view(
+        div()
+            .class(cls("transition-opacity duration-100 delay-100"))
+            .class_if(faded, cls("opacity-0")),
+    );
+    frame_at(&mut tree, &mut layout, &mut text, start);
+
+    faded.set(true);
+    let trigger = frame_at(&mut tree, &mut layout, &mut text, start + ms(16));
+    assert!(trigger.changed);
+    assert!(!tree.needs_frame(), "visible delay keeps its existing idle");
+    assert!(
+        !tree.needs_hidden_frame(),
+        "hidden delay waits for the wakeup instead of painting at 4 Hz"
+    );
+
+    let active = frame_at(&mut tree, &mut layout, &mut text, start + ms(116));
+    assert!(!active.changed);
+    assert!(tree.needs_hidden_frame(), "activation resumes finite work");
+    let final_frame = frame_at(&mut tree, &mut layout, &mut text, start + ms(216));
+    assert!(!final_frame.changed);
+    assert!(!tree.needs_hidden_frame());
+}
+
 // --- No transition on first frame of a newly mounted node ---
 
 #[test]

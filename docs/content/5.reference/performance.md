@@ -590,6 +590,12 @@ Mean of three runs each, 64 cards; before and after are from the same series.
 | | frames per second | 120.5 | 119.9 |
 | | CPU of the process | 9.0 % | 8.4 % |
 
+The hidden-window row covers animation-only load: an infinite spinner still
+causes zero hidden paints. Real input, state, and tree-changing timer work
+presents the new image at most every 250 ms, and a finite transition started by
+such work continues to its final value. Caret blink and bare redraw requests do
+not cause hidden paints.
+
 A frame in which nothing but an animation runs also skips the work that an
 idle frame skips: style resolution, the accessibility update, and the resize
 check. `UiTree::frame` alone, headless, median of two alternating runs

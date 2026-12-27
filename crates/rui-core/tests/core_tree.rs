@@ -5660,6 +5660,81 @@ fn timers_run_on_the_tree_clock_and_report_wakeups() {
 }
 
 #[test]
+fn frame_changed_tracks_timer_tree_work() {
+    fn frame_at(
+        tree: &mut UiTree,
+        layout: &mut StubLayout,
+        text: &mut FakeText,
+        now: Instant,
+    ) -> FrameOutput {
+        let mut services = FrameServices::new(layout, text);
+        tree.frame(&mut services, Size::new(200.0, 100.0), 1.0, now)
+    }
+
+    let mut tree = UiTree::new();
+    let count = signal(0_u32);
+    let label = count;
+    tree.mount_view(div().child(text(move || label.get().to_string())));
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    let start = Instant::now();
+    assert!(frame_at(&mut tree, &mut layout, &mut text, start).changed);
+
+    let fired = Rc::new(Cell::new(0_u32));
+    let flag = fired.clone();
+    tree.handle()
+        .schedule_at(start + Duration::from_millis(50), move || {
+            flag.set(flag.get() + 1);
+        });
+    let noop = frame_at(
+        &mut tree,
+        &mut layout,
+        &mut text,
+        start + Duration::from_millis(50),
+    );
+    assert_eq!(fired.get(), 1);
+    assert!(!noop.changed, "an external Cell is not tree work");
+    assert!(!tree.needs_frame());
+
+    let handle = tree.handle();
+    tree.handle()
+        .schedule_at(start + Duration::from_millis(60), move || {
+            handle.request_frame();
+        });
+    let bare = frame_at(
+        &mut tree,
+        &mut layout,
+        &mut text,
+        start + Duration::from_millis(60),
+    );
+    assert!(!bare.changed, "a bare redraw request is not tree work");
+
+    tree.handle()
+        .schedule_at(start + Duration::from_millis(70), move || {
+            count.set(1);
+        });
+    let changed = frame_at(
+        &mut tree,
+        &mut layout,
+        &mut text,
+        start + Duration::from_millis(70),
+    );
+    assert!(changed.changed, "a reactive tree update is real work");
+    assert!(
+        tree.needs_frame(),
+        "the reactive update needs its follow-up"
+    );
+    let settled = frame_at(
+        &mut tree,
+        &mut layout,
+        &mut text,
+        start + Duration::from_millis(80),
+    );
+    assert!(!settled.changed);
+    assert!(!tree.needs_frame());
+}
+
+#[test]
 fn due_timers_run_one_at_a_time_in_deadline_order() {
     fn frame_at(
         tree: &mut UiTree,

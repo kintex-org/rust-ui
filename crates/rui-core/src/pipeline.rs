@@ -85,9 +85,15 @@ impl<'a> FrameServices<'a> {
 /// let output = FrameOutput::default();
 /// assert!(output.scene.is_empty());
 /// assert!(output.next_wakeup.is_none());
+/// assert!(!output.changed);
 /// ```
 #[derive(Default)]
 pub struct FrameOutput {
+    /// Whether this frame applied real tree or state work, such as style,
+    /// layout, structure, input, presence, or a tree-changing timer callback.
+    /// Animation-only sampling, caret blink phase toggles, and bare redraw
+    /// requests do not count.
+    pub changed: bool,
     /// Display list to render.
     pub scene: Scene,
     /// Accessibility nodes changed in this frame.
@@ -103,6 +109,7 @@ pub struct FrameOutput {
 impl std::fmt::Debug for FrameOutput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FrameOutput")
+            .field("changed", &self.changed)
             .field("scene_layers", &self.scene.layers().len())
             .field("a11y_nodes", &self.a11y.nodes.len())
             .field("next_wakeup", &self.next_wakeup)
@@ -573,22 +580,26 @@ pub(crate) fn run_frame_root(
     let scroll_wakeup = tree.step_selection_scroll(now);
     if root.is_none() && tree.overlay_has_work() {
         let initial_force = tree.force_frame;
+        let initial_force_changed = tree.force_frame_changed;
         let main = frame_single_root(tree, services, size, scale, now, None);
         let main_force = tree.force_frame;
+        let main_force_changed = tree.force_frame_changed;
         tree.sync_overlay_dirty(size);
         let overlay_root = tree.overlay_root;
-        let (overlay, overlay_force) = match overlay_root {
+        let (overlay, overlay_force, overlay_force_changed) = match overlay_root {
             Some(root_id) => {
                 // Let the overlay root see the frame request too, but keep the
                 // force state each root leaves behind so neither run clears a
                 // forced frame requested by the other.
                 tree.force_frame = initial_force;
+                tree.force_frame_changed = initial_force_changed;
                 let output = frame_single_root(tree, services, size, scale, now, Some(root_id));
-                (output, tree.force_frame)
+                (output, tree.force_frame, tree.force_frame_changed)
             }
-            None => (FrameOutput::default(), false),
+            None => (FrameOutput::default(), false, false),
         };
         tree.force_frame = main_force || overlay_force;
+        tree.force_frame_changed = main_force_changed || overlay_force_changed;
         tree.end_frame();
         let mut output = merge_frame_outputs(main, overlay);
         let timer_wakeup = tree
@@ -640,6 +651,7 @@ fn frame_single_root(
         }
         tree.pipeline.orphan_access_removals.clear();
         tree.force_frame = false;
+        tree.force_frame_changed = false;
         return FrameOutput::default();
     };
     let mut state = tree.pipeline.begin_root(root_id);
@@ -652,6 +664,7 @@ fn frame_single_root(
 
 fn merge_frame_outputs(main: FrameOutput, overlay: FrameOutput) -> FrameOutput {
     let FrameOutput {
+        changed,
         mut scene,
         mut a11y,
         next_wakeup,
@@ -659,6 +672,7 @@ fn merge_frame_outputs(main: FrameOutput, overlay: FrameOutput) -> FrameOutput {
         ime_area,
     } = main;
     let FrameOutput {
+        changed: overlay_changed,
         scene: overlay_scene,
         a11y: overlay_a11y,
         next_wakeup: overlay_wakeup,
@@ -700,6 +714,7 @@ fn merge_frame_outputs(main: FrameOutput, overlay: FrameOutput) -> FrameOutput {
     };
     let ime_area = overlay_ime.or(ime_area);
     FrameOutput {
+        changed: changed || overlay_changed,
         scene,
         a11y,
         next_wakeup,
@@ -764,6 +779,13 @@ fn frame_root_inner(
         state.snapshot = Some(snapshot);
     }
 
+    let dirty_before_caret = tree.dirty_nodes.iter().any(|id| {
+        subtree_set.contains(id)
+            && tree
+                .node(*id)
+                .is_some_and(|node| !node.dirty.is_empty() || node.paint_subtree_dirty)
+    });
+
     // Caret blink: track the focused editor node, repaint on phase toggles, and
     // report the next toggle as the frame wakeup. Without a focused editor that
     // shows a caret there is no wakeup, so an idle tree renders no frames.
@@ -771,6 +793,8 @@ fn frame_root_inner(
         .focused
         .filter(|id| tree.node(*id).is_some_and(editor_caret_showable));
     let mut caret_moved = false;
+    let mut caret_paint_dirty = false;
+    let mut caret_real_change = false;
     let caret_wakeup = if let Some(id) = caret_node {
         let fingerprint = tree.node(id).and_then(|node| node.editor()).map(|editor| {
             let editor = editor.borrow();
@@ -784,6 +808,8 @@ fn frame_root_inner(
         });
         if reset {
             caret_moved = true;
+            caret_paint_dirty = true;
+            caret_real_change = true;
             let (text, selection) = fingerprint.unzip();
             state.caret = Some(CaretState {
                 node: id,
@@ -797,6 +823,7 @@ fn frame_root_inner(
             let phase = caret_phase(caret.epoch, now);
             if phase != caret.visible {
                 caret.visible = phase;
+                caret_paint_dirty = true;
                 tree.mark_node_dirty(id, DirtyFlags::PAINT);
             }
         }
@@ -804,17 +831,14 @@ fn frame_root_inner(
         Some(caret_next_toggle(epoch, now))
     } else {
         if let Some(caret) = state.caret.take() {
+            caret_paint_dirty = true;
+            caret_real_change = true;
             tree.mark_node_dirty(caret.node, DirtyFlags::PAINT);
         }
         None
     };
 
-    let any_dirty = tree.dirty_nodes.iter().any(|id| {
-        subtree_set.contains(id)
-            && tree
-                .node(*id)
-                .is_some_and(|node| !node.dirty.is_empty() || node.paint_subtree_dirty)
-    });
+    let any_dirty = dirty_before_caret || caret_paint_dirty;
     let animations_running = state
         .animations
         .values()
@@ -847,6 +871,17 @@ fn frame_root_inner(
         || !tree.pipeline.orphan_layout_removals.is_empty()
         || !state.access_removed.is_empty()
         || !tree.pipeline.orphan_access_removals.is_empty();
+    let mut reported_changed = snapshot_changed
+        || (tree.force_frame && tree.force_frame_changed)
+        || state.pending_frame
+        || dirty_before_caret
+        || caret_real_change
+        || presence_exit_ready
+        || state.scene.is_none()
+        || !state.pending_layout_removals.is_empty()
+        || !tree.pipeline.orphan_layout_removals.is_empty()
+        || !state.access_removed.is_empty()
+        || !tree.pipeline.orphan_access_removals.is_empty();
     // `animations_active` was set by the previous frame's `step_animations`.
     // When true, this frame must run `step_animations` again to sample the
     // animations and clean up finished ones; otherwise the flag would stay
@@ -861,6 +896,7 @@ fn frame_root_inner(
             debug_check_dirty_list(tree);
         }
         return FrameOutput {
+            changed: false,
             scene: state.scene.clone().unwrap_or_default(),
             a11y: AccessUpdate::default(),
             next_wakeup: caret_wakeup,
@@ -885,6 +921,7 @@ fn frame_root_inner(
     // instead of animating from the old bounds. Captured before the loop,
     // which updates last_size and last_scale when layout runs.
     let environment_changed = state.last_size != Some(size) || state.last_scale != Some(scale);
+    reported_changed |= environment_changed;
 
     // Tailwind's preflight sets line-height 1.5 on the root element; nodes
     // without their own text-* or leading-* class inherit this multiplier.
@@ -1264,6 +1301,7 @@ fn frame_root_inner(
             state.ids_revision = tree.structure_revision;
             if new_subtree_ids.as_slice() != subtree_ids.as_slice() {
                 structure_changed = true;
+                reported_changed = true;
                 state.ids = Rc::new(new_subtree_ids);
                 state.set = Rc::new(state.ids.iter().copied().collect());
                 subtree_ids = Rc::clone(&state.ids);
@@ -1297,6 +1335,7 @@ fn frame_root_inner(
             window_width: size.width,
         };
         if refreshed != snapshot {
+            reported_changed = true;
             if !refreshed.same_environment(&snapshot) {
                 for id in subtree_ids.iter() {
                     tree.mark_node_dirty(*id, DirtyFlags::STYLE);
@@ -1335,6 +1374,7 @@ fn frame_root_inner(
     // of looping forever; an oscillating layout must not block the frame.
     if work_remaining {
         tree.force_frame = true;
+        tree.force_frame_changed = true;
     }
 
     tree.pipeline.apply_deferred_removals(state);
@@ -1620,11 +1660,13 @@ fn frame_root_inner(
     } else {
         update_access(tree, state, &subtree_ids, final_focused, root)
     };
+    reported_changed |= tree.force_frame_changed || structure_changed;
     // Keep force_frame set when the loop hit its pass limit with work left,
     // or when a presence exit warmup was cleared and needs a follow-up frame
     // to check whether the subtree can be removed.
     if !work_remaining && !presence_warmup_cleared {
         tree.force_frame = false;
+        tree.force_frame_changed = false;
     }
     #[cfg(debug_assertions)]
     {
@@ -1634,6 +1676,7 @@ fn frame_root_inner(
     // Drop shared-element records no arriving node claimed this frame.
     tree.shared_elements.clear();
     FrameOutput {
+        changed: reported_changed,
         scene,
         a11y,
         next_wakeup: caret_wakeup.into_iter().chain(anim_wakeup).min(),

@@ -990,13 +990,21 @@ Platform-neutral input types:
   `window_ids()`, `window_size(WindowId)`, `scale_factor(WindowId)`,
   `request_redraw(WindowId)` and `window_command(WindowId, WindowCommand)`.
   `window_occluded(WindowId)` reports a hidden, minimized, or completely
-  covered window. The app does not draw it: its tree still updates when a
-  timer is due, a task finishes, or the state changes, but a running animation
-  requests no frame (`UiTree::needs_hidden_frame`). Becoming visible always
+  covered window. Its tree still updates when a timer is due, a task finishes,
+  or the state changes. After real input, state, or tree-changing timer work,
+  the app also presents the new image while the window is occluded. Infinite
+  animations and caret blink request no hidden frame
+  (`UiTree::needs_hidden_frame`); an active finite transition started by real
+  work continues until its final value is presented, while its delay phase
+  waits for the scheduled wakeup. Becoming visible always
   requests one redraw, and animations go on at the phase of that moment.
-  Redraw requests of an occluded window are held back and delivered at most
+  Redraw requests of an occluded window are coalesced and delivered at most
   every 250 ms, so frame-driven runs (such as `RUI_SMOKE_FRAMES`) still
-  terminate.
+  terminate. A skipped hidden frame does not arm the render-retry backoff;
+  pending real work is re-requested through the same 250 ms throttle until it
+  presents. On macOS, a surface that was already visible can report `Occluded`; the
+  renderer replaces it once per occlusion episode, keeps the old surface until
+  the replacement presents, and then detaches the old Metal sublayer.
   On macOS 14 and later a `CADisplayLink` paces the redraws of a visible
   window: a redraw that is requested within one display interval of the last
   one waits for the next tick instead of blocking the UI thread in the
@@ -1420,8 +1428,14 @@ other modules use safe wrappers.
   and dark theme colors resolve anew in the next frame; while an override
   is active, platform messages do not change the effective value.
 - `frame(services: &mut FrameServices, size: Size, scale: f32, now: Instant) ->
-  FrameOutput` with `FrameOutput { scene, a11y, next_wakeup, cursor, ime_area }` and
-  `FrameServices { layout, text }`. The pipeline works incrementally:
+  FrameOutput` with
+  `FrameOutput { changed, scene, a11y, next_wakeup, cursor, ime_area }` and
+  `FrameServices { layout, text }`. `changed` reports real tree or state work:
+  style, layout, structure, input, presence, environment changes, and timer
+  callbacks that changed the tree. Animation-only sampling, caret blink phase
+  toggles, and bare redraw requests report `false`; the app combines this bit
+  with `needs_hidden_frame` to decide whether an occluded window must present.
+  The pipeline works incrementally:
   1. Requests from `TreeHandle` (invalidations, focus, scroll, child updates) and
      due effects are worked off; the bounds snapshot is published.
   2. Style resolution only for dirty nodes (and descendants on inherited changes) with
