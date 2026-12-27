@@ -1000,8 +1000,9 @@ Platform-neutral input types:
   requests one redraw, and animations go on at the phase of that moment.
   Redraw requests of an occluded window are coalesced and delivered at most
   every 250 ms, so frame-driven runs (such as `RUI_SMOKE_FRAMES`) still
-  terminate. A skipped hidden frame does not arm the render-retry backoff.
-  On macOS, a surface that was already visible can report `Occluded`; the
+  terminate. A skipped hidden frame does not arm the render-retry backoff;
+  pending real work is re-requested through the same 250 ms throttle until it
+  presents. On macOS, a surface that was already visible can report `Occluded`; the
   renderer replaces it once per occlusion episode, keeps the old surface until
   the replacement presents, and then detaches the old Metal sublayer.
   On macOS 14 and later a `CADisplayLink` paces the redraws of a visible

@@ -1123,16 +1123,17 @@ impl AppRunner {
         }
     }
 
-    /// Returns whether the end of a redraw should request another one. Hidden
-    /// paint left after a skipped frame does not participate: presenting it
-    /// needs a real request or the window becoming visible, not a retry loop.
+    /// Returns whether the end of a redraw should request another one. Pending
+    /// hidden paint participates so a skipped frame is retried through the
+    /// platform's occlusion throttle, without a separate retry timer.
     fn needs_another_redraw(
         &self,
         platform: &dyn Platform,
         window: WindowId,
         smoke_pending: bool,
     ) -> bool {
-        (tree_needs_frame(&self.tree, platform, window) || smoke_pending)
+        let hidden_paint = self.hidden_paint_pending && platform.window_occluded(window);
+        (hidden_paint || tree_needs_frame(&self.tree, platform, window) || smoke_pending)
             && self.render_retry.deadline().is_none()
             && !self.recovery.blocking()
     }
@@ -1198,8 +1199,9 @@ impl AppRunner {
         self.hidden_paint_pending = hidden && self.tree.needs_hidden_frame();
     }
 
-    /// Handles a surface that acquired no texture. Hidden windows are already
-    /// throttled and redrawn when shown, so only visible skips enter backoff.
+    /// Handles a surface that acquired no texture. Visible skips enter backoff;
+    /// hidden pending paint is re-requested by `needs_another_redraw` through
+    /// the platform's occlusion throttle.
     fn handle_skipped_frame(&mut self, platform: &mut dyn Platform, now: Instant, hidden: bool) {
         if !hidden {
             let deadline = self.render_retry.record_failure(now);
@@ -1946,7 +1948,7 @@ mod tests {
     }
 
     #[test]
-    fn hidden_skipped_frame_does_not_arm_render_retry() {
+    fn hidden_skipped_frame_rerequests_pending_paint_without_render_retry() {
         let start = Instant::now();
         let mut runner = test_runner(UiTree::new());
         let mut platform = DeadlinePlatform {
@@ -1959,7 +1961,14 @@ mod tests {
         assert_eq!(platform.next_wakeup, None);
         assert_eq!(runner.render_retry.delay, RenderRetry::INITIAL_DELAY);
         assert!(runner.hidden_paint_pending);
+        assert!(runner.needs_another_redraw(&platform, WindowId(1), false));
+        platform.request_redraw(WindowId(1));
+        assert_eq!(platform.redraws, vec![WindowId(1)]);
+
+        runner.hidden_paint_pending = false;
+        platform.redraws.clear();
         assert!(!runner.needs_another_redraw(&platform, WindowId(1), false));
+        assert!(platform.redraws.is_empty());
 
         platform.occluded = false;
         runner.handle_skipped_frame(&mut platform, start, false);
