@@ -2902,8 +2902,9 @@ pub trait Platform {
     /// Returns whether nothing of the window can be seen, because it is
     /// hidden, minimized, or completely covered.
     ///
-    /// The app does not draw such a window and asks for no animation frames.
-    /// The backend requests a redraw as soon as the window shows again.
+    /// The app presents real changes and finite transitions at a throttled
+    /// cadence, but infinite animations and caret blink request no hidden
+    /// frame. The backend requests a redraw as soon as the window shows again.
     /// Backends that cannot tell report `false`.
     ///
     /// ```rust

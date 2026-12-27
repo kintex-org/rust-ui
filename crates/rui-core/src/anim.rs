@@ -2114,6 +2114,29 @@ impl NodeAnimations {
                 .is_some_and(|flight| !flight.transition.is_done(now))
     }
 
+    /// Returns whether a finite animation is past its delay and still running
+    /// at `now`. Infinite keyframes and finite animations waiting out their
+    /// delay do not count.
+    pub(crate) fn has_finite_active_at(&self, now: Instant) -> bool {
+        self.transitions.iter().any(|slot| {
+            slot.as_ref()
+                .is_some_and(|transition| transition.is_active(now))
+        }) || self
+            .keyframe
+            .as_ref()
+            .is_some_and(|keyframe| keyframe.end_time().is_some() && keyframe.is_active(now))
+            || self.layout.as_ref().is_some_and(|layout| {
+                layout
+                    .transition
+                    .as_ref()
+                    .is_some_and(|transition| transition.is_active(now))
+            })
+            || self
+                .flight
+                .as_ref()
+                .is_some_and(|flight| flight.transition.is_active(now))
+    }
+
     /// Records the resolved target for `property` without starting a
     /// transition. Used when an ancestor's animation already drives the
     /// inherited value.

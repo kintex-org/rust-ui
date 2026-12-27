@@ -1834,7 +1834,7 @@ impl TreeHandle {
     /// ```
     pub fn request_frame(&self) {
         if let Some(shared) = self.shared.upgrade() {
-            notify_request(&shared, |_| {});
+            notify_frame_request(&shared);
         }
     }
 
@@ -1871,7 +1871,13 @@ pub(crate) struct TreeShared {
     pub(crate) scroll_to_requests: Vec<(NodeId, Point)>,
     pub(crate) child_updates: Vec<(NodeId, ChildUpdate)>,
     pub(crate) frame_requested: bool,
+    /// Whether the pending frame request includes actual tree work rather
+    /// than only a request to present the current state again.
+    pub(crate) change_requested: bool,
     pub(crate) frame_notified: bool,
+    /// Incremented by requests that change tree state, as opposed to bare
+    /// frame requests. Timer callbacks compare it to detect real work.
+    pub(crate) change_generation: u64,
     /// Incremented by every frame request; roots record the generation they
     /// were last framed at so a request stays pending until every root framed.
     pub(crate) frame_generation: u64,
@@ -2080,10 +2086,26 @@ pub(crate) struct OverlayEntry {
 }
 
 fn notify_request(shared: &Rc<RefCell<TreeShared>>, mutate: impl FnOnce(&mut TreeShared)) {
+    notify_request_inner(shared, mutate, true);
+}
+
+fn notify_frame_request(shared: &Rc<RefCell<TreeShared>>) {
+    notify_request_inner(shared, |_| {}, false);
+}
+
+fn notify_request_inner(
+    shared: &Rc<RefCell<TreeShared>>,
+    mutate: impl FnOnce(&mut TreeShared),
+    changed: bool,
+) {
     let callback = {
         let mut state = shared.borrow_mut();
         mutate(&mut state);
         state.frame_requested = true;
+        if changed {
+            state.change_requested = true;
+            state.change_generation = state.change_generation.wrapping_add(1);
+        }
         state.frame_generation = state.frame_generation.wrapping_add(1);
         if state.frame_notified {
             None
@@ -2299,6 +2321,9 @@ pub struct UiTree {
     pub(crate) reduced_motion: bool,
     pub(crate) font_scale: f32,
     pub(crate) force_frame: bool,
+    /// Whether the forced frame includes real tree work instead of only a
+    /// bare request to present the current state again.
+    pub(crate) force_frame_changed: bool,
     /// Shared-element records of removed nodes, keyed by `layout_id`. An
     /// arriving node with the same identifier claims its entry in the same
     /// frame; unclaimed entries are dropped at the end of the frame.
@@ -2424,6 +2449,7 @@ impl UiTree {
             reduced_motion: false,
             font_scale: 1.0,
             force_frame: false,
+            force_frame_changed: false,
             shared_elements: FastMap::default(),
             focus_dispatch_depth: 0,
             pipeline: PipelineState::default(),
@@ -2493,15 +2519,17 @@ impl UiTree {
             .roots
             .values()
             .any(|state| state.animations_active)
-            || self.needs_hidden_frame()
+            || self.needs_work_frame(false)
     }
 
     /// Returns whether the tree has pending work besides running animations.
     ///
-    /// Nobody sees an animation in a hidden window, so it is no reason for a
-    /// frame there. Timers, requests, and state changes still are. The next
-    /// frame samples every animation at its own time, so an animation that was
-    /// not framed for a while goes on at the right phase.
+    /// Infinite animations are no reason for a frame in a hidden window.
+    /// Active finite transitions still count so a real change can finish
+    /// instead of leaving a half-painted image; their delay phase waits for
+    /// `FrameOutput::next_wakeup`. Timers, requests, and state changes also
+    /// count. The next frame samples every animation at its own time, so an
+    /// animation that was not framed for a while goes on at the right phase.
     ///
     /// # Example
     ///
@@ -2515,6 +2543,10 @@ impl UiTree {
     /// assert!(tree.needs_hidden_frame());
     /// ```
     pub fn needs_hidden_frame(&self) -> bool {
+        self.needs_work_frame(true)
+    }
+
+    fn needs_work_frame(&self, hidden: bool) -> bool {
         if self.force_frame {
             return true;
         }
@@ -2523,6 +2555,18 @@ impl UiTree {
                 .is_some_and(|node| !node.dirty.is_empty() || node.paint_subtree_dirty)
                 && self.is_framed(*id)
         }) {
+            return true;
+        }
+        if hidden
+            && self.shared.borrow().clock.is_some_and(|now| {
+                self.pipeline.roots.values().any(|state| {
+                    state
+                        .animations
+                        .values()
+                        .any(|animations| animations.has_finite_active_at(now))
+                })
+            })
+        {
             return true;
         }
         let animations_pending = self.has_pending_animations();
@@ -3695,6 +3739,7 @@ impl UiTree {
         let next_pipeline = self.pipeline.reset_for_new_tree();
         self.pipeline = next_pipeline;
         self.force_frame = true;
+        self.force_frame_changed = true;
         let focused_signal = {
             let mut shared = self.shared.borrow_mut();
             shared.invalidations.clear();
@@ -3704,6 +3749,7 @@ impl UiTree {
             shared.window_command_requests.clear();
             shared.boxes.clear();
             shared.frame_requested = false;
+            shared.change_requested = false;
             shared.frame_notified = false;
             shared.focused_ancestors.clear();
             shared.focus_visible = false;
@@ -5016,6 +5062,7 @@ impl UiTree {
             }
             if removed_modal {
                 self.force_frame = true;
+                self.force_frame_changed = true;
                 self.mark_all_access_dirty();
             }
         }
@@ -5309,7 +5356,9 @@ impl UiTree {
     /// callback can still cancel another due timer. Timers scheduled during
     /// the run are not part of the snapshot and wait for the next frame;
     /// this keeps a callback that reschedules itself with an already due
-    /// deadline from looping within one frame.
+    /// deadline from looping within one frame. Every callback keeps the
+    /// existing forced-frame behavior; only callbacks that queued actual tree
+    /// work mark that frame as changed for hidden-window presentation.
     pub(crate) fn run_due_timers(&mut self, now: Instant) {
         let mut due: Vec<(Instant, TimerId)> = {
             let mut shared = self.shared.borrow_mut();
@@ -5325,6 +5374,7 @@ impl UiTree {
             return;
         }
         due.sort_unstable();
+        let change_generation = self.shared.borrow().change_generation;
         let shared = self.shared.clone();
         let mut ran = false;
         batch(|| {
@@ -5345,6 +5395,9 @@ impl UiTree {
         });
         if ran {
             self.force_frame = true;
+            if self.shared.borrow().change_generation != change_generation {
+                self.force_frame_changed = true;
+            }
         }
     }
 
@@ -7097,6 +7150,7 @@ impl UiTree {
             WindowEvent::CloseRequested | WindowEvent::CreateFailed(_) => false,
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged(_) => {
                 self.force_frame = true;
+                self.force_frame_changed = true;
                 self.request_frame_internal();
                 false
             }
@@ -8121,6 +8175,7 @@ impl UiTree {
         for _ in 0..128 {
             let (
                 frame_requested,
+                change_requested,
                 focus_requests,
                 scroll_requests,
                 scroll_to_requests,
@@ -8131,9 +8186,12 @@ impl UiTree {
             ) = {
                 let mut shared = self.shared.borrow_mut();
                 let frame_requested = shared.frame_requested;
+                let change_requested = shared.change_requested;
                 shared.frame_requested = false;
+                shared.change_requested = false;
                 (
                     frame_requested,
+                    change_requested,
                     std::mem::take(&mut shared.focus_requests),
                     std::mem::take(&mut shared.scroll_requests),
                     std::mem::take(&mut shared.scroll_to_requests),
@@ -8145,6 +8203,7 @@ impl UiTree {
             };
             if frame_requested {
                 self.force_frame = true;
+                self.force_frame_changed |= change_requested;
             }
             self.window_commands.extend(window_command_requests);
             if std::mem::take(&mut self.shared.borrow_mut().clear_text_selection) {

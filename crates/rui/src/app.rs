@@ -556,6 +556,7 @@ impl App {
             hot_reload: DevHook::from_env(),
             started: Instant::now(),
             next_wakeup: None,
+            hidden_paint_pending: false,
             smoke_frame_limit: std::env::var("RUI_SMOKE_FRAMES")
                 .ok()
                 .and_then(|value| value.parse::<u32>().ok())
@@ -654,6 +655,8 @@ struct AppRunner {
     started: Instant,
     /// Frame wakeup reported by the last frame (for example a caret blink).
     next_wakeup: Option<Instant>,
+    /// Real or finite work waiting for a presentation in a hidden window.
+    hidden_paint_pending: bool,
     /// Frame limit from `RUI_SMOKE_FRAMES` for smoke runs without a display.
     smoke_frame_limit: Option<u32>,
     /// Frames drawn since the event loop started.
@@ -664,6 +667,14 @@ struct AppRunner {
     /// Whether `RUI_INSPECT` asked for an inspect server.
     #[cfg(all(debug_assertions, feature = "inspect"))]
     inspect_requested: bool,
+}
+
+impl Drop for AppRunner {
+    fn drop(&mut self) {
+        if let (Some(window), Some(renderer)) = (self.window, &mut self.renderer) {
+            renderer.window_closed(window);
+        }
+    }
 }
 
 /// Decides whether a close request closes the window: the default closes, a
@@ -954,6 +965,7 @@ impl AppRunner {
         if let Some(renderer) = &mut self.renderer {
             renderer.window_closed(window);
         }
+        self.hidden_paint_pending = false;
         self.window = None;
     }
 
@@ -1052,7 +1064,11 @@ impl AppRunner {
                     // and the new renderer's paint textures are empty.
                     // Textures registered through `register_surface` belong to
                     // the old device and are lost; the app was notified above
-                    // and can re-register them on the next frame.
+                    // and can re-register them on the next frame. Detach the
+                    // old window layers before dropping their surfaces.
+                    if let (Some(window), Some(renderer)) = (self.window, &mut self.renderer) {
+                        renderer.window_closed(window);
+                    }
                     self.renderer = None;
                     match (self.rebuild_renderer)() {
                         Ok(mut renderer) => {
@@ -1107,18 +1123,34 @@ impl AppRunner {
         }
     }
 
+    /// Returns whether the end of a redraw should request another one. Hidden
+    /// paint left after a skipped frame does not participate: presenting it
+    /// needs a real request or the window becoming visible, not a retry loop.
+    fn needs_another_redraw(
+        &self,
+        platform: &dyn Platform,
+        window: WindowId,
+        smoke_pending: bool,
+    ) -> bool {
+        (tree_needs_frame(&self.tree, platform, window) || smoke_pending)
+            && self.render_retry.deadline().is_none()
+            && !self.recovery.blocking()
+    }
+
     /// Runs one tree frame, hands its results to the platform, and returns the
-    /// scene. Timers run and state changes apply here, drawn or not.
+    /// scene plus whether the frame applied real work. Timers run and state
+    /// changes apply here, drawn or not.
     fn update_tree(
         &mut self,
         platform: &mut dyn Platform,
         window: WindowId,
         now: Instant,
-    ) -> Scene {
+    ) -> (Scene, bool) {
         let output = {
             let mut services = FrameServices::new(&mut self.layout, &mut self.text);
             self.tree.frame(&mut services, self.size, self.scale, now)
         };
+        let changed = output.changed;
         if !output.a11y.is_empty() {
             #[cfg(all(debug_assertions, feature = "inspect"))]
             if let Some(inspect) = &mut self.inspect {
@@ -1134,53 +1166,89 @@ impl AppRunner {
         if let Some(deadline) = output.next_wakeup {
             platform.schedule_wakeup(deadline);
         }
-        output.scene
+        (output.scene, changed)
+    }
+
+    /// Updates the tree for a redraw and returns the scene plus whether the
+    /// window should present it. Hidden windows present only real or finite
+    /// work; visible windows keep their existing every-redraw behavior.
+    fn update_tree_for_redraw(
+        &mut self,
+        platform: &mut dyn Platform,
+        window: WindowId,
+        now: Instant,
+        hidden: bool,
+    ) -> (Scene, bool) {
+        let (scene, changed) = self.update_tree(platform, window, now);
+        self.note_hidden_work(hidden, changed);
+        let paint = !hidden || self.hidden_paint_pending;
+        (scene, paint)
+    }
+
+    /// Remembers real or finite work that a hidden window still has to show.
+    fn note_hidden_work(&mut self, hidden: bool, changed: bool) {
+        if hidden && (changed || self.tree.needs_hidden_frame()) {
+            self.hidden_paint_pending = true;
+        }
+    }
+
+    /// Clears hidden paint after presentation unless finite or follow-up work
+    /// remains. Infinite animations and caret blink do not keep it alive.
+    fn finish_presented_frame(&mut self, hidden: bool) {
+        self.hidden_paint_pending = hidden && self.tree.needs_hidden_frame();
+    }
+
+    /// Handles a surface that acquired no texture. Hidden windows are already
+    /// throttled and redrawn when shown, so only visible skips enter backoff.
+    fn handle_skipped_frame(&mut self, platform: &mut dyn Platform, now: Instant, hidden: bool) {
+        if !hidden {
+            let deadline = self.render_retry.record_failure(now);
+            platform.schedule_wakeup(deadline);
+        }
     }
 
     /// Draws the scene and handles skipped frames and a lost device. Returns
-    /// `false` without a renderer.
+    /// `None` without a renderer and otherwise whether a frame was presented.
     fn render_scene(
         &mut self,
         platform: &mut dyn Platform,
         target: &WindowTarget,
         scene: &Scene,
         now: Instant,
-    ) -> bool {
-        let (render, skipped, image_layout_changes) = match &mut self.renderer {
-            Some(renderer) => {
-                let result = renderer.render(scene, target, &mut self.text);
-                let skipped = renderer.take_frame_skipped();
-                if let Some(deadline) = renderer.next_image_wakeup() {
-                    platform.schedule_wakeup(deadline);
-                }
-                if renderer.take_image_wakeup() {
-                    self.tree.handle().request_frame();
-                }
-                let changes = renderer.take_image_layout_changes();
-                (result, skipped, changes)
+        hidden: bool,
+    ) -> Option<bool> {
+        let (render, skipped, image_layout_changes) = {
+            let renderer = self.renderer.as_mut()?;
+            let result = renderer.render(scene, target, &mut self.text);
+            let skipped = renderer.take_frame_skipped();
+            if let Some(deadline) = renderer.next_image_wakeup() {
+                platform.schedule_wakeup(deadline);
             }
-            None => return false,
+            if renderer.take_image_wakeup() {
+                self.tree.handle().request_frame();
+            }
+            let changes = renderer.take_image_layout_changes();
+            (result, skipped, changes)
         };
         if !image_layout_changes.is_empty() {
             self.tree.invalidate_images(&image_layout_changes);
             self.tree.handle().request_frame();
         }
-        match render {
+        let presented = match render {
             Ok(()) if !skipped => {
                 self.render_retry.record_success();
                 // A presented frame ends the loss episode: the next loss
                 // notifies again and starts with a fresh rebuild budget.
                 self.recovery.presented_frame();
+                true
             }
             Ok(()) => {
-                // The surface acquired no texture, so the frame presented
-                // nothing. Retry after a backoff delay instead of requesting
-                // the next redraw immediately.
-                let deadline = self.render_retry.record_failure(now);
-                platform.schedule_wakeup(deadline);
+                self.handle_skipped_frame(platform, now, hidden);
+                false
             }
             Err(RenderError::DeviceLost) => {
                 self.drive_device_recovery(platform, now);
+                false
             }
             Err(error) => {
                 if self.render_retry.should_log(&error.to_string()) {
@@ -1188,9 +1256,10 @@ impl AppRunner {
                 }
                 let deadline = self.render_retry.record_failure(now);
                 platform.schedule_wakeup(deadline);
+                false
             }
-        }
-        true
+        };
+        Some(presented)
     }
 }
 
@@ -1370,6 +1439,7 @@ impl AppHandler for AppRunner {
                 if let Some(renderer) = &mut self.renderer {
                     renderer.window_closed(window);
                 }
+                self.hidden_paint_pending = false;
                 self.window = None;
                 return;
             }
@@ -1410,10 +1480,15 @@ impl AppHandler for AppRunner {
         self.size = target.size;
         self.scale = target.scale;
         let now = Instant::now();
-        let scene = self.update_tree(platform, target.window, now);
         let hidden = platform.window_occluded(target.window);
-        if !hidden && !self.render_scene(platform, target, &scene, now) {
-            return;
+        let (scene, paint) = self.update_tree_for_redraw(platform, target.window, now, hidden);
+        if paint {
+            let Some(presented) = self.render_scene(platform, target, &scene, now, hidden) else {
+                return;
+            };
+            if presented {
+                self.finish_presented_frame(hidden);
+            }
         }
         if let Some(handler) = &mut self.frame_stats_handler {
             let stats = self.frame_meter.record(now, now.elapsed(), self.wakeups);
@@ -1449,10 +1524,7 @@ impl AppHandler for AppRunner {
         // frame; requesting a redraw here as well would spin in a tight loop.
         // The same holds while a device-loss rebuild wait is pending or
         // recovery has stopped.
-        if (tree_needs_frame(&self.tree, platform, target.window) || smoke_pending)
-            && self.render_retry.deadline().is_none()
-            && !self.recovery.blocking()
-        {
+        if self.needs_another_redraw(platform, target.window, smoke_pending) {
             platform.request_redraw(target.window);
         }
     }
@@ -1490,9 +1562,16 @@ impl AppHandler for AppRunner {
         let update_hidden =
             drive_wakeup(&mut self.tree, platform, self.window, self.next_wakeup, now);
         if update_hidden && let Some(window) = self.window {
-            let _ = self.update_tree(platform, window, now);
+            let (_, changed) = self.update_tree(platform, window, now);
+            self.note_hidden_work(true, changed);
             self.flush_commands(platform, window);
-            self.request_needed_frame(platform, window);
+            if changed {
+                // The frame consumed the dirty state, so the tree alone can no
+                // longer answer whether this hidden update needs presentation.
+                platform.request_redraw(window);
+            } else {
+                self.request_needed_frame(platform, window);
+            }
         }
     }
 
@@ -1791,6 +1870,7 @@ mod tests {
             hot_reload: DevHook::from_env(),
             started: Instant::now(),
             next_wakeup: None,
+            hidden_paint_pending: false,
             smoke_frame_limit: None,
             frames_drawn: 0,
             #[cfg(all(debug_assertions, feature = "inspect"))]
@@ -1798,6 +1878,28 @@ mod tests {
             #[cfg(all(debug_assertions, feature = "inspect"))]
             inspect_requested: false,
         }
+    }
+
+    /// Drives the production hidden-paint policy with successful presents and
+    /// returns the number of painted frames before the tree becomes idle.
+    fn paint_hidden_until_idle(
+        runner: &mut AppRunner,
+        platform: &mut DeadlinePlatform,
+        mut now: Instant,
+    ) -> usize {
+        let mut paints = 0;
+        for _ in 0..32 {
+            now += Duration::from_millis(16);
+            let (_, paint) = runner.update_tree_for_redraw(platform, WindowId(1), now, true);
+            if paint {
+                paints += 1;
+                runner.finish_presented_frame(true);
+            }
+            if !runner.hidden_paint_pending {
+                return paints;
+            }
+        }
+        panic!("hidden paint did not settle");
     }
 
     #[test]
@@ -1841,6 +1943,31 @@ mod tests {
         let app = App::window("Hello", Size::new(640.0, 400.0));
         assert_eq!(app.initial_size(), Size::new(640.0, 400.0));
         assert_eq!(app.options.title, "Hello");
+    }
+
+    #[test]
+    fn hidden_skipped_frame_does_not_arm_render_retry() {
+        let start = Instant::now();
+        let mut runner = test_runner(UiTree::new());
+        let mut platform = DeadlinePlatform {
+            occluded: true,
+            ..Default::default()
+        };
+        runner.hidden_paint_pending = true;
+        runner.handle_skipped_frame(&mut platform, start, true);
+        assert_eq!(runner.render_retry.deadline(), None);
+        assert_eq!(platform.next_wakeup, None);
+        assert_eq!(runner.render_retry.delay, RenderRetry::INITIAL_DELAY);
+        assert!(runner.hidden_paint_pending);
+        assert!(!runner.needs_another_redraw(&platform, WindowId(1), false));
+
+        platform.occluded = false;
+        runner.handle_skipped_frame(&mut platform, start, false);
+        let deadline = start + RenderRetry::INITIAL_DELAY;
+        assert_eq!(runner.render_retry.deadline(), Some(deadline));
+        assert_eq!(platform.next_wakeup, Some(deadline));
+        runner.finish_presented_frame(false);
+        assert!(!runner.hidden_paint_pending);
     }
 
     #[test]
@@ -2255,6 +2382,7 @@ mod tests {
             hot_reload: DevHook::from_env(),
             started: Instant::now(),
             next_wakeup: None,
+            hidden_paint_pending: false,
             smoke_frame_limit: None,
             frames_drawn: 0,
             #[cfg(all(debug_assertions, feature = "inspect"))]
@@ -2393,8 +2521,8 @@ mod tests {
         let mut runner = test_runner(tree);
         let mut platform = DeadlinePlatform::default();
         let start = Instant::now();
-        runner.update_tree(&mut platform, window, start);
-        runner.update_tree(&mut platform, window, Instant::now());
+        let _ = runner.update_tree(&mut platform, window, start);
+        let _ = runner.update_tree(&mut platform, window, Instant::now());
         assert!(runner.tree.needs_frame());
         runner.wakeup(&mut platform);
         assert_eq!(platform.redraws, vec![window], "a visible window animates");
@@ -2456,14 +2584,14 @@ mod tests {
                 runner.wakeup(platform);
                 if !platform.redraws.is_empty() {
                     platform.redraws.clear();
-                    runner.update_tree(platform, window, *now);
+                    let _ = runner.update_tree(platform, window, *now);
                     frames += 1;
                 }
             }
             frames
         };
         for _ in 0..3 {
-            runner.update_tree(&mut platform, window, now);
+            let _ = runner.update_tree(&mut platform, window, now);
         }
         assert_eq!(run(&mut runner, &mut platform, &mut now), 120);
 
@@ -2490,6 +2618,203 @@ mod tests {
         // Shown again, every refresh has its frame.
         platform.occluded = false;
         assert_eq!(run(&mut runner, &mut platform, &mut now), 120);
+    }
+
+    #[test]
+    fn hidden_paint_presents_real_changes_but_not_spinners_or_noop_timers() {
+        let window = WindowId(1);
+        let state = rui_core::reactive::signal(0_u32);
+        let clicks = rui_core::reactive::signal(0_u32);
+        let button = NodeRef::new();
+        let label = state;
+        let click_count = clicks;
+        let mut tree = UiTree::new();
+        tree.mount_view(
+            div()
+                .class(parse_class("size-40", &Theme::default()).unwrap())
+                .node_ref(button.clone())
+                .on(Event::Click, move |_| {
+                    click_count.update(|count| *count += 1);
+                })
+                .child(div().class(parse_class("size-4 animate-spin", &Theme::default()).unwrap()))
+                .child(div().label(move || label.get().to_string())),
+        );
+        let mut runner = test_runner(tree);
+        let mut platform = DeadlinePlatform::default();
+        let start = Instant::now();
+        let (_, paint) = runner.update_tree_for_redraw(&mut platform, window, start, false);
+        assert!(paint);
+        runner.finish_presented_frame(false);
+
+        platform.occluded = true;
+        assert_eq!(
+            paint_hidden_until_idle(&mut runner, &mut platform, start),
+            0
+        );
+
+        state.set(1);
+        assert!(paint_hidden_until_idle(&mut runner, &mut platform, start) > 0);
+        assert_eq!(
+            paint_hidden_until_idle(&mut runner, &mut platform, start),
+            0
+        );
+
+        let bounds = runner
+            .tree
+            .node(button.id().expect("button is mounted"))
+            .expect("button node")
+            .bounds();
+        let point = Point::new(bounds.origin.x + 5.0, bounds.origin.y + 5.0);
+        let event = |phase| {
+            InputEvent::Pointer(PointerEvent {
+                pointer_id: rui_core::events::PointerId(0),
+                phase,
+                position: point,
+                delta: Point::ZERO,
+                button: Some(rui_core::events::MouseButton::Left),
+                buttons: rui_core::events::MouseButtons {
+                    left: phase == PointerPhase::Down,
+                    ..Default::default()
+                },
+                modifiers: Default::default(),
+                kind: Default::default(),
+            })
+        };
+        platform.redraws.clear();
+        runner.event(&mut platform, window, event(PointerPhase::Down));
+        runner.event(&mut platform, window, event(PointerPhase::Up));
+        assert_eq!(clicks.get_untracked(), 1);
+        assert!(
+            !platform.redraws.is_empty(),
+            "the hidden click requests paint"
+        );
+        platform.redraws.clear();
+        assert!(paint_hidden_until_idle(&mut runner, &mut platform, start) > 0);
+
+        let deadline = Instant::now() - Duration::from_millis(1);
+        let timer_state = state;
+        runner
+            .tree
+            .handle()
+            .schedule_at(deadline, move || timer_state.set(2));
+        runner.next_wakeup = Some(deadline);
+        platform.redraws.clear();
+        runner.wakeup(&mut platform);
+        assert!(runner.hidden_paint_pending);
+        assert_eq!(platform.redraws, vec![window]);
+        platform.redraws.clear();
+        assert!(paint_hidden_until_idle(&mut runner, &mut platform, start) > 0);
+
+        let ran = Rc::new(Cell::new(0_u32));
+        let flag = Rc::clone(&ran);
+        let deadline = Instant::now() - Duration::from_millis(1);
+        runner
+            .tree
+            .handle()
+            .schedule_at(deadline, move || flag.set(flag.get() + 1));
+        runner.next_wakeup = Some(deadline);
+        platform.redraws.clear();
+        runner.wakeup(&mut platform);
+        assert_eq!(ran.get(), 1);
+        assert!(platform.redraws.is_empty());
+        assert!(!runner.hidden_paint_pending);
+        assert_eq!(
+            paint_hidden_until_idle(&mut runner, &mut platform, start),
+            0
+        );
+    }
+
+    #[test]
+    fn hidden_paint_finishes_a_finite_transition() {
+        let window = WindowId(1);
+        let faded = rui_core::reactive::signal(false);
+        let mut tree = UiTree::new();
+        tree.mount_view(
+            div()
+                .class(parse_class("transition-opacity duration-100", &Theme::default()).unwrap())
+                .class_if(faded, parse_class("opacity-0", &Theme::default()).unwrap()),
+        );
+        let mut runner = test_runner(tree);
+        let mut platform = DeadlinePlatform::default();
+        let start = Instant::now();
+        let (_, paint) = runner.update_tree_for_redraw(&mut platform, window, start, false);
+        assert!(paint);
+        runner.finish_presented_frame(false);
+        platform.occluded = true;
+
+        faded.set(true);
+        let (_, paint) = runner.update_tree_for_redraw(
+            &mut platform,
+            window,
+            start + Duration::from_millis(16),
+            true,
+        );
+        assert!(paint, "the style change paints while hidden");
+        runner.finish_presented_frame(true);
+        assert!(runner.hidden_paint_pending, "the transition continues");
+
+        let (_, paint) = runner.update_tree_for_redraw(
+            &mut platform,
+            window,
+            start + Duration::from_millis(32),
+            true,
+        );
+        assert!(paint, "animation sampling keeps the finite paint pending");
+        runner.finish_presented_frame(true);
+        assert!(runner.hidden_paint_pending);
+
+        let (_, paint) = runner.update_tree_for_redraw(
+            &mut platform,
+            window,
+            start + Duration::from_millis(200),
+            true,
+        );
+        assert!(paint, "the final value is presented");
+        runner.finish_presented_frame(true);
+        assert!(!runner.hidden_paint_pending);
+        assert_eq!(
+            paint_hidden_until_idle(
+                &mut runner,
+                &mut platform,
+                start + Duration::from_millis(200)
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn caret_blink_is_not_hidden_paint_work() {
+        let window = WindowId(1);
+        let field = NodeRef::new();
+        let mut tree = UiTree::new();
+        tree.mount_view(TextInput(
+            TextInputProps::builder().node_ref(field.clone()).build(),
+        ));
+        let mut runner = test_runner(tree);
+        let editor_factory = runner.text.editor_factory();
+        runner.tree.set_editor_factory(editor_factory);
+        runner
+            .tree
+            .handle()
+            .request_focus(field.id().expect("field is mounted"), true);
+        let mut platform = DeadlinePlatform::default();
+        let start = Instant::now();
+        let (_, changed) = runner.update_tree(&mut platform, window, start);
+        assert!(changed, "mounting and focusing are real work");
+        runner.finish_presented_frame(false);
+        platform.occluded = true;
+
+        let (_, changed) =
+            runner.update_tree(&mut platform, window, start + Duration::from_millis(500));
+        assert!(!changed, "a caret phase toggle is not real work");
+        let (_, paint) = runner.update_tree_for_redraw(
+            &mut platform,
+            window,
+            start + Duration::from_millis(1000),
+            true,
+        );
+        assert!(!paint, "caret blink does not paint a hidden window");
+        assert!(!runner.hidden_paint_pending);
     }
 
     fn frame_focus(

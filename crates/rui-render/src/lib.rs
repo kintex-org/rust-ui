@@ -284,6 +284,8 @@ pub struct WgpuRenderer {
     paint_textures: HashMap<rui_core::scene::SurfaceId, PaintedTexture>,
     offscreen: OffscreenPool,
     surfaces: HashMap<WindowId, WindowSurface>,
+    /// Replaced surfaces kept until their replacement has presented a frame.
+    parked: HashMap<WindowId, WindowSurface>,
     headless: Option<HeadlessTarget>,
     frame_index: u64,
     blur_pipelines: BlurPipelines,
@@ -448,6 +450,7 @@ impl WgpuRenderer {
             paint_textures: HashMap::new(),
             offscreen: OffscreenPool::default(),
             surfaces: HashMap::new(),
+            parked: HashMap::new(),
             headless: None,
             frame_index: 0,
             blur_pipelines,
@@ -769,8 +772,8 @@ impl WgpuRenderer {
     /// Returns whether the most recent [`Renderer::render`] call skipped the
     /// frame because no surface texture was acquired, and clears the flag.
     ///
-    /// A skipped frame presented nothing, so the application retries it after
-    /// a delay instead of requesting the next redraw immediately.
+    /// A skipped frame presented nothing. A visible window retries it after a
+    /// delay; a hidden window does not arm the render-retry backoff.
     ///
     /// # Example
     ///
@@ -3288,6 +3291,7 @@ impl WgpuRenderer {
     ) -> Result<Option<wgpu::SurfaceTexture>, RenderError> {
         let mut control = LiveSurfaceControl {
             surfaces: &mut self.surfaces,
+            parked: &mut self.parked,
             context: &self.context,
             window,
             handle,
@@ -3297,11 +3301,19 @@ impl WgpuRenderer {
         };
         drive_surface(&mut control)
     }
+
+    /// Drops a replaced surface after its replacement has presented a frame.
+    fn retire_parked_surface(&mut self, window: WindowId) {
+        if let Some(surface) = self.parked.remove(&window) {
+            surface.remove_platform_layer();
+        }
+    }
 }
 
 /// Surface control backed by the renderer's cached window surface.
 struct LiveSurfaceControl<'a> {
     surfaces: &'a mut HashMap<WindowId, WindowSurface>,
+    parked: &'a mut HashMap<WindowId, WindowSurface>,
     context: &'a GpuContext,
     window: WindowId,
     handle: &'a Arc<dyn WindowHandle>,
@@ -3327,7 +3339,9 @@ impl SurfaceControl for LiveSurfaceControl<'_> {
     }
 
     fn drop_surface(&mut self) {
-        self.surfaces.remove(&self.window);
+        if let Some(surface) = self.surfaces.remove(&self.window) {
+            surface.remove_platform_layer();
+        }
     }
 
     fn recreate(&mut self) -> Result<(), RenderError> {
@@ -3340,6 +3354,25 @@ impl SurfaceControl for LiveSurfaceControl<'_> {
         )?;
         self.surfaces.insert(self.window, surface);
         Ok(())
+    }
+
+    fn recreate_after_occluded(&mut self) -> Result<bool, RenderError> {
+        if self.parked.contains_key(&self.window) {
+            return Ok(false);
+        }
+        let Some(surface) = self.surfaces.remove(&self.window) else {
+            return Ok(false);
+        };
+        match self.recreate() {
+            Ok(()) => {
+                self.parked.insert(self.window, surface);
+                Ok(true)
+            }
+            Err(error) => {
+                self.surfaces.insert(self.window, surface);
+                Err(error)
+            }
+        }
     }
 }
 
@@ -3432,8 +3465,9 @@ impl Renderer for WgpuRenderer {
         let Ok(Some(frame)) = acquired else {
             self.flush_uploads();
             if matches!(acquired, Ok(None)) {
-                // The surface timeout skipped this frame; report it so the
-                // application retries instead of dropping the frame.
+                // Acquisition timed out or remained occluded after one surface
+                // replacement. Report the skip so the app applies its visible
+                // or hidden retry policy instead of dropping the frame.
                 self.frame_skipped = true;
             }
             return acquired.map(|_| ());
@@ -3460,6 +3494,7 @@ impl Renderer for WgpuRenderer {
         self.context.queue().submit([encoder.finish()]);
         self.context.queue().present(frame);
         self.frame_timings.submit = acquired_at.elapsed();
+        self.retire_parked_surface(target.window);
         Ok(())
     }
 
@@ -3474,7 +3509,10 @@ impl Renderer for WgpuRenderer {
     }
 
     fn window_closed(&mut self, window: WindowId) {
-        self.surfaces.remove(&window);
+        self.retire_parked_surface(window);
+        if let Some(surface) = self.surfaces.remove(&window) {
+            surface.remove_platform_layer();
+        }
         self.history.remove(&window);
     }
 }

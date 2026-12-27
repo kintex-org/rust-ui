@@ -74,10 +74,10 @@ impl FramePacing {
 /// Occlusion state of one window and the redraw requests held back while
 /// the window is occluded.
 ///
-/// Drawing an occluded window wastes GPU time, so redraw requests are held
-/// back until the window becomes visible again. A throttled delivery keeps
-/// apps that rely on continuous frames (for example `RUI_SMOKE_FRAMES` runs)
-/// making progress while occluded.
+/// Redraw requests of an occluded window are coalesced and delivered at most
+/// every 250 ms. This presents real changes without drawing infinite
+/// animations, and keeps apps that rely on continuous frames (for example
+/// `RUI_SMOKE_FRAMES` runs) making progress while occluded.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct OcclusionState {
     occluded: bool,
@@ -92,9 +92,8 @@ impl OcclusionState {
     }
 
     /// Records an occlusion change; returns `true` when the window shows again
-    /// and has to be redrawn. That does not depend on a held request: the app
-    /// asks for no animation frames while the window is hidden, so what is on
-    /// screen can be outdated without one.
+    /// and has to be redrawn. That does not depend on a held request, so the
+    /// current animation phase appears even after an idle hidden period.
     pub(crate) fn set_occluded(&mut self, occluded: bool) -> bool {
         let shows_again = self.occluded && !occluded;
         self.occluded = occluded;
@@ -510,6 +509,17 @@ mod tests {
         assert!(state.is_occluded());
         assert!(state.set_occluded(false));
         assert!(!state.is_occluded());
+    }
+
+    #[test]
+    fn occluded_request_burst_delivers_one_throttled_redraw() {
+        let mut state = OcclusionState::default();
+        state.set_occluded(true);
+        for _ in 0..20 {
+            assert!(!state.request_redraw());
+        }
+        assert!(state.deliver_throttled());
+        assert!(!state.deliver_throttled());
     }
 
     #[test]
