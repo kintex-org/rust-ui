@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.7.0](https://github.com/kintex-org/rust-ui/compare/0.6.0...0.7.0) (2026-12-28)
+
+
+### Features
+
+* **render:** reuse upload memory for streamed opaque images ([#44](https://github.com/kintex-org/rust-ui/issues/44)) ([56ecf51](https://github.com/kintex-org/rust-ui/commit/56ecf51faa269cc8bad7310e3b65775cb5e9f93c))
+
+
+### Performance Improvements
+
+* **core:** cache text shapings and make structure frames incremental ([#46](https://github.com/kintex-org/rust-ui/issues/46)) ([f9a276b](https://github.com/kintex-org/rust-ui/commit/f9a276ba4279595ed81a4b288f033ba94a76fea4))
+
 ## [0.6.0](https://github.com/kintex-org/rust-ui/compare/0.5.0...0.6.0) (2026-12-28)
 
 
