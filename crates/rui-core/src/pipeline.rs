@@ -2977,6 +2977,8 @@ fn resolve_style_tree(
     let Some(node) = tree.node(id) else {
         return;
     };
+    tree.style_resolve_visits
+        .set(tree.style_resolve_visits.get().wrapping_add(1));
     // Keep-alive branches hide through this flag: every node in an inactive
     // branch resolves to `display: none`, which removes the subtree from
     // layout, paint, hit testing, focus traversal, and the accessibility
@@ -3223,6 +3225,9 @@ impl LayoutSync<'_> {
     }
 
     fn sync_node_with(&mut self, id: NodeId, stretch: Option<Size>) -> Option<LayoutId> {
+        self.tree
+            .layout_sync_visits
+            .set(self.tree.layout_sync_visits.get().wrapping_add(1));
         let (measured, replaced, mut style, layout_dirty, style_dirty) = {
             let node = self.tree.node(id)?;
             if node.is_fragment() {

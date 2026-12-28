@@ -2343,6 +2343,8 @@ pub struct UiTree {
     /// Node visits while collecting subtree lists; a counter for tests that
     /// measure the collection cost, not part of the behavior.
     pub(crate) structure_scan_visits: Cell<u64>,
+    pub(crate) style_resolve_visits: Cell<u64>,
+    pub(crate) layout_sync_visits: Cell<u64>,
     /// Nodes that currently carry dirty state: a non-empty `dirty` flag set,
     /// `paint_subtree_dirty`, or `layout_style_dirty`. Every write to those
     /// fields maintains this list, so the frame pipeline can iterate it
@@ -2397,6 +2399,37 @@ impl Default for UiTree {
 }
 
 impl UiTree {
+    /// Returns how many nodes style resolution has visited, accumulated over
+    /// all frames. The per-frame delta measures how much of the tree a frame
+    /// restyled.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::tree::UiTree;
+    ///
+    /// let tree = UiTree::new();
+    /// assert_eq!(tree.style_resolve_visits(), 0);
+    /// ```
+    pub fn style_resolve_visits(&self) -> u64 {
+        self.style_resolve_visits.get()
+    }
+
+    /// Returns how many nodes layout synchronization has visited,
+    /// accumulated over all frames. The per-frame delta measures how much of
+    /// the tree a frame synchronized with the layout engine.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::tree::UiTree;
+    ///
+    /// let tree = UiTree::new();
+    /// assert_eq!(tree.layout_sync_visits(), 0);
+    /// ```
+    pub fn layout_sync_visits(&self) -> u64 {
+        self.layout_sync_visits.get()
+    }
     /// Creates an empty UI tree.
     ///
     /// ```rust
@@ -2458,6 +2491,8 @@ impl UiTree {
             scroll_revision: 0,
             structure_revision: 0,
             structure_scan_visits: Cell::new(0),
+            style_resolve_visits: Cell::new(0),
+            layout_sync_visits: Cell::new(0),
             dirty_nodes: FastSet::default(),
             canvas_nodes: FastSet::default(),
             sticky_node_count: 0,
