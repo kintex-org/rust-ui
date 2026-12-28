@@ -21,7 +21,7 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "zvariant is transitive via accesskit_unix -> zbus 5; successor in zbus 6, migration lies with accesskit/atspi" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names is transitive via accesskit_unix -> zbus 5; successor in zbus 6, migration lies with accesskit/atspi" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive is transitive via zvariant from accesskit_unix -> zbus 5; successor in zbus 6" },
-    { id = "RUSTSEC-2026-0724", reason = "zbus is transitive via accesskit_unix/atspi/ksni and required as ^5 by rui-platform; the advisory lists only zbus >= 6.9.0 as patched and does not list the 5.19.1 backport we lock, migration to zbus 6 lies with accesskit/atspi" },
+    { id = "RUSTSEC-2026-0724", reason = "zbus 5 is transitive via accesskit_unix/atspi/ksni and required as ^5 by rui-platform; the lock resolves to 5.19.1, whose release notes list the RUSTSEC-2026-0724 fix (backport of zbus PR #2251), but the advisory DB patches only >= 6.9.0, so the ignore stands until the chain moves to zbus 6; review by 2027-03-31" },
 ]
 
 [licenses]
