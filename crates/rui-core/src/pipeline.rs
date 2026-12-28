@@ -1096,32 +1096,40 @@ fn frame_root_inner(
 
         if !only_animations || pass > 1 {
             state.interaction = InteractionStyle::refresh(tree, &state.interaction, &snapshot);
-            #[cfg(test)]
+            #[cfg(debug_assertions)]
+            let style_before = debug_style_snapshot(tree, &subtree_ids);
+            #[cfg(debug_assertions)]
             let style_paths = if tree.force_full_pipeline {
                 subtree_set.as_ref().clone()
             } else {
                 style_dirty_paths(tree, &subtree_set)
             };
-            #[cfg(not(test))]
+            #[cfg(not(debug_assertions))]
             let style_paths = style_dirty_paths(tree, &subtree_set);
             let style_ctx = StyleCtx::new(&state.interaction, &snapshot, &style_paths);
             resolve_style_tree(tree, root, &root_inherited, false, false, false, &style_ctx);
+            #[cfg(debug_assertions)]
+            debug_check_style_paths(tree, &style_before, &style_paths);
         }
         if tree.clear_invalid_focus(&subtree_set) {
             snapshot.focused = tree.focus.focused().filter(|id| subtree_set.contains(id));
             snapshot.focus_visible = tree.focus.focus_visible();
             state.snapshot = Some(snapshot);
             state.interaction = InteractionStyle::refresh(tree, &state.interaction, &snapshot);
-            #[cfg(test)]
+            #[cfg(debug_assertions)]
+            let style_before = debug_style_snapshot(tree, &subtree_ids);
+            #[cfg(debug_assertions)]
             let style_paths = if tree.force_full_pipeline {
                 subtree_set.as_ref().clone()
             } else {
                 style_dirty_paths(tree, &subtree_set)
             };
-            #[cfg(not(test))]
+            #[cfg(not(debug_assertions))]
             let style_paths = style_dirty_paths(tree, &subtree_set);
             let style_ctx = StyleCtx::new(&state.interaction, &snapshot, &style_paths);
             resolve_style_tree(tree, root, &root_inherited, false, false, false, &style_ctx);
+            #[cfg(debug_assertions)]
+            debug_check_style_paths(tree, &style_before, &style_paths);
         }
         // Focus moves queued by `Switch` branch changes run once the branch
         // subtree has been style-resolved, so focus targets are chosen
@@ -1178,9 +1186,9 @@ fn frame_root_inner(
         if layout_dirty {
             let mut orphans = std::mem::take(&mut tree.pipeline.orphan_layout_removals);
             let root_is_fragment = tree.node(root).is_some_and(|node| node.is_fragment());
-            #[cfg(test)]
+            #[cfg(debug_assertions)]
             let force_full_pipeline = tree.force_full_pipeline;
-            #[cfg(not(test))]
+            #[cfg(not(debug_assertions))]
             let force_full_pipeline = false;
             let full_text_refresh = force_full_pipeline
                 || state.root_layout.is_none()
@@ -1197,12 +1205,14 @@ fn frame_root_inner(
                 && !has_orphans
                 && natural_skip.is_empty())
             .then(|| layout_dirty_paths(tree, &subtree_set));
+            #[cfg(debug_assertions)]
+            let sync_before = debug_layout_sync_snapshot(state);
             let root_layout_id = {
                 let mut sync = LayoutSync {
                     tree,
                     state,
                     engine: &mut *services.layout,
-                    layout_paths,
+                    layout_paths: layout_paths.as_ref(),
                 };
                 if root_is_fragment {
                     let children = sync.tree.effective_children(root);
@@ -1273,6 +1283,8 @@ fn frame_root_inner(
                 }
             };
             state.root_layout = Some(root_layout_id);
+            #[cfg(debug_assertions)]
+            debug_check_layout_sync_paths(tree, state, &sync_before, layout_paths.as_ref());
 
             let mut removals = Vec::new();
             removals.append(&mut state.pending_layout_removals);
@@ -2032,12 +2044,115 @@ fn debug_check_incremental_indexes(tree: &UiTree, state: &RootState, subtree_ids
     }
 }
 
+/// Captures the computed styles before a debug-build style pass so it can
+/// verify that dirty style paths cover every node whose style changes.
+#[cfg(debug_assertions)]
+fn debug_style_snapshot(tree: &UiTree, subtree_ids: &[NodeId]) -> Vec<(NodeId, Rc<ComputedStyle>)> {
+    subtree_ids
+        .iter()
+        .filter_map(|id| {
+            tree.node(*id)
+                .map(|node| (*id, Rc::clone(&node.computed_style)))
+        })
+        .collect()
+}
+
+/// Verifies in debug builds that a style change only happened on a dirty path
+/// or below an ancestor on one, matching full style resolution.
+#[cfg(debug_assertions)]
+fn debug_check_style_paths(
+    tree: &UiTree,
+    before: &[(NodeId, Rc<ComputedStyle>)],
+    style_paths: &FastSet<NodeId>,
+) {
+    for (id, previous) in before {
+        let Some(node) = tree.node(*id) else {
+            continue;
+        };
+        if Rc::ptr_eq(previous, &node.computed_style) {
+            continue;
+        }
+        let mut current = Some(*id);
+        let mut on_path = false;
+        while let Some(current_id) = current {
+            if style_paths.contains(&current_id) {
+                on_path = true;
+                break;
+            }
+            current = tree.node(current_id).and_then(|node| node.parent);
+        }
+        debug_assert!(
+            on_path,
+            "style resolution changed node {id:?} outside dirty paths"
+        );
+    }
+}
+
+/// Captures layout synchronization state before a debug-build layout pass.
+#[cfg(debug_assertions)]
+fn debug_layout_sync_snapshot(
+    state: &RootState,
+) -> Vec<(LayoutId, Rc<ComputedStyle>, Vec<LayoutId>)> {
+    state
+        .layout_states
+        .iter()
+        .map(|(id, node_state)| {
+            (
+                *id,
+                Rc::clone(&node_state.synced),
+                node_state.children.clone(),
+            )
+        })
+        .collect()
+}
+
+/// Verifies in debug builds that layout synchronization only changed nodes on
+/// dirty layout paths, matching full synchronization.
+#[cfg(debug_assertions)]
+fn debug_check_layout_sync_paths(
+    tree: &UiTree,
+    state: &RootState,
+    before: &[(LayoutId, Rc<ComputedStyle>, Vec<LayoutId>)],
+    layout_paths: Option<&FastSet<NodeId>>,
+) {
+    let Some(paths) = layout_paths else {
+        return;
+    };
+    for (layout_id, synced, children) in before {
+        if Some(*layout_id) == state.synthetic_root {
+            continue;
+        }
+        let Some(current) = state.layout_states.get(layout_id) else {
+            continue;
+        };
+        if Rc::ptr_eq(synced, &current.synced) && *children == current.children {
+            continue;
+        }
+        let Some(&node_id) = state.layout_nodes.get(layout_id) else {
+            continue;
+        };
+        let mut current_node = Some(node_id);
+        let mut on_path = false;
+        while let Some(id) = current_node {
+            if paths.contains(&id) {
+                on_path = true;
+                break;
+            }
+            current_node = tree.node(id).and_then(|node| node.parent);
+        }
+        debug_assert!(
+            on_path,
+            "layout sync changed node {node_id:?} outside dirty paths"
+        );
+    }
+}
+
 /// Returns the document-ordered nodes that can need motion processing. The
 /// empty fast path avoids a whole-subtree scan for ordinary static trees.
 /// Candidates retain document order; live nodes that stop declaring motion
 /// stay indexed conservatively.
 fn motion_candidate_ids(tree: &UiTree, state: &RootState, subtree_ids: &[NodeId]) -> Vec<NodeId> {
-    #[cfg(test)]
+    #[cfg(debug_assertions)]
     if tree.force_full_pipeline {
         return subtree_ids.to_vec();
     }
@@ -3599,7 +3714,7 @@ struct LayoutSync<'a> {
     state: &'a mut RootState,
     engine: &'a mut dyn LayoutEngine,
     /// `None` retains the full sync path for environment and cleanup work.
-    layout_paths: Option<FastSet<NodeId>>,
+    layout_paths: Option<&'a FastSet<NodeId>>,
 }
 
 impl LayoutSync<'_> {
@@ -3613,7 +3728,7 @@ impl LayoutSync<'_> {
     }
 
     fn sync_node_with(&mut self, id: NodeId, stretch: Option<Size>) -> Option<LayoutId> {
-        if let Some(paths) = &self.layout_paths
+        if let Some(paths) = self.layout_paths
             && !paths.contains(&id)
         {
             return self.state.layout_ids.get(&id).copied();

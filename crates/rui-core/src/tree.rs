@@ -2364,8 +2364,9 @@ pub struct UiTree {
     /// Nodes that have ever declared motion or a shared-element identifier.
     /// Membership is conservative; removed nodes are dropped on disposal.
     pub(crate) motion_nodes: FastSet<NodeId>,
-    /// Forces the original full frame passes in dual-tree equivalence tests.
-    #[cfg(test)]
+    /// Forces the original full frame passes in debug builds for equivalence
+    /// checks and dual-tree tests.
+    #[cfg(debug_assertions)]
     pub(crate) force_full_pipeline: bool,
     /// Number of nodes whose computed position is `sticky`. Zero lets the
     /// frame pipeline skip the sticky positioning pass entirely.
@@ -2513,7 +2514,7 @@ impl UiTree {
             fragment_nodes: FastSet::default(),
             scrolled_nodes: FastSet::default(),
             motion_nodes: FastSet::default(),
-            #[cfg(test)]
+            #[cfg(debug_assertions)]
             force_full_pipeline: false,
             sticky_node_count: 0,
             hit_test_visits: Cell::new(0),
@@ -6638,7 +6639,7 @@ impl UiTree {
     /// layout, and the offset is clamped once the constrained layout ran.
     pub(crate) fn clamp_all_scroll_offsets(&mut self) {
         let skip = self.content_subtree_set(&self.natural_measuring_content());
-        #[cfg(test)]
+        #[cfg(debug_assertions)]
         let ids: Vec<NodeId> = if self.force_full_pipeline {
             self.nodes
                 .iter()
@@ -6649,7 +6650,7 @@ impl UiTree {
         } else {
             self.scrolled_nodes.iter().copied().collect()
         };
-        #[cfg(not(test))]
+        #[cfg(not(debug_assertions))]
         let ids: Vec<NodeId> = self.scrolled_nodes.iter().copied().collect();
         for id in ids {
             if skip.contains(&id) {
