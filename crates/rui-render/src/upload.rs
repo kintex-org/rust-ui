@@ -45,7 +45,9 @@ struct Prepared {
 }
 
 struct Shared {
-    /// Mapped buffers, the most recently returned last.
+    /// Mapped buffers, the most recently returned last. A buffer only gets here
+    /// once it is mapped, and wgpu maps it only after the GPU has finished
+    /// reading it, so every buffer in this list is idle.
     free: Vec<Staging>,
     prepared: Vec<Prepared>,
     /// Buffers being written or read by the GPU.
@@ -97,7 +99,8 @@ fn stride(width: u32) -> usize {
 }
 
 /// Writes tightly packed pixels to a mapped buffer. Returns false when the
-/// buffer cannot be written, for example after a device loss.
+/// buffer is not mapped, for example after a device loss, so memory the GPU
+/// still reads is never written.
 fn write_pixels(buffer: &Buffer, width: u32, pixels: &[u8], premultiply: bool) -> bool {
     let Ok(mut mapped) = buffer.get_mapped_range_mut(..) else {
         return false;
@@ -345,6 +348,8 @@ impl ImageUploader {
             (shared.sender.clone(), shared.frame)
         };
         let returned = buffer.clone();
+        // The callback reports success only after this submission has finished
+        // on the GPU and the buffer is mapped again.
         encoder.map_buffer_on_submit(&buffer, MapMode::Write, .., move |result| {
             // The receiver is gone once the renderer and all handles are dropped.
             let _ = sender.send(result.ok().map(|()| Staging {
@@ -359,5 +364,28 @@ impl ImageUploader {
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.lock().len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_buffer_that_is_not_mapped_is_never_written() {
+        let Ok(context) = crate::GpuContext::new() else {
+            return;
+        };
+        let pixels = [255; 64 * 4];
+        let buffer = context.device().create_buffer(&BufferDescriptor {
+            label: None,
+            size: pixels.len() as u64,
+            usage: BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        });
+        assert!(write_pixels(&buffer, 64, &pixels, false));
+        // The GPU owns the buffer from here on.
+        buffer.unmap();
+        assert!(!write_pixels(&buffer, 64, &pixels, false));
     }
 }

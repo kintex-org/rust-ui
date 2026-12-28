@@ -1238,11 +1238,16 @@ impl WgpuRenderer {
         let pixels = &source.data[..expected];
         let premultiply = !source.is_opaque();
         // Reuse the texture and bind group of a dead image of the same size
-        // that this frame did not draw. Queue writes run in order with
-        // submits, and a dead image cannot be drawn again, so overwriting its
-        // texture is safe. This keeps a stream of same-size images (video
-        // frames) at a small set of rotating textures instead of allocating
-        // one per frame.
+        // that this frame did not draw. This keeps a stream of same-size images
+        // (video frames) at a small set of rotating textures instead of
+        // allocating one per frame.
+        //
+        // Overwriting the texture is safe because no unsubmitted command reads
+        // it: every render call plans, records, and submits its frame before it
+        // returns, so earlier frames are already submitted and run before this
+        // upload. `take_unused` skips what the current frame drew, and a dead
+        // image cannot be drawn later in it.
+        debug_assert_eq!(frame, self.frame_index, "uploads belong to this frame");
         let width = source.width;
         let height = source.height;
         let reused = self.images.take_unused(frame, |entry| {
