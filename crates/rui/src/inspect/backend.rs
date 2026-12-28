@@ -556,11 +556,7 @@ fn crop_image(image: &Image, rect: CoreRect, scale: f32) -> Result<Image, Backen
         let end = start + (width * 4) as usize;
         data.extend_from_slice(&image.data[start..end]);
     }
-    Ok(Image {
-        width,
-        height,
-        data,
-    })
+    Ok(Image::new(width, height, data))
 }
 
 /// Merges a frame's accessibility update into a pending flush for the
@@ -1540,11 +1536,7 @@ mod tests {
 
     #[test]
     fn crop_image_extracts_the_scaled_element_rect() {
-        let image = Image {
-            width: 4,
-            height: 4,
-            data: (0..4 * 4 * 4).collect(),
-        };
+        let image = Image::new(4, 4, (0..4 * 4 * 4).collect());
         // Logical rect (0.5, 0.5, 1.0, 1.0) at scale 2 covers physical
         // pixels (1, 1) to (3, 3): a 2x2 crop starting at byte 20.
         let rect = CoreRect::new(0.5, 0.5, 1.0, 1.0);
@@ -1560,11 +1552,7 @@ mod tests {
 
     #[test]
     fn crop_image_rejects_empty_bounds() {
-        let image = Image {
-            width: 2,
-            height: 2,
-            data: vec![0; 2 * 2 * 4],
-        };
+        let image = Image::new(2, 2, vec![0; 2 * 2 * 4]);
         let outside = CoreRect::new(10.0, 10.0, 1.0, 1.0);
         assert!(crop_image(&image, outside, 1.0).is_err());
     }

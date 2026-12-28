@@ -328,7 +328,9 @@ pub trait View: 'static {
   `ImageSrc` is a path/inline SVG string, decoded RGBA (`Image` or `Arc<Image>`,
   including clipboard images), or encoded image bytes (`Arc<[u8]>`,
   `EncodedImage`); `From` conversions and existing string/reactive string callers
-  keep compiling. Content identity is computed
+  keep compiling. `Image::new_opaque` marks pixels the creator promises are
+  fully opaque, so the renderer uploads them without a copy or premultiply
+  pass; `Image::new` keeps the alpha path. Content identity is computed
   once for bytes (content hash) and is pointer-based for RGBA, so repeated
   frames do not hash pixels. Methods: `class(IntoProp<Class>)`,
   `class_if(IntoProp<bool>, IntoProp<Class>)`, `style` (`InlineStyle` closure),
@@ -807,7 +809,20 @@ logical to physical pixels, and `capture` again yields straight-alpha RGBA8.
 Image and color glyph textures are uploaded premultiplied (straight-alpha
 `scene::Image` pixels and backend color bitmaps are converted at upload) and
 sampled directly, so bilinear filtering blends color and coverage together
-instead of producing dark fringes at transparent edges.
+instead of producing dark fringes at transparent edges. An image created with
+`Image::new_opaque` skips the copy and the premultiply pass: its pixels are
+written to the texture directly. The JPEG, WebP, and PNG decoders set the
+opaque promise themselves when the source has no alpha channel. A new image
+also takes over the texture of a dead same-size image that the current frame
+did not draw, so a stream of same-size frames (video) rotates a small set of
+textures instead of allocating one per frame.
+From the first such takeover on, images of at least 256 KiB are written into
+staging buffers that stay mapped and are reused (`upload.rs`), instead of the
+new buffer that `Queue::write_texture` allocates per call. The pool owns at most
+four buffers and releases those unused for 120 frames, or when a window closes.
+`WgpuRenderer::image_uploader` returns a `Send` handle to the same buffers:
+`ImageUploader::prepare` fills one on the calling thread, and the renderer then
+only records the GPU copy. Images that were not prepared upload as before.
 Glyph atlases grow up to `max_texture_dimension_2d` and then add further pages;
 before growing a page beyond 2048 pixels or adding a new page, they remove
 glyphs that have been unused for at least 120 frames, repack the page and also limit

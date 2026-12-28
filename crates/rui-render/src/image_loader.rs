@@ -269,13 +269,26 @@ fn decode_bytes(data: &[u8]) -> ImageLoadResult {
 }
 
 /// Decodes PNG bytes into straight-alpha RGBA8 pixels.
+///
+/// tiny-skia always decodes to RGBA8 and drops the source color type, so the
+/// alpha channel is scanned once here, on the decode thread, to set the opaque
+/// promise. The upload path never scans pixels.
 fn decode_png(data: &[u8]) -> ImageLoadResult {
     let decoded = catch_unwind(AssertUnwindSafe(|| {
         tiny_skia::Pixmap::decode_png(data).map(|pixmap| {
             let width = pixmap.width();
             let height = pixmap.height();
             let pixels = pixmap.take_demultiplied();
-            Image::new(width, height, pixels)
+            if pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[3] == 255)
+            {
+                Image::new_opaque(width, height, pixels)
+            } else {
+                Image::new(width, height, pixels)
+            }
         })
     }));
     match decoded {
@@ -290,6 +303,10 @@ fn decode_png(data: &[u8]) -> ImageLoadResult {
 }
 
 /// Decodes JPEG or WebP bytes with the `image` crate and applies EXIF orientation.
+///
+/// The decoded color type is read before `into_rgba8` consumes the decoder; a
+/// source without an alpha channel always yields alpha 255, so the image is
+/// created with the opaque promise.
 fn decode_with_image(data: &[u8], format: ImageFormat) -> ImageLoadResult {
     let decoded = catch_unwind(AssertUnwindSafe(|| -> Option<Image> {
         let reader = image::ImageReader::with_format(Cursor::new(data), format);
@@ -299,6 +316,7 @@ fn decode_with_image(data: &[u8], format: ImageFormat) -> ImageLoadResult {
             return None;
         }
         let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+        let opaque = !decoder.color_type().has_alpha();
         let mut dynamic = image::DynamicImage::from_decoder(decoder).ok()?;
         dynamic.apply_orientation(orientation);
         let rgba = dynamic.into_rgba8();
@@ -310,7 +328,11 @@ fn decode_with_image(data: &[u8], format: ImageFormat) -> ImageLoadResult {
         if pixels.len() != width as usize * height as usize * 4 {
             return None;
         }
-        Some(Image::new(width, height, pixels))
+        Some(if opaque {
+            Image::new_opaque(width, height, pixels)
+        } else {
+            Image::new(width, height, pixels)
+        })
     }));
     match decoded {
         Ok(Some(image)) => ImageLoadResult::Loaded(Arc::new(image)),
@@ -1643,6 +1665,78 @@ mod tests {
                 assert_eq!(image.data[7], 255);
             }
             _ => panic!("alpha webp should decode"),
+        }
+    }
+
+    /// Encodes premultiplied pixels as PNG bytes with tiny-skia.
+    fn encode_png_premultiplied(width: u32, height: u32, pixels: &[[u8; 4]]) -> Vec<u8> {
+        let mut data = Vec::with_capacity(pixels.len() * 4);
+        for pixel in pixels {
+            data.extend_from_slice(pixel);
+        }
+        let size = tiny_skia::IntSize::from_wh(width, height).expect("valid size");
+        let pixmap = tiny_skia::Pixmap::from_vec(data, size).expect("valid pixmap");
+        pixmap.encode_png().expect("encode png")
+    }
+
+    /// Encodes RGB pixels (no alpha) as WebP bytes with the `image` crate.
+    fn encode_webp_rgb(width: u32, height: u32, pixels: &[[u8; 3]]) -> Vec<u8> {
+        let mut data = Vec::with_capacity(pixels.len() * 3);
+        for pixel in pixels {
+            data.extend_from_slice(pixel);
+        }
+        let image = image::RgbImage::from_raw(width, height, data).expect("valid image");
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(image)
+            .write_to(&mut Cursor::new(&mut bytes), ImageFormat::WebP)
+            .expect("encode webp");
+        bytes
+    }
+
+    #[test]
+    fn jpeg_reports_opaque() {
+        let jpeg = encode_jpeg(2, 1, &[[255, 0, 0, 255], [0, 255, 0, 255]]);
+        let mut loader = sync_loader();
+        let outcome = loader.load_encoded(&EncodedImage::new(jpeg), 1, Instant::now());
+        match outcome {
+            ImageLoadOutcome::Loaded(ImageLoadResult::Loaded(image)) => {
+                assert!(image.is_opaque(), "jpeg has no alpha channel");
+            }
+            _ => panic!("jpeg should decode"),
+        }
+    }
+
+    #[test]
+    fn opaque_png_and_webp_report_opaque() {
+        // Alpha 255: premultiplied and straight pixels are identical.
+        let png = encode_png_premultiplied(2, 1, &[[255, 0, 0, 255], [0, 255, 0, 255]]);
+        let webp = encode_webp_rgb(2, 1, &[[255, 0, 0], [0, 255, 0]]);
+        for (name, bytes) in [("png", png), ("webp", webp)] {
+            let mut loader = sync_loader();
+            let outcome = loader.load_encoded(&EncodedImage::new(bytes), 1, Instant::now());
+            match outcome {
+                ImageLoadOutcome::Loaded(ImageLoadResult::Loaded(image)) => {
+                    assert!(image.is_opaque(), "{name} without alpha reports opaque");
+                }
+                _ => panic!("{name} should decode"),
+            }
+        }
+    }
+
+    #[test]
+    fn alpha_png_and_webp_do_not_report_opaque() {
+        // Premultiplied [128, 0, 0, 128] demultiplies to straight [255, 0, 0, 128].
+        let png = encode_png_premultiplied(2, 1, &[[128, 0, 0, 128], [0, 0, 255, 255]]);
+        let webp = encode_webp(2, 1, &[[255, 0, 0, 128], [0, 0, 255, 255]]);
+        for (name, bytes) in [("png", png), ("webp", webp)] {
+            let mut loader = sync_loader();
+            let outcome = loader.load_encoded(&EncodedImage::new(bytes), 1, Instant::now());
+            match outcome {
+                ImageLoadOutcome::Loaded(ImageLoadResult::Loaded(image)) => {
+                    assert!(!image.is_opaque(), "{name} with alpha is not opaque");
+                }
+                _ => panic!("{name} should decode"),
+            }
         }
     }
 

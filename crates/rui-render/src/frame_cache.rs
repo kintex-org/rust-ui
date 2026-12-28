@@ -78,6 +78,26 @@ impl<K: Copy + Eq + Hash, V> FrameCache<K, V> {
         });
     }
 
+    /// Removes and returns one value not drawn in `frame` that matches `pred`,
+    /// giving its bytes back to the budget.
+    ///
+    /// Used to reuse a cached GPU resource (for example an image texture) for
+    /// a new value of the same kind instead of allocating a fresh one.
+    pub(crate) fn take_unused(
+        &mut self,
+        frame: u64,
+        mut pred: impl FnMut(&V) -> bool,
+    ) -> Option<V> {
+        let key = self
+            .entries
+            .iter()
+            .find(|(_, entry)| entry.last_used < frame && pred(&entry.value))
+            .map(|(key, _)| *key)?;
+        let entry = self.entries.remove(&key)?;
+        self.bytes -= entry.bytes;
+        Some(entry.value)
+    }
+
     /// Evicts the least recently drawn values until the budget holds, except
     /// those drawn since `frame`.
     pub(crate) fn evict_before(&mut self, frame: u64) {
@@ -174,5 +194,25 @@ mod tests {
         assert_eq!((cache.len(), cache.bytes()), (1, 10));
         cache.remove(&2);
         assert_eq!((cache.len(), cache.bytes()), (0, 0));
+    }
+
+    #[test]
+    fn take_unused_removes_a_matching_value_not_drawn_in_the_frame() {
+        let mut cache = FrameCache::new(1000);
+        cache.insert(1, 10, 100, 1);
+        cache.insert(2, 20, 200, 1);
+        cache.insert(3, 30, 300, 2);
+        // Drawn in the current frame: not taken even though it matches.
+        assert_eq!(cache.take_unused(2, |value| *value == 30), None);
+        assert_eq!(cache.len(), 3);
+        // Not drawn in the current frame and matching: taken, bytes returned.
+        assert_eq!(cache.take_unused(2, |value| *value == 20), Some(20));
+        assert_eq!((cache.len(), cache.bytes()), (2, 400));
+        // No match left: nothing is taken.
+        assert_eq!(cache.take_unused(2, |value| *value == 99), None);
+        assert_eq!((cache.len(), cache.bytes()), (2, 400));
+        // The remaining unused value can still be taken.
+        assert_eq!(cache.take_unused(2, |value| *value == 10), Some(10));
+        assert_eq!((cache.len(), cache.bytes()), (1, 300));
     }
 }
