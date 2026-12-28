@@ -269,6 +269,7 @@ impl RootState {
                 self.pending_layout_removals.push(layout_id);
             }
             self.text_layouts.remove(id);
+            self.text_touched.remove(id);
             self.rich_geometry.remove(id);
             self.highlights.remove(id);
             self.canvas.remove(id);
@@ -302,6 +303,8 @@ pub(crate) struct RootState {
     root_layout: Option<LayoutId>,
     synthetic_root: Option<LayoutId>,
     text_layouts: FastMap<NodeId, CachedText>,
+    /// Text nodes whose sized variants were touched during this frame.
+    text_touched: FastSet<NodeId>,
     rich_geometry: FastMap<NodeId, CachedRichGeometry>,
     canvas: FastMap<NodeId, CachedCanvas>,
     /// Last (content size, border-box size, scale bits) notified to each
@@ -365,19 +368,149 @@ struct LayoutNodeState {
     children: Vec<LayoutId>,
 }
 
+struct CachedTextVariant {
+    key: TextLayoutKey,
+    size: Size,
+    layout: Option<Rc<dyn TextLayout>>,
+}
+
 struct CachedText {
+    /// The explicitly selected final layout used by paint and geometry.
     key: TextLayoutKey,
     size: Size,
     layout: Option<Rc<dyn TextLayout>>,
     /// Source text node of each span, in document order (empty for non-rich
     /// text nodes and editor placeholders).
     span_nodes: Vec<NodeId>,
+    /// Sized results retained while layout tries different sizing modes.
+    variants: Vec<CachedTextVariant>,
+    /// Last definite width requested, retained when trimming between frames.
+    last_definite_width: Option<f32>,
+}
+
+/// Compares the paragraph settings that share sized variants. Overflow is
+/// excluded because min-content measurement forces `Clip` while the final
+/// painted width may use ellipsis; the full variant key still distinguishes
+/// those layouts.
+fn same_paragraph_content(a: &ParagraphStyle, b: &ParagraphStyle) -> bool {
+    a.align == b.align
+        && a.max_lines == b.max_lines
+        && a.line_height == b.line_height
+        && a.white_space == b.white_space
+        && a.tabular_numbers == b.tabular_numbers
+}
+
+/// Compares the content and paragraph settings that share sized variants.
+fn same_text_content(a: &TextLayoutKey, b: &TextLayoutKey) -> bool {
+    a.spans == b.spans && a.scale == b.scale && same_paragraph_content(&a.paragraph, &b.paragraph)
+}
+
+impl CachedText {
+    fn new(
+        key: TextLayoutKey,
+        size: Size,
+        layout: Option<Rc<dyn TextLayout>>,
+        span_nodes: Vec<NodeId>,
+    ) -> Self {
+        let last_definite_width = key.max_width;
+        let variant = CachedTextVariant {
+            key: key.clone(),
+            size,
+            layout: layout.clone(),
+        };
+        Self {
+            key,
+            size,
+            layout,
+            span_nodes,
+            variants: vec![variant],
+            last_definite_width,
+        }
+    }
+
+    /// Whether a request belongs to this cache generation. Full paragraph
+    /// settings remain part of each variant key.
+    fn same_content(&self, key: &TextLayoutKey) -> bool {
+        same_text_content(&self.key, key)
+    }
+
+    fn find(&self, key: &TextLayoutKey) -> Option<&CachedTextVariant> {
+        self.variants.iter().find(|variant| variant.key == *key)
+    }
+
+    fn note_width(&mut self, width: Option<f32>) {
+        if width.is_some() {
+            self.last_definite_width = width;
+        }
+    }
+
+    fn insert_variant(
+        &mut self,
+        key: TextLayoutKey,
+        size: Size,
+        layout: Option<Rc<dyn TextLayout>>,
+    ) {
+        self.note_width(key.max_width);
+        if let Some(existing) = self.variants.iter_mut().find(|variant| variant.key == key) {
+            existing.size = size;
+            existing.layout = layout.clone();
+            if self.key == key {
+                self.size = size;
+                self.layout = layout;
+            }
+            return;
+        }
+        self.variants.push(CachedTextVariant { key, size, layout });
+    }
+
+    /// Selects the layout that paint, selection, and rich geometry must read.
+    fn activate(&mut self, key: &TextLayoutKey) -> bool {
+        let Some((key, size, layout)) = self
+            .find(key)
+            .map(|variant| (variant.key.clone(), variant.size, variant.layout.clone()))
+        else {
+            return false;
+        };
+        self.note_width(key.max_width);
+        self.key = key;
+        self.size = size;
+        self.layout = layout;
+        true
+    }
+
+    /// Keeps the intrinsic sizes, the last definite width, and the active
+    /// painted layout. No variants are evicted while a frame is running.
+    fn trim(&mut self) {
+        let paragraph = self.key.paragraph.clone();
+        let last_definite = self.last_definite_width;
+        self.variants.retain(|variant| {
+            same_paragraph_content(&paragraph, &variant.key.paragraph)
+                && (variant.key.max_width.is_none()
+                    || variant.key.max_width == Some(0.0)
+                    || (last_definite.is_some() && variant.key.max_width == last_definite))
+        });
+        if self.variants.is_empty() {
+            self.variants.push(CachedTextVariant {
+                key: self.key.clone(),
+                size: self.size,
+                layout: self.layout.clone(),
+            });
+        }
+    }
+}
+
+fn trim_text_layouts(state: &mut RootState) {
+    for id in state.text_touched.drain() {
+        if let Some(cached) = state.text_layouts.get_mut(&id) {
+            cached.trim();
+        }
+    }
 }
 
 /// Boxes of the inline nodes of one rich text, relative to its content origin.
 ///
-/// Kept apart from [`CachedText`], which measuring replaces for every width
-/// the layout engine tries.
+/// Kept apart from [`CachedText`], which stores several sized results while
+/// the layout engine tries different widths.
 struct CachedRichGeometry {
     /// Layout the boxes were computed from. Holding it keeps the pointer
     /// comparison valid.
@@ -745,6 +878,7 @@ fn frame_root_inner(
     scale: f32,
     now: Instant,
 ) -> FrameOutput {
+    trim_text_layouts(state);
     // The node list of a root only changes when the tree structure changes,
     // so it is cached per root and rebuilt solely at a new revision. A fresh
     // root state has an empty list, which never matches a live root.
@@ -907,6 +1041,7 @@ fn frame_root_inner(
         {
             debug_check_subtree_cache(tree, root, subtree_ids.as_slice());
             debug_check_dirty_list(tree);
+            debug_check_incremental_indexes(tree, state, subtree_ids.as_slice());
         }
         return FrameOutput {
             changed: false,
@@ -961,7 +1096,15 @@ fn frame_root_inner(
 
         if !only_animations || pass > 1 {
             state.interaction = InteractionStyle::refresh(tree, &state.interaction, &snapshot);
-            let style_ctx = StyleCtx::new(&state.interaction, &snapshot);
+            #[cfg(test)]
+            let style_paths = if tree.force_full_pipeline {
+                subtree_set.as_ref().clone()
+            } else {
+                style_dirty_paths(tree, &subtree_set)
+            };
+            #[cfg(not(test))]
+            let style_paths = style_dirty_paths(tree, &subtree_set);
+            let style_ctx = StyleCtx::new(&state.interaction, &snapshot, &style_paths);
             resolve_style_tree(tree, root, &root_inherited, false, false, false, &style_ctx);
         }
         if tree.clear_invalid_focus(&subtree_set) {
@@ -969,7 +1112,15 @@ fn frame_root_inner(
             snapshot.focus_visible = tree.focus.focus_visible();
             state.snapshot = Some(snapshot);
             state.interaction = InteractionStyle::refresh(tree, &state.interaction, &snapshot);
-            let style_ctx = StyleCtx::new(&state.interaction, &snapshot);
+            #[cfg(test)]
+            let style_paths = if tree.force_full_pipeline {
+                subtree_set.as_ref().clone()
+            } else {
+                style_dirty_paths(tree, &subtree_set)
+            };
+            #[cfg(not(test))]
+            let style_paths = style_dirty_paths(tree, &subtree_set);
+            let style_ctx = StyleCtx::new(&state.interaction, &snapshot, &style_paths);
             resolve_style_tree(tree, root, &root_inherited, false, false, false, &style_ctx);
         }
         // Focus moves queued by `Switch` branch changes run once the branch
@@ -996,14 +1147,9 @@ fn frame_root_inner(
         }
 
         if pass == 1 {
-            let (wakeup, settled) = step_animations(
-                tree,
-                state,
-                &subtree_ids,
-                &subtree_set,
-                only_animations,
-                now,
-            );
+            let motion_ids = motion_candidate_ids(tree, state, &subtree_ids);
+            let (wakeup, settled) =
+                step_animations(tree, state, &motion_ids, &subtree_set, only_animations, now);
             anim_wakeup = wakeup;
             transform_settled = settled;
             presence_warmup_cleared = process_presence_exits(tree, state, now);
@@ -1032,11 +1178,31 @@ fn frame_root_inner(
         if layout_dirty {
             let mut orphans = std::mem::take(&mut tree.pipeline.orphan_layout_removals);
             let root_is_fragment = tree.node(root).is_some_and(|node| node.is_fragment());
+            #[cfg(test)]
+            let force_full_pipeline = tree.force_full_pipeline;
+            #[cfg(not(test))]
+            let force_full_pipeline = false;
+            let full_text_refresh = force_full_pipeline
+                || state.root_layout.is_none()
+                || state.last_size != Some(size)
+                || state.last_scale != Some(scale)
+                || !state.pending_layout_removals.is_empty()
+                || has_orphans
+                || !natural_skip.is_empty();
+            let layout_paths = (!force_full_pipeline
+                && state.root_layout.is_some()
+                && state.last_size == Some(size)
+                && state.last_scale == Some(scale)
+                && state.pending_layout_removals.is_empty()
+                && !has_orphans
+                && natural_skip.is_empty())
+            .then(|| layout_dirty_paths(tree, &subtree_set));
             let root_layout_id = {
                 let mut sync = LayoutSync {
                     tree,
                     state,
                     engine: &mut *services.layout,
+                    layout_paths,
                 };
                 if root_is_fragment {
                     let children = sync.tree.effective_children(root);
@@ -1122,10 +1288,19 @@ fn frame_root_inner(
                 let tree_ref: &UiTree = tree;
                 let layout_nodes = &state.layout_nodes;
                 let text_layouts = &mut state.text_layouts;
+                let text_touched = &mut state.text_touched;
                 let text: &mut dyn TextSystem = &mut *services.text;
                 let layout: &mut dyn LayoutEngine = &mut *services.layout;
                 layout.compute(root_layout_id, size, scale, &mut |input| {
-                    measure_node(tree_ref, layout_nodes, text_layouts, text, input, scale)
+                    measure_node(
+                        tree_ref,
+                        layout_nodes,
+                        text_layouts,
+                        text_touched,
+                        text,
+                        input,
+                        scale,
+                    )
                 })
             };
 
@@ -1168,20 +1343,61 @@ fn frame_root_inner(
                     parts_changed.push(node_id);
                 }
             }
-            for id in bounds_changed {
+            let mut scroll_seeds = vec![root];
+            scroll_seeds.extend(bounds_changed.iter().copied());
+            scroll_seeds.extend(parts_changed.iter().copied());
+            for id in bounds_changed.iter().copied() {
                 tree.mark_node_dirty(id, DirtyFlags::PAINT | DirtyFlags::ACCESS);
             }
-            for id in parts_changed {
+            for id in parts_changed.iter().copied() {
                 tree.mark_node_dirty(id, DirtyFlags::PAINT);
             }
-            refresh_text_layouts(tree, state, services.text, &boxes, scale, &natural_skip);
+            // Only nodes carrying dirty state can hold these flags, so the
+            // dirty list replaces the walk over the whole subtree.
+            let layout_dirty_nodes: Vec<NodeId> = tree
+                .dirty_nodes
+                .iter()
+                .filter(|id| subtree_set.contains(*id))
+                .copied()
+                .collect();
+            let mut text_candidates: FastSet<NodeId> = bounds_changed
+                .iter()
+                .chain(parts_changed.iter())
+                .copied()
+                .collect();
+            text_candidates.extend(layout_dirty_nodes.iter().copied().filter(|id| {
+                tree.node(*id).is_some_and(|node| {
+                    node.layout_style_dirty
+                        || node
+                            .dirty
+                            .intersects(DirtyFlags::LAYOUT | DirtyFlags::CHILDREN)
+                })
+            }));
+            let text_changes = refresh_text_layouts(
+                tree,
+                state,
+                services.text,
+                &boxes,
+                scale,
+                TextRefreshScope {
+                    skip: &natural_skip,
+                    candidates: &text_candidates,
+                    full: full_text_refresh,
+                },
+            );
+            scroll_seeds.extend(text_changes);
 
             let mut fragment_changes = Vec::new();
-            for id in subtree_ids.iter().rev().copied() {
+            let mut fragments: Vec<NodeId> = tree
+                .fragment_nodes
+                .iter()
+                .copied()
+                .filter(|id| subtree_set.contains(id))
+                .collect();
+            // Children must compute their union before their fragment parent.
+            fragments.sort_by_key(|id| std::cmp::Reverse(node_depth(tree, *id)));
+            for id in fragments {
                 if natural_skip.contains(&id) {
-                    continue;
-                }
-                if !tree.node(id).is_some_and(|node| node.is_fragment()) {
                     continue;
                 }
                 let children = tree
@@ -1219,17 +1435,18 @@ fn frame_root_inner(
                     fragment_changes.push(id);
                 }
             }
-            for id in fragment_changes {
+            for id in fragment_changes.iter().copied() {
                 tree.mark_node_dirty(id, DirtyFlags::PAINT | DirtyFlags::ACCESS);
             }
-            // Only nodes carrying dirty state can hold these flags, so the
-            // dirty list replaces the walk over the whole subtree.
-            let layout_dirty_nodes: Vec<NodeId> = tree
-                .dirty_nodes
-                .iter()
-                .filter(|id| subtree_set.contains(*id))
-                .copied()
-                .collect();
+            scroll_seeds.extend(fragment_changes.iter().copied());
+            scroll_seeds.extend(layout_dirty_nodes.iter().copied().filter(|id| {
+                tree.node(*id).is_some_and(|node| {
+                    node.layout_style_dirty
+                        || node
+                            .dirty
+                            .intersects(DirtyFlags::LAYOUT | DirtyFlags::CHILDREN)
+                })
+            }));
             for id in layout_dirty_nodes {
                 tree.remove_dirty_flags(id, DirtyFlags::LAYOUT | DirtyFlags::CHILDREN);
                 tree.set_layout_style_dirty(id, false);
@@ -1237,9 +1454,52 @@ fn frame_root_inner(
             state.last_size = Some(size);
             state.last_scale = Some(scale);
             // Compute scrollable content sizes bottom-up (children before parents)
-            // so each node's cached extent reflects the latest layout.
-            for id in subtree_ids.iter().rev().copied() {
-                tree.compute_scroll_content_size(id);
+            // so each node's cached extent reflects the latest layout. Small
+            // change sets visit only affected nodes and their ancestors; large
+            // changes retain the simple full reverse-document-order walk.
+            let mut scroll_dirty = FastSet::default();
+            for id in scroll_seeds {
+                if subtree_set.contains(&id) {
+                    add_scroll_ancestors(tree, &subtree_set, id, &mut scroll_dirty);
+                }
+            }
+            let selective_scroll =
+                !force_full_pipeline && natural_skip.is_empty() && scroll_dirty.len() <= 64;
+            if selective_scroll {
+                let mut scroll_nodes: Vec<NodeId> = scroll_dirty.into_iter().collect();
+                scroll_nodes.sort_by_key(|id| std::cmp::Reverse(node_depth(tree, *id)));
+                for id in scroll_nodes {
+                    tree.compute_scroll_content_size(id);
+                }
+            } else {
+                for id in subtree_ids.iter().rev().copied() {
+                    tree.compute_scroll_content_size(id);
+                }
+            }
+            #[cfg(debug_assertions)]
+            if selective_scroll {
+                let selective: Vec<(NodeId, Size)> = subtree_ids
+                    .iter()
+                    .map(|id| {
+                        (
+                            *id,
+                            tree.node(*id)
+                                .map_or(Size::ZERO, |node| node.scroll_content_size),
+                        )
+                    })
+                    .collect();
+                for id in subtree_ids.iter().rev().copied() {
+                    tree.compute_scroll_content_size(id);
+                }
+                for (id, selective_size) in selective {
+                    let full_size = tree
+                        .node(id)
+                        .map_or(Size::ZERO, |node| node.scroll_content_size);
+                    debug_assert_eq!(
+                        selective_size, full_size,
+                        "selective scroll extent diverged from a full pass for node {id:?}"
+                    );
+                }
             }
             // Children may have changed the scrollable extent; re-clamp all offsets.
             tree.clamp_all_scroll_offsets();
@@ -1396,10 +1656,11 @@ fn frame_root_inner(
     // are final, and the painted offset and size derive from the fresh
     // layout. Its wakeup joins the animation wakeup, and an active layout
     // transition keeps frames coming like any other animation.
+    let motion_ids = motion_candidate_ids(tree, state, &subtree_ids);
     let (layout_wakeup, layout_active) = step_layout_motion(
         tree,
         state,
-        &subtree_ids,
+        &motion_ids,
         now,
         environment_changed,
         layout_ran,
@@ -1415,7 +1676,8 @@ fn frame_root_inner(
 
     // Shared-element flights claim records left by removed nodes and keep
     // frames coming like any other animation.
-    let (flight_wakeup, flight_active) = step_shared_flights(tree, state, &subtree_ids, now);
+    let motion_ids = motion_candidate_ids(tree, state, &subtree_ids);
+    let (flight_wakeup, flight_active) = step_shared_flights(tree, state, &motion_ids, now);
     anim_wakeup = match (anim_wakeup, flight_wakeup) {
         (Some(current), Some(flight)) => Some(current.min(flight)),
         (None, flight) => flight,
@@ -1681,10 +1943,12 @@ fn frame_root_inner(
         tree.force_frame = false;
         tree.force_frame_changed = false;
     }
+    trim_text_layouts(state);
     #[cfg(debug_assertions)]
     {
         debug_check_subtree_cache(tree, root, subtree_ids.as_slice());
         debug_check_dirty_list(tree);
+        debug_check_incremental_indexes(tree, state, subtree_ids.as_slice());
     }
     // Drop shared-element records no arriving node claimed this frame.
     tree.shared_elements.clear();
@@ -1731,6 +1995,60 @@ fn debug_check_dirty_list(tree: &UiTree) {
             "dirty list holds the dead node {id:?}"
         );
     }
+}
+
+/// Verifies in debug builds that the incremental indexes contain every live
+/// node that needs them. Motion membership is deliberately conservative, so
+/// extra entries are allowed; scroll membership must exactly match non-zero
+/// offsets because clamping relies on it for both insertion and removal.
+#[cfg(debug_assertions)]
+fn debug_check_incremental_indexes(tree: &UiTree, state: &RootState, subtree_ids: &[NodeId]) {
+    for id in subtree_ids {
+        let Some(node) = tree.node(*id) else {
+            continue;
+        };
+        let candidate = node.layout_id.is_some()
+            || !node.computed_style.transition.properties.is_empty()
+            || node.computed_style.animation.is_some()
+            || state.animations.contains_key(id);
+        debug_assert!(
+            !candidate || tree.motion_nodes.contains(id) || state.animations.contains_key(id),
+            "motion index misses node {id:?}"
+        );
+    }
+    for node in tree.nodes.iter().flatten() {
+        debug_assert_eq!(
+            tree.scrolled_nodes.contains(&node.id),
+            node.scroll_offset != Point::ZERO,
+            "scroll index membership diverged for node {:?}",
+            node.id
+        );
+    }
+    for id in &tree.scrolled_nodes {
+        debug_assert!(
+            tree.node(*id).is_some(),
+            "scroll index holds dead node {id:?}"
+        );
+    }
+}
+
+/// Returns the document-ordered nodes that can need motion processing. The
+/// empty fast path avoids a whole-subtree scan for ordinary static trees.
+/// Candidates retain document order; live nodes that stop declaring motion
+/// stay indexed conservatively.
+fn motion_candidate_ids(tree: &UiTree, state: &RootState, subtree_ids: &[NodeId]) -> Vec<NodeId> {
+    #[cfg(test)]
+    if tree.force_full_pipeline {
+        return subtree_ids.to_vec();
+    }
+    if tree.motion_nodes.is_empty() && state.animations.is_empty() {
+        return Vec::new();
+    }
+    subtree_ids
+        .iter()
+        .filter(|id| tree.motion_nodes.contains(*id) || state.animations.contains_key(*id))
+        .copied()
+        .collect()
 }
 
 /// Advances all running animations by sampling them at `now`.
@@ -2942,6 +3260,7 @@ fn update_access(
 struct StyleCtx<'a> {
     hover_chain: &'a FastSet<NodeId>,
     active_chain: &'a FastSet<NodeId>,
+    style_paths: &'a FastSet<NodeId>,
     focused: Option<NodeId>,
     focus_visible: bool,
     window_width: f32,
@@ -2951,10 +3270,15 @@ struct StyleCtx<'a> {
 }
 
 impl<'a> StyleCtx<'a> {
-    fn new(interaction: &'a InteractionStyle, snapshot: &PipelineSnapshot) -> Self {
+    fn new(
+        interaction: &'a InteractionStyle,
+        snapshot: &PipelineSnapshot,
+        style_paths: &'a FastSet<NodeId>,
+    ) -> Self {
         Self {
             hover_chain: &interaction.hover_chain,
             active_chain: &interaction.active_chain,
+            style_paths,
             focused: interaction.focused,
             focus_visible: interaction.focus_visible,
             window_width: snapshot.window_width,
@@ -2963,6 +3287,30 @@ impl<'a> StyleCtx<'a> {
             font_scale: snapshot.font_scale,
         }
     }
+}
+
+/// Returns the nodes on the ancestor paths of STYLE-dirty nodes in this root.
+/// Clean subtrees outside these paths do not need a style visit unless an
+/// inherited or interaction trigger explicitly reaches them.
+fn style_dirty_paths(tree: &UiTree, subtree_set: &FastSet<NodeId>) -> FastSet<NodeId> {
+    let mut paths = FastSet::default();
+    for id in tree.dirty_nodes.iter().copied() {
+        if !subtree_set.contains(&id)
+            || !tree
+                .node(id)
+                .is_some_and(|node| node.dirty.intersects(DirtyFlags::STYLE))
+        {
+            continue;
+        }
+        let mut current = Some(id);
+        while let Some(current_id) = current {
+            if !subtree_set.contains(&current_id) || !paths.insert(current_id) {
+                break;
+            }
+            current = tree.node(current_id).and_then(|node| node.parent);
+        }
+    }
+    paths
 }
 
 fn resolve_style_tree(
@@ -2977,6 +3325,15 @@ fn resolve_style_tree(
     let Some(node) = tree.node(id) else {
         return;
     };
+    let dirty_style = node.dirty.intersects(DirtyFlags::STYLE);
+    if !dirty_style
+        && !inherited_trigger
+        && !group_hover
+        && !hidden
+        && !ctx.style_paths.contains(&id)
+    {
+        return;
+    }
     tree.style_resolve_visits
         .set(tree.style_resolve_visits.get().wrapping_add(1));
     // Keep-alive branches hide through this flag: every node in an inactive
@@ -2985,7 +3342,6 @@ fn resolve_style_tree(
     // tree while its reactive state stays alive. The flag threads down the
     // recursion so later-mounted children inherit it as well.
     let hidden = hidden || node.keep_alive_hidden;
-    let dirty_style = node.dirty.intersects(DirtyFlags::STYLE);
     if node.is_fragment() {
         let mut new_style = ComputedStyle::inherit_from(inherited);
         if hidden {
@@ -3002,6 +3358,7 @@ fn resolve_style_tree(
             tree.remove_dirty_flags(id, DirtyFlags::STYLE);
         }
         resolve_child_styles(tree, id, child_trigger, group_hover, hidden, ctx);
+        tree.sync_motion_node(id);
         return;
     }
     let in_hover_chain = ctx.hover_chain.contains(&id);
@@ -3074,6 +3431,9 @@ fn resolve_style_tree(
                     node_mut.scroll_offset.y = 0.0;
                 }
             }
+            if reset_x || reset_y {
+                tree.sync_scrolled_node(id);
+            }
             if layout_changed {
                 tree.set_layout_style_dirty(id, true);
                 tree.mark_rich_text_ancestor_layout_dirty(id);
@@ -3088,6 +3448,7 @@ fn resolve_style_tree(
         let child_group_hover = group_hover || (in_hover_chain && node_is_group(node));
         resolve_child_styles(tree, id, false, child_group_hover, hidden, ctx);
     }
+    tree.sync_motion_node(id);
 }
 
 /// Resolves the styles of all children of `parent` against its current style.
@@ -3208,10 +3569,37 @@ fn layout_style_key(style: &ComputedStyle) -> ComputedStyle {
     key
 }
 
+/// Returns ancestor paths of nodes that need layout synchronization.
+fn layout_dirty_paths(tree: &UiTree, subtree_set: &FastSet<NodeId>) -> FastSet<NodeId> {
+    let mut paths = FastSet::default();
+    for id in tree.dirty_nodes.iter().copied() {
+        if !subtree_set.contains(&id)
+            || !tree.node(id).is_some_and(|node| {
+                node.layout_style_dirty
+                    || node
+                        .dirty
+                        .intersects(DirtyFlags::LAYOUT | DirtyFlags::CHILDREN)
+            })
+        {
+            continue;
+        }
+        let mut current = Some(id);
+        while let Some(current_id) = current {
+            if !subtree_set.contains(&current_id) || !paths.insert(current_id) {
+                break;
+            }
+            current = tree.node(current_id).and_then(|node| node.parent);
+        }
+    }
+    paths
+}
+
 struct LayoutSync<'a> {
     tree: &'a mut UiTree,
     state: &'a mut RootState,
     engine: &'a mut dyn LayoutEngine,
+    /// `None` retains the full sync path for environment and cleanup work.
+    layout_paths: Option<FastSet<NodeId>>,
 }
 
 impl LayoutSync<'_> {
@@ -3225,6 +3613,11 @@ impl LayoutSync<'_> {
     }
 
     fn sync_node_with(&mut self, id: NodeId, stretch: Option<Size>) -> Option<LayoutId> {
+        if let Some(paths) = &self.layout_paths
+            && !paths.contains(&id)
+        {
+            return self.state.layout_ids.get(&id).copied();
+        }
         self.tree
             .layout_sync_visits
             .set(self.tree.layout_sync_visits.get().wrapping_add(1));
@@ -3949,6 +4342,7 @@ fn measure_node(
     tree: &UiTree,
     layout_nodes: &FastMap<LayoutId, NodeId>,
     text_layouts: &mut FastMap<NodeId, CachedText>,
+    touched: &mut FastSet<NodeId>,
     text: &mut dyn TextSystem,
     input: MeasureInput,
     scale: f32,
@@ -3979,10 +4373,24 @@ fn measure_node(
             scale,
         );
         if let Some(cached) = text_layouts.get_mut(&node_id)
-            && cached.key == key
+            && cached.same_content(&key)
         {
+            if let Some(size) = cached.find(&key).map(|variant| variant.size) {
+                cached.span_nodes = request.span_nodes;
+                return size;
+            }
+            let (size, layout) = shape_text_spans(
+                text,
+                &request.spans,
+                &request.padding,
+                &request.paragraph,
+                max_width,
+                scale,
+            );
             cached.span_nodes = request.span_nodes;
-            return cached.size;
+            touched.insert(node_id);
+            cached.insert_variant(key, size, layout);
+            return size;
         }
         let (size, layout) = shape_text_spans(
             text,
@@ -3992,14 +4400,10 @@ fn measure_node(
             max_width,
             scale,
         );
+        touched.insert(node_id);
         text_layouts.insert(
             node_id,
-            CachedText {
-                key,
-                size,
-                layout,
-                span_nodes: request.span_nodes,
-            },
+            CachedText::new(key, size, layout, request.span_nodes),
         );
         return size;
     }
@@ -4011,10 +4415,23 @@ fn measure_node(
     }
     let max_width = input.available_width.resolve();
     let key = text_layout_key(&content, &text_style, &paragraph, max_width, scale);
-    if let Some(cached) = text_layouts.get(&node_id)
-        && cached.key == key
+    if let Some(cached) = text_layouts.get_mut(&node_id)
+        && cached.same_content(&key)
     {
-        return cached.size;
+        if let Some(size) = cached.find(&key).map(|variant| variant.size) {
+            return size;
+        }
+        let span = TextSpan::new(content, text_style);
+        let (size, layout) = match text.layout(&[span], &paragraph, max_width, scale) {
+            Ok(layout) => {
+                let size = layout.size();
+                (size, Some(layout))
+            }
+            Err(_) => (Size::ZERO, None),
+        };
+        touched.insert(node_id);
+        cached.insert_variant(key, size, layout);
+        return size;
     }
     let span = TextSpan::new(content, text_style);
     let (size, layout) = match text.layout(&[span], &paragraph, max_width, scale) {
@@ -4024,15 +4441,8 @@ fn measure_node(
         }
         Err(_) => (Size::ZERO, None),
     };
-    text_layouts.insert(
-        node_id,
-        CachedText {
-            key,
-            size,
-            layout,
-            span_nodes: Vec::new(),
-        },
-    );
+    touched.insert(node_id);
+    text_layouts.insert(node_id, CachedText::new(key, size, layout, Vec::new()));
     size
 }
 
@@ -4070,17 +4480,30 @@ fn measure_editor(editor: &EditorHandle, node: &Node, available: AvailableSpace)
         .unwrap_or(Size::ZERO)
 }
 
+/// Selects which nodes `refresh_text_layouts` re-checks after layout.
+struct TextRefreshScope<'a> {
+    skip: &'a FastSet<NodeId>,
+    candidates: &'a FastSet<NodeId>,
+    full: bool,
+}
+
+impl TextRefreshScope<'_> {
+    fn includes(&self, id: &NodeId) -> bool {
+        !self.skip.contains(id) && (self.full || self.candidates.contains(id))
+    }
+}
+
 fn refresh_text_layouts(
     tree: &mut UiTree,
     state: &mut RootState,
     text: &mut dyn TextSystem,
     boxes: &FastMap<LayoutId, AbsoluteLayout>,
     scale: f32,
-    skip: &FastSet<NodeId>,
-) {
+    scope: TextRefreshScope<'_>,
+) -> Vec<NodeId> {
     let mut targets = Vec::new();
     for (layout_id, node_id) in &state.layout_nodes {
-        if skip.contains(node_id) {
+        if !scope.includes(node_id) {
             continue;
         }
         if let Some(layout) = boxes.get(layout_id) {
@@ -4100,7 +4523,7 @@ fn refresh_text_layouts(
                 .max(0.0);
         let max_width = Some(content_width);
         if matches!(node.kind, NodeKind::RichText) {
-            let request = collect_rich_text_request(tree, node);
+            let mut request = collect_rich_text_request(tree, node);
             let key = rich_text_layout_key(
                 &request.spans,
                 &request.padding,
@@ -4108,15 +4531,24 @@ fn refresh_text_layouts(
                 max_width,
                 scale,
             );
-            let cached = state
-                .text_layouts
-                .get(&node_id)
-                .is_some_and(|cached| cached.key == key && cached.layout.is_some());
-            if cached {
-                if let Some(cached) = state.text_layouts.get_mut(&node_id) {
-                    cached.span_nodes = request.span_nodes;
+            let mut activated = false;
+            let reused = state.text_layouts.get_mut(&node_id).is_some_and(|cached| {
+                if !cached.same_content(&key)
+                    || !cached
+                        .find(&key)
+                        .is_some_and(|variant| variant.layout.is_some())
+                {
+                    return false;
                 }
-            } else {
+                activated = cached.key != key;
+                cached.activate(&key);
+                cached.span_nodes = std::mem::take(&mut request.span_nodes);
+                true
+            });
+            if !reused || activated {
+                state.text_touched.insert(node_id);
+            }
+            if !reused {
                 let (size, layout) = shape_text_spans(
                     text,
                     &request.spans,
@@ -4125,15 +4557,18 @@ fn refresh_text_layouts(
                     max_width,
                     scale,
                 );
-                state.text_layouts.insert(
-                    node_id,
-                    CachedText {
-                        key,
-                        size,
-                        layout,
-                        span_nodes: request.span_nodes,
-                    },
-                );
+                if let Some(cached) = state.text_layouts.get_mut(&node_id)
+                    && cached.same_content(&key)
+                {
+                    cached.insert_variant(key.clone(), size, layout);
+                    cached.activate(&key);
+                    cached.span_nodes = std::mem::take(&mut request.span_nodes);
+                } else {
+                    state.text_layouts.insert(
+                        node_id,
+                        CachedText::new(key, size, layout, std::mem::take(&mut request.span_nodes)),
+                    );
+                }
             }
             refresh_rich_geometry(tree, state, node_id);
             rich_texts.push(node_id);
@@ -4166,13 +4601,26 @@ fn refresh_text_layouts(
         TEXT_KEY_BUILDS.with(|count| count.set(count.get() + 1));
         let content = untrack(|| content.get());
         let key = text_layout_key(&content, &text_style, &paragraph, max_width, scale);
-        if state
-            .text_layouts
-            .get(&node_id)
-            .is_some_and(|cached| cached.key == key && cached.layout.is_some())
-        {
+        let mut activated = false;
+        let reused = state.text_layouts.get_mut(&node_id).is_some_and(|cached| {
+            if !cached.same_content(&key)
+                || !cached
+                    .find(&key)
+                    .is_some_and(|variant| variant.layout.is_some())
+            {
+                return false;
+            }
+            activated = cached.key != key;
+            cached.activate(&key);
+            true
+        });
+        if reused {
+            if activated {
+                state.text_touched.insert(node_id);
+            }
             continue;
         }
+        state.text_touched.insert(node_id);
         let span = TextSpan::new(content, text_style);
         let (size, layout) = match text.layout(&[span], &paragraph, max_width, scale) {
             Ok(layout) => {
@@ -4181,23 +4629,25 @@ fn refresh_text_layouts(
             }
             Err(_) => (Size::ZERO, None),
         };
-        state.text_layouts.insert(
-            node_id,
-            CachedText {
-                key,
-                size,
-                layout,
-                span_nodes: Vec::new(),
-            },
-        );
+        if let Some(cached) = state.text_layouts.get_mut(&node_id)
+            && cached.same_content(&key)
+        {
+            cached.insert_variant(key.clone(), size, layout);
+            cached.activate(&key);
+        } else {
+            state
+                .text_layouts
+                .insert(node_id, CachedText::new(key, size, layout, Vec::new()));
+        }
     }
     let mut changed = Vec::new();
     for id in rich_texts {
         changed.extend(apply_rich_geometry(tree, state, id));
     }
-    for id in changed {
-        tree.mark_node_dirty(id, DirtyFlags::PAINT | DirtyFlags::ACCESS);
+    for id in &changed {
+        tree.mark_node_dirty(*id, DirtyFlags::PAINT | DirtyFlags::ACCESS);
     }
+    changed
 }
 
 /// Re-runs canvas draw closures whose content size or tracked signals changed
@@ -4537,6 +4987,7 @@ fn prepare_editors(
         }
         if !empty {
             state.text_layouts.remove(id);
+            state.text_touched.remove(id);
             continue;
         }
         let placeholder = node
@@ -4545,6 +4996,7 @@ fn prepare_editors(
             .filter(|value| !value.is_empty());
         let Some(placeholder) = placeholder else {
             state.text_layouts.remove(id);
+            state.text_touched.remove(id);
             continue;
         };
         let (text_style, mut paragraph) = text_style_request(node);
@@ -4553,11 +5005,19 @@ fn prepare_editors(
         }
         let max_width = Some(content_width);
         let key = text_layout_key(&placeholder, &text_style, &paragraph, max_width, scale);
-        if state
-            .text_layouts
-            .get(id)
-            .is_some_and(|cached| cached.key == key && cached.layout.is_some())
-        {
+        state.text_touched.insert(*id);
+        let reused = state.text_layouts.get_mut(id).is_some_and(|cached| {
+            if !cached.same_content(&key)
+                || !cached
+                    .find(&key)
+                    .is_some_and(|variant| variant.layout.is_some())
+            {
+                return false;
+            }
+            cached.activate(&key);
+            true
+        });
+        if reused {
             continue;
         }
         let span = TextSpan::new(placeholder, text_style);
@@ -4588,15 +5048,16 @@ fn prepare_editors(
             paragraph.align = TextAlign::Left;
             (size, layout) = shape(&paragraph);
         }
-        state.text_layouts.insert(
-            *id,
-            CachedText {
-                key,
-                size,
-                layout,
-                span_nodes: Vec::new(),
-            },
-        );
+        if let Some(cached) = state.text_layouts.get_mut(id)
+            && cached.same_content(&key)
+        {
+            cached.insert_variant(key.clone(), size, layout);
+            cached.activate(&key);
+        } else {
+            state
+                .text_layouts
+                .insert(*id, CachedText::new(key, size, layout, Vec::new()));
+        }
     }
 }
 
@@ -7158,6 +7619,37 @@ fn map_cursor(cursor: CursorStyle) -> Cursor {
     }
 }
 
+/// Adds a changed node and its ancestors within the framed root to a scroll
+/// extent dirty set.
+fn add_scroll_ancestors(
+    tree: &UiTree,
+    subtree_set: &FastSet<NodeId>,
+    id: NodeId,
+    out: &mut FastSet<NodeId>,
+) {
+    let mut current = Some(id);
+    while let Some(current_id) = current {
+        if !subtree_set.contains(&current_id) || !out.insert(current_id) {
+            break;
+        }
+        current = tree.node(current_id).and_then(|node| node.parent);
+    }
+}
+
+/// Returns the number of parent links from a node to its root.
+fn node_depth(tree: &UiTree, id: NodeId) -> usize {
+    let mut depth = 0;
+    let mut current = tree.node(id).and_then(|node| node.parent);
+    while let Some(id) = current {
+        depth += 1;
+        if depth > tree.nodes.len() {
+            break;
+        }
+        current = tree.node(id).and_then(|node| node.parent);
+    }
+    depth
+}
+
 fn collect_subtree_ids(tree: &UiTree, root: NodeId) -> Vec<NodeId> {
     let out = collect_subtree_ids_uncached(tree, root);
     tree.structure_scan_visits.set(
@@ -7448,6 +7940,8 @@ mod tests {
     struct CountingLayout {
         next: u64,
         nodes: FastMap<LayoutId, Vec<LayoutId>>,
+        /// Places siblings twenty pixels apart for incremental equivalence tests.
+        stack: bool,
     }
 
     impl LayoutEngine for CountingLayout {
@@ -7479,13 +7973,27 @@ mod tests {
             _measure: &mut dyn FnMut(MeasureInput) -> Size,
         ) -> LayoutOutput {
             let mut output = LayoutOutput::new(available);
-            let mut stack = vec![root];
-            while let Some(id) = stack.pop() {
+            let mut stack = vec![(root, Point::ZERO)];
+            while let Some((id, origin)) = stack.pop() {
                 output.insert(
                     id,
-                    NodeLayout::new(Rect::from_origin_size(Point::ZERO, available)),
+                    NodeLayout::new(Rect::from_origin_size(origin, available)),
                 );
-                stack.extend(self.nodes.get(&id).into_iter().flatten().copied());
+                for (index, child) in self
+                    .nodes
+                    .get(&id)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .enumerate()
+                {
+                    let origin = if self.stack {
+                        Point::new(0.0, index as f32 * 20.0)
+                    } else {
+                        Point::ZERO
+                    };
+                    stack.push((child, origin));
+                }
             }
             output
         }
@@ -7708,6 +8216,7 @@ mod tests {
     #[derive(Default)]
     struct MonoText {
         layouts: Vec<Rc<MonoLayout>>,
+        calls: usize,
     }
 
     impl TextSystem for MonoText {
@@ -7726,6 +8235,7 @@ mod tests {
             _max_width: Option<f32>,
             _scale: f32,
         ) -> Result<Rc<dyn TextLayout>, crate::traits::TextError> {
+            self.calls += 1;
             let mut text = String::new();
             let mut ranges = Vec::new();
             for span in spans {
@@ -8132,7 +8642,18 @@ mod tests {
                            boxes: &FastMap<LayoutId, AbsoluteLayout>,
                            scale: f32| {
             let before = TEXT_KEY_BUILDS.with(std::cell::Cell::get);
-            refresh_text_layouts(tree, state, &mut text, boxes, scale, &FastSet::default());
+            refresh_text_layouts(
+                tree,
+                state,
+                &mut text,
+                boxes,
+                scale,
+                TextRefreshScope {
+                    skip: &FastSet::default(),
+                    candidates: &FastSet::default(),
+                    full: true,
+                },
+            );
             TEXT_KEY_BUILDS.with(std::cell::Cell::get) - before
         };
         assert_eq!(
@@ -8170,5 +8691,450 @@ mod tests {
             0,
             "unchanged static text skips the key rebuild again"
         );
+    }
+
+    #[test]
+    fn measure_node_reuses_sized_layouts_within_one_pass() {
+        let mut tree = UiTree::new();
+        let id = tree.create_node(NodeKind::Text {
+            content: Prop::value(String::from("hello")),
+        });
+        let mut layout_nodes = FastMap::default();
+        layout_nodes.insert(LayoutId(1), id);
+        let mut text_layouts = FastMap::default();
+        let mut touched = FastSet::default();
+        let mut text = MonoText::default();
+        macro_rules! measure {
+            ($available_width:expr) => {
+                measure_node(
+                    &tree,
+                    &layout_nodes,
+                    &mut text_layouts,
+                    &mut touched,
+                    &mut text,
+                    MeasureInput {
+                        node: LayoutId(1),
+                        available_width: $available_width,
+                        available_height: AvailableSpace::MaxContent,
+                    },
+                    1.0,
+                )
+            };
+        }
+
+        measure!(AvailableSpace::Definite(100.0));
+        measure!(AvailableSpace::MinContent);
+        measure!(AvailableSpace::Definite(100.0));
+        measure!(AvailableSpace::MinContent);
+        measure!(AvailableSpace::MaxContent);
+        measure!(AvailableSpace::MaxContent);
+
+        assert_eq!(
+            text.calls, 3,
+            "each distinct sizing key shapes once; alternating keys must not evict earlier results"
+        );
+
+        touched.clear();
+        measure!(AvailableSpace::Definite(100.0));
+        measure!(AvailableSpace::MinContent);
+        measure!(AvailableSpace::MaxContent);
+        assert_eq!(text.calls, 3);
+        assert!(
+            touched.is_empty(),
+            "pure cache hits must not schedule frame-end trimming"
+        );
+    }
+
+    #[test]
+    fn text_variant_trim_preserves_overflow_modes_but_drops_old_paragraphs() {
+        let style = TextStyle::new(16.0, Rgba::BLACK);
+        let key = |paragraph: ParagraphStyle, max_width| {
+            text_layout_key("hello", &style, &paragraph, max_width, 1.0)
+        };
+        let final_paragraph = ParagraphStyle {
+            text_overflow: TextOverflow::Ellipsis,
+            ..ParagraphStyle::default()
+        };
+        let final_key = key(final_paragraph.clone(), Some(100.0));
+        let mut cached = CachedText::new(final_key.clone(), Size::ZERO, None, Vec::new());
+        let min_key = key(
+            ParagraphStyle {
+                text_overflow: TextOverflow::Clip,
+                ..final_paragraph
+            },
+            Some(0.0),
+        );
+        assert!(
+            cached.same_content(&min_key),
+            "min-content Clip and final ellipsis share one cache generation"
+        );
+        cached.insert_variant(min_key.clone(), Size::ZERO, None);
+        assert!(cached.activate(&final_key));
+        cached.trim();
+        assert!(cached.find(&min_key).is_some());
+
+        for index in 0..16 {
+            let next = key(
+                ParagraphStyle {
+                    line_height: LineHeight::Px(index as f32),
+                    ..ParagraphStyle::default()
+                },
+                None,
+            );
+            cached.insert_variant(next.clone(), Size::ZERO, None);
+            assert!(cached.activate(&next));
+            cached.trim();
+            assert_eq!(
+                cached.variants.len(),
+                1,
+                "a new paragraph generation must not accumulate intrinsic variants"
+            );
+        }
+    }
+
+    fn equivalence_class(source: &str) -> rui_style::Class {
+        rui_style::parse_class(source, &rui_style::Theme::default()).expect("valid test class")
+    }
+
+    fn equivalence_row(index: usize) -> impl View {
+        div()
+            .class(equivalence_class(
+                "flex items-start gap-2 border-b border-zinc-200 p-1",
+            ))
+            .child(
+                crate::view::text(format!("marker-{index}"))
+                    .class(equivalence_class("w-4 shrink-0")),
+            )
+            .child(
+                crate::view::rich_text()
+                    .class(equivalence_class("flex-1 min-w-0 text-sm text-zinc-900"))
+                    .child(crate::view::text(format!(
+                        "row-{index} has rich text that changes during the seeded equivalence run."
+                    )))
+                    .child(
+                        div()
+                            .class(equivalence_class("underline"))
+                            .child(crate::view::text(format!("inline-{index}"))),
+                    ),
+            )
+    }
+
+    fn equivalence_view() -> impl View {
+        let mut root = div().class(equivalence_class("flex h-40 w-80 flex-col overflow-y-auto"));
+        for index in 0..12 {
+            let row = equivalence_row(index);
+            if index % 4 == 0 {
+                root = root.child(crate::view::Fragment::new(
+                    crate::view::Children::new().child(row),
+                ));
+            } else {
+                root = root.child(row);
+            }
+        }
+        root
+    }
+
+    fn equivalence_random(state: &mut u64) -> u64 {
+        *state = (*state)
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *state
+    }
+
+    fn equivalence_pick(ids: &[NodeId], random: &mut u64) -> Option<NodeId> {
+        if ids.is_empty() {
+            None
+        } else {
+            Some(ids[(equivalence_random(random) as usize) % ids.len()])
+        }
+    }
+
+    /// Applies one deterministic mutation and returns the next random state.
+    fn equivalence_mutate(tree: &mut UiTree, root: NodeId, seed: u64, step: usize) -> u64 {
+        let mut random = seed;
+        let ids = collect_subtree_ids_uncached(tree, root);
+        match equivalence_random(&mut random) % 8 {
+            0 | 1 => {
+                let parents: Vec<NodeId> = ids
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        tree.node(*id).is_some_and(|node| {
+                            matches!(&node.kind, NodeKind::Element { .. } | NodeKind::Fragment)
+                        })
+                    })
+                    .collect();
+                if let Some(parent) = equivalence_pick(&parents, &mut random) {
+                    let serial = equivalence_random(&mut random) as usize;
+                    let mounted = tree.mount_child(parent, equivalence_row(serial));
+                    let mut children = tree.node(parent).unwrap().children().to_vec();
+                    children.retain(|id| *id != mounted);
+                    let index = (equivalence_random(&mut random) as usize) % (children.len() + 1);
+                    children.insert(index, mounted);
+                    tree.replace_children(parent, &children);
+                }
+            }
+            2 => {
+                let candidates: Vec<NodeId> =
+                    ids.iter().copied().filter(|id| *id != root).collect();
+                if let Some(id) = equivalence_pick(&candidates, &mut random) {
+                    tree.remove_subtrees(&[id]);
+                }
+            }
+            3 => {
+                let parents: Vec<NodeId> = ids
+                    .iter()
+                    .copied()
+                    .filter(|id| tree.node(*id).is_some_and(|node| node.children().len() > 1))
+                    .collect();
+                if let Some(parent) = equivalence_pick(&parents, &mut random) {
+                    let mut children = tree.node(parent).unwrap().children().to_vec();
+                    children.reverse();
+                    tree.replace_children(parent, &children);
+                }
+            }
+            4 => {
+                const CLASSES: &[&str] = &[
+                    "p-2",
+                    "p-4",
+                    "opacity-50",
+                    "opacity-100",
+                    "bg-zinc-100",
+                    "text-sm",
+                    "text-lg",
+                    "hidden",
+                    "flex",
+                    "transition-opacity duration-150",
+                    "animate-spin",
+                    "sticky top-0",
+                ];
+                if let Some(id) = equivalence_pick(&ids, &mut random) {
+                    let source =
+                        CLASSES[(equivalence_random(&mut random) as usize) % CLASSES.len()];
+                    if let Some(node) = tree.node_mut(id) {
+                        node.classes = vec![crate::tree::ClassBinding::always(Prop::value(
+                            equivalence_class(source),
+                        ))];
+                    }
+                    tree.mark_node_dirty(id, DirtyFlags::STYLE);
+                }
+            }
+            5 => {
+                let texts: Vec<NodeId> = ids
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        tree.node(*id)
+                            .is_some_and(|node| matches!(node.kind, NodeKind::Text { .. }))
+                    })
+                    .collect();
+                if let Some(id) = equivalence_pick(&texts, &mut random) {
+                    let serial = equivalence_random(&mut random) as usize;
+                    if let Some(node) = tree.node_mut(id)
+                        && let NodeKind::Text { content } = &mut node.kind
+                    {
+                        *content = Prop::value(format!("changed-{step}-{serial} with new text"));
+                    }
+                    tree.mark_node_dirty(
+                        id,
+                        DirtyFlags::LAYOUT | DirtyFlags::PAINT | DirtyFlags::ACCESS,
+                    );
+                }
+            }
+            6 => {
+                let offset = (equivalence_random(&mut random) % 120) as f32;
+                tree.set_scroll_offset(root, Point::new(0.0, offset));
+            }
+            _ => {
+                let candidates: Vec<NodeId> =
+                    ids.iter().copied().filter(|id| *id != root).collect();
+                if let Some(id) = equivalence_pick(&candidates, &mut random) {
+                    let hidden = equivalence_random(&mut random) % 2 == 0;
+                    tree.set_subtree_keep_alive_hidden(id, hidden);
+                }
+            }
+        }
+        random
+    }
+
+    fn equivalence_frame(
+        tree: &mut UiTree,
+        layout: &mut CountingLayout,
+        text: &mut MonoText,
+        size: Size,
+        scale: f32,
+        now: Instant,
+    ) -> FrameOutput {
+        let mut services = FrameServices::new(layout, text);
+        tree.frame(&mut services, size, scale, now)
+    }
+
+    fn assert_equivalent_frame(
+        incremental: &UiTree,
+        full: &UiTree,
+        root: NodeId,
+        incremental_output: &FrameOutput,
+        full_output: &FrameOutput,
+        step: usize,
+    ) {
+        assert_eq!(
+            incremental_output.changed, full_output.changed,
+            "changed flag diverged at step {step}"
+        );
+        assert_eq!(
+            incremental_output.scene, full_output.scene,
+            "scene diverged at step {step}"
+        );
+        assert_eq!(
+            incremental_output.a11y, full_output.a11y,
+            "accessibility update diverged at step {step}"
+        );
+        assert_eq!(
+            incremental_output.next_wakeup, full_output.next_wakeup,
+            "wakeup diverged at step {step}"
+        );
+        assert_eq!(incremental_output.cursor, full_output.cursor);
+        assert_eq!(incremental_output.ime_area, full_output.ime_area);
+
+        let incremental_ids = collect_subtree_ids_uncached(incremental, root);
+        let full_ids = collect_subtree_ids_uncached(full, root);
+        assert_eq!(
+            incremental_ids, full_ids,
+            "node ids diverged at step {step}"
+        );
+        let incremental_boxes = incremental.shared.borrow();
+        let full_boxes = full.shared.borrow();
+        for id in incremental_ids {
+            let a = incremental.node(id).unwrap();
+            let b = full.node(id).unwrap();
+            assert_eq!(
+                a.computed_style.as_ref(),
+                b.computed_style.as_ref(),
+                "computed style diverged for node {id:?} at step {step}"
+            );
+            assert_eq!(
+                a.bounds, b.bounds,
+                "bounds diverged for node {id:?} at step {step}"
+            );
+            assert_eq!(
+                a.layout_content_size, b.layout_content_size,
+                "content size diverged for node {id:?} at step {step}"
+            );
+            assert_eq!(
+                a.scroll_content_size, b.scroll_content_size,
+                "scroll extent diverged for node {id:?} at step {step}"
+            );
+            assert_eq!(
+                a.scroll_offset, b.scroll_offset,
+                "scroll offset diverged for node {id:?} at step {step}"
+            );
+            assert_eq!(
+                a.repainted_last_frame, b.repainted_last_frame,
+                "repaint bookkeeping diverged for node {id:?} at step {step}"
+            );
+            let a = incremental_boxes
+                .boxes
+                .get(&id)
+                .expect("incremental published box");
+            let b = full_boxes.boxes.get(&id).expect("full published box");
+            assert_eq!(
+                a.bounds, b.bounds,
+                "published bounds diverged at step {step}"
+            );
+            assert_eq!(
+                a.padding, b.padding,
+                "published padding diverged at step {step}"
+            );
+            assert_eq!(
+                a.content, b.content,
+                "published content diverged at step {step}"
+            );
+            assert_eq!(a.order, b.order, "document order diverged at step {step}");
+        }
+    }
+
+    #[test]
+    fn seeded_incremental_frames_match_forced_full_passes() {
+        let mut incremental = UiTree::new();
+        let mut full = UiTree::new();
+        full.force_full_pipeline = true;
+        let incremental_root = incremental.mount_view(equivalence_view());
+        let full_root = full.mount_view(equivalence_view());
+        assert_eq!(incremental_root, full_root);
+        let mut incremental_layout = CountingLayout {
+            stack: true,
+            ..CountingLayout::default()
+        };
+        let mut full_layout = CountingLayout {
+            stack: true,
+            ..CountingLayout::default()
+        };
+        let mut incremental_text = MonoText::default();
+        let mut full_text = MonoText::default();
+        let start = Instant::now();
+        let size = Size::new(320.0, 240.0);
+        let incremental_output = equivalence_frame(
+            &mut incremental,
+            &mut incremental_layout,
+            &mut incremental_text,
+            size,
+            1.0,
+            start,
+        );
+        let full_output = equivalence_frame(
+            &mut full,
+            &mut full_layout,
+            &mut full_text,
+            size,
+            1.0,
+            start,
+        );
+        assert_equivalent_frame(
+            &incremental,
+            &full,
+            incremental_root,
+            &incremental_output,
+            &full_output,
+            0,
+        );
+
+        let mut random = 0x4d59_5df4_d0f3_3173;
+        for step in 1..64 {
+            let next = equivalence_mutate(&mut incremental, incremental_root, random, step);
+            let full_next = equivalence_mutate(&mut full, full_root, random, step);
+            assert_eq!(next, full_next);
+            random = next;
+            let now = start + std::time::Duration::from_millis(step as u64 * 16);
+            let size = if step % 16 == 0 {
+                Size::new(300.0 + (step % 3) as f32 * 20.0, 240.0)
+            } else {
+                size
+            };
+            let scale = if step % 24 == 0 { 1.5 } else { 1.0 };
+            let incremental_output = equivalence_frame(
+                &mut incremental,
+                &mut incremental_layout,
+                &mut incremental_text,
+                size,
+                scale,
+                now,
+            );
+            let full_output = equivalence_frame(
+                &mut full,
+                &mut full_layout,
+                &mut full_text,
+                size,
+                scale,
+                now,
+            );
+            assert_equivalent_frame(
+                &incremental,
+                &full,
+                incremental_root,
+                &incremental_output,
+                &full_output,
+                step,
+            );
+        }
     }
 }

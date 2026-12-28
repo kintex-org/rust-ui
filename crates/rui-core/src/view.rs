@@ -2810,6 +2810,7 @@ impl View for Element {
             node.layout_id = self.layout_id;
             node.source_location = self.source_location;
         }
+        cx.tree_mut().sync_motion_node(id);
         if let Some(node_ref) = &self.node_ref {
             cx.bind_node_ref(id, node_ref);
         }

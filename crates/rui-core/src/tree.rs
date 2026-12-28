@@ -2343,7 +2343,9 @@ pub struct UiTree {
     /// Node visits while collecting subtree lists; a counter for tests that
     /// measure the collection cost, not part of the behavior.
     pub(crate) structure_scan_visits: Cell<u64>,
+    /// Node visits in style resolution, accumulated over all frames.
     pub(crate) style_resolve_visits: Cell<u64>,
+    /// Node visits in layout synchronization, accumulated over all frames.
     pub(crate) layout_sync_visits: Cell<u64>,
     /// Nodes that currently carry dirty state: a non-empty `dirty` flag set,
     /// `paint_subtree_dirty`, or `layout_style_dirty`. Every write to those
@@ -2353,6 +2355,18 @@ pub struct UiTree {
     /// Nodes with a canvas draw closure, so the frame pipeline refreshes
     /// canvases without scanning whole subtrees for the node kind.
     pub(crate) canvas_nodes: FastSet<NodeId>,
+    /// Fragment nodes, whose bounds are the union of their children and are
+    /// therefore updated after layout without scanning the whole subtree.
+    pub(crate) fragment_nodes: FastSet<NodeId>,
+    /// Nodes with a non-zero scroll offset, used to avoid an arena scan when
+    /// clamping after layout.
+    pub(crate) scrolled_nodes: FastSet<NodeId>,
+    /// Nodes that have ever declared motion or a shared-element identifier.
+    /// Membership is conservative; removed nodes are dropped on disposal.
+    pub(crate) motion_nodes: FastSet<NodeId>,
+    /// Forces the original full frame passes in dual-tree equivalence tests.
+    #[cfg(test)]
+    pub(crate) force_full_pipeline: bool,
     /// Number of nodes whose computed position is `sticky`. Zero lets the
     /// frame pipeline skip the sticky positioning pass entirely.
     sticky_node_count: usize,
@@ -2430,6 +2444,7 @@ impl UiTree {
     pub fn layout_sync_visits(&self) -> u64 {
         self.layout_sync_visits.get()
     }
+
     /// Creates an empty UI tree.
     ///
     /// ```rust
@@ -2495,6 +2510,11 @@ impl UiTree {
             layout_sync_visits: Cell::new(0),
             dirty_nodes: FastSet::default(),
             canvas_nodes: FastSet::default(),
+            fragment_nodes: FastSet::default(),
+            scrolled_nodes: FastSet::default(),
+            motion_nodes: FastSet::default(),
+            #[cfg(test)]
+            force_full_pipeline: false,
             sticky_node_count: 0,
             hit_test_visits: Cell::new(0),
             hit_test_slow_paths: Cell::new(0),
@@ -3727,6 +3747,7 @@ impl UiTree {
         self.roots.clear();
         self.dirty_nodes.clear();
         self.canvas_nodes.clear();
+        self.fragment_nodes.clear();
         self.focus = FocusManager::new();
         self.hovered = None;
         self.pressed = None;
@@ -6455,6 +6476,32 @@ impl UiTree {
         scrollable_style && content_extent > viewport_extent
     }
 
+    /// Records a node that may need animation, layout-motion, or shared-flight
+    /// processing. The set is intentionally conservative and never removes a
+    /// live node merely because its current style stopped declaring motion.
+    pub(crate) fn sync_motion_node(&mut self, id: NodeId) {
+        let candidate = self.node(id).is_some_and(|node| {
+            node.layout_id.is_some()
+                || !node.computed_style.transition.properties.is_empty()
+                || node.computed_style.animation.is_some()
+        });
+        if candidate {
+            self.motion_nodes.insert(id);
+        }
+    }
+
+    /// Updates the non-zero scroll-offset index after a direct offset write.
+    pub(crate) fn sync_scrolled_node(&mut self, id: NodeId) {
+        if self
+            .node(id)
+            .is_some_and(|node| node.scroll_offset != Point::ZERO)
+        {
+            self.scrolled_nodes.insert(id);
+        } else {
+            self.scrolled_nodes.remove(&id);
+        }
+    }
+
     /// Applies a scroll delta to the nearest scrollable ancestor of `target`,
     /// chaining any unconsumed delta upward through parent scroll containers.
     /// Returns the total consumed delta.
@@ -6496,6 +6543,7 @@ impl UiTree {
                         if let Some(node_mut) = self.node_mut(id) {
                             node_mut.scroll_offset = new_offset;
                         }
+                        self.sync_scrolled_node(id);
                         self.scroll_revision = self.scroll_revision.wrapping_add(1);
                         self.mark_node_dirty(id, DirtyFlags::PAINT);
                         self.request_frame_internal();
@@ -6540,6 +6588,7 @@ impl UiTree {
             if let Some(node_mut) = self.node_mut(id) {
                 node_mut.scroll_offset = new_offset;
             }
+            self.sync_scrolled_node(id);
             self.scroll_revision = self.scroll_revision.wrapping_add(1);
             self.mark_node_dirty(id, DirtyFlags::PAINT);
             self.request_frame_internal();
@@ -6564,6 +6613,7 @@ impl UiTree {
         }
         let offset = node.scroll_offset;
         if offset == Point::ZERO {
+            self.scrolled_nodes.remove(&id);
             return;
         }
         let viewport = self.scroll_viewport_size(id);
@@ -6578,6 +6628,7 @@ impl UiTree {
             self.scroll_revision = self.scroll_revision.wrapping_add(1);
             self.mark_node_dirty(id, DirtyFlags::PAINT);
         }
+        self.sync_scrolled_node(id);
     }
 
     /// Re-clamps the scroll offsets of all nodes that have a non-zero offset.
@@ -6587,13 +6638,19 @@ impl UiTree {
     /// layout, and the offset is clamped once the constrained layout ran.
     pub(crate) fn clamp_all_scroll_offsets(&mut self) {
         let skip = self.content_subtree_set(&self.natural_measuring_content());
-        let ids: Vec<NodeId> = self
-            .nodes
-            .iter()
-            .flatten()
-            .filter(|node| node.scroll_offset != Point::ZERO)
-            .map(|node| node.id)
-            .collect();
+        #[cfg(test)]
+        let ids: Vec<NodeId> = if self.force_full_pipeline {
+            self.nodes
+                .iter()
+                .flatten()
+                .filter(|node| node.scroll_offset != Point::ZERO)
+                .map(|node| node.id)
+                .collect()
+        } else {
+            self.scrolled_nodes.iter().copied().collect()
+        };
+        #[cfg(not(test))]
+        let ids: Vec<NodeId> = self.scrolled_nodes.iter().copied().collect();
         for id in ids {
             if skip.contains(&id) {
                 continue;
@@ -6896,6 +6953,7 @@ impl UiTree {
             if let Some(node_mut) = self.node_mut(id) {
                 node_mut.scroll_offset = clamped;
             }
+            self.sync_scrolled_node(id);
             self.scroll_revision = self.scroll_revision.wrapping_add(1);
             self.mark_node_dirty(id, DirtyFlags::PAINT);
             self.request_frame_internal();
@@ -8088,6 +8146,7 @@ impl UiTree {
         let generation = self.node_generations[index];
         let id = NodeId(((u64::from(generation)) << 32) | (index as u64 + 1));
         let is_canvas = matches!(kind, NodeKind::Canvas(_));
+        let is_fragment = matches!(kind, NodeKind::Fragment);
         let node = Node {
             id,
             parent: None,
@@ -8139,6 +8198,9 @@ impl UiTree {
         if is_canvas {
             self.canvas_nodes.insert(id);
         }
+        if is_fragment {
+            self.fragment_nodes.insert(id);
+        }
         id
     }
 
@@ -8151,6 +8213,9 @@ impl UiTree {
         }
         self.dirty_nodes.remove(&id);
         self.canvas_nodes.remove(&id);
+        self.fragment_nodes.remove(&id);
+        self.scrolled_nodes.remove(&id);
+        self.motion_nodes.remove(&id);
         if let Some(slot) = self.nodes.get_mut(index)
             && let Some(mut taken) = slot.take()
         {
@@ -9435,6 +9500,7 @@ impl<'a> BuildCx<'a> {
             node_ref.bind(target);
             node_ref.set_handle(self.tree.handle());
         }
+        self.tree.sync_motion_node(target);
         self.tree.mark_node_dirty(
             target,
             DirtyFlags::STYLE | DirtyFlags::PAINT | DirtyFlags::ACCESS,
