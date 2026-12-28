@@ -1554,3 +1554,101 @@ fn a_group_keeps_the_shadow_of_an_offset_child() {
         assert!(pixel(&image, x, y)[3] > 100, "no shadow at ({x}, {y})");
     }
 }
+
+/// Builds a 4x4 gradient where each pixel has a distinct color, all opaque.
+fn opaque_gradient() -> Vec<u8> {
+    let mut data = Vec::with_capacity(4 * 4 * 4);
+    for y in 0..4u8 {
+        for x in 0..4u8 {
+            data.extend_from_slice(&[x * 60 + 10, y * 60 + 20, (x + y) * 30 + 40, 255]);
+        }
+    }
+    data
+}
+
+#[test]
+fn opaque_promise_renders_identical_pixels_to_the_alpha_path() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let mut text = DummyText::new();
+    let gradient = opaque_gradient();
+
+    // The same pixels through `Image::new` (copy + premultiply) and
+    // `Image::new_opaque` (direct upload) must render byte-identically.
+    for scale in [1.0, 2.0] {
+        let size = 4.0 * scale;
+        let target = |image: Image| {
+            scene(vec![image_item(
+                Rect::new(0.0, 0.0, size, size),
+                Corners::ZERO,
+                ImageSource::Rgba(Arc::new(image)),
+                ObjectFit::Fill,
+            )])
+        };
+        let via_new = capture_scaled(
+            &mut renderer,
+            &mut text,
+            &target(Image::new(4, 4, gradient.clone())),
+            size,
+            size,
+            scale,
+        );
+        let via_opaque = capture_scaled(
+            &mut renderer,
+            &mut text,
+            &target(Image::new_opaque(4, 4, gradient.clone())),
+            size,
+            size,
+            scale,
+        );
+        assert_eq!(
+            via_new.data, via_opaque.data,
+            "opaque and alpha path render identically at scale {scale}"
+        );
+    }
+
+    // Pin the expected pixels so today's output is covered: an opaque pixel
+    // keeps its exact color through both paths.
+    let pinned = scene(vec![image_item(
+        Rect::new(0.0, 0.0, 4.0, 4.0),
+        Corners::ZERO,
+        ImageSource::Rgba(Arc::new(Image::new_opaque(4, 4, gradient.clone()))),
+        ObjectFit::Fill,
+    )]);
+    let image = capture(&mut renderer, &mut text, &pinned, 4.0, 4.0);
+    // Pixel (1, 0): x=1, y=0 → [70, 20, 70, 255].
+    assert_pixel(
+        pixel(&image, 1, 0),
+        [70, 20, 70, 255],
+        1,
+        "opaque gradient pixel",
+    );
+    // Pixel (0, 1): x=0, y=1 → [10, 80, 70, 255].
+    assert_pixel(
+        pixel(&image, 0, 1),
+        [10, 80, 70, 255],
+        1,
+        "opaque gradient pixel",
+    );
+
+    // A translucent image through `Image::new` keeps its premultiplied
+    // round-trip: [200, 100, 50, 128] over a transparent target.
+    let translucent = scene(vec![image_item(
+        Rect::new(0.0, 0.0, 2.0, 2.0),
+        Corners::ZERO,
+        ImageSource::Rgba(Arc::new(Image::new(
+            2,
+            2,
+            [200u8, 100, 50, 128].repeat(4).to_vec(),
+        ))),
+        ObjectFit::Fill,
+    )]);
+    let image = capture(&mut renderer, &mut text, &translucent, 2.0, 2.0);
+    assert_pixel(
+        pixel(&image, 1, 1),
+        [200, 100, 50, 128],
+        2,
+        "translucent pixel keeps its color through the alpha path",
+    );
+}

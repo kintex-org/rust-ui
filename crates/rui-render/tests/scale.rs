@@ -168,11 +168,7 @@ fn scaled_layer_stripes_stay_sharp_while_upscaled_images_blur() {
             data.extend_from_slice(&[v, v, v, 255]);
         }
     }
-    let stripes = Image {
-        width: 50,
-        height: 25,
-        data,
-    };
+    let stripes = Image::new(50, 25, data);
     let mut blurry = Layer::new(LayerId(3));
     blurry.transform = Affine::new(2.0, 0.0, 0.0, 2.0, 220.0, 0.0);
     blurry.items = vec![SceneItem::Image(ImagePrimitive {

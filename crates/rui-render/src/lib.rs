@@ -87,14 +87,17 @@ pub mod surface;
 pub mod surface_paint;
 /// SVG rasterization.
 pub mod svg;
+mod upload;
 
 pub use context::{GpuContext, HeadlessTarget, OFFSCREEN_FORMAT, image_to_png, png_to_image};
 pub use image_loader::ImageLoadingMode;
+pub use upload::ImageUploader;
 
 /// Re-export of the wgpu crate so applications can name GPU types without
 /// depending on wgpu directly. The version always matches the renderer.
 pub use wgpu;
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -113,9 +116,8 @@ use rui_core::traits::{
 use rui_style::Rgba;
 use wgpu::{
     BindGroup, BufferDescriptor, BufferUsages, CommandEncoder, CommandEncoderDescriptor, Extent3d,
-    FilterMode, Origin3d, RenderPass, SamplerDescriptor, TexelCopyBufferLayout,
-    TexelCopyTextureInfo, TextureAspect, TextureDescriptor, TextureDimension, TextureFormat,
-    TextureUsages, TextureView, TextureViewDescriptor,
+    FilterMode, RenderPass, SamplerDescriptor, TexelCopyBufferLayout, TextureDescriptor,
+    TextureDimension, TextureFormat, TextureUsages, TextureView, TextureViewDescriptor,
 };
 
 use crate::atlas::{AtlasKind, GlyphAtlas, GlyphKey, subpixel_level};
@@ -164,6 +166,13 @@ struct ImageEntry {
     /// Tracks whether the CPU-side image is still alive so unused textures can
     /// be released together with their cache entries.
     image: std::sync::Weak<Image>,
+    /// The GPU texture, kept so a dead entry's texture can be reused for a new
+    /// image of the same size.
+    texture: wgpu::Texture,
+    /// Texture width in pixels, for size-matched reuse.
+    width: u32,
+    /// Texture height in pixels, for size-matched reuse.
+    height: u32,
     bind_group: BindGroup,
 }
 
@@ -283,6 +292,8 @@ pub struct WgpuRenderer {
     /// Textures created for registered surface paint functions.
     paint_textures: HashMap<rui_core::scene::SurfaceId, PaintedTexture>,
     offscreen: OffscreenPool,
+    /// Reused upload memory for streams of large images.
+    staging: ImageUploader,
     surfaces: HashMap<WindowId, WindowSurface>,
     /// Replaced surfaces kept until their replacement has presented a frame.
     parked: HashMap<WindowId, WindowSurface>,
@@ -449,6 +460,7 @@ impl WgpuRenderer {
             surface_bind_groups: HashMap::new(),
             paint_textures: HashMap::new(),
             offscreen: OffscreenPool::default(),
+            staging: ImageUploader::new(&device),
             surfaces: HashMap::new(),
             parked: HashMap::new(),
             headless: None,
@@ -487,6 +499,23 @@ impl WgpuRenderer {
     /// ```
     pub fn context(&self) -> &GpuContext {
         &self.context
+    }
+
+    /// Returns a handle that prepares image uploads on another thread.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// use rui_render::WgpuRenderer;
+    ///
+    /// let uploader = WgpuRenderer::new().image_uploader();
+    /// std::thread::spawn(move || {
+    ///     // Call `uploader.prepare(&image)` for each decoded image.
+    ///     let _ = uploader;
+    /// });
+    /// ```
+    pub fn image_uploader(&self) -> ImageUploader {
+        self.staging.clone()
     }
 
     /// Returns whether the GPU device was lost (driver reset, TDR, eGPU
@@ -1204,52 +1233,88 @@ impl WgpuRenderer {
         // texture directly, so upload premultiplied pixels: bilinear filtering
         // then blends color and coverage together instead of producing dark
         // fringes at transparent edges. `Image` data stays straight-alpha;
-        // only the upload converts.
-        let mut pixels = source.data[..expected].to_vec();
-        crate::pipelines::premultiply_rgba8(&mut pixels);
-        let device = self.context.device();
-        let texture = device.create_texture(&TextureDescriptor {
-            label: Some("rui-render image"),
-            size: Extent3d {
-                width: source.width,
-                height: source.height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: TextureDimension::D2,
-            format: TextureFormat::Rgba8Unorm,
-            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
+        // only the upload converts. An image the creator promised is opaque
+        // needs no conversion.
+        let pixels = &source.data[..expected];
+        let premultiply = !source.is_opaque();
+        // Reuse the texture and bind group of a dead image of the same size
+        // that this frame did not draw. This keeps a stream of same-size images
+        // (video frames) at a small set of rotating textures instead of
+        // allocating one per frame.
+        //
+        // Overwriting the texture is safe because no unsubmitted command reads
+        // it: every render call plans, records, and submits its frame before it
+        // returns, so earlier frames are already submitted and run before this
+        // upload. `take_unused` skips what the current frame drew, and a dead
+        // image cannot be drawn later in it.
+        debug_assert_eq!(frame, self.frame_index, "uploads belong to this frame");
+        let width = source.width;
+        let height = source.height;
+        let reused = self.images.take_unused(frame, |entry| {
+            entry.image.strong_count() == 0 && entry.width == width && entry.height == height
         });
-        let view = texture.create_view(&TextureViewDescriptor::default());
-        self.context.queue().write_texture(
-            TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: Origin3d::ZERO,
-                aspect: TextureAspect::All,
-            },
-            &pixels,
-            TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(source.width * 4),
-                rows_per_image: Some(source.height),
-            },
-            Extent3d {
-                width: source.width,
-                height: source.height,
-                depth_or_array_layers: 1,
-            },
-        );
-        let bind_group = self
-            .layouts
-            .texture_bind_group(device, &view, &self.sampler);
+        // Taking over a texture means images of this size keep being replaced,
+        // so their upload memory is worth keeping too.
+        let streaming = reused.is_some();
+        let (texture, bind_group) = match reused {
+            Some(entry) => (entry.texture, entry.bind_group),
+            None => {
+                let device = self.context.device();
+                let texture = device.create_texture(&TextureDescriptor {
+                    label: Some("rui-render image"),
+                    size: Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format: TextureFormat::Rgba8Unorm,
+                    usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                });
+                let view = texture.create_view(&TextureViewDescriptor::default());
+                let bind_group = self
+                    .layouts
+                    .texture_bind_group(device, &view, &self.sampler);
+                (texture, bind_group)
+            }
+        };
+        let uploaded =
+            self.staging
+                .upload(self.context.queue(), &texture, source, pixels, streaming);
+        if !uploaded {
+            let pixels = if premultiply {
+                let mut owned = pixels.to_vec();
+                crate::pipelines::premultiply_rgba8(&mut owned);
+                Cow::Owned(owned)
+            } else {
+                Cow::Borrowed(pixels)
+            };
+            self.context.queue().write_texture(
+                texture.as_image_copy(),
+                &pixels,
+                TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 4),
+                    rows_per_image: Some(height),
+                },
+                Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         self.images.insert(
             key,
             ImageEntry {
                 image: Arc::downgrade(source),
+                texture,
+                width,
+                height,
                 bind_group,
             },
             expected.max(IMAGE_ENTRY_BYTES),
@@ -1411,6 +1476,7 @@ impl WgpuRenderer {
         }
         self.requested_glyphs.clear();
         self.offscreen.begin_frame(frame);
+        self.staging.begin_frame(frame);
         self.surface_bind_groups.clear();
         self.scene_surfaces.clear();
         self.scene_has_backdrop_blur = false;
@@ -3514,6 +3580,7 @@ impl Renderer for WgpuRenderer {
             surface.remove_platform_layer();
         }
         self.history.remove(&window);
+        self.staging.clear();
     }
 }
 
@@ -5283,5 +5350,376 @@ mod tests {
             "under the default limit nothing is evicted on unmount"
         );
         assert_eq!(renderer.images.len(), 40);
+    }
+
+    /// Builds a scene drawing one RGBA image over the whole 320x200 target.
+    fn rgba_scene(image: &Arc<Image>) -> Scene {
+        let mut layer = Layer::new(LayerId::ROOT);
+        layer.items.push(SceneItem::Image(ImagePrimitive {
+            rect: Rect::new(0.0, 0.0, 320.0, 200.0),
+            radii: rui_core::geom::Corners::ZERO,
+            source: ImageSource::Rgba(Arc::clone(image)),
+            fit: rui_style::ObjectFit::Fill,
+            tint: None,
+        }));
+        let mut scene = Scene::new();
+        scene.push_layer(layer);
+        scene
+    }
+
+    /// Renders one window frame and reads the target back as an image.
+    fn render_window_capture(
+        renderer: &mut WgpuRenderer,
+        window: WindowId,
+        scene: &Scene,
+    ) -> Image {
+        let device = renderer.device().clone();
+        let queue = renderer.context().queue().clone();
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 320,
+                height: 200,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let target = ExternalTarget {
+            texture: &texture,
+            view: &view,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            copy_src: true,
+        };
+        renderer
+            .render_window_to_texture(
+                window,
+                scene,
+                &target,
+                Size::new(320.0, 200.0),
+                1.0,
+                &mut NoText,
+            )
+            .expect("render window frame");
+        let bytes_per_row = (320u32 * 4).div_ceil(256) * 256;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rui-render test readback"),
+            size: u64::from(bytes_per_row) * 200,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("rui-render test readback encoder"),
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(200),
+                },
+            },
+            wgpu::Extent3d {
+                width: 320,
+                height: 200,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        readback.map_async(wgpu::MapMode::Read, .., move |result| {
+            let _ = sender.send(result);
+        });
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("readback poll");
+        receiver
+            .recv()
+            .expect("readback callback dropped")
+            .expect("readback mapping failed");
+        let mapped = readback
+            .slice(..)
+            .get_mapped_range()
+            .expect("mapped readback range");
+        let mut data = Vec::with_capacity(320 * 200 * 4);
+        for row in 0..200usize {
+            let start = row * bytes_per_row as usize;
+            data.extend_from_slice(&mapped[start..start + 320 * 4]);
+        }
+        drop(mapped);
+        readback.unmap();
+        Image::new(320, 200, data)
+    }
+
+    /// Reads one pixel from a captured RGBA8 image.
+    fn captured_pixel(image: &Image, x: u32, y: u32) -> [u8; 4] {
+        let offset = (y as usize * image.width as usize + x as usize) * 4;
+        image.data[offset..offset + 4].try_into().expect("pixel")
+    }
+
+    #[test]
+    fn streaming_same_size_images_reuses_textures_and_shows_new_pixels() {
+        let Ok(mut renderer) = WgpuRenderer::try_new() else {
+            return;
+        };
+        let window = WindowId(941);
+        // Warm up the window path so partial redraws are active.
+        let warmup = Arc::new(Image::new_opaque(8, 8, vec![0u8; 8 * 8 * 4]));
+        for _ in 0..3 {
+            render_window_frame(&mut renderer, window, &rgba_scene(&warmup));
+        }
+        drop(warmup);
+        // Stream 20 frames, each with a new same-size image of a different
+        // solid color. Every frame must show its own color, and the texture
+        // count must stay bounded.
+        for frame in 0..20u8 {
+            let color = [frame.wrapping_mul(12), 100, 200, 255];
+            let image = Arc::new(Image::new_opaque(8, 8, color.repeat(64).to_vec()));
+            let captured = render_window_capture(&mut renderer, window, &rgba_scene(&image));
+            assert_eq!(
+                captured_pixel(&captured, 160, 100),
+                color,
+                "frame {frame} shows its own pixels"
+            );
+            assert!(
+                renderer.images.len() <= 3,
+                "frame {frame}: texture count stays bounded, got {}",
+                renderer.images.len()
+            );
+        }
+        rui_core::traits::Renderer::window_closed(&mut renderer, window);
+    }
+
+    #[test]
+    fn translucent_image_after_opaque_in_reused_texture_is_correct() {
+        let Ok(mut renderer) = WgpuRenderer::try_new() else {
+            return;
+        };
+        let window = WindowId(942);
+        // Opaque red fills the target.
+        let opaque = Arc::new(Image::new_opaque(
+            8,
+            8,
+            [255u8, 0, 0, 255].repeat(64).to_vec(),
+        ));
+        render_window_frame(&mut renderer, window, &rgba_scene(&opaque));
+        drop(opaque);
+        // A translucent image of the same size reuses the dead texture. Its
+        // pixels must still be premultiplied on upload: half-transparent red
+        // (straight [255, 0, 0, 128]) uploads as premultiplied [128, 0, 0, 128]
+        // and the target stores that. Skipping the premultiply would leave
+        // 255 in the red channel.
+        let translucent = Arc::new(Image::new(8, 8, [255u8, 0, 0, 128].repeat(64).to_vec()));
+        let captured = render_window_capture(&mut renderer, window, &rgba_scene(&translucent));
+        let pixel = captured_pixel(&captured, 160, 100);
+        assert!(
+            pixel[0] > 100 && pixel[0] < 160 && pixel[3] > 100 && pixel[3] < 160,
+            "translucent pixel after opaque reuse is premultiplied: {pixel:?}"
+        );
+        rui_core::traits::Renderer::window_closed(&mut renderer, window);
+    }
+
+    #[test]
+    fn live_or_currently_drawn_images_are_never_overwritten() {
+        let Ok(mut renderer) = WgpuRenderer::try_new() else {
+            return;
+        };
+        let window = WindowId(943);
+        // Image A stays alive (we hold the Arc) across the next frame.
+        let image_a = Arc::new(Image::new_opaque(
+            8,
+            8,
+            [255u8, 0, 0, 255].repeat(64).to_vec(),
+        ));
+        render_window_frame(&mut renderer, window, &rgba_scene(&image_a));
+        assert_eq!(renderer.images.len(), 1);
+        // Image B has the same size. A is still alive, so B must get a fresh
+        // texture instead of overwriting A's.
+        let image_b = Arc::new(Image::new_opaque(
+            8,
+            8,
+            [0u8, 0, 255, 255].repeat(64).to_vec(),
+        ));
+        render_window_frame(&mut renderer, window, &rgba_scene(&image_b));
+        assert_eq!(
+            renderer.images.len(),
+            2,
+            "a live image's texture is not reused"
+        );
+        // Both images still show their own pixels.
+        let captured = render_window_capture(&mut renderer, window, &rgba_scene(&image_a));
+        assert_eq!(captured_pixel(&captured, 160, 100), [255, 0, 0, 255]);
+        let captured = render_window_capture(&mut renderer, window, &rgba_scene(&image_b));
+        assert_eq!(captured_pixel(&captured, 160, 100), [0, 0, 255, 255]);
+        rui_core::traits::Renderer::window_closed(&mut renderer, window);
+    }
+
+    /// Streams images through reused staging memory and checks every frame
+    /// against a renderer that uploads the same image for the first time.
+    fn check_streamed_pixels(window: WindowId, width: u32, opaque: bool) {
+        let Ok(mut renderer) = WgpuRenderer::try_new() else {
+            return;
+        };
+        let height = 300;
+        assert!((width * height * 4) as usize >= upload::MIN_POOLED_BYTES);
+        for frame in 0..10u32 {
+            let image = gradient(width, height, frame, opaque);
+            let scene = rgba_scene(&image);
+            let streamed = render_window_capture(&mut renderer, window, &scene);
+            let mut fresh = WgpuRenderer::try_new().expect("second renderer");
+            let expected = render_window_capture(&mut fresh, window, &scene);
+            assert_eq!(fresh.staging.len(), 0, "a first upload keeps no memory");
+            assert!(streamed == expected, "frame {frame} shows its own pixels");
+            assert!(renderer.staging.len() <= 3, "upload memory stays bounded");
+        }
+        assert!(
+            renderer.staging.len() > 0,
+            "the stream reuses upload memory"
+        );
+        rui_core::traits::Renderer::window_closed(&mut renderer, window);
+        assert_eq!(renderer.staging.len(), 0, "closing releases the memory");
+    }
+
+    #[test]
+    fn streamed_images_match_a_first_upload() {
+        // 320 pixels give rows of 1280 bytes, which need no padding for the
+        // GPU copy; 333 pixels need it.
+        for (index, width) in [320, 333].into_iter().enumerate() {
+            let window = 950 + index as u64 * 2;
+            check_streamed_pixels(WindowId(window), width, true);
+            check_streamed_pixels(WindowId(window + 1), width, false);
+        }
+    }
+
+    /// An image with a gradient that depends on `seed`.
+    fn gradient(width: u32, height: u32, seed: u32, opaque: bool) -> Arc<Image> {
+        let data = (0..width * height)
+            .flat_map(|index| {
+                let (x, y) = (index % width, index / width);
+                let alpha = if opaque { 255 } else { (x + y + seed) as u8 };
+                [(x + seed * 20) as u8, y as u8, (x ^ y) as u8, alpha]
+            })
+            .collect();
+        Arc::new(if opaque {
+            Image::new_opaque(width, height, data)
+        } else {
+            Image::new(width, height, data)
+        })
+    }
+
+    #[test]
+    fn images_prepared_on_another_thread_match_a_direct_upload() {
+        let Ok(mut renderer) = WgpuRenderer::try_new() else {
+            return;
+        };
+        let mut direct = WgpuRenderer::try_new().expect("second renderer");
+        let uploader = renderer.image_uploader();
+        // The rendezvous channel makes the thread prepare while this one draws.
+        let (sender, images) = std::sync::mpsc::sync_channel(0);
+        let decoder = std::thread::spawn(move || {
+            for seed in 0..12 {
+                // 333 pixels need row padding, 320 do not.
+                let width = if seed < 6 { 320 } else { 333 };
+                let image = gradient(width, 300, seed, seed % 2 == 0);
+                let prepared = uploader.prepare(&image);
+                sender.send((image, prepared)).expect("send image");
+            }
+        });
+        let window = WindowId(970);
+        let mut prepared_count = 0;
+        for (image, prepared) in images {
+            prepared_count += usize::from(prepared);
+            let scene = rgba_scene(&image);
+            let actual = render_window_capture(&mut renderer, window, &scene);
+            let expected = render_window_capture(&mut direct, window, &scene);
+            assert!(actual == expected, "prepared pixels differ");
+            assert!(renderer.staging.len() <= 4, "upload memory stays bounded");
+        }
+        decoder.join().expect("decoder thread");
+        assert!(prepared_count >= 10, "only {prepared_count} were prepared");
+    }
+
+    #[test]
+    fn preparing_is_bounded_and_reuses_memory_of_dropped_images() {
+        let Ok(renderer) = WgpuRenderer::try_new() else {
+            return;
+        };
+        let uploader = renderer.image_uploader();
+        assert!(!uploader.prepare(&gradient(8, 8, 0, true)), "too small");
+        let short = Arc::new(Image::new_opaque(320, 300, vec![0; 16]));
+        assert!(!uploader.prepare(&short), "missing pixels");
+        assert_eq!(renderer.staging.len(), 0);
+
+        let waiting: Vec<_> = (0..4).map(|seed| gradient(320, 300, seed, true)).collect();
+        for image in &waiting {
+            assert!(uploader.prepare(image));
+            assert!(uploader.prepare(image), "preparing twice is harmless");
+        }
+        let next = gradient(320, 300, 9, true);
+        assert!(!uploader.prepare(&next), "too many images wait");
+        drop(waiting);
+        assert!(uploader.prepare(&next), "dropped images free their memory");
+        assert_eq!(renderer.staging.len(), 4);
+    }
+
+    #[test]
+    fn upload_memory_is_released_after_the_stream_ends() {
+        let Ok(mut renderer) = WgpuRenderer::try_new() else {
+            return;
+        };
+        let window = WindowId(960);
+        let mut image = Arc::new(Image::new_opaque(1, 1, vec![255; 4]));
+        for frame in 0..6u8 {
+            image = Arc::new(Image::new_opaque(320, 300, vec![frame; 320 * 300 * 4]));
+            render_window_capture(&mut renderer, window, &rgba_scene(&image));
+        }
+        assert!(renderer.staging.len() > 0);
+        let scene = rgba_scene(&image);
+        for _ in 0..125 {
+            render_window_frame(&mut renderer, window, &scene);
+        }
+        assert_eq!(renderer.staging.len(), 0);
+    }
+
+    #[test]
+    fn different_size_image_gets_a_new_texture() {
+        let Ok(mut renderer) = WgpuRenderer::try_new() else {
+            return;
+        };
+        let window = WindowId(944);
+        let small = Arc::new(Image::new_opaque(
+            8,
+            8,
+            [255u8, 0, 0, 255].repeat(64).to_vec(),
+        ));
+        render_window_frame(&mut renderer, window, &rgba_scene(&small));
+        drop(small);
+        assert_eq!(renderer.images.len(), 1);
+        // A different size cannot reuse the dead texture.
+        let large = Arc::new(Image::new_opaque(
+            16,
+            16,
+            [0u8, 0, 255, 255].repeat(256).to_vec(),
+        ));
+        render_window_frame(&mut renderer, window, &rgba_scene(&large));
+        assert_eq!(
+            renderer.images.len(),
+            2,
+            "a different size gets a new texture"
+        );
+        rui_core::traits::Renderer::window_closed(&mut renderer, window);
     }
 }

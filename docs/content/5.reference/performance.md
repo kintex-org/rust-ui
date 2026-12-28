@@ -635,3 +635,89 @@ a drawable.
   15 MB in this window, and stays until a large change replaces it.
 - Not measured: a 60 Hz display, input latency, Windows and Linux. The display
   link exists on macOS 14 and later only.
+
+## Streaming image uploads 2026-12-28 (before/after)
+
+`WgpuRenderer::ensure_image` copied the full RGBA buffer, premultiplied it,
+and created a texture, view, and bind group for every new `Arc<Image>`, all on
+the UI thread. An app streaming video frames as `ImageSrc::from(Arc<Image>)`
+paid this per frame. Two changes address this:
+
+- `Image::new_opaque` marks pixels the creator promises are fully opaque. The
+  upload then borrows `source.data` directly instead of copying and
+  premultiplying. The JPEG, WebP, and PNG decoders set the promise themselves
+  when the source has no alpha channel.
+- A new image takes over the texture of a dead same-size image that the
+  current frame did not draw, so a stream of same-size frames rotates a small
+  set of textures instead of allocating one per frame. This also bounds the
+  texture memory of partial window frames, which skip cache cleanup for up to
+  120 frames.
+
+The binary `image_stream` in `bench/perf` measures this: it draws a hand-built
+scene with one full-size image through `render_window_to_texture`, replacing
+the image every frame. Pixel buffers are created and the GPU is drained
+outside the timed section. Run with
+`cargo run --release -p perf --bin image_stream -- [frames] [width] [height]`
+(default 3200x2000). Three scenarios: `opaque` (new opaque image every frame),
+`alpha` (new translucent image every frame), `same` (same image reused,
+control). Median of 4 alternating pairs with 30 frames each, mean
+microseconds per frame:
+
+| Size | Scenario | Before | After |
+| --- | --- | --- | --- |
+| 3200x2000 | `opaque` | 4,865 µs | 2,420 µs |
+| 3200x2000 | `alpha` | 8,697 µs | 8,759 µs |
+| 3200x2000 | `same` | 34 µs | 37 µs |
+| 1800x1800 | `opaque` | 2,185 µs | 1,112 µs |
+| 1800x1800 | `alpha` | 3,714 µs | 3,664 µs |
+| 1800x1800 | `same` | 28 µs | 30 µs |
+
+### Reused staging memory
+
+The remaining cost was mostly not the copy. `Queue::write_texture` allocates a
+new staging buffer per call, and writing 25.6 MB into new memory causes a page
+fault per page. Two further changes:
+
+- Once an image takes over the texture of a replaced one, images of at least
+  256 KiB are written into staging buffers that stay mapped and are reused.
+  Images with alpha are premultiplied straight into them, without a
+  full-size copy.
+- The premultiply loop has no branch and uses 16-bit math, so it vectorizes.
+  The results are identical for every color and alpha value.
+
+Median of the per-run p50, 4 runs per build in alternating order, 30 frames
+each, all three builds in the same session. Other builds kept the machine busy
+(load average about 20 on 12 cores), so the absolute numbers are higher than in
+the table above; compare the columns only within this table:
+
+| Size | Scenario | Original | Texture reuse | Reused staging |
+| --- | --- | --- | --- | --- |
+| 3200x2000 | `opaque` | 7,092 µs | 3,718 µs | 1,072 µs |
+| 3200x2000 | `alpha` | 13,091 µs | 13,147 µs | 2,326 µs |
+| 3200x2000 | `same` | 156 µs | 148 µs | 159 µs |
+| 1800x1800 | `opaque` | 3,217 µs | 2,021 µs | 571 µs |
+| 1800x1800 | `alpha` | 5,840 µs | 6,205 µs | 1,101 µs |
+| 1800x1800 | `same` | 107 µs | 81 µs | 67 µs |
+
+- One copy into the staging buffer remains. Splitting it over two or four
+  threads did not make it reliably faster.
+- The cost is memory: a stream keeps its staging buffers (25.6 MB each at
+  3200x2000, at most four) until they are unused for 120 frames or a window
+  closes. A window that stops drawing keeps them until then.
+- The first images of a stream still pay for new memory.
+- Not measured: Windows, Linux, and discrete GPUs.
+
+### Uploads prepared on another thread
+
+`ImageUploader::prepare` copies the pixels on the thread that decodes the image,
+so the UI thread only records the GPU copy. The scenario `prepared` calls it on
+another thread, outside the timed section. Median of the p50 of 5 runs with 30
+frames each, load average about 22 from other builds:
+
+| Size | `opaque` | `prepared` | `same` |
+| --- | --- | --- | --- |
+| 3200x2000 | 794 µs | 232 µs | 76 µs |
+| 1800x1800 | 500 µs | 197 µs | 76 µs |
+
+The copy still happens and costs the decoding thread its time; the total work
+does not shrink.

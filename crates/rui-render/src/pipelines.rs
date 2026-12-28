@@ -941,14 +941,31 @@ pub(crate) const COMPOSITE_INSTANCE_BYTES: usize = 64;
 /// directly. The multiplication happens in sRGB space, matching the
 /// renderer's blending convention, and rounds like an unorm target write.
 pub(crate) fn premultiply_rgba8(data: &mut [u8]) {
-    for pixel in data.as_chunks_mut::<4>().0 {
-        let alpha = u32::from(pixel[3]);
-        if alpha == 255 {
-            continue;
-        }
-        for value in &mut pixel[..3] {
-            *value = ((u32::from(*value) * alpha + 127) / 255) as u8;
-        }
+    // Going through a copy is faster than in place, which does not vectorize
+    // as well.
+    let mut block = [0u8; 4096];
+    for part in data.chunks_mut(block.len()) {
+        let block = &mut block[..part.len()];
+        block.copy_from_slice(part);
+        premultiply_rgba8_into(block, part);
+    }
+}
+
+/// Writes the premultiplied pixels of `source` to `target`, which has the same
+/// length. See [`premultiply_rgba8`].
+pub(crate) fn premultiply_rgba8_into(source: &[u8], target: &mut [u8]) {
+    debug_assert_eq!(source.len(), target.len());
+    let source = source.as_chunks::<4>().0;
+    for (target, pixel) in target.as_chunks_mut::<4>().0.iter_mut().zip(source) {
+        // Without branches and 32-bit math the compiler vectorizes the loop.
+        // `(n + 1 + (n >> 8)) >> 8` is exactly `n / 255` for every `u16` that
+        // occurs here.
+        let [red, green, blue, alpha] = *pixel;
+        let scale = |value: u8| {
+            let n = u16::from(value) * u16::from(alpha) + 127;
+            ((n + 1 + (n >> 8)) >> 8) as u8
+        };
+        *target = [scale(red), scale(green), scale(blue), alpha];
     }
 }
 
@@ -1203,6 +1220,21 @@ mod tests {
         assert_eq!(&data[4..8], &[128, 128, 128, 128]);
         assert_eq!(&data[8..12], &[100, 50, 25, 128]);
         assert_eq!(&data[12..16], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn premultiply_rounds_exactly_for_every_color_and_alpha() {
+        for alpha in 0..=255u8 {
+            let mut data: Vec<u8> = (0..=255u8)
+                .flat_map(|value| [value, 255 - value, value, alpha])
+                .collect();
+            premultiply_rgba8(&mut data);
+            let exact = |value: u8| ((u32::from(value) * u32::from(alpha) + 127) / 255) as u8;
+            for (value, pixel) in (0..=255u8).zip(data.as_chunks::<4>().0) {
+                let expected = [exact(value), exact(255 - value), exact(value), alpha];
+                assert_eq!(*pixel, expected, "value {value}, alpha {alpha}");
+            }
+        }
     }
 
     #[test]

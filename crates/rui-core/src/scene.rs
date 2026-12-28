@@ -23,7 +23,7 @@ use crate::traits::FontId;
 /// let image = Image::new(1, 1, vec![255, 0, 0, 255]);
 /// assert_eq!(image.data.len(), 4);
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Image {
     /// Width in pixels.
     pub width: u32,
@@ -31,25 +31,78 @@ pub struct Image {
     pub height: u32,
     /// Row-major RGBA8 pixels; expected length is `width * height * 4`.
     pub data: Vec<u8>,
+    /// Whether the creator promises that every pixel has alpha 255.
+    opaque: bool,
 }
 
 impl Image {
     /// Creates an image from raw RGBA8 pixels.
+    ///
+    /// The image is treated as possibly translucent: the renderer copies and
+    /// premultiplies the pixels on upload. Use [`Image::new_opaque`] when every
+    /// pixel is known to have alpha 255.
     ///
     /// ```rust
     /// use rui_core::scene::Image;
     ///
     /// let image = Image::new(2, 2, vec![0; 16]);
     /// assert_eq!(image.data.len(), 16);
+    /// assert!(!image.is_opaque());
     /// ```
     pub fn new(width: u32, height: u32, data: Vec<u8>) -> Self {
         Self {
             width,
             height,
             data,
+            opaque: false,
         }
     }
+
+    /// Creates an image whose pixels are promised to be fully opaque.
+    ///
+    /// The renderer skips the copy and the premultiply pass on upload and
+    /// writes `data` to the texture directly. The promise must hold: a pixel
+    /// with alpha below 255 keeps its straight-alpha color value instead of
+    /// the premultiplied one, which shifts colors at translucent pixels.
+    /// Changing the public `data` after construction can break the promise the
+    /// same way. This is not unsafe; it only affects the rendered colors.
+    ///
+    /// ```rust
+    /// use rui_core::scene::Image;
+    ///
+    /// let image = Image::new_opaque(2, 2, vec![255; 16]);
+    /// assert!(image.is_opaque());
+    /// ```
+    pub fn new_opaque(width: u32, height: u32, data: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            data,
+            opaque: true,
+        }
+    }
+
+    /// Returns whether the creator promised that every pixel has alpha 255.
+    ///
+    /// ```rust
+    /// use rui_core::scene::Image;
+    ///
+    /// assert!(!Image::new(1, 1, vec![255; 4]).is_opaque());
+    /// assert!(Image::new_opaque(1, 1, vec![255; 4]).is_opaque());
+    /// ```
+    pub fn is_opaque(&self) -> bool {
+        self.opaque
+    }
 }
+
+impl PartialEq for Image {
+    /// Compares size and pixels; the opaque promise does not affect equality.
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width && self.height == other.height && self.data == other.data
+    }
+}
+
+impl Eq for Image {}
 
 /// Identity of an image source used by renderer and layout caches.
 ///
@@ -1419,5 +1472,24 @@ mod tests {
         let c = EncodedImage::new(vec![1_u8, 2, 4]);
         assert_eq!(a.id(), b.id());
         assert_ne!(a.id(), c.id());
+    }
+
+    #[test]
+    fn opaque_flag_is_set_by_the_constructor() {
+        let plain = Image::new(1, 1, vec![255; 4]);
+        let opaque = Image::new_opaque(1, 1, vec![255; 4]);
+        assert!(!plain.is_opaque());
+        assert!(opaque.is_opaque());
+    }
+
+    #[test]
+    fn image_equality_ignores_the_opaque_flag() {
+        let plain = Image::new(2, 2, vec![1, 2, 3, 4]);
+        let opaque = Image::new_opaque(2, 2, vec![1, 2, 3, 4]);
+        assert_eq!(plain, opaque);
+        let different = Image::new_opaque(2, 2, vec![1, 2, 3, 5]);
+        assert_ne!(plain, different);
+        let different_size = Image::new_opaque(1, 4, vec![1, 2, 3, 4]);
+        assert_ne!(plain, different_size);
     }
 }
