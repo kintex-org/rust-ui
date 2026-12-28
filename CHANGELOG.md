@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.6.0](https://github.com/kintex-org/rust-ui/compare/0.5.0...0.6.0) (2026-12-28)
+
+
+### ⚠ BREAKING CHANGES
+
+* **core:** Endless keyframe animations without a delay follow a clock shared by the tree instead of starting at zero on mount as in CSS. A late-mounted animate-ping or animate-bounce can begin mid-cycle.
+
+### Bug Fixes
+
+* **app:** present real changes in occluded windows ([#40](https://github.com/kintex-org/rust-ui/issues/40)) ([9100ae5](https://github.com/kintex-org/rust-ui/commit/9100ae54acad49d1fe6e078c22c38619ffd289c1))
+* **core:** keep endless animations in step across remounts ([#42](https://github.com/kintex-org/rust-ui/issues/42)) ([c574b30](https://github.com/kintex-org/rust-ui/commit/c574b305f991af24b335698609f9002edd80deef))
+
 ## [0.5.0](https://github.com/kintex-org/rust-ui/compare/0.4.2...0.5.0) (2026-12-26)
 
 
