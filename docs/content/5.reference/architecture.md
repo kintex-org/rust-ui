@@ -1710,6 +1710,13 @@ The `anim` module is expanded. After style resolution, the step `step_animations
 2. **Keyframe sync:** the style descriptor (`Animation`) is compared with the stored
    descriptor (name, duration, delay, easing, iterations). Only on change
    does the animation restart; a finished finite animation does not restart.
+   The start time comes from `keyframe_start` (anim.rs): an endless animation
+   without a delay starts at the most recent cycle boundary of the tree's
+   shared clock — the epoch in `PipelineState.animation_epoch`, set once by
+   the first frame and shared by the document and the overlay root — so
+   remounting, hiding/showing, and late mounting never change its phase
+   (a deliberate difference from CSS, where each element starts at zero).
+   Finite animations and animations with a delay start at the frame's `now`.
 3. **Sampling:** running transitions and keyframes are sampled at the frame `now`.
    Changed values mark exclusively `DirtyFlags::PAINT` (never layout). Finished
    transitions and keyframes clean up their sampled values (fill mode `none`); in the

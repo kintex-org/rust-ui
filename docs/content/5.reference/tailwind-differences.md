@@ -255,6 +255,12 @@ transition fields are not inherited.
   `rotate-*`) on the same element.
 - Other `animate-*` only use theme tokens from `Theme.animate` as well as
   `animate-none`; arbitrary keyframe utilities are not mapped.
+- Endless keyframe animations without a delay follow one clock shared by
+  the tree instead of starting at zero on mount as in CSS: a remounted,
+  re-shown, or late-mounted `animate-spin`, `animate-ping`, or
+  `animate-bounce` joins the phase the tree is already in and can begin
+  mid-cycle. Finite animations and animations with a delay still start on
+  mount.
 - Theme-defined keyframes arise from `@keyframes` blocks inside `@theme`
   during CSS import or from `[keyframes.<name>]` in `theme.toml` and
   overwrite same-named built-in keyframes (`spin`, `pulse`, `ping`,

@@ -212,6 +212,14 @@ fields and shadow. An animation name without a definition logs once to
 `stderr` and does not animate. The fill mode is `none`: after the end of a
 finite animation the element shows its computed style again.
 
+Endless animations without a delay follow one clock shared by the tree:
+they start at the most recent cycle boundary instead of at zero on mount,
+so a remounted, re-shown, or late-mounted spinner joins the phase the tree
+is already in and two spinners stay in step. This differs from CSS, where
+every element starts its animation at zero — a late-mounted `animate-ping`
+or `animate-bounce` can begin mid-cycle. Finite animations and animations
+with a delay still start on mount.
+
 Keyframe animations drive several tracks in parallel (e.g. `ping`: scale
 and opacity) with easing per segment; missing 0-%/100-% frames are filled
 in from the base value. If a transform track runs, it fully replaces the
