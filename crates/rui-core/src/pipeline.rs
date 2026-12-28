@@ -1097,7 +1097,8 @@ fn frame_root_inner(
         if !only_animations || pass > 1 {
             state.interaction = InteractionStyle::refresh(tree, &state.interaction, &snapshot);
             #[cfg(debug_assertions)]
-            let style_before = debug_style_snapshot(tree, &subtree_ids);
+            let style_before =
+                check_incremental_paths().then(|| debug_style_snapshot(tree, &subtree_ids));
             #[cfg(debug_assertions)]
             let style_paths = if tree.force_full_pipeline {
                 subtree_set.as_ref().clone()
@@ -1109,7 +1110,9 @@ fn frame_root_inner(
             let style_ctx = StyleCtx::new(&state.interaction, &snapshot, &style_paths);
             resolve_style_tree(tree, root, &root_inherited, false, false, false, &style_ctx);
             #[cfg(debug_assertions)]
-            debug_check_style_paths(tree, &style_before, &style_paths);
+            if let Some(before) = &style_before {
+                debug_check_style_paths(tree, before, &style_paths);
+            }
         }
         if tree.clear_invalid_focus(&subtree_set) {
             snapshot.focused = tree.focus.focused().filter(|id| subtree_set.contains(id));
@@ -1117,7 +1120,8 @@ fn frame_root_inner(
             state.snapshot = Some(snapshot);
             state.interaction = InteractionStyle::refresh(tree, &state.interaction, &snapshot);
             #[cfg(debug_assertions)]
-            let style_before = debug_style_snapshot(tree, &subtree_ids);
+            let style_before =
+                check_incremental_paths().then(|| debug_style_snapshot(tree, &subtree_ids));
             #[cfg(debug_assertions)]
             let style_paths = if tree.force_full_pipeline {
                 subtree_set.as_ref().clone()
@@ -1129,7 +1133,9 @@ fn frame_root_inner(
             let style_ctx = StyleCtx::new(&state.interaction, &snapshot, &style_paths);
             resolve_style_tree(tree, root, &root_inherited, false, false, false, &style_ctx);
             #[cfg(debug_assertions)]
-            debug_check_style_paths(tree, &style_before, &style_paths);
+            if let Some(before) = &style_before {
+                debug_check_style_paths(tree, before, &style_paths);
+            }
         }
         // Focus moves queued by `Switch` branch changes run once the branch
         // subtree has been style-resolved, so focus targets are chosen
@@ -1206,7 +1212,7 @@ fn frame_root_inner(
                 && natural_skip.is_empty())
             .then(|| layout_dirty_paths(tree, &subtree_set));
             #[cfg(debug_assertions)]
-            let sync_before = debug_layout_sync_snapshot(state);
+            let sync_before = check_incremental_paths().then(|| debug_layout_sync_snapshot(state));
             let root_layout_id = {
                 let mut sync = LayoutSync {
                     tree,
@@ -1284,7 +1290,9 @@ fn frame_root_inner(
             };
             state.root_layout = Some(root_layout_id);
             #[cfg(debug_assertions)]
-            debug_check_layout_sync_paths(tree, state, &sync_before, layout_paths.as_ref());
+            if let Some(before) = &sync_before {
+                debug_check_layout_sync_paths(tree, state, before, layout_paths.as_ref());
+            }
 
             let mut removals = Vec::new();
             removals.append(&mut state.pending_layout_removals);
@@ -2041,6 +2049,27 @@ fn debug_check_incremental_indexes(tree: &UiTree, state: &RootState, subtree_ids
             tree.node(*id).is_some(),
             "scroll index holds dead node {id:?}"
         );
+    }
+}
+
+/// Whether to run the O(n) incremental equivalence assertions on every frame.
+///
+/// Always enabled in unit tests and opt-in elsewhere through
+/// `RUI_CHECK_INCREMENTAL=1`, so ordinary debug runs of applications neither
+/// pay for the snapshots nor risk a panic inside a frame.
+#[cfg(debug_assertions)]
+fn check_incremental_paths() -> bool {
+    #[cfg(test)]
+    {
+        true
+    }
+    #[cfg(not(test))]
+    {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("RUI_CHECK_INCREMENTAL")
+                .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        })
     }
 }
 
