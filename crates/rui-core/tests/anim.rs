@@ -1801,6 +1801,19 @@ fn painted_opacity(tree: &UiTree, output: &FrameOutput, id: NodeId) -> Option<f3
     )
 }
 
+/// Painted rotation angle of `id` in `output`, in degrees: the `atan2` of the
+/// node's own layer transform, wrapped to (-180, 180]. A node drawn without a
+/// layer has the identity transform (0°); `None` when the node no longer
+/// exists.
+fn painted_angle(tree: &UiTree, output: &FrameOutput, id: NodeId) -> Option<f32> {
+    tree.node(id)?;
+    let layer_id = LayerId(id.0.saturating_mul(2));
+    let transform = find_layer(output.scene.layers(), layer_id)
+        .map(|layer| layer.transform)
+        .unwrap_or(rui_core::geom::Affine::IDENTITY);
+    Some(transform.m12.atan2(transform.m11).to_degrees())
+}
+
 // --- Mixed Percent/Px lengths interpolate like CSS calc ---
 
 #[test]
@@ -3681,4 +3694,390 @@ fn programmatic_focus_follows_pointer_and_keyboard_modality() {
         tree.focus().focus_visible(),
         "keyboard modality must show the focus ring"
     );
+}
+
+// ============================================================================
+// Endless keyframe animations follow one clock shared by the tree.
+// ============================================================================
+
+use rui_core::overlay::Portal;
+use rui_core::view::NodeRef;
+
+/// Asserts that `actual` and `expected` name the same angle modulo 360°.
+fn assert_angle_eq(actual: f32, expected: f32, context: &str) {
+    let diff = (actual - expected).rem_euclid(360.0);
+    let diff = diff.min(360.0 - diff);
+    assert!(
+        diff < 0.5,
+        "{context}: painted angle {actual} differs from {expected} by {diff} degrees"
+    );
+}
+
+/// The angle a 1000 ms linear spin shows `elapsed_ms` into the tree's life.
+fn spin_angle(elapsed_ms: u64) -> f32 {
+    (elapsed_ms % 1000) as f32 * 360.0 / 1000.0
+}
+
+#[test]
+fn remounted_endless_spinner_keeps_the_tree_clock_phase() {
+    let mut tree = UiTree::new();
+    let mut layout = CountingLayout::default();
+    let mut text = StubText;
+    let start = t0();
+
+    // A dynamic child rebuilds whenever its data changes, remounting the
+    // spinner as a fresh node.
+    let version = signal(0_u32);
+    let spinner_ref = NodeRef::new();
+    let spinner = spinner_ref.clone();
+    tree.mount_view(div().child(move || {
+        let _ = version.get();
+        div().class(cls("animate-spin")).node_ref(spinner.clone())
+    }));
+
+    let output = frame_at(&mut tree, &mut layout, &mut text, start);
+    let first = spinner_ref.id().expect("first spinner mounted");
+    assert_angle_eq(
+        painted_angle(&tree, &output, first).expect("first spinner painted"),
+        0.0,
+        "mount frame",
+    );
+
+    // Rebuild 1370 ms into the tree's life: 370 ms into the 1000 ms cycle,
+    // so the remounted spinner must show 133.2 degrees, not restart at 0.
+    version.set(1);
+    let output = frame_at(&mut tree, &mut layout, &mut text, start + ms(1370));
+    let second = spinner_ref.id().expect("rebuilt spinner mounted");
+    assert_ne!(first, second, "the dynamic child must remount the spinner");
+    assert_angle_eq(
+        painted_angle(&tree, &output, second).expect("rebuilt spinner painted"),
+        spin_angle(1370),
+        "remount frame",
+    );
+
+    // One frame later the phase has advanced with the clock.
+    let output = frame_at(&mut tree, &mut layout, &mut text, start + ms(1386));
+    assert_angle_eq(
+        painted_angle(&tree, &output, second).expect("spinner painted"),
+        spin_angle(1386),
+        "frame after remount",
+    );
+}
+
+#[test]
+fn spinners_mounted_at_different_times_show_the_same_angle() {
+    let mut tree = UiTree::new();
+    let mut layout = CountingLayout::default();
+    let mut text = StubText;
+    let start = t0();
+
+    let show_second = signal(false);
+    let first_ref = NodeRef::new();
+    let second_ref = NodeRef::new();
+    let second = second_ref.clone();
+    tree.mount_view(
+        div()
+            .child(div().class(cls("animate-spin")).node_ref(first_ref.clone()))
+            .child(Show::new(
+                show_second,
+                move || div().class(cls("animate-spin")).node_ref(second.clone()),
+                div,
+            )),
+    );
+
+    let _ = frame_at(&mut tree, &mut layout, &mut text, start);
+    let first = first_ref.id().expect("first spinner mounted");
+
+    // Mount the second spinner 500 ms into the tree's life.
+    show_second.set(true);
+    let _ = frame_at(&mut tree, &mut layout, &mut text, start + ms(500));
+    let second_id = second_ref.id().expect("second spinner mounted");
+
+    // At 1370 ms both must show the tree clock's phase: 133.2 degrees.
+    let output = frame_at(&mut tree, &mut layout, &mut text, start + ms(1370));
+    let first_angle = painted_angle(&tree, &output, first).expect("first spinner painted");
+    let second_angle = painted_angle(&tree, &output, second_id).expect("second spinner painted");
+    assert_angle_eq(first_angle, spin_angle(1370), "first spinner");
+    assert_angle_eq(second_angle, spin_angle(1370), "second spinner");
+    assert_angle_eq(first_angle, second_angle, "both spinners");
+}
+
+#[test]
+fn portal_spinner_shares_the_page_clock() {
+    let mut tree = UiTree::new();
+    let mut layout = CountingLayout::default();
+    let mut text = StubText;
+    let start = t0();
+
+    let show_portal = signal(false);
+    let page_ref = NodeRef::new();
+    let portal_ref = NodeRef::new();
+    let portal_spinner = portal_ref.clone();
+    tree.mount_view(
+        div()
+            .child(div().class(cls("animate-spin")).node_ref(page_ref.clone()))
+            .child(Show::new(
+                show_portal,
+                move || {
+                    Portal::new().child(
+                        div()
+                            .class(cls("animate-spin"))
+                            .node_ref(portal_spinner.clone()),
+                    )
+                },
+                div,
+            )),
+    );
+
+    let _ = frame_at(&mut tree, &mut layout, &mut text, start);
+    let page = page_ref.id().expect("page spinner mounted");
+
+    // Mount a portal with its own spinner 500 ms into the tree's life. The
+    // overlay root is first framed now, but shares the tree's clock.
+    show_portal.set(true);
+    let _ = frame_at(&mut tree, &mut layout, &mut text, start + ms(500));
+    let portal = portal_ref.id().expect("portal spinner mounted");
+
+    let output = frame_at(&mut tree, &mut layout, &mut text, start + ms(1370));
+    let page_angle = painted_angle(&tree, &output, page).expect("page spinner painted");
+    let portal_angle = painted_angle(&tree, &output, portal).expect("portal spinner painted");
+    assert_angle_eq(page_angle, spin_angle(1370), "page spinner");
+    assert_angle_eq(portal_angle, spin_angle(1370), "portal spinner");
+    assert_angle_eq(page_angle, portal_angle, "page and portal spinners");
+}
+
+#[test]
+fn hidden_then_shown_spinner_rejoins_the_tree_clock() {
+    let mut tree = UiTree::new();
+    let mut layout = CountingLayout::default();
+    let mut text = StubText;
+    let start = t0();
+
+    let hidden = signal(false);
+    let spinner_ref = NodeRef::new();
+    tree.mount_view(
+        div()
+            .class(cls("animate-spin"))
+            .class_if(hidden, cls("hidden"))
+            .node_ref(spinner_ref.clone()),
+    );
+
+    let _ = frame_at(&mut tree, &mut layout, &mut text, start);
+    let spinner = spinner_ref.id().expect("spinner mounted");
+    let output = frame_at(&mut tree, &mut layout, &mut text, start + ms(370));
+    assert_angle_eq(
+        painted_angle(&tree, &output, spinner).expect("spinner painted"),
+        spin_angle(370),
+        "before hiding",
+    );
+
+    // Hidden: display:none clears the animation, nothing rotates.
+    hidden.set(true);
+    let output = frame_at(&mut tree, &mut layout, &mut text, start + ms(500));
+    assert_angle_eq(
+        painted_angle(&tree, &output, spinner).expect("hidden spinner painted"),
+        0.0,
+        "while hidden",
+    );
+
+    // Shown again at 870 ms: back in step with the tree clock (313.2
+    // degrees), not restarted at 0.
+    hidden.set(false);
+    let output = frame_at(&mut tree, &mut layout, &mut text, start + ms(870));
+    assert_angle_eq(
+        painted_angle(&tree, &output, spinner).expect("shown spinner painted"),
+        spin_angle(870),
+        "after showing again",
+    );
+}
+
+#[test]
+fn reduced_motion_spinner_rejoins_the_tree_clock_when_reenabled() {
+    let mut tree = UiTree::new();
+    let mut layout = CountingLayout::default();
+    let mut text = StubText;
+    let start = t0();
+
+    let spinner_ref = NodeRef::new();
+    tree.mount_view(
+        div()
+            .class(cls("animate-spin"))
+            .node_ref(spinner_ref.clone()),
+    );
+
+    let _ = frame_at(&mut tree, &mut layout, &mut text, start);
+    let spinner = spinner_ref.id().expect("spinner mounted");
+    let output = frame_at(&mut tree, &mut layout, &mut text, start + ms(370));
+    assert_angle_eq(
+        painted_angle(&tree, &output, spinner).expect("spinner painted"),
+        spin_angle(370),
+        "before reduced motion",
+    );
+
+    // Reduced motion: animations clear, nothing rotates.
+    tree.set_reduced_motion(true);
+    let output = frame_at(&mut tree, &mut layout, &mut text, start + ms(500));
+    assert_angle_eq(
+        painted_angle(&tree, &output, spinner).expect("spinner painted"),
+        0.0,
+        "while reduced motion is on",
+    );
+
+    // Re-enabled at 870 ms: back in step with the tree clock, not restarted.
+    tree.set_reduced_motion(false);
+    let output = frame_at(&mut tree, &mut layout, &mut text, start + ms(870));
+    assert_angle_eq(
+        painted_angle(&tree, &output, spinner).expect("spinner painted"),
+        spin_angle(870),
+        "after reduced motion is switched off",
+    );
+}
+
+#[test]
+fn late_mounted_finite_animation_starts_at_its_first_keyframe() {
+    let mut tree = UiTree::new();
+    let mut layout = CountingLayout::default();
+    let mut text = StubText;
+    let start = t0();
+
+    // animate-fade-in runs 150 ms once; mounted late it must still start at
+    // opacity 0 instead of joining the tree clock mid-fade.
+    let show = signal(false);
+    let fade_ref = NodeRef::new();
+    let fade = fade_ref.clone();
+    tree.mount_view(div().child(Show::new(
+        show,
+        move || div().class(cls("animate-fade-in")).node_ref(fade.clone()),
+        div,
+    )));
+
+    let _ = frame_at(&mut tree, &mut layout, &mut text, start);
+
+    // Mount the fading node 500 ms into the tree's life.
+    show.set(true);
+    let output = frame_at(&mut tree, &mut layout, &mut text, start + ms(500));
+    let fade_id = fade_ref.id().expect("fade-in node mounted");
+    assert_eq!(
+        painted_opacity(&tree, &output, fade_id),
+        Some(0.0),
+        "a finite animation mounted late must start at its first keyframe"
+    );
+
+    // It then plays from its own mount: halfway through at 575 ms.
+    let output = frame_at(&mut tree, &mut layout, &mut text, start + ms(575));
+    let opacity = painted_opacity(&tree, &output, fade_id).expect("fade-in node painted");
+    assert!(
+        opacity > 0.0 && opacity < 1.0,
+        "the finite animation must progress from its own start, got opacity {opacity}"
+    );
+
+    // After its 150 ms it is done and the computed style shows again.
+    let output = frame_at(&mut tree, &mut layout, &mut text, start + ms(700));
+    assert_eq!(
+        painted_opacity(&tree, &output, fade_id),
+        Some(1.0),
+        "fill mode none must restore the computed style after the end"
+    );
+}
+
+#[test]
+fn late_mounted_endless_animation_with_delay_keeps_its_own_start() {
+    let theme = theme_with_token(
+        "spin-late",
+        Animation {
+            name: "spin",
+            duration_ms: 1000.0,
+            delay_ms: 200.0,
+            easing: Easing::Linear,
+            iterations: f32::INFINITY,
+        },
+    );
+    let spin_late = cls_with(&theme, "animate-spin-late");
+    let mut tree = UiTree::new();
+    let mut layout = CountingLayout::default();
+    let mut text = StubText;
+    let start = t0();
+
+    let show = signal(false);
+    let spinner_ref = NodeRef::new();
+    let spinner = spinner_ref.clone();
+    tree.mount_view(div().child(Show::new(
+        show,
+        move || div().class(spin_late.clone()).node_ref(spinner.clone()),
+        div,
+    )));
+
+    let _ = frame_at(&mut tree, &mut layout, &mut text, start);
+
+    // Mount the delayed spinner at m = 500 ms. An animation with a delay
+    // keeps its own start: it waits out the delay from the mount.
+    let mount = start + ms(500);
+    show.set(true);
+    let output = frame_at(&mut tree, &mut layout, &mut text, mount);
+    let spinner_id = spinner_ref.id().expect("delayed spinner mounted");
+    assert_angle_eq(
+        painted_angle(&tree, &output, spinner_id).expect("spinner painted"),
+        0.0,
+        "during the delay",
+    );
+    assert_eq!(
+        output.next_wakeup,
+        Some(mount + ms(200)),
+        "the wakeup must be the delay end measured from the mount"
+    );
+
+    // At the delay end the animation starts at its first keyframe (0 degrees).
+    let output = frame_at(&mut tree, &mut layout, &mut text, mount + ms(200));
+    assert_angle_eq(
+        painted_angle(&tree, &output, spinner_id).expect("spinner painted"),
+        0.0,
+        "at the delay end",
+    );
+
+    // 370 ms into the first cycle: 133.2 degrees from its own start.
+    let output = frame_at(&mut tree, &mut layout, &mut text, mount + ms(570));
+    assert_angle_eq(
+        painted_angle(&tree, &output, spinner_id).expect("spinner painted"),
+        spin_angle(370),
+        "after the delay",
+    );
+}
+
+#[test]
+fn late_mounted_endless_animation_with_zero_duration_does_not_panic() {
+    let theme = theme_with_token(
+        "spin-zero",
+        Animation {
+            name: "spin",
+            duration_ms: 0.0,
+            delay_ms: 0.0,
+            easing: Easing::Linear,
+            iterations: f32::INFINITY,
+        },
+    );
+    let spin_zero = cls_with(&theme, "animate-spin-zero");
+    let mut tree = UiTree::new();
+    let mut layout = CountingLayout::default();
+    let mut text = StubText;
+    let start = t0();
+
+    let show = signal(false);
+    let spinner_ref = NodeRef::new();
+    let spinner = spinner_ref.clone();
+    tree.mount_view(div().child(Show::new(
+        show,
+        move || div().class(spin_zero.clone()).node_ref(spinner.clone()),
+        div,
+    )));
+
+    let _ = frame_at(&mut tree, &mut layout, &mut text, start);
+
+    // A zero duration must not panic in the cycle remainder; the animation
+    // simply shows its last keyframe.
+    show.set(true);
+    let output = frame_at(&mut tree, &mut layout, &mut text, start + ms(500));
+    let spinner_id = spinner_ref.id().expect("zero-duration spinner mounted");
+    let _ = painted_angle(&tree, &output, spinner_id);
+    let _ = frame_at(&mut tree, &mut layout, &mut text, start + ms(1370));
+    assert!(tree.node(spinner_id).is_some());
 }

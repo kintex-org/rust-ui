@@ -2001,6 +2001,36 @@ pub(crate) fn duration_from_ms(ms: f32) -> Duration {
     }
 }
 
+/// Returns the start time for a keyframe animation described by `animation`
+/// that begins at `now` on a tree whose shared clock started at `epoch`.
+///
+/// Endless animations without a delay follow the tree's clock: they start at
+/// the most recent cycle boundary before `now`, so a node that mounts late or
+/// remounts joins the phase the tree is already in instead of restarting at
+/// zero. This is a deliberate difference from CSS, where every element starts
+/// its animation at zero on mount. Finite animations and animations with a
+/// delay start at `now`, and so does a zero duration, whose cycle remainder
+/// would be undefined.
+pub(crate) fn keyframe_start(animation: &Animation, epoch: Instant, now: Instant) -> Instant {
+    let duration = duration_from_ms(animation.duration_ms);
+    let delay = duration_from_ms(animation.delay_ms.max(0.0));
+    if !animation.iterations.is_infinite() || !delay.is_zero() || duration.is_zero() {
+        return now;
+    }
+    // Integer nanosecond arithmetic avoids floating-point drift, like
+    // `KeyframeInstance::sample_track_at`. The remainder is below `duration`,
+    // so its seconds and nanoseconds each fit the `Duration` fields, and it
+    // never exceeds the elapsed time, so the subtraction stays at or after
+    // `epoch` and cannot underflow.
+    let elapsed_nanos = now.saturating_duration_since(epoch).as_nanos();
+    let remainder_nanos = elapsed_nanos % duration.as_nanos();
+    let remainder = Duration::new(
+        (remainder_nanos / 1_000_000_000) as u64,
+        (remainder_nanos % 1_000_000_000) as u32,
+    );
+    now - remainder
+}
+
 /// All animations currently running on a single node.
 ///
 /// Tracks per-property transitions, an optional keyframe animation, the last

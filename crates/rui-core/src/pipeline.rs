@@ -16,7 +16,8 @@ use crate::access::{
 };
 use crate::anim::{
     AnimProperty, AnimValue, FlightMotion, LayoutMotion, NodeAnimations, RectTransition,
-    anim_keyframes_with_theme, duration_from_ms, extract_targets, warn_unknown_animation,
+    anim_keyframes_with_theme, duration_from_ms, extract_targets, keyframe_start,
+    warn_unknown_animation,
 };
 use crate::canvas::{CanvasCommand, CanvasContext};
 use crate::events::Event;
@@ -122,6 +123,12 @@ impl std::fmt::Debug for FrameOutput {
 #[derive(Default)]
 pub(crate) struct PipelineState {
     pub(crate) roots: FastMap<NodeId, RootState>,
+    /// The `now` of the tree's first frame: the epoch that endless keyframe
+    /// animations without a delay align their start to (see
+    /// [`keyframe_start`]), so every root of the tree shares one clock. `None`
+    /// until the first frame ran; `reset_for_new_tree` clears it, so a new
+    /// tree starts a new clock.
+    animation_epoch: Option<Instant>,
     paint: FastMap<NodeId, CachedPaint>,
     orphan_layout_removals: Vec<LayoutId>,
     orphan_access_removals: Vec<NodeId>,
@@ -574,6 +581,12 @@ pub(crate) fn run_frame_root(
     scale: f32,
     now: Instant,
 ) -> FrameOutput {
+    // The first frame starts the clock that endless keyframe animations
+    // without a delay align to. It lives once per tree, not per root, so the
+    // document and the overlay root share one phase.
+    if tree.pipeline.animation_epoch.is_none() {
+        tree.pipeline.animation_epoch = Some(now);
+    }
     tree.begin_frame();
     tree.run_due_timers(now);
     tree.apply_requests();
@@ -1741,6 +1754,9 @@ fn step_animations(
     now: Instant,
 ) -> (Option<Instant>, bool) {
     let reduced_motion = tree.reduced_motion;
+    // The tree's shared clock for endless keyframe animations; `None` when no
+    // frame ran yet (a direct call in a unit test), which falls back to `now`.
+    let animation_epoch = tree.pipeline.animation_epoch;
     let mut next_wakeup: Option<Instant> = None;
     let mut any_active = false;
     let mut transform_settled = false;
@@ -1852,7 +1868,12 @@ fn step_animations(
                         animation.name,
                         style.animation_keyframes.as_ref(),
                     ) {
-                        anims.start_keyframe(keyframes, animation, now);
+                        // Endless animations without a delay join the tree's
+                        // shared clock instead of restarting at zero on every
+                        // mount; everything else starts at `now`.
+                        let start = animation_epoch
+                            .map_or(now, |epoch| keyframe_start(animation, epoch, now));
+                        anims.start_keyframe(keyframes, animation, start);
                     } else {
                         // Unknown animation name: warn once per name.
                         warn_unknown_animation(animation.name);
