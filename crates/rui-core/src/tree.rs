@@ -2355,9 +2355,6 @@ pub struct UiTree {
     /// Nodes with a canvas draw closure, so the frame pipeline refreshes
     /// canvases without scanning whole subtrees for the node kind.
     pub(crate) canvas_nodes: FastSet<NodeId>,
-    /// Fragment nodes, whose bounds are the union of their children and are
-    /// therefore updated after layout without scanning the whole subtree.
-    pub(crate) fragment_nodes: FastSet<NodeId>,
     /// Nodes with a non-zero scroll offset, used to avoid an arena scan when
     /// clamping after layout.
     pub(crate) scrolled_nodes: FastSet<NodeId>,
@@ -2405,6 +2402,13 @@ pub struct UiTree {
     /// index, so repeated patches update one wrapper instead of chaining them.
     pub(crate) hot_class_text_wraps: FastMap<(NodeId, usize), ClassTextWrap>,
     pub(crate) text_selection: TextSelectionState,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Calls of [`UiTree::node`]. Walking parent chains goes through it, so
+    /// tests can prove that the work of a frame grows with the node count.
+    pub(crate) static NODE_LOOKUPS: Cell<u64> = const { Cell::new(0) };
 }
 
 impl Default for UiTree {
@@ -2511,7 +2515,6 @@ impl UiTree {
             layout_sync_visits: Cell::new(0),
             dirty_nodes: FastSet::default(),
             canvas_nodes: FastSet::default(),
-            fragment_nodes: FastSet::default(),
             scrolled_nodes: FastSet::default(),
             motion_nodes: FastSet::default(),
             #[cfg(debug_assertions)]
@@ -3748,7 +3751,6 @@ impl UiTree {
         self.roots.clear();
         self.dirty_nodes.clear();
         self.canvas_nodes.clear();
-        self.fragment_nodes.clear();
         self.focus = FocusManager::new();
         self.hovered = None;
         self.pressed = None;
@@ -4910,6 +4912,8 @@ impl UiTree {
     /// assert!(tree.node(root).is_some());
     /// ```
     pub fn node(&self, id: NodeId) -> Option<&Node> {
+        #[cfg(test)]
+        NODE_LOOKUPS.with(|count| count.set(count.get() + 1));
         let (index, generation) = decode_node_id(id)?;
         if *self.node_generations.get(index)? != generation {
             return None;
@@ -8147,7 +8151,6 @@ impl UiTree {
         let generation = self.node_generations[index];
         let id = NodeId(((u64::from(generation)) << 32) | (index as u64 + 1));
         let is_canvas = matches!(kind, NodeKind::Canvas(_));
-        let is_fragment = matches!(kind, NodeKind::Fragment);
         let node = Node {
             id,
             parent: None,
@@ -8199,9 +8202,6 @@ impl UiTree {
         if is_canvas {
             self.canvas_nodes.insert(id);
         }
-        if is_fragment {
-            self.fragment_nodes.insert(id);
-        }
         id
     }
 
@@ -8214,7 +8214,6 @@ impl UiTree {
         }
         self.dirty_nodes.remove(&id);
         self.canvas_nodes.remove(&id);
-        self.fragment_nodes.remove(&id);
         self.scrolled_nodes.remove(&id);
         self.motion_nodes.remove(&id);
         if let Some(slot) = self.nodes.get_mut(index)

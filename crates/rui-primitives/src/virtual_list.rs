@@ -1161,6 +1161,14 @@ impl<T: 'static, K: Eq + Hash + Clone + 'static> Positioner<T, K> {
                 self.follow.request(&self.tree, self.container, target);
                 return;
             }
+            if !self.is_laid_out() {
+                // This offset is the end of an older layout. Row heights
+                // measured since then moved the end, and the window must stay
+                // there instead of mounting rows around the outdated offset.
+                let end = self.total_height() - f64::from(metrics.viewport.height);
+                self.offset_override.set(Some(end.max(0.0)));
+                return;
+            }
         } else if let Some(anchor) = pending_anchor {
             let target = anchored_offset(
                 Some(&anchor),
