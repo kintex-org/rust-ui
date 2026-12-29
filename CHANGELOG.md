@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.1](https://github.com/kintex-org/rust-ui/compare/0.7.0...0.7.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **core:** keep large mounts from costing extra frame time ([#47](https://github.com/kintex-org/rust-ui/issues/47)) ([a6d476d](https://github.com/kintex-org/rust-ui/commit/a6d476def294ce7df484c90829726c20f1cce63e))
+
 ## [0.7.0](https://github.com/kintex-org/rust-ui/compare/0.6.0...0.7.0) (2026-12-28)
 
 
