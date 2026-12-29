@@ -159,9 +159,9 @@ fn list_view(items: Signal<Vec<usize>>) -> impl View {
 }
 
 /// Returns style visits, layout sync visits, paint-bound evaluations, rebuilt
-/// paints, text requests, and accessibility changes for one append after the
-/// initial mount has settled.
-fn append_work(count: usize) -> (u64, u64, u64, u64, usize, usize) {
+/// paints, text requests, and accessibility changes for changing a settled list
+/// of `count` rows to `next` rows.
+fn resize_work(count: usize, next: usize) -> (u64, u64, u64, u64, usize, usize) {
     let items = signal((0..count).collect::<Vec<usize>>());
     let mut text = CountingText::new();
     let mut tree = UiTree::new();
@@ -175,7 +175,7 @@ fn append_work(count: usize) -> (u64, u64, u64, u64, usize, usize) {
         let _ = tree.frame(&mut services, Size::new(640.0, 480.0), 1.0, now);
     }
 
-    items.set((0..=count).collect());
+    items.set((0..next).collect());
     let style_before = tree.style_resolve_visits();
     let sync_before = tree.layout_sync_visits();
     let paint_bounds_before = tree.handle().paint_bounds_count();
@@ -199,10 +199,20 @@ fn append_work(count: usize) -> (u64, u64, u64, u64, usize, usize) {
 
 #[test]
 fn one_append_work_is_independent_of_the_mounted_list() {
-    let small = append_work(100);
-    let large = append_work(2_000);
+    let small = resize_work(100, 101);
+    let large = resize_work(2_000, 2_001);
     assert_eq!(
         small, large,
         "append work must be independent of mounted nodes (style visits, sync visits, paint bounds, paints, text requests, access changes)"
+    );
+}
+
+#[test]
+fn one_removal_work_is_independent_of_the_mounted_list() {
+    let small = resize_work(100, 99);
+    let large = resize_work(2_000, 1_999);
+    assert_eq!(
+        small, large,
+        "removal work must be independent of mounted nodes (style visits, sync visits, paint bounds, paints, text requests, access changes)"
     );
 }

@@ -499,6 +499,10 @@ impl CachedText {
     }
 }
 
+/// Most nodes a layout pass refreshes selectively. Larger change sets walk the
+/// whole subtree, which costs less than collecting the affected paths.
+const SELECTIVE_REFRESH_LIMIT: usize = 64;
+
 fn trim_text_layouts(state: &mut RootState) {
     for id in state.text_touched.drain() {
         if let Some(cached) = state.text_layouts.get_mut(&id) {
@@ -1196,21 +1200,14 @@ fn frame_root_inner(
             let force_full_pipeline = tree.force_full_pipeline;
             #[cfg(not(debug_assertions))]
             let force_full_pipeline = false;
-            let full_text_refresh = force_full_pipeline
-                || state.root_layout.is_none()
-                || state.last_size != Some(size)
-                || state.last_scale != Some(scale)
-                || !state.pending_layout_removals.is_empty()
-                || has_orphans
-                || !natural_skip.is_empty();
-            let layout_paths = (!force_full_pipeline
+            // Removing a node marks its old parent CHILDREN dirty, so removals
+            // are on the dirty paths and need no pass over the whole tree.
+            let incremental = !force_full_pipeline
                 && state.root_layout.is_some()
                 && state.last_size == Some(size)
                 && state.last_scale == Some(scale)
-                && state.pending_layout_removals.is_empty()
-                && !has_orphans
-                && natural_skip.is_empty())
-            .then(|| layout_dirty_paths(tree, &subtree_set));
+                && natural_skip.is_empty();
+            let layout_paths = incremental.then(|| layout_dirty_paths(tree, &subtree_set));
             #[cfg(debug_assertions)]
             let sync_before = check_incremental_paths().then(|| debug_layout_sync_snapshot(state));
             let root_layout_id = {
@@ -1363,9 +1360,6 @@ fn frame_root_inner(
                     parts_changed.push(node_id);
                 }
             }
-            let mut scroll_seeds = vec![root];
-            scroll_seeds.extend(bounds_changed.iter().copied());
-            scroll_seeds.extend(parts_changed.iter().copied());
             for id in bounds_changed.iter().copied() {
                 tree.mark_node_dirty(id, DirtyFlags::PAINT | DirtyFlags::ACCESS);
             }
@@ -1402,125 +1396,30 @@ fn frame_root_inner(
                 TextRefreshScope {
                     skip: &natural_skip,
                     candidates: &text_candidates,
-                    full: full_text_refresh,
+                    full: !incremental,
                 },
             );
-            scroll_seeds.extend(text_changes);
 
-            let mut fragment_changes = Vec::new();
-            let mut fragments: Vec<NodeId> = tree
-                .fragment_nodes
-                .iter()
-                .copied()
-                .filter(|id| subtree_set.contains(id))
-                .collect();
-            // Children must compute their union before their fragment parent.
-            fragments.sort_by_key(|id| std::cmp::Reverse(node_depth(tree, *id)));
-            for id in fragments {
-                if natural_skip.contains(&id) {
-                    continue;
-                }
-                let children = tree
-                    .node(id)
-                    .map(|node| node.children.clone())
-                    .unwrap_or_default();
-                let mut union: Option<Rect> = None;
-                for child in children {
-                    let Some(child_node) = tree.node(child) else {
-                        continue;
-                    };
-                    let rect = child_node.bounds;
-                    if rect.size.width <= 0.0 && rect.size.height <= 0.0 {
-                        continue;
-                    }
-                    union = Some(match union {
-                        None => rect,
-                        Some(current) => Rect::from_min_max(
-                            Point::new(
-                                current.left().min(rect.left()),
-                                current.top().min(rect.top()),
-                            ),
-                            Point::new(
-                                current.right().max(rect.right()),
-                                current.bottom().max(rect.bottom()),
-                            ),
-                        ),
-                    });
-                }
-                let new_bounds = union.unwrap_or(Rect::ZERO);
-                if let Some(node) = tree.node_mut(id)
-                    && node.bounds != new_bounds
-                {
-                    node.bounds = new_bounds;
-                    fragment_changes.push(id);
-                }
-            }
-            for id in fragment_changes.iter().copied() {
+            let changed = std::iter::once(root)
+                .chain(text_candidates.iter().copied())
+                .chain(text_changes);
+            let fragment_changes = refresh_derived_boxes(
+                tree,
+                root,
+                &subtree_ids,
+                &subtree_set,
+                &natural_skip,
+                changed,
+            );
+            for id in fragment_changes {
                 tree.mark_node_dirty(id, DirtyFlags::PAINT | DirtyFlags::ACCESS);
             }
-            scroll_seeds.extend(fragment_changes.iter().copied());
-            scroll_seeds.extend(layout_dirty_nodes.iter().copied().filter(|id| {
-                tree.node(*id).is_some_and(|node| {
-                    node.layout_style_dirty
-                        || node
-                            .dirty
-                            .intersects(DirtyFlags::LAYOUT | DirtyFlags::CHILDREN)
-                })
-            }));
             for id in layout_dirty_nodes {
                 tree.remove_dirty_flags(id, DirtyFlags::LAYOUT | DirtyFlags::CHILDREN);
                 tree.set_layout_style_dirty(id, false);
             }
             state.last_size = Some(size);
             state.last_scale = Some(scale);
-            // Compute scrollable content sizes bottom-up (children before parents)
-            // so each node's cached extent reflects the latest layout. Small
-            // change sets visit only affected nodes and their ancestors; large
-            // changes retain the simple full reverse-document-order walk.
-            let mut scroll_dirty = FastSet::default();
-            for id in scroll_seeds {
-                if subtree_set.contains(&id) {
-                    add_scroll_ancestors(tree, &subtree_set, id, &mut scroll_dirty);
-                }
-            }
-            let selective_scroll =
-                !force_full_pipeline && natural_skip.is_empty() && scroll_dirty.len() <= 64;
-            if selective_scroll {
-                let mut scroll_nodes: Vec<NodeId> = scroll_dirty.into_iter().collect();
-                scroll_nodes.sort_by_key(|id| std::cmp::Reverse(node_depth(tree, *id)));
-                for id in scroll_nodes {
-                    tree.compute_scroll_content_size(id);
-                }
-            } else {
-                for id in subtree_ids.iter().rev().copied() {
-                    tree.compute_scroll_content_size(id);
-                }
-            }
-            #[cfg(debug_assertions)]
-            if selective_scroll {
-                let selective: Vec<(NodeId, Size)> = subtree_ids
-                    .iter()
-                    .map(|id| {
-                        (
-                            *id,
-                            tree.node(*id)
-                                .map_or(Size::ZERO, |node| node.scroll_content_size),
-                        )
-                    })
-                    .collect();
-                for id in subtree_ids.iter().rev().copied() {
-                    tree.compute_scroll_content_size(id);
-                }
-                for (id, selective_size) in selective {
-                    let full_size = tree
-                        .node(id)
-                        .map_or(Size::ZERO, |node| node.scroll_content_size);
-                    debug_assert_eq!(
-                        selective_size, full_size,
-                        "selective scroll extent diverged from a full pass for node {id:?}"
-                    );
-                }
-            }
             // Children may have changed the scrollable extent; re-clamp all offsets.
             tree.clamp_all_scroll_offsets();
         }
@@ -2172,6 +2071,33 @@ fn debug_check_layout_sync_paths(
         debug_assert!(
             on_path,
             "layout sync changed node {node_id:?} outside dirty paths"
+        );
+    }
+}
+
+/// Verifies in debug builds that a selective refresh left every fragment union
+/// and scroll extent as a pass over the whole subtree computes it.
+#[cfg(debug_assertions)]
+fn debug_check_derived_boxes(tree: &mut UiTree, subtree_ids: &[NodeId]) {
+    for id in subtree_ids.iter().rev().copied() {
+        let Some(node) = tree.node(id) else {
+            continue;
+        };
+        let selective_size = node.scroll_content_size;
+        if node.is_fragment() {
+            debug_assert_eq!(
+                node.bounds,
+                fragment_bounds(tree, id),
+                "selective fragment bounds diverged from a full pass for node {id:?}"
+            );
+        }
+        tree.compute_scroll_content_size(id);
+        let full_size = tree
+            .node(id)
+            .map_or(Size::ZERO, |node| node.scroll_content_size);
+        debug_assert_eq!(
+            selective_size, full_size,
+            "selective scroll extent diverged from a full pass for node {id:?}"
         );
     }
 }
@@ -4251,6 +4177,9 @@ thread_local! {
     /// Access node builds in `build_access_node`; tests use the counter to
     /// prove suppressed nodes do not stale their ancestors in every frame.
     static ACCESS_NODE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Node lookups while layout passes derive fragment bounds and scroll
+    /// extents; ordering the nodes must not add a walk to the root per node.
+    static DERIVED_BOX_LOOKUPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Lists the inline nodes of a rich text in document order.
@@ -7763,35 +7692,105 @@ fn map_cursor(cursor: CursorStyle) -> Cursor {
     }
 }
 
-/// Adds a changed node and its ancestors within the framed root to a scroll
-/// extent dirty set.
-fn add_scroll_ancestors(
-    tree: &UiTree,
+/// Updates the boxes that derive from child boxes after a layout pass: the
+/// bounds of fragments, which are the union of their children, and the scroll
+/// extent of every node. Returns the fragments whose bounds changed.
+///
+/// Only changed nodes and their ancestors can need an update. Large change
+/// sets, and the overlay root, whose content moves without a layout change,
+/// use the reverse document order of the whole subtree instead. Both orders
+/// visit children before their parents.
+fn refresh_derived_boxes(
+    tree: &mut UiTree,
+    root: NodeId,
+    subtree_ids: &[NodeId],
     subtree_set: &FastSet<NodeId>,
-    id: NodeId,
-    out: &mut FastSet<NodeId>,
-) {
-    let mut current = Some(id);
-    while let Some(current_id) = current {
-        if !subtree_set.contains(&current_id) || !out.insert(current_id) {
-            break;
+    skip: &FastSet<NodeId>,
+    changed: impl Iterator<Item = NodeId>,
+) -> Vec<NodeId> {
+    #[cfg(test)]
+    let lookups_before = crate::tree::NODE_LOOKUPS.with(std::cell::Cell::get);
+    #[cfg(debug_assertions)]
+    let force_full_pipeline = tree.force_full_pipeline;
+    #[cfg(not(debug_assertions))]
+    let force_full_pipeline = false;
+    let selective = if force_full_pipeline || tree.overlay_root == Some(root) {
+        None
+    } else {
+        changed_ancestors_bottom_up(tree, subtree_set, changed)
+    };
+    #[cfg(debug_assertions)]
+    let check = selective.is_some() && check_incremental_paths();
+    let bottom_up = selective.unwrap_or_else(|| subtree_ids.iter().rev().copied().collect());
+
+    let mut fragment_changes = Vec::new();
+    for id in bottom_up {
+        if !skip.contains(&id) && tree.node(id).is_some_and(|node| node.is_fragment()) {
+            let bounds = fragment_bounds(tree, id);
+            if let Some(node) = tree.node_mut(id)
+                && node.bounds != bounds
+            {
+                node.bounds = bounds;
+                fragment_changes.push(id);
+            }
         }
-        current = tree.node(current_id).and_then(|node| node.parent);
+        tree.compute_scroll_content_size(id);
     }
+    #[cfg(test)]
+    DERIVED_BOX_LOOKUPS.with(|count| {
+        let lookups = crate::tree::NODE_LOOKUPS.with(std::cell::Cell::get);
+        count.set(count.get() + lookups - lookups_before);
+    });
+    #[cfg(debug_assertions)]
+    if check {
+        debug_check_derived_boxes(tree, subtree_ids);
+    }
+    fragment_changes
 }
 
-/// Returns the number of parent links from a node to its root.
-fn node_depth(tree: &UiTree, id: NodeId) -> usize {
-    let mut depth = 0;
-    let mut current = tree.node(id).and_then(|node| node.parent);
-    while let Some(id) = current {
-        depth += 1;
-        if depth > tree.nodes.len() {
-            break;
+/// Returns the changed nodes and all their ancestors within the framed root,
+/// children before parents, or `None` when more than
+/// [`SELECTIVE_REFRESH_LIMIT`] nodes are affected.
+fn changed_ancestors_bottom_up(
+    tree: &UiTree,
+    subtree_set: &FastSet<NodeId>,
+    changed: impl Iterator<Item = NodeId>,
+) -> Option<Vec<NodeId>> {
+    let mut seen = FastSet::default();
+    let mut order = Vec::new();
+    for id in changed {
+        let path_start = order.len();
+        let mut current = Some(id);
+        while let Some(current_id) = current {
+            if !subtree_set.contains(&current_id) || !seen.insert(current_id) {
+                break;
+            }
+            if order.len() == SELECTIVE_REFRESH_LIMIT {
+                return None;
+            }
+            order.push(current_id);
+            current = tree.node(current_id).and_then(|node| node.parent);
         }
-        current = tree.node(id).and_then(|node| node.parent);
+        // A path ends at the root or below a node of an earlier path, so with
+        // every path stored top-down each parent precedes its children.
+        order[path_start..].reverse();
     }
-    depth
+    order.reverse();
+    Some(order)
+}
+
+/// Returns the union of the non-empty child bounds of a fragment.
+fn fragment_bounds(tree: &UiTree, id: NodeId) -> Rect {
+    let Some(node) = tree.node(id) else {
+        return Rect::ZERO;
+    };
+    node.children
+        .iter()
+        .filter_map(|child| tree.node(*child))
+        .map(|child| child.bounds)
+        .filter(|rect| rect.size.width > 0.0 || rect.size.height > 0.0)
+        .reduce(rect_union)
+        .unwrap_or(Rect::ZERO)
 }
 
 fn collect_subtree_ids(tree: &UiTree, root: NodeId) -> Vec<NodeId> {
@@ -8936,6 +8935,52 @@ mod tests {
         }
     }
 
+    /// Node lookups for fragment bounds and scroll extents, per row, in the
+    /// frame that mounts `rows` rows of nested fragments below `depth` wrappers
+    /// into a settled tree.
+    fn mount_lookups_per_row(rows: usize, depth: usize) -> u64 {
+        use crate::view::{AnyView, Children, Fragment};
+
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div());
+        let mut layout = CountingLayout {
+            stack: true,
+            ..CountingLayout::default()
+        };
+        let mut text = MonoText::default();
+        let size = Size::new(320.0, 240.0);
+        let start = Instant::now();
+        equivalence_frame(&mut tree, &mut layout, &mut text, size, 1.0, start);
+
+        let mut content = div();
+        for _ in 0..rows {
+            content = content.child(Fragment::new(
+                Children::new().child(div().child(Fragment::new(Children::new().child(div())))),
+            ));
+        }
+        let mut content = AnyView::new(content);
+        for _ in 0..depth {
+            content = AnyView::new(div().child(content));
+        }
+        tree.mount_child(root, content);
+        let before = DERIVED_BOX_LOOKUPS.with(std::cell::Cell::get);
+        let now = start + std::time::Duration::from_millis(16);
+        equivalence_frame(&mut tree, &mut layout, &mut text, size, 1.0, now);
+        (DERIVED_BOX_LOOKUPS.with(std::cell::Cell::get) - before) / rows as u64
+    }
+
+    #[test]
+    fn mounting_fragments_derives_boxes_without_walking_to_the_root() {
+        let base = mount_lookups_per_row(200, 4);
+        for (rows, depth) in [(2_000, 4), (2_000, 40)] {
+            let lookups = mount_lookups_per_row(rows, depth);
+            assert!(
+                lookups <= base + base / 5,
+                "{lookups} node lookups per row for {rows} rows at depth {depth}, {base} for 200 rows at depth 4"
+            );
+        }
+    }
+
     fn equivalence_class(source: &str) -> rui_style::Class {
         rui_style::parse_class(source, &rui_style::Theme::default()).expect("valid test class")
     }
@@ -8969,7 +9014,9 @@ mod tests {
             let row = equivalence_row(index);
             if index % 4 == 0 {
                 root = root.child(crate::view::Fragment::new(
-                    crate::view::Children::new().child(row),
+                    crate::view::Children::new().child(crate::view::Fragment::new(
+                        crate::view::Children::new().child(row),
+                    )),
                 ));
             } else {
                 root = root.child(row);
@@ -9003,9 +9050,11 @@ mod tests {
                     .iter()
                     .copied()
                     .filter(|id| {
-                        tree.node(*id).is_some_and(|node| {
-                            matches!(&node.kind, NodeKind::Element { .. } | NodeKind::Fragment)
-                        })
+                        // A row holds rich text, which must not nest.
+                        !inside_rich_text(tree, *id)
+                            && tree.node(*id).is_some_and(|node| {
+                                matches!(&node.kind, NodeKind::Element { .. } | NodeKind::Fragment)
+                            })
                     })
                     .collect();
                 if let Some(parent) = equivalence_pick(&parents, &mut random) {
@@ -9199,6 +9248,17 @@ mod tests {
 
     #[test]
     fn seeded_incremental_frames_match_forced_full_passes() {
+        for seed in [
+            0x4d59_5df4_d0f3_3173,
+            0x9e37_79b9_7f4a_7c15,
+            0x2545_f491_4f6c_dd1d,
+            7,
+        ] {
+            assert_seeded_frames_match(seed);
+        }
+    }
+
+    fn assert_seeded_frames_match(seed: u64) {
         let mut incremental = UiTree::new();
         let mut full = UiTree::new();
         full.force_full_pipeline = true;
@@ -9242,7 +9302,7 @@ mod tests {
             0,
         );
 
-        let mut random = 0x4d59_5df4_d0f3_3173;
+        let mut random = seed;
         for step in 1..64 {
             let next = equivalence_mutate(&mut incremental, incremental_root, random, step);
             let full_next = equivalence_mutate(&mut full, full_root, random, step);
