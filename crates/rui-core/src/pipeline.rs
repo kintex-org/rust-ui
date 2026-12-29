@@ -9246,6 +9246,95 @@ mod tests {
         }
     }
 
+    /// Rows inside a fragment in a scroll container, so removing a row changes both derived boxes.
+    fn fragment_list_view() -> impl View {
+        let mut rows = crate::view::Children::new();
+        for index in 0..6 {
+            rows = rows.child(div().child(crate::view::text(format!("row-{index}"))));
+        }
+        div()
+            .class(equivalence_class("flex h-10 w-80 flex-col overflow-y-auto"))
+            .child(crate::view::Fragment::new(rows))
+    }
+
+    #[test]
+    fn removing_rows_from_a_fragment_matches_a_forced_full_pass() {
+        let mut incremental = UiTree::new();
+        let mut full = UiTree::new();
+        full.force_full_pipeline = true;
+        let root = incremental.mount_view(fragment_list_view());
+        assert_eq!(root, full.mount_view(fragment_list_view()));
+        let fragment = incremental.node(root).unwrap().children()[0];
+        let layout = || CountingLayout {
+            stack: true,
+            ..CountingLayout::default()
+        };
+        let (mut incremental_layout, mut full_layout) = (layout(), layout());
+        let (mut incremental_text, mut full_text) = (MonoText::default(), MonoText::default());
+        let size = Size::new(320.0, 240.0);
+        let start = Instant::now();
+        equivalence_frame(
+            &mut incremental,
+            &mut incremental_layout,
+            &mut incremental_text,
+            size,
+            1.0,
+            start,
+        );
+        equivalence_frame(
+            &mut full,
+            &mut full_layout,
+            &mut full_text,
+            size,
+            1.0,
+            start,
+        );
+
+        // A middle row, the last row, then every remaining one.
+        for (step, index) in [2, 4, 0, 0, 0, 0].into_iter().enumerate() {
+            let row = incremental.node(fragment).unwrap().children()[index];
+            let before = (
+                incremental.node(fragment).unwrap().bounds,
+                incremental.node(root).unwrap().scroll_content_size,
+            );
+            incremental.remove_subtree(row);
+            full.remove_subtree(row);
+            let now = start + std::time::Duration::from_millis(16 * (step as u64 + 1));
+            let incremental_output = equivalence_frame(
+                &mut incremental,
+                &mut incremental_layout,
+                &mut incremental_text,
+                size,
+                1.0,
+                now,
+            );
+            let full_output =
+                equivalence_frame(&mut full, &mut full_layout, &mut full_text, size, 1.0, now);
+            assert_equivalent_frame(
+                &incremental,
+                &full,
+                root,
+                &incremental_output,
+                &full_output,
+                step,
+            );
+            let after = (
+                incremental.node(fragment).unwrap().bounds,
+                incremental.node(root).unwrap().scroll_content_size,
+            );
+            assert_ne!(before.0, after.0, "fragment bounds at step {step}");
+            assert!(
+                after.1.height <= before.1.height,
+                "scroll extent at step {step}"
+            );
+        }
+        assert_eq!(incremental.node(fragment).unwrap().bounds, Rect::ZERO);
+        assert!(
+            incremental.layout_sync_visits() < full.layout_sync_visits(),
+            "the removals took the incremental path"
+        );
+    }
+
     #[test]
     fn seeded_incremental_frames_match_forced_full_passes() {
         for seed in [
