@@ -2279,26 +2279,22 @@ fn collect_glyph_runs(
             let is_marker = |raw: usize| marker_offsets.binary_search(&raw).is_ok();
             let cursor = cluster_cursors.entry(run.index()).or_insert(0);
             let mut raw_offsets = Vec::with_capacity(glyphs.len());
-            let raw_clusters: Vec<(usize, usize)> = run
-                .visual_clusters()
-                .filter_map(|cluster| {
-                    let count = cluster.glyphs().count();
-                    (count > 0).then(|| (cluster.text_range().start, count))
-                })
-                .collect();
-            let mut cluster_index = *cursor;
-            while raw_offsets.len() < glyphs.len() {
-                let Some(&(start, count)) = raw_clusters.get(cluster_index) else {
+            // The cursor counts every cluster taken so far, with or without
+            // glyphs, so the next glyph run of this run continues after them.
+            let mut taken = 0;
+            for cluster in run.visual_clusters().skip(*cursor) {
+                if raw_offsets.len() >= glyphs.len() {
                     break;
-                };
-                for _ in 0..count {
+                }
+                taken += 1;
+                let start = cluster.text_range().start;
+                for _ in 0..cluster.glyphs().count() {
                     if raw_offsets.len() < glyphs.len() {
                         raw_offsets.push(start);
                     }
                 }
-                cluster_index += 1;
             }
-            *cursor = cluster_index;
+            *cursor += taken;
             let fallback = run.text_range().start;
             let map_cluster = |raw: usize| {
                 raw_to_clean
