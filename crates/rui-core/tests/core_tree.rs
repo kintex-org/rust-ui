@@ -6828,3 +6828,85 @@ fn the_corner_outside_a_rounded_box_does_not_hover_it() {
     assert!(hovered_at(&mut tree, 50.0, 50.0));
     assert!(!hovered_at(&mut tree, 150.0, 50.0));
 }
+
+#[test]
+fn repeated_hit_tests_skip_what_the_point_cannot_reach() {
+    let left = signal("left-[0px]");
+    let mut root_view = div().class(cls("relative w-[800px] h-[600px]"));
+    // Twenty groups of twenty boxes along the top edge.
+    for group in 0..20 {
+        let mut view = abs_box(group as f32 * 40.0, 0.0, 30.0, 30.0, "");
+        for _ in 0..20 {
+            view = view.child(abs_box(0.0, 0.0, 30.0, 30.0, ""));
+        }
+        root_view = root_view.child(view);
+    }
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(
+        root_view
+            // A child that lies outside of its parent's box.
+            .child(abs_box(0.0, 100.0, 30.0, 30.0, "").child(abs_box(300.0, 0.0, 30.0, 30.0, "")))
+            // The same, but the parent clips.
+            .child(
+                abs_box(0.0, 200.0, 30.0, 30.0, "overflow-hidden")
+                    .child(abs_box(300.0, 0.0, 30.0, 30.0, "")),
+            )
+            // A box that is painted away from its layout position.
+            .child(abs_box(0.0, 300.0, 30.0, 30.0, "translate-x-[100px]"))
+            .child(
+                div()
+                    .class(cls("absolute top-[400px] w-[30px] h-[30px]"))
+                    .class(move || cls(left.get())),
+            ),
+    );
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    frame(&mut tree, &mut layout, &mut text);
+    let children = tree.node(root).unwrap().children().to_vec();
+    let (outside, clipped, moved, shifting) =
+        (children[20], children[21], children[22], children[23]);
+    let visits = |tree: &UiTree, point: Point| {
+        let before = tree.hit_test_visits();
+        (tree.hit_test(point), tree.hit_test_visits() - before)
+    };
+
+    // The first test of a state walks everything in front of its target.
+    let in_first_group = tree.node(children[0]).unwrap().children()[19];
+    let (target, first) = visits(&tree, Point::new(15.0, 15.0));
+    assert_eq!(target, Some(in_first_group));
+    assert!(first > 300, "{first}");
+    // The same point again is answered without a walk.
+    assert_eq!(
+        visits(&tree, Point::new(15.0, 15.0)),
+        (Some(in_first_group), 0)
+    );
+    // A second point is walked in full as well: a tree that changes with
+    // every frame is not tested more often than that.
+    let in_second_group = tree.node(children[1]).unwrap().children()[19];
+    let (target, second) = visits(&tree, Point::new(55.0, 15.0));
+    assert_eq!(target, Some(in_second_group));
+    assert!(second > 300, "{second}");
+    // From then on a point skips the groups it does not lie in.
+    let (target, pruned) = visits(&tree, Point::new(15.0, 15.0));
+    assert_eq!(target, Some(in_first_group));
+    assert!(pruned < 10, "{pruned}");
+    let (target, pruned) = visits(&tree, Point::new(55.0, 15.0));
+    assert_eq!(target, Some(in_second_group));
+    assert!(pruned < 10, "{pruned}");
+
+    let outside_child = tree.node(outside).unwrap().children()[0];
+    assert_eq!(tree.hit_test(Point::new(315.0, 115.0)), Some(outside_child));
+    assert_eq!(tree.hit_test(Point::new(15.0, 115.0)), Some(outside));
+    assert_eq!(tree.hit_test(Point::new(315.0, 215.0)), Some(root));
+    assert_eq!(tree.hit_test(Point::new(15.0, 215.0)), Some(clipped));
+    assert_eq!(tree.hit_test(Point::new(115.0, 315.0)), Some(moved));
+    assert_eq!(tree.hit_test(Point::new(15.0, 315.0)), Some(root));
+
+    // A moved box is found at its new place, at a point tested before.
+    assert_eq!(tree.hit_test(Point::new(515.0, 415.0)), Some(root));
+    assert_eq!(tree.hit_test(Point::new(15.0, 415.0)), Some(shifting));
+    left.set("left-[500px]");
+    frame(&mut tree, &mut layout, &mut text);
+    assert_eq!(tree.hit_test(Point::new(15.0, 415.0)), Some(root));
+    assert_eq!(tree.hit_test(Point::new(515.0, 415.0)), Some(shifting));
+}

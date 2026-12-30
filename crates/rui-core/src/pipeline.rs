@@ -1359,6 +1359,9 @@ fn frame_root_inner(
                         parts = true;
                     }
                 }
+                if bounds || parts {
+                    tree.bump_hit_revision();
+                }
                 if bounds {
                     bounds_changed.push(node_id);
                 } else if parts {
@@ -3427,6 +3430,7 @@ fn resolve_style_tree(
             child_trigger = inheritable_changed(&node.computed_style, &new_style);
             if let Some(node_mut) = tree.node_mut(id) {
                 node_mut.computed_style = Rc::new(new_style);
+                tree.bump_hit_revision();
             }
         }
         if dirty_style {
@@ -3493,6 +3497,9 @@ fn resolve_style_tree(
             let mut flags = DirtyFlags::PAINT;
             if layout_changed {
                 flags = flags.union(DirtyFlags::LAYOUT | DirtyFlags::ACCESS);
+            }
+            if crate::tree::hit_test_style_changed(&old_style, &new_style) {
+                tree.bump_hit_revision();
             }
             if let Some(node_mut) = tree.node_mut(id) {
                 node_mut.computed_style = Rc::new(new_style);
@@ -4348,6 +4355,7 @@ fn apply_rich_geometry(tree: &mut UiTree, state: &RootState, id: NodeId) -> Vec<
             node.bounds = bounds;
             node.inline_fragments.clone_from(&inline.fragments);
             changed.push(inline.id);
+            tree.bump_hit_revision();
         }
     }
     changed
@@ -7730,6 +7738,7 @@ fn refresh_derived_boxes(
             {
                 node.bounds = bounds;
                 fragment_changes.push(id);
+                tree.bump_hit_revision();
             }
         }
         tree.compute_scroll_content_size(id);
