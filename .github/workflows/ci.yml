@@ -89,20 +89,10 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
-        with:
-          tool: cargo-nextest@0.9.155
-
-      # Runs the tests of all test programs side by side; cargo test starts one program after another.
       - name: Tests
         env:
           RUI_REQUIRE_GPU: "1"
-        run: cargo nextest run --workspace --locked --no-fail-fast
-
-      # cargo-nextest does not run doc tests.
-      - name: Doc tests
-        run: cargo test --workspace --locked --doc
+        run: cargo test --workspace --locked --no-fail-fast
 
       - name: Inspect without default features
         run: cargo test -p rui-inspect --no-default-features --locked

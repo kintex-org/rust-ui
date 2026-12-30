@@ -86,6 +86,10 @@ quote = "1"
 proc-macro2 = "1"
 pulldown-cmark = { version = "0.13", default-features = false }
 
+# The tests lay out and draw whole windows: with optimized dependencies they run in little more than half the time.
+[profile.test.package."*"]
+opt-level = 2
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"
