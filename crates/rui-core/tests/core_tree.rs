@@ -2695,6 +2695,52 @@ fn replacing_the_hovered_node_in_a_portal_keeps_its_cursor_in_the_same_frame() {
     );
 }
 
+/// The only animated node lies in an overlay layer or in a second mounted
+/// root; hit testing must follow its animated transform there as well.
+#[test]
+fn hit_test_follows_animations_in_overlays_and_further_roots() {
+    for in_overlay in [true, false] {
+        let shifted = signal(false);
+        let target = NodeRef::new();
+        let animated = div()
+            .node_ref(target.clone())
+            .class(cls(
+                "w-[40px] h-[40px] transition-transform duration-100 ease-linear translate-x-0",
+            ))
+            .class_if(shifted, cls("translate-x-[100px]"));
+        let mut tree = UiTree::new();
+        if in_overlay {
+            tree.mount_view(div().child(Portal::new().child(animated)));
+        } else {
+            tree.mount_view(div());
+            tree.mount_view(animated);
+        }
+        let mut layout = StubLayout::new();
+        let mut text = FakeText::default();
+        let start = Instant::now();
+        let mut frame_after = |tree: &mut UiTree, millis: u64| {
+            let mut services = FrameServices::new(&mut layout, &mut text);
+            let now = start + Duration::from_millis(millis);
+            tree.frame(&mut services, Size::new(200.0, 200.0), 1.0, now);
+        };
+        frame_after(&mut tree, 0);
+        let target = target.id().expect("mounted");
+        let origin = tree.visual_bounds(target).expect("laid out").origin;
+        let resting = Point::new(origin.x + 5.0, origin.y + 5.0);
+        let halfway = Point::new(origin.x + 55.0, origin.y + 5.0);
+        assert_eq!(tree.hit_test(resting), Some(target), "{in_overlay}");
+        assert_ne!(tree.hit_test(halfway), Some(target), "{in_overlay}");
+
+        // Halfway through the transition the box covers 50 to 90 px, which
+        // neither its start nor its end style does.
+        shifted.set(true);
+        frame_after(&mut tree, 16);
+        frame_after(&mut tree, 66);
+        assert_eq!(tree.hit_test(halfway), Some(target), "{in_overlay}");
+        assert_ne!(tree.hit_test(resting), Some(target), "{in_overlay}");
+    }
+}
+
 #[test]
 fn releasing_another_button_during_a_left_drag_keeps_the_primary_sequence() {
     let log = Rc::new(RefCell::new(Vec::<String>::new()));
