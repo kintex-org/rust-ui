@@ -1222,24 +1222,34 @@ mod tests {
 
         // A successful client write can precede accept. Wait for registration
         // while keeping the rejection workers busy with incomplete requests.
+        // The server expires clients whose writer stalls on a loaded machine,
+        // so replace those until all of them are registered at the same time.
+        const READY_TIMEOUT: Duration = Duration::from_secs(10);
+        let addr = server.local_addr();
         let shared = Arc::clone(&server.shared);
         let (ready_tx, ready_rx) = mpsc::channel();
         let writer = thread::spawn(move || {
             let mut ready = false;
-            for _ in 0..50 {
+            let deadline = Instant::now() + READY_TIMEOUT;
+            while Instant::now() < deadline {
                 clients.retain_mut(|client| client.write_all(b"X").is_ok());
-                if clients.is_empty() {
+                if ready && clients.is_empty() {
                     break;
                 }
-                if !ready && shared.lock_rejected().len() == CLIENTS {
-                    ready_tx.send(()).unwrap();
-                    ready = true;
+                if !ready {
+                    while clients.len() < CLIENTS {
+                        clients.push(TcpStream::connect(addr).unwrap());
+                    }
+                    if shared.lock_rejected().len() >= CLIENTS {
+                        ready_tx.send(()).unwrap();
+                        ready = true;
+                    }
                 }
                 thread::sleep(Duration::from_millis(20));
             }
         });
         ready_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(READY_TIMEOUT)
             .expect("rejected clients registered");
         let started = Instant::now();
         server.shutdown();
