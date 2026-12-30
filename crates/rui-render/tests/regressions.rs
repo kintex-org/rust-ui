@@ -206,7 +206,8 @@ fn glyph_baseline_rounds_to_physical_pixels() {
             y: 4.5,
             advance: 2.0,
             cluster: 0,
-        }],
+        }]
+        .into(),
     });
     let image = capture(&mut renderer, &mut text, &scene(vec![item]), 16.0, 16.0);
     // Baseline 4.5 rounds to pixel row 5; the 2x2 mask covers rows 5 and 6 crisply.
@@ -397,7 +398,7 @@ fn thousands_of_glyphs_in_one_frame_are_all_cached_and_rendered() {
         font: FontId(0),
         font_size: 16.0,
         color: BLUE,
-        glyphs,
+        glyphs: glyphs.into(),
     });
     let rows = GLYPHS.div_ceil(COLS) as f32;
     let image = capture(
@@ -449,7 +450,8 @@ fn empty_and_missing_glyphs_are_not_requested_again() {
                 advance: 4.0,
                 cluster: 1,
             },
-        ],
+        ]
+        .into(),
     });
     let scene = scene(vec![run]);
     let _ = capture(&mut renderer, &mut text, &scene, 16.0, 16.0);
@@ -1542,7 +1544,8 @@ fn a_group_keeps_the_shadow_of_an_offset_child() {
     group.items = vec![
         shadow,
         SceneItem::Quad(quad(40.0, 40.0, 10.0, 10.0, Rgba::WHITE)),
-    ];
+    ]
+    .into();
     let image = expect_ok(renderer.capture(
         &scene(vec![SceneItem::Layer(group)]),
         Size::new(64.0, 64.0),

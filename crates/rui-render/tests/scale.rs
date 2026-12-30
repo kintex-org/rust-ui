@@ -45,7 +45,8 @@ fn glyph_run(glyph_id: u32, x: f32, y: f32) -> SceneItem {
             y,
             advance: 8.0,
             cluster: 0,
-        }],
+        }]
+        .into(),
     })
 }
 
@@ -53,7 +54,7 @@ fn glyph_run(glyph_id: u32, x: f32, y: f32) -> SceneItem {
 fn scaled_glyph_scene(factor: f32) -> rui_core::scene::Scene {
     let mut child = Layer::new(LayerId(2));
     child.transform = Affine::scale(factor, factor);
-    child.items = vec![glyph_run(1, 4.0, 8.0)];
+    child.items = vec![glyph_run(1, 4.0, 8.0)].into();
     scene(vec![SceneItem::Layer(child)])
 }
 
@@ -61,10 +62,10 @@ fn scaled_glyph_scene(factor: f32) -> rui_core::scene::Scene {
 fn nested_scaled_glyph_scene(parent_factor: f32, child_factor: f32) -> rui_core::scene::Scene {
     let mut child = Layer::new(LayerId(2));
     child.transform = Affine::scale(child_factor, child_factor);
-    child.items = vec![glyph_run(1, 4.0, 8.0)];
+    child.items = vec![glyph_run(1, 4.0, 8.0)].into();
     let mut parent = Layer::new(LayerId(3));
     parent.transform = Affine::scale(parent_factor, parent_factor);
-    parent.items = vec![SceneItem::Layer(child)];
+    parent.items = vec![SceneItem::Layer(child)].into();
     scene(vec![SceneItem::Layer(parent)])
 }
 
@@ -177,7 +178,8 @@ fn scaled_layer_stripes_stay_sharp_while_upscaled_images_blur() {
         source: ImageSource::Rgba(Arc::new(stripes)),
         fit: ObjectFit::Fill,
         tint: None,
-    })];
+    })]
+    .into();
 
     let image = expect_ok(renderer.capture(
         &scene(vec![SceneItem::Layer(sharp), SceneItem::Layer(blurry)]),

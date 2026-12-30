@@ -5300,6 +5300,8 @@ impl UiTree {
     /// membership.
     pub(crate) fn add_dirty_flags(&mut self, id: NodeId, flags: DirtyFlags) {
         let dirty = match self.node_mut(id) {
+            // The list already reflects the current state of the node.
+            Some(node) if node.dirty.contains(flags) => return,
             Some(node) => {
                 node.dirty = node.dirty.union(flags);
                 Self::node_is_dirty(node)
@@ -5317,6 +5319,7 @@ impl UiTree {
     /// membership.
     pub(crate) fn remove_dirty_flags(&mut self, id: NodeId, flags: DirtyFlags) {
         let dirty = match self.node_mut(id) {
+            Some(node) if !node.dirty.intersects(flags) => return,
             Some(node) => {
                 node.dirty = node.dirty.difference(flags);
                 Self::node_is_dirty(node)
@@ -5334,6 +5337,7 @@ impl UiTree {
     /// dirty list membership.
     pub(crate) fn set_paint_subtree_dirty(&mut self, id: NodeId, dirty: bool) {
         let is_dirty = match self.node_mut(id) {
+            Some(node) if node.paint_subtree_dirty == dirty => return,
             Some(node) => {
                 node.paint_subtree_dirty = dirty;
                 Self::node_is_dirty(node)
@@ -5351,6 +5355,7 @@ impl UiTree {
     /// dirty list membership.
     pub(crate) fn set_layout_style_dirty(&mut self, id: NodeId, dirty: bool) {
         let is_dirty = match self.node_mut(id) {
+            Some(node) if node.layout_style_dirty == dirty => return,
             Some(node) => {
                 node.layout_style_dirty = dirty;
                 Self::node_is_dirty(node)
@@ -5374,8 +5379,9 @@ impl UiTree {
         }
     }
 
-    /// Marks the nearest rich text ancestor of an inline descendant layout
-    /// dirty so its measured paragraph is shaped again.
+    /// Marks every rich text ancestor of an inline descendant layout dirty so
+    /// the measured paragraph is shaped again. Nested rich text flows into the
+    /// outermost paragraph, which is the one that is measured.
     pub(crate) fn mark_rich_text_ancestor_layout_dirty(&mut self, id: NodeId) {
         let mut current = self.node(id).and_then(|node| node.parent);
         let mut guard = 0_usize;
@@ -5388,8 +5394,9 @@ impl UiTree {
                 break;
             };
             if matches!(node.kind, NodeKind::RichText) {
+                current = node.parent;
                 self.add_dirty_flags(ancestor, DirtyFlags::LAYOUT);
-                break;
+                continue;
             }
             current = node.parent;
         }
@@ -8449,21 +8456,24 @@ impl UiTree {
 
     /// Returns the non-fragment children reachable through fragments in document order.
     pub(crate) fn effective_children(&self, id: NodeId) -> Vec<NodeId> {
-        let mut out = Vec::new();
         let Some(node) = self.node(id) else {
-            return out;
+            return Vec::new();
         };
+        let mut out = Vec::with_capacity(node.children.len());
+        self.push_effective_children(node, &mut out);
+        out
+    }
+
+    fn push_effective_children(&self, node: &Node, out: &mut Vec<NodeId>) {
         for child in node.children.iter().copied() {
-            if self
-                .node(child)
-                .is_some_and(|child_node| child_node.is_fragment())
-            {
-                out.extend(self.effective_children(child));
-            } else if self.node(child).is_some() {
-                out.push(child);
+            match self.node(child) {
+                Some(child_node) if child_node.is_fragment() => {
+                    self.push_effective_children(child_node, out);
+                }
+                Some(_) => out.push(child),
+                None => {}
             }
         }
-        out
     }
 
     /// Computes the visual bounds of a node in window coordinates: the box
@@ -8688,6 +8698,17 @@ impl UiTree {
     /// assert_eq!(tree.hit_test(Point::ZERO), None);
     /// ```
     pub fn hit_test(&self, point: Point) -> Option<NodeId> {
+        // Without a running animation no node needs its animated transform
+        // or layout motion looked up. The states in `pipeline.roots` hold
+        // every animation of the tree, overlay layers included, and are the
+        // only place the per-node lookups (`effective_transform` and
+        // `layout_motion_offset`) search as well, so the gate skips nothing
+        // they would find.
+        let animated = self
+            .pipeline
+            .roots
+            .values()
+            .any(|state| !state.animations.is_empty());
         for priority in [OverlayPriority::Notification, OverlayPriority::Normal] {
             for (index, entry) in self.overlay_entries.iter().enumerate().rev() {
                 if entry.priority != priority || self.entry_inactive(index) {
@@ -8697,7 +8718,7 @@ impl UiTree {
                 if self.node(layer).is_none() {
                     continue;
                 }
-                if let Some(hit) = self.hit_test_node(layer, point, Point::ZERO, false) {
+                if let Some(hit) = self.hit_test_node(layer, point, Point::ZERO, false, animated) {
                     return Some(hit);
                 }
                 if entry.modal && priority == OverlayPriority::Normal {
@@ -8710,10 +8731,12 @@ impl UiTree {
                 continue;
             };
             if node.is_fragment() {
-                if let Some(hit) = self.hit_test_children(node, point, Point::ZERO, false) {
+                if let Some(hit) = self.hit_test_children(node, point, Point::ZERO, false, animated)
+                {
                     return Some(hit);
                 }
-            } else if let Some(hit) = self.hit_test_node(root, point, Point::ZERO, false) {
+            } else if let Some(hit) = self.hit_test_node(root, point, Point::ZERO, false, animated)
+            {
                 return Some(hit);
             }
         }
@@ -8893,15 +8916,12 @@ impl UiTree {
         point_parent: Point,
         child_parent_origin: Point,
         exiting: bool,
+        animated: bool,
     ) -> Option<NodeId> {
-        let fragment_child = node
-            .children
-            .iter()
-            .any(|child| self.node(*child).is_some_and(|node| node.is_fragment()));
-        if !fragment_child && !paint_order_changes(self, &node.children) {
+        if self.children_in_paint_order(&node.children) {
             for child in node.children.iter().rev() {
                 if let Some(hit) =
-                    self.hit_test_node(*child, point_parent, child_parent_origin, exiting)
+                    self.hit_test_node(*child, point_parent, child_parent_origin, exiting, animated)
                 {
                     return Some(hit);
                 }
@@ -8915,12 +8935,42 @@ impl UiTree {
             sort_paint_order(self, &mut children);
         }
         for child in children.into_iter().rev() {
-            if let Some(hit) = self.hit_test_node(child, point_parent, child_parent_origin, exiting)
+            if let Some(hit) =
+                self.hit_test_node(child, point_parent, child_parent_origin, exiting, animated)
             {
                 return Some(hit);
             }
         }
         None
+    }
+
+    /// Returns whether the stored order of `children` already is their paint
+    /// order: no fragment among them and no z-order effect between them. One
+    /// pass over the children answers what [`paint_order_changes`] and the
+    /// fragment check answer in three.
+    fn children_in_paint_order(&self, children: &[NodeId]) -> bool {
+        let mut first_z = None;
+        let mut sticky = false;
+        let mut positioned = false;
+        let mut unpositioned = false;
+        for child in children {
+            // A missing child sorts like a static one at z-index 0.
+            let (z_index, position) = match self.node(*child) {
+                Some(node) if node.is_fragment() => return false,
+                Some(node) => (node.computed_style.z_index, node.computed_style.position),
+                None => (0, Position::Static),
+            };
+            if *first_z.get_or_insert(z_index) != z_index {
+                return false;
+            }
+            sticky |= position == Position::Sticky;
+            if position == Position::Static {
+                unpositioned = true;
+            } else {
+                positioned = true;
+            }
+        }
+        !(sticky && positioned && unpositioned)
     }
 
     fn hit_test_node(
@@ -8929,6 +8979,7 @@ impl UiTree {
         point_parent: Point,
         parent_origin: Point,
         exiting: bool,
+        animated: bool,
     ) -> Option<NodeId> {
         let node = self.node(id)?;
         self.hit_test_visits
@@ -8940,25 +8991,34 @@ impl UiTree {
         if style.display == Display::None || exiting {
             return None;
         }
-        let (motion_delta, motion_size) = self.layout_motion_offset(id, None).unzip();
+        let (motion_delta, motion_size) = if animated {
+            self.layout_motion_offset(id, None).unzip()
+        } else {
+            (None, None)
+        };
         let size = motion_size.unwrap_or(node.bounds.size);
         let mut offset = visual_offset_from_parent_origin(node, parent_origin);
         if let Some(delta) = motion_delta {
             offset = Point::new(offset.x + delta.x, offset.y + delta.y);
         }
-        let transform = self.effective_transform(id, &style.transform, size, None);
-        let needs_transform = !transform_is_identity(&transform);
-        let needs_clip = style_has_clip(style);
-        let map = if needs_transform {
-            transform_to_affine(&transform, size).then(Affine::translate(offset.x, offset.y))
+        let transform = if animated {
+            self.effective_transform(id, &style.transform, size, None)
         } else {
-            Affine::translate(offset.x, offset.y)
+            style.transform
         };
-        let inverse = map.inverse()?;
-        let local = inverse.transform_point(point_parent);
-        let radii = style_clip_corners(style, size);
+        let needs_clip = style_has_clip(style);
+        let local = if transform_is_identity(&transform) {
+            // The inverse of a plain move, without building the matrices.
+            Point::new(point_parent.x - offset.x, point_parent.y - offset.y)
+        } else {
+            transform_to_affine(&transform, size)
+                .then(Affine::translate(offset.x, offset.y))
+                .inverse()?
+                .transform_point(point_parent)
+        };
         let border = node.layout_border;
         let children_visible = if needs_clip {
+            let radii = style_clip_corners(style, size);
             let clip_size = Size::new(
                 (size.width - border.horizontal()).max(0.0),
                 (size.height - border.vertical()).max(0.0),
@@ -8976,7 +9036,9 @@ impl UiTree {
             // Children are visually shifted by the scroll offset; adjust the
             // parent origin so child hit-testing uses scrolled positions.
             let child_parent_origin = node.bounds.origin + node.scroll_offset;
-            if let Some(hit) = self.hit_test_children(node, local, child_parent_origin, exiting) {
+            if let Some(hit) =
+                self.hit_test_children(node, local, child_parent_origin, exiting, animated)
+            {
                 return Some(hit);
             }
         }
@@ -8990,7 +9052,10 @@ impl UiTree {
                 .any(|fragment| fragment.contains(local))
                 .then_some(id);
         }
-        if size.width > 0.0 && size.height > 0.0 && rounded_rect_contains(size, radii, local) {
+        if size.width > 0.0
+            && size.height > 0.0
+            && rounded_rect_contains(size, style_clip_corners(style, size), local)
+        {
             Some(id)
         } else {
             None
@@ -10030,11 +10095,19 @@ fn rounded_rect_contains(size: Size, radii: Corners, point: Point) -> bool {
         if radius <= 0.0 {
             continue;
         }
-        let dx = point.x - cx;
-        let dy = point.y - cy;
-        let toward_x = if cx == 0.0 { dx < radius } else { dx > -radius };
-        let toward_y = if cy == 0.0 { dy < radius } else { dy > -radius };
-        if toward_x && toward_y && dx * dx + dy * dy > radius * radius {
+        // Distance from the center of the corner's arc; a point beyond the
+        // center towards the corner lies in the corner's square.
+        let (dx, outward_x) = if cx == 0.0 {
+            (point.x - radius, point.x < radius)
+        } else {
+            (point.x - (cx - radius), point.x > cx - radius)
+        };
+        let (dy, outward_y) = if cy == 0.0 {
+            (point.y - radius, point.y < radius)
+        } else {
+            (point.y - (cy - radius), point.y > cy - radius)
+        };
+        if outward_x && outward_y && dx * dx + dy * dy > radius * radius {
             return false;
         }
     }
@@ -10045,6 +10118,62 @@ fn rounded_rect_contains(size: Size, radii: Corners, point: Point) -> bool {
 mod tests {
     use super::*;
     use crate::view::{Children, Fragment, div};
+
+    #[test]
+    fn a_rounded_box_contains_what_lies_inside_its_corner_arcs() {
+        let size = Size::new(100.0, 60.0);
+        let pill = Corners::new(30.0, 30.0, 30.0, 30.0);
+        // The arc centers and the points next to them are inside.
+        for point in [
+            (30.0, 30.0),
+            (29.0, 29.0),
+            (71.0, 29.0),
+            (71.0, 31.0),
+            (29.0, 31.0),
+        ] {
+            assert!(
+                rounded_rect_contains(size, pill, Point::new(point.0, point.1)),
+                "{point:?}"
+            );
+        }
+        // The tips of the box are outside, the arcs' ends are inside.
+        for point in [
+            (1.0, 1.0),
+            (99.0, 1.0),
+            (99.0, 59.0),
+            (1.0, 59.0),
+            (8.0, 8.0),
+        ] {
+            assert!(
+                !rounded_rect_contains(size, pill, Point::new(point.0, point.1)),
+                "{point:?}"
+            );
+        }
+        for point in [
+            (0.5, 30.0),
+            (30.0, 0.5),
+            (99.5, 30.0),
+            (70.0, 59.5),
+            (10.0, 10.0),
+        ] {
+            assert!(
+                rounded_rect_contains(size, pill, Point::new(point.0, point.1)),
+                "{point:?}"
+            );
+        }
+        // Only the rounded corner cuts anything off, and radii stop at half
+        // of the shorter side.
+        let one = Corners::new(500.0, 0.0, 0.0, 0.0);
+        assert!(!rounded_rect_contains(size, one, Point::new(2.0, 2.0)));
+        assert!(rounded_rect_contains(size, one, Point::new(98.0, 2.0)));
+        assert!(rounded_rect_contains(size, one, Point::new(2.0, 58.0)));
+        assert!(rounded_rect_contains(size, one, Point::new(40.0, 2.0)));
+        assert!(!rounded_rect_contains(
+            size,
+            Corners::ZERO,
+            Point::new(101.0, 2.0)
+        ));
+    }
 
     #[test]
     fn dynamic_role_attribute_wins_and_falls_back_to_the_tag_role() {
@@ -10841,6 +10970,47 @@ mod tests {
             }
             x += 17.0;
         }
+    }
+
+    #[test]
+    fn single_pass_paint_order_check_agrees_with_the_sort() {
+        let positions = [Position::Static, Position::Relative, Position::Sticky];
+        let kinds: Vec<(i32, Position)> = [0, 1]
+            .into_iter()
+            .flat_map(|z_index| positions.map(|position| (z_index, position)))
+            .collect();
+        let mut tree = UiTree::new();
+        let root = tree.mount_view(div().child(div()).child(div()).child(div()));
+        let children = tree.node(root).unwrap().children().to_vec();
+        let mut unordered = 0;
+        for first in &kinds {
+            for second in &kinds {
+                for third in &kinds {
+                    for (child, (z_index, position)) in children.iter().zip([first, second, third])
+                    {
+                        let style = ComputedStyle {
+                            z_index: *z_index,
+                            position: *position,
+                            ..ComputedStyle::default()
+                        };
+                        set_test_node(&mut tree, *child, Rect::new(0.0, 0.0, 10.0, 10.0), style);
+                    }
+                    let mut sorted = children.clone();
+                    sort_paint_order(&tree, &mut sorted);
+                    assert_eq!(
+                        tree.children_in_paint_order(&children),
+                        !paint_order_changes(&tree, &children),
+                        "{first:?} {second:?} {third:?}"
+                    );
+                    if sorted != children {
+                        unordered += 1;
+                        assert!(!tree.children_in_paint_order(&children));
+                    }
+                }
+            }
+        }
+        assert!(unordered > 0);
+        assert!(tree.children_in_paint_order(&[]));
     }
 
     #[test]

@@ -286,7 +286,8 @@ impl TextLayout for FakeTextLayout {
                 y: self.font_size,
                 advance: 8.0,
                 cluster: 0,
-            }],
+            }]
+            .into(),
         }]
     }
 
@@ -2694,6 +2695,52 @@ fn replacing_the_hovered_node_in_a_portal_keeps_its_cursor_in_the_same_frame() {
     );
 }
 
+/// The only animated node lies in an overlay layer or in a second mounted
+/// root; hit testing must follow its animated transform there as well.
+#[test]
+fn hit_test_follows_animations_in_overlays_and_further_roots() {
+    for in_overlay in [true, false] {
+        let shifted = signal(false);
+        let target = NodeRef::new();
+        let animated = div()
+            .node_ref(target.clone())
+            .class(cls(
+                "w-[40px] h-[40px] transition-transform duration-100 ease-linear translate-x-0",
+            ))
+            .class_if(shifted, cls("translate-x-[100px]"));
+        let mut tree = UiTree::new();
+        if in_overlay {
+            tree.mount_view(div().child(Portal::new().child(animated)));
+        } else {
+            tree.mount_view(div());
+            tree.mount_view(animated);
+        }
+        let mut layout = StubLayout::new();
+        let mut text = FakeText::default();
+        let start = Instant::now();
+        let mut frame_after = |tree: &mut UiTree, millis: u64| {
+            let mut services = FrameServices::new(&mut layout, &mut text);
+            let now = start + Duration::from_millis(millis);
+            tree.frame(&mut services, Size::new(200.0, 200.0), 1.0, now);
+        };
+        frame_after(&mut tree, 0);
+        let target = target.id().expect("mounted");
+        let origin = tree.visual_bounds(target).expect("laid out").origin;
+        let resting = Point::new(origin.x + 5.0, origin.y + 5.0);
+        let halfway = Point::new(origin.x + 55.0, origin.y + 5.0);
+        assert_eq!(tree.hit_test(resting), Some(target), "{in_overlay}");
+        assert_ne!(tree.hit_test(halfway), Some(target), "{in_overlay}");
+
+        // Halfway through the transition the box covers 50 to 90 px, which
+        // neither its start nor its end style does.
+        shifted.set(true);
+        frame_after(&mut tree, 16);
+        frame_after(&mut tree, 66);
+        assert_eq!(tree.hit_test(halfway), Some(target), "{in_overlay}");
+        assert_ne!(tree.hit_test(resting), Some(target), "{in_overlay}");
+    }
+}
+
 #[test]
 fn releasing_another_button_during_a_left_drag_keeps_the_primary_sequence() {
     let log = Rc::new(RefCell::new(Vec::<String>::new()));
@@ -3854,8 +3901,8 @@ fn text_decorations_paint_after_glyphs_at_content_origin() {
         .expect("glyph run");
     let glyphs = glyphs_of(items);
     assert_eq!(glyphs.len(), 1);
-    assert_eq!(glyphs[0].glyphs[0].x, 6.0);
-    assert_eq!(glyphs[0].glyphs[0].y, 22.0);
+    assert_eq!(glyphs[0].glyphs.first().unwrap().x, 6.0);
+    assert_eq!(glyphs[0].glyphs.first().unwrap().y, 22.0);
     assert_eq!(glyphs[0].color.to_u8(), [255, 0, 0, 255]);
 
     let quads = quads_of(items);
@@ -3928,8 +3975,8 @@ fn text_decorations_paint_inside_transformed_and_clipped_layer() {
 
     let glyphs = glyphs_of(&inner.items);
     assert_eq!(glyphs.len(), 1);
-    assert_eq!(glyphs[0].glyphs[0].x, 6.0);
-    assert_eq!(glyphs[0].glyphs[0].y, 22.0);
+    assert_eq!(glyphs[0].glyphs.first().unwrap().x, 6.0);
+    assert_eq!(glyphs[0].glyphs.first().unwrap().y, 22.0);
     let quads = quads_of(&inner.items);
     assert_eq!(quads.len(), 1);
     assert_eq!(quads[0].rect, Rect::new(6.0, 19.0, 16.0, 1.0));
@@ -4308,10 +4355,11 @@ fn text_final_layout_uses_final_content_width_and_node_layout_parts() {
     let glyphs = glyphs_of(&output.scene.layers()[0].items);
     assert_eq!(glyphs.len(), 1);
     assert_eq!(
-        glyphs[0].glyphs[0].x, 60.0,
+        glyphs[0].glyphs.first().unwrap().x,
+        60.0,
         "right-aligned glyph uses final width 80 minus text width 40 plus NodeLayout padding/border 10 plus layout origin 10"
     );
-    assert_eq!(glyphs[0].glyphs[0].y, 16.0 + 10.0 + 5.0);
+    assert_eq!(glyphs[0].glyphs.first().unwrap().y, 16.0 + 10.0 + 5.0);
 
     let mut layout_again = FinalWidthLayout::new();
     let output_again = {
@@ -6749,4 +6797,34 @@ fn closed_overlays_release_their_position_signal() {
         counts.push(tree_signals(&tree));
     }
     assert_eq!(counts, vec![counts[0]; 5]);
+}
+
+#[test]
+fn the_corner_outside_a_rounded_box_does_not_hover_it() {
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(div().class(cls("relative w-[200px] h-[200px]")).child(
+        div().class(cls(
+            "absolute left-[0px] top-[0px] w-[100px] h-[100px] rounded-full hover:opacity-50",
+        )),
+    ));
+    let target = tree.node(root).unwrap().children()[0];
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    frame(&mut tree, &mut layout, &mut text);
+    // The hover style shows whether the circle is under the pointer.
+    let mut hovered_at = |tree: &mut UiTree, x: f32, y: f32| {
+        tree.handle_event(InputEvent::Pointer(PointerEvent::new(
+            PointerPhase::Move,
+            Point::new(x, y),
+        )));
+        frame(tree, &mut layout, &mut text);
+        tree.node(target).unwrap().computed_style().opacity < 1.0
+    };
+    // Inside the box, but outside the circle.
+    assert!(!hovered_at(&mut tree, 98.0, 2.0));
+    assert!(!hovered_at(&mut tree, 4.0, 96.0));
+    // Inside the circle: in a corner's square and at the center.
+    assert!(hovered_at(&mut tree, 80.0, 20.0));
+    assert!(hovered_at(&mut tree, 50.0, 50.0));
+    assert!(!hovered_at(&mut tree, 150.0, 50.0));
 }

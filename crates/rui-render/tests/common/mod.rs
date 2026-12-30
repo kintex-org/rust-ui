@@ -126,7 +126,7 @@ pub fn rounded_quad(x: f32, y: f32, w: f32, h: f32, radii: Corners, color: Rgba)
 /// Scene with a single layer holding the given items.
 pub fn scene(items: Vec<rui_core::scene::SceneItem>) -> Scene {
     let mut layer = Layer::new(LayerId::ROOT);
-    layer.items = items;
+    layer.items = items.into();
     let mut scene = Scene::new();
     scene.push_layer(layer);
     scene

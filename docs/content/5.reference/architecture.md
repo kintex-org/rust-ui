@@ -730,13 +730,17 @@ Items live in the local space of their layer; `transform` maps local space to th
 parent layer (root: window). `clips` lie in the parent layer's space and take effect
 after the transform, so they are not moved by the layer's own transform; `opacity` applies
 to the whole group including child layers. `SceneItem`s are `Quad` (fill as `Brush`:
-color or `Gradient`, `Border`, corners), `Shadow`, `GlyphRun` (with `PositionedGlyph`s),
+color or `Gradient`, `Border`, corners), `Shadow`, `GlyphRun` (its `Glyphs` share one list of
+`PositionedGlyph`s between clones; moving them changes only an offset, and reading yields each
+glyph by value at its final position),
 `Image` (`ImagePrimitive` with `ImageSource::Rgba`, `ImageSource::Svg`,
 `ImageSource::File` or `ImageSource::Encoded`, optional `tint` and `ObjectFit`),
 `Path` (`PathPrimitive` with
 `PathCommand`, `Stroke`, `LineCap`, `LineJoin`), `Blur` (`rect`, `radii`, `radius`,
 `backdrop`), `Surface` (`SurfaceId` for external wgpu textures) and
-`SceneItem::Layer(Layer)` for nested groups. An element with its own
+`SceneItem::Layer(Layer)` for nested groups. A layer keeps its items in `LayerItems`: clones share
+one list until one of them is written to, which copies it first, and `is_same_list` tells a
+renderer that a nested layer was not painted again. An element with its own
 transform and `overflow-hidden` is an outer layer with transform (and
 opacity if applicable) that contains an inner
 clip layer; the clip applies only to content and children and uses the padding box
