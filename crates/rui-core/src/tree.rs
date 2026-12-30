@@ -8699,7 +8699,11 @@ impl UiTree {
     /// ```
     pub fn hit_test(&self, point: Point) -> Option<NodeId> {
         // Without a running animation no node needs its animated transform
-        // or layout motion looked up.
+        // or layout motion looked up. The states in `pipeline.roots` hold
+        // every animation of the tree, overlay layers included, and are the
+        // only place the per-node lookups (`effective_transform` and
+        // `layout_motion_offset`) search as well, so the gate skips nothing
+        // they would find.
         let animated = self
             .pipeline
             .roots
