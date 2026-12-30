@@ -1654,3 +1654,31 @@ fn ellipsis_keeps_max_lines_clamping_with_preserved_whitespace() {
         "lines past the clamp must be dropped: {shown:?}"
     );
 }
+
+#[test]
+fn glyphs_keep_their_clusters_after_a_cluster_without_glyphs() {
+    let mut text = system();
+    // Inter draws the arrows as one glyph of the first character, so the
+    // second one is a cluster without glyphs. The colors split the shaped run
+    // into several glyph runs: with such a cluster inside of a glyph run, at
+    // its end, and before the last glyph run.
+    let parts = ["a->b", "c->", "d=>e->", "f"];
+    let colors = [Rgba::BLACK, Rgba::WHITE];
+    let spans: Vec<TextSpan> = parts
+        .iter()
+        .enumerate()
+        .map(|(index, part)| TextSpan::new(*part, TextStyle::new(20.0, colors[index % 2])))
+        .collect();
+    let layout = text
+        .layout(&spans, &ParagraphStyle::default(), None, 1.0)
+        .unwrap();
+    let clusters: Vec<Vec<usize>> = layout
+        .glyph_runs()
+        .iter()
+        .map(|run| run.glyphs.iter().map(|glyph| glyph.cluster).collect())
+        .collect();
+    assert_eq!(
+        clusters,
+        [vec![0, 1, 3], vec![4, 5], vec![7, 8, 10, 11], vec![13]]
+    );
+}

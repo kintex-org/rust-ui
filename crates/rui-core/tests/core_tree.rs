@@ -6828,3 +6828,259 @@ fn the_corner_outside_a_rounded_box_does_not_hover_it() {
     assert!(hovered_at(&mut tree, 50.0, 50.0));
     assert!(!hovered_at(&mut tree, 150.0, 50.0));
 }
+
+#[test]
+fn repeated_hit_tests_skip_what_the_point_cannot_reach() {
+    let left = signal("left-[0px]");
+    let mut root_view = div().class(cls("relative w-[800px] h-[600px]"));
+    // Twenty groups of twenty boxes along the top edge.
+    for group in 0..20 {
+        let mut view = abs_box(group as f32 * 40.0, 0.0, 30.0, 30.0, "");
+        for _ in 0..20 {
+            view = view.child(abs_box(0.0, 0.0, 30.0, 30.0, ""));
+        }
+        root_view = root_view.child(view);
+    }
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(
+        root_view
+            // A child that lies outside of its parent's box.
+            .child(abs_box(0.0, 100.0, 30.0, 30.0, "").child(abs_box(300.0, 0.0, 30.0, 30.0, "")))
+            // The same, but the parent clips.
+            .child(
+                abs_box(0.0, 200.0, 30.0, 30.0, "overflow-hidden")
+                    .child(abs_box(300.0, 0.0, 30.0, 30.0, "")),
+            )
+            // A box that is painted away from its layout position.
+            .child(abs_box(0.0, 300.0, 30.0, 30.0, "translate-x-[100px]"))
+            .child(
+                div()
+                    .class(cls("absolute top-[400px] w-[30px] h-[30px]"))
+                    .class(move || cls(left.get())),
+            ),
+    );
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    frame(&mut tree, &mut layout, &mut text);
+    let children = tree.node(root).unwrap().children().to_vec();
+    let (outside, clipped, moved, shifting) =
+        (children[20], children[21], children[22], children[23]);
+    let visits = |tree: &UiTree, point: Point| {
+        let before = tree.hit_test_visits();
+        (tree.hit_test(point), tree.hit_test_visits() - before)
+    };
+
+    // The first test of a state walks everything in front of its target.
+    let in_first_group = tree.node(children[0]).unwrap().children()[19];
+    let (target, first) = visits(&tree, Point::new(15.0, 15.0));
+    assert_eq!(target, Some(in_first_group));
+    assert!(first > 300, "{first}");
+    // The same point again is answered without a walk.
+    assert_eq!(
+        visits(&tree, Point::new(15.0, 15.0)),
+        (Some(in_first_group), 0)
+    );
+    // A second point is walked in full as well: a tree that changes with
+    // every frame is not tested more often than that.
+    let in_second_group = tree.node(children[1]).unwrap().children()[19];
+    let (target, second) = visits(&tree, Point::new(55.0, 15.0));
+    assert_eq!(target, Some(in_second_group));
+    assert!(second > 300, "{second}");
+    // From then on a point skips the groups it does not lie in.
+    let (target, pruned) = visits(&tree, Point::new(15.0, 15.0));
+    assert_eq!(target, Some(in_first_group));
+    assert!(pruned < 10, "{pruned}");
+    let (target, pruned) = visits(&tree, Point::new(55.0, 15.0));
+    assert_eq!(target, Some(in_second_group));
+    assert!(pruned < 10, "{pruned}");
+
+    let outside_child = tree.node(outside).unwrap().children()[0];
+    assert_eq!(tree.hit_test(Point::new(315.0, 115.0)), Some(outside_child));
+    assert_eq!(tree.hit_test(Point::new(15.0, 115.0)), Some(outside));
+    assert_eq!(tree.hit_test(Point::new(315.0, 215.0)), Some(root));
+    assert_eq!(tree.hit_test(Point::new(15.0, 215.0)), Some(clipped));
+    assert_eq!(tree.hit_test(Point::new(115.0, 315.0)), Some(moved));
+    assert_eq!(tree.hit_test(Point::new(15.0, 315.0)), Some(root));
+
+    // A moved box is found at its new place, at a point tested before.
+    assert_eq!(tree.hit_test(Point::new(515.0, 415.0)), Some(root));
+    assert_eq!(tree.hit_test(Point::new(15.0, 415.0)), Some(shifting));
+    left.set("left-[500px]");
+    frame(&mut tree, &mut layout, &mut text);
+    assert_eq!(tree.hit_test(Point::new(15.0, 415.0)), Some(root));
+    assert_eq!(tree.hit_test(Point::new(515.0, 415.0)), Some(shifting));
+}
+
+/// Every input of a hit test invalidates the remembered targets and extents.
+/// Each case tests points first until both exist, changes one input, and
+/// expects the new target at a point that was tested before.
+#[test]
+fn every_hit_test_input_invalidates_the_remembered_result() {
+    // Class before and after, the tested point, and whether the target is hit
+    // before and after. The target covers 100 to 200 px on both axes.
+    let cases = [
+        ("opacity-100", "hidden", (150.0, 150.0), true, false),
+        ("hidden", "opacity-100", (150.0, 150.0), false, true),
+        (
+            "opacity-100",
+            "pointer-events-none",
+            (150.0, 150.0),
+            true,
+            false,
+        ),
+        ("opacity-100", "-z-10", (150.0, 150.0), true, false),
+        ("opacity-100", "rounded-full", (102.0, 102.0), true, false),
+        (
+            "opacity-100",
+            "translate-x-[200px]",
+            (350.0, 150.0),
+            false,
+            true,
+        ),
+        (
+            "translate-x-[200px]",
+            "opacity-100",
+            (350.0, 150.0),
+            true,
+            false,
+        ),
+        ("opacity-100", "left-[300px]", (350.0, 150.0), false, true),
+        ("opacity-100", "w-[300px]", (350.0, 150.0), false, true),
+    ];
+    let mut stale = Vec::new();
+    for (before, after, (x, y), hit_before, hit_after) in cases {
+        let changed = signal(false);
+        let target = NodeRef::new();
+        let mut tree = UiTree::new();
+        tree.mount_view(
+            div()
+                .class(cls("relative w-[800px] h-[600px]"))
+                .child(abs_box(0.0, 0.0, 800.0, 600.0, "z-0"))
+                .child(
+                    abs_box(100.0, 100.0, 100.0, 100.0, "z-0")
+                        .node_ref(target.clone())
+                        .class(move || cls(if changed.get() { after } else { before })),
+                ),
+        );
+        let mut layout = StubLayout::new();
+        let mut text = FakeText::default();
+        frame(&mut tree, &mut layout, &mut text);
+        let target = target.id().expect("mounted");
+        let point = Point::new(x, y);
+        for other in [10.0, 20.0, 30.0] {
+            tree.hit_test(Point::new(other, other));
+        }
+        assert_eq!(
+            tree.hit_test(point) == Some(target),
+            hit_before,
+            "{before:?}"
+        );
+        changed.set(true);
+        frame(&mut tree, &mut layout, &mut text);
+        if (tree.hit_test(point) == Some(target)) != hit_after {
+            stale.push((before, after));
+        }
+    }
+    assert!(stale.is_empty(), "stale after: {stale:?}");
+}
+
+/// The same for the inputs that are no style of the target: clips and scroll
+/// offsets of its parent, removed and exiting nodes, further roots, and
+/// overlays.
+#[test]
+fn scrolling_mounting_and_exits_invalidate_the_remembered_hit() {
+    let clipped = signal(false);
+    let open = signal(true);
+    let listed = signal(true);
+    let overlay = signal(false);
+    let [scroller, row, leaving, removed, layer] = std::array::from_fn(|_| NodeRef::new());
+    let [row_ref, leaving_ref, removed_ref, layer_ref] =
+        [&row, &leaving, &removed, &layer].map(NodeRef::clone);
+    let mut tree = UiTree::new();
+    let root = tree.mount_view(
+        div()
+            .class(cls("relative w-[800px] h-[600px]"))
+            .child(
+                abs_box(0.0, 0.0, 100.0, 100.0, "")
+                    .node_ref(scroller.clone())
+                    .class(move || {
+                        cls(if clipped.get() {
+                            "overflow-y-scroll"
+                        } else {
+                            "opacity-100"
+                        })
+                    })
+                    .child(abs_box(0.0, 150.0, 100.0, 200.0, "").node_ref(row_ref)),
+            )
+            .child(rui_core::view::Presence::new(open, move || {
+                abs_box(200.0, 0.0, 100.0, 100.0, "").node_ref(leaving_ref.clone())
+            }))
+            .child(Show::new(
+                listed,
+                move || abs_box(400.0, 0.0, 100.0, 100.0, "").node_ref(removed_ref.clone()),
+                || div().class(cls("hidden")),
+            ))
+            .child(Show::new(
+                overlay,
+                move || {
+                    Portal::new().child(
+                        div()
+                            .class(cls("w-[50px] h-[50px]"))
+                            .node_ref(layer_ref.clone()),
+                    )
+                },
+                || div().class(cls("hidden")),
+            )),
+    );
+    let mut layout = StubLayout::new();
+    let mut text = FakeText::default();
+    let mut settle = |tree: &mut UiTree| {
+        for _ in 0..3 {
+            frame(tree, &mut layout, &mut text);
+        }
+        // Afterwards a result and the extents are remembered.
+        for other in [500.0, 510.0, 520.0] {
+            tree.hit_test(Point::new(other, other));
+        }
+    };
+    settle(&mut tree);
+    let scroller = scroller.id().expect("scroller");
+    let row = row.id();
+    let below = Point::new(50.0, 160.0);
+    assert_eq!(tree.hit_test(below), row, "the row overflows its parent");
+
+    clipped.set(true);
+    settle(&mut tree);
+    assert_eq!(tree.hit_test(below), Some(root), "the row is clipped");
+    let inside = Point::new(50.0, 60.0);
+    assert_eq!(tree.hit_test(inside), Some(scroller));
+    tree.handle_event(InputEvent::Scroll(rui_core::events::ScrollEvent::new(
+        inside,
+        Point::new(0.0, 100.0),
+    )));
+    assert_eq!(tree.hit_test(inside), row, "the row was scrolled in");
+
+    settle(&mut tree);
+    let in_leaving = Point::new(250.0, 50.0);
+    assert_eq!(tree.hit_test(in_leaving), leaving.id());
+    open.set(false);
+    settle(&mut tree);
+    assert_eq!(tree.hit_test(in_leaving), Some(root));
+
+    let in_removed = Point::new(450.0, 50.0);
+    let removed = removed.id();
+    assert_eq!(tree.hit_test(in_removed), removed);
+    listed.set(false);
+    settle(&mut tree);
+    assert_eq!(tree.hit_test(in_removed), Some(root));
+
+    overlay.set(true);
+    settle(&mut tree);
+    let layer = layer.id().expect("overlay content");
+    let origin = tree.visual_bounds(layer).expect("laid out").origin;
+    let in_layer = Point::new(origin.x + 25.0, origin.y + 25.0);
+    assert_eq!(tree.hit_test(in_layer), Some(layer));
+    overlay.set(false);
+    settle(&mut tree);
+    assert_ne!(tree.hit_test(in_layer), Some(layer));
+}

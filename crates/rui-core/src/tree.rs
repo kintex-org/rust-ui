@@ -901,6 +901,72 @@ pub(crate) fn visual_offset_from_parent_origin(node: &Node, parent_origin: Point
     )
 }
 
+/// Box outside of which a hit test of a node cannot find anything, as
+/// `[left, top, right, bottom]` in the space the node is tested in.
+type HitExtent = [f32; 4];
+
+/// Extent of a node that cannot be hit at all.
+const EMPTY_HIT_EXTENT: HitExtent = [
+    f32::INFINITY,
+    f32::INFINITY,
+    f32::NEG_INFINITY,
+    f32::NEG_INFINITY,
+];
+
+/// Extent of a node whose reach is not worked out, such as a transformed one.
+const UNBOUNDED_HIT_EXTENT: HitExtent = [
+    f32::NEG_INFINITY,
+    f32::NEG_INFINITY,
+    f32::INFINITY,
+    f32::INFINITY,
+];
+
+/// Slack around every extent, which absorbs the rounding between an extent
+/// and the walk it prunes.
+const HIT_EXTENT_SLACK: f32 = 1.0;
+
+fn union_hit_extent(a: HitExtent, b: HitExtent) -> HitExtent {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
+}
+
+/// What hit tests found out while nothing they read changed.
+#[derive(Debug, Default)]
+struct HitCache {
+    /// `hit_revision` and `structure_revision` the entries belong to.
+    state: (u64, u64),
+    /// The last tested point and its target. A scroll at the resting pointer
+    /// and the hover refresh after a frame ask for the same point again.
+    last: Option<(Point, Option<NodeId>)>,
+    /// Walks made in this state.
+    walks: u32,
+    /// Extents of all nodes, built before the third walk of a state: a
+    /// pointer moving over a resting tree then skips every subtree it cannot
+    /// reach. A tree that changes with every frame is tested twice per state
+    /// at most, after the frame and for the next event, and never pays for
+    /// extents it would use once.
+    extents: Option<FastMap<NodeId, HitExtent>>,
+}
+
+/// Returns whether two styles differ in a field that hit testing reads.
+pub(crate) fn hit_test_style_changed(old: &ComputedStyle, new: &ComputedStyle) -> bool {
+    old.display != new.display
+        || old.pointer_events != new.pointer_events
+        || old.z_index != new.z_index
+        || old.position != new.position
+        || old.overflow_x != new.overflow_x
+        || old.overflow_y != new.overflow_y
+        || old.transform != new.transform
+        || old.border_top_left_radius != new.border_top_left_radius
+        || old.border_top_right_radius != new.border_top_right_radius
+        || old.border_bottom_right_radius != new.border_bottom_right_radius
+        || old.border_bottom_left_radius != new.border_bottom_left_radius
+}
+
 /// Visual origin of a child relative to its containing node's local space.
 pub(crate) fn child_visual_offset(parent: &Node, child: &Node) -> Point {
     visual_offset_from_parent_origin(
@@ -2335,6 +2401,11 @@ pub struct UiTree {
     pub(crate) scroll_lock_count: usize,
     /// Monotonic counter bumped whenever a node's scroll offset changes.
     scroll_revision: u64,
+    /// Counts changes to what a hit test reads, apart from the structure.
+    pub(crate) hit_revision: u64,
+    /// The last hover refresh: where it tested, in which state, and what it
+    /// hit. A frame that changed none of these skips its hit test.
+    hit_cache: RefCell<HitCache>,
     /// Monotonic counter bumped whenever the tree structure changes: a
     /// children list, the root list, the overlay root, or the node storage.
     /// The frame pipeline caches each root's node list and rebuilds it only
@@ -2434,6 +2505,22 @@ impl UiTree {
         self.style_resolve_visits.get()
     }
 
+    /// Returns how many nodes hit testing has visited, accumulated over all
+    /// hit tests. The per-frame delta shows whether a frame tested the node
+    /// under a resting pointer again.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use rui_core::tree::UiTree;
+    ///
+    /// let tree = UiTree::new();
+    /// assert_eq!(tree.hit_test_visits(), 0);
+    /// ```
+    pub fn hit_test_visits(&self) -> u64 {
+        self.hit_test_visits.get()
+    }
+
     /// Returns how many nodes layout synchronization has visited,
     /// accumulated over all frames. The per-frame delta measures how much of
     /// the tree a frame synchronized with the layout engine.
@@ -2509,6 +2596,8 @@ impl UiTree {
             retired_signals: Vec::new(),
             scroll_lock_count: 0,
             scroll_revision: 0,
+            hit_revision: 0,
+            hit_cache: RefCell::new(HitCache::default()),
             structure_revision: 0,
             structure_scan_visits: Cell::new(0),
             style_resolve_visits: Cell::new(0),
@@ -2713,6 +2802,7 @@ impl UiTree {
             if !visited.insert(current) {
                 continue;
             }
+            self.bump_hit_revision();
             let (children, overlay) = {
                 let Some(node) = self.node_mut(current) else {
                     continue;
@@ -3712,6 +3802,7 @@ impl UiTree {
             let mut cx = BuildCx::new(self);
             untrack(|| view.mount(&mut cx))
         });
+        self.bump_hit_revision();
         self.roots.push(id);
         self.bump_structure_revision();
         self.request_frame_internal();
@@ -3735,6 +3826,7 @@ impl UiTree {
             let mut cx = BuildCx::new(self);
             untrack(|| view.mount(&mut cx))
         });
+        self.bump_hit_revision();
         self.roots.push(id);
         self.bump_structure_revision();
         id
@@ -3748,6 +3840,7 @@ impl UiTree {
                 self.free_node_slots.push(index);
             }
         }
+        self.bump_hit_revision();
         self.roots.clear();
         self.dirty_nodes.clear();
         self.canvas_nodes.clear();
@@ -4126,6 +4219,7 @@ impl UiTree {
         self.set_parent_and_append(root, layer);
         self.set_parent_and_append(layer, content);
         let context = OverlayContext::new(id, config.modal, position_signal);
+        self.bump_hit_revision();
         self.overlay_entries.push(OverlayEntry {
             id,
             placeholder: config.placeholder,
@@ -4647,6 +4741,7 @@ impl UiTree {
     fn shift_node_subtree(&mut self, root: NodeId, delta: Point, new_size: Option<Size>) {
         let mut ids = Vec::new();
         self.collect_subtree(root, &mut ids);
+        self.bump_hit_revision();
         for id in ids {
             if let Some(node) = self.node_mut(id) {
                 if id == root {
@@ -5070,6 +5165,7 @@ impl UiTree {
             .map(|(id, _, _)| *id)
             .collect();
         if !removed_roots.is_empty() {
+            self.bump_hit_revision();
             self.roots.retain(|root| !removed_roots.contains(root));
         }
         if let Some(overlay_root) = self.overlay_root
@@ -5127,6 +5223,7 @@ impl UiTree {
                 self.mark_all_access_dirty();
             }
         }
+        self.bump_hit_revision();
         let retired_signals = &mut self.retired_signals;
         self.overlay_entries.retain(|entry| {
             let removed = removed_overlay_ids.contains(&entry.id);
@@ -5408,6 +5505,21 @@ impl UiTree {
             let Some(node) = self.node(node_id) else {
                 break;
             };
+            // A dirty node other than the start already marked its ancestors.
+            if node_id != id && node.paint_subtree_dirty {
+                #[cfg(debug_assertions)]
+                {
+                    let mut ancestor = node.parent;
+                    while let Some(node) = ancestor.and_then(|id| self.node(id)) {
+                        debug_assert!(
+                            node.paint_subtree_dirty,
+                            "a paint dirty subtree has a clean ancestor"
+                        );
+                        ancestor = node.parent;
+                    }
+                }
+                break;
+            }
             current = node.parent;
             self.set_paint_subtree_dirty(node_id, true);
         }
@@ -6554,6 +6666,7 @@ impl UiTree {
                             Point::new(offset.x + result.consumed.x, offset.y + result.consumed.y);
                         if let Some(node_mut) = self.node_mut(id) {
                             node_mut.scroll_offset = new_offset;
+                            self.bump_hit_revision();
                         }
                         self.sync_scrolled_node(id);
                         self.scroll_revision = self.scroll_revision.wrapping_add(1);
@@ -6599,6 +6712,7 @@ impl UiTree {
             let new_offset = Point::new(offset.x + result.consumed.x, offset.y + result.consumed.y);
             if let Some(node_mut) = self.node_mut(id) {
                 node_mut.scroll_offset = new_offset;
+                self.bump_hit_revision();
             }
             self.sync_scrolled_node(id);
             self.scroll_revision = self.scroll_revision.wrapping_add(1);
@@ -6636,6 +6750,7 @@ impl UiTree {
         if clamped != offset {
             if let Some(node_mut) = self.node_mut(id) {
                 node_mut.scroll_offset = clamped;
+                self.bump_hit_revision();
             }
             self.scroll_revision = self.scroll_revision.wrapping_add(1);
             self.mark_node_dirty(id, DirtyFlags::PAINT);
@@ -6751,6 +6866,7 @@ impl UiTree {
                 && node.sticky_offset != offset
             {
                 node.sticky_offset = offset;
+                self.bump_hit_revision();
                 changed = true;
                 changed_ids.push(id);
             }
@@ -6937,6 +7053,13 @@ impl UiTree {
         self.scroll_revision
     }
 
+    /// Records that something a hit test reads has changed: bounds, scroll
+    /// or sticky offsets, the style fields listed in `hit_test_style_changed`,
+    /// exit state, roots, or overlay entries.
+    pub(crate) fn bump_hit_revision(&mut self) {
+        self.hit_revision = self.hit_revision.wrapping_add(1);
+    }
+
     /// Bumps the structure revision, invalidating the node lists the frame
     /// pipeline cached per root.
     pub(crate) fn bump_structure_revision(&mut self) {
@@ -6964,6 +7087,7 @@ impl UiTree {
         if changed {
             if let Some(node_mut) = self.node_mut(id) {
                 node_mut.scroll_offset = clamped;
+                self.bump_hit_revision();
             }
             self.sync_scrolled_node(id);
             self.scroll_revision = self.scroll_revision.wrapping_add(1);
@@ -8709,6 +8833,55 @@ impl UiTree {
             .roots
             .values()
             .any(|state| !state.animations.is_empty());
+        if animated {
+            // An animation moves nodes without changing the revisions.
+            return self.hit_test_walk(point, true, None);
+        }
+        let state = (self.hit_revision, self.structure_revision);
+        let mut cache = self.hit_cache.borrow_mut();
+        if cache.state != state {
+            *cache = HitCache {
+                state,
+                last: None,
+                walks: 0,
+                extents: None,
+            };
+        }
+        let target = match cache.last {
+            Some((last, target)) if last == point => target,
+            _ => {
+                if cache.walks >= 2 && cache.extents.is_none() {
+                    cache.extents = Some(self.hit_extents());
+                }
+                cache.walks = cache.walks.saturating_add(1);
+                let target = self.hit_test_walk(point, false, cache.extents.as_ref());
+                cache.last = Some((point, target));
+                target
+            }
+        };
+        #[cfg(debug_assertions)]
+        {
+            let visits = self.hit_test_visits.get();
+            let slow_paths = self.hit_test_slow_paths.get();
+            debug_assert_eq!(
+                target,
+                self.hit_test_walk(point, false, None),
+                "a hit test input changed without bump_hit_revision, or an extent is too small"
+            );
+            self.hit_test_visits.set(visits);
+            self.hit_test_slow_paths.set(slow_paths);
+        }
+        target
+    }
+
+    /// Walks the overlay layers and roots from the topmost down. With
+    /// `extents`, subtrees the point cannot reach are skipped.
+    fn hit_test_walk(
+        &self,
+        point: Point,
+        animated: bool,
+        extents: Option<&FastMap<NodeId, HitExtent>>,
+    ) -> Option<NodeId> {
         for priority in [OverlayPriority::Notification, OverlayPriority::Normal] {
             for (index, entry) in self.overlay_entries.iter().enumerate().rev() {
                 if entry.priority != priority || self.entry_inactive(index) {
@@ -8718,7 +8891,9 @@ impl UiTree {
                 if self.node(layer).is_none() {
                     continue;
                 }
-                if let Some(hit) = self.hit_test_node(layer, point, Point::ZERO, false, animated) {
+                if let Some(hit) =
+                    self.hit_test_node(layer, point, Point::ZERO, false, animated, extents)
+                {
                     return Some(hit);
                 }
                 if entry.modal && priority == OverlayPriority::Normal {
@@ -8731,16 +8906,101 @@ impl UiTree {
                 continue;
             };
             if node.is_fragment() {
-                if let Some(hit) = self.hit_test_children(node, point, Point::ZERO, false, animated)
+                if let Some(hit) =
+                    self.hit_test_children(node, point, Point::ZERO, false, animated, extents)
                 {
                     return Some(hit);
                 }
-            } else if let Some(hit) = self.hit_test_node(root, point, Point::ZERO, false, animated)
+            } else if let Some(hit) =
+                self.hit_test_node(root, point, Point::ZERO, false, animated, extents)
             {
                 return Some(hit);
             }
         }
         None
+    }
+
+    /// Works out the extent of every node a hit test can reach.
+    fn hit_extents(&self) -> FastMap<NodeId, HitExtent> {
+        let mut extents = FastMap::default();
+        extents.reserve(self.nodes.len());
+        for entry in &self.overlay_entries {
+            self.hit_extent(entry.layer, Point::ZERO, &mut extents);
+        }
+        for root in &self.roots {
+            self.hit_extent(*root, Point::ZERO, &mut extents);
+        }
+        extents
+    }
+
+    /// Returns the extent of `id` in the space of its parent, whose children
+    /// are placed relative to `parent_origin`, and records it together with
+    /// the extents below it. The steps mirror `hit_test_node`.
+    fn hit_extent(
+        &self,
+        id: NodeId,
+        parent_origin: Point,
+        extents: &mut FastMap<NodeId, HitExtent>,
+    ) -> HitExtent {
+        let Some(node) = self.node(id) else {
+            return EMPTY_HIT_EXTENT;
+        };
+        if node.is_fragment() {
+            // Hit testing flattens fragments: their children are tested in
+            // the space of the fragment's parent.
+            return node
+                .children
+                .iter()
+                .fold(EMPTY_HIT_EXTENT, |extent, child| {
+                    union_hit_extent(extent, self.hit_extent(*child, parent_origin, extents))
+                });
+        }
+        let style = &node.computed_style;
+        let extent = if style.display == Display::None || node.presence_exiting {
+            EMPTY_HIT_EXTENT
+        } else {
+            let size = node.bounds.size;
+            let mut local = [0.0, 0.0, size.width, size.height];
+            for fragment in &node.inline_fragments {
+                local = union_hit_extent(
+                    local,
+                    [
+                        fragment.origin.x,
+                        fragment.origin.y,
+                        fragment.origin.x + fragment.size.width,
+                        fragment.origin.y + fragment.size.height,
+                    ],
+                );
+            }
+            let child_origin = node.bounds.origin + node.scroll_offset;
+            let children = node
+                .children
+                .iter()
+                .fold(EMPTY_HIT_EXTENT, |extent, child| {
+                    union_hit_extent(extent, self.hit_extent(*child, child_origin, extents))
+                });
+            // A clip keeps the children inside the node's own box.
+            if !style_has_clip(style) {
+                local = union_hit_extent(local, children);
+            }
+            if transform_is_identity(&style.transform) {
+                let offset = visual_offset_from_parent_origin(node, parent_origin);
+                [
+                    local[0] + offset.x - HIT_EXTENT_SLACK,
+                    local[1] + offset.y - HIT_EXTENT_SLACK,
+                    local[2] + offset.x + HIT_EXTENT_SLACK,
+                    local[3] + offset.y + HIT_EXTENT_SLACK,
+                ]
+            } else {
+                UNBOUNDED_HIT_EXTENT
+            }
+        };
+        // A node reached on two ways keeps the union of both.
+        extents
+            .entry(id)
+            .and_modify(|known| *known = union_hit_extent(*known, extent))
+            .or_insert(extent);
+        extent
     }
 
     /// Returns the transform used for hit testing: the animated value when a
@@ -8917,12 +9177,18 @@ impl UiTree {
         child_parent_origin: Point,
         exiting: bool,
         animated: bool,
+        extents: Option<&FastMap<NodeId, HitExtent>>,
     ) -> Option<NodeId> {
         if self.children_in_paint_order(&node.children) {
             for child in node.children.iter().rev() {
-                if let Some(hit) =
-                    self.hit_test_node(*child, point_parent, child_parent_origin, exiting, animated)
-                {
+                if let Some(hit) = self.hit_test_node(
+                    *child,
+                    point_parent,
+                    child_parent_origin,
+                    exiting,
+                    animated,
+                    extents,
+                ) {
                     return Some(hit);
                 }
             }
@@ -8935,9 +9201,14 @@ impl UiTree {
             sort_paint_order(self, &mut children);
         }
         for child in children.into_iter().rev() {
-            if let Some(hit) =
-                self.hit_test_node(child, point_parent, child_parent_origin, exiting, animated)
-            {
+            if let Some(hit) = self.hit_test_node(
+                child,
+                point_parent,
+                child_parent_origin,
+                exiting,
+                animated,
+                extents,
+            ) {
                 return Some(hit);
             }
         }
@@ -8980,8 +9251,18 @@ impl UiTree {
         parent_origin: Point,
         exiting: bool,
         animated: bool,
+        extents: Option<&FastMap<NodeId, HitExtent>>,
     ) -> Option<NodeId> {
         let node = self.node(id)?;
+        // Written so that an extent with a NaN prunes nothing.
+        if let Some(&[left, top, right, bottom]) = extents.and_then(|extents| extents.get(&id))
+            && (point_parent.x < left
+                || point_parent.y < top
+                || point_parent.x > right
+                || point_parent.y > bottom)
+        {
+            return None;
+        }
         self.hit_test_visits
             .set(self.hit_test_visits.get().wrapping_add(1));
         let style = &node.computed_style;
@@ -9037,7 +9318,7 @@ impl UiTree {
             // parent origin so child hit-testing uses scrolled positions.
             let child_parent_origin = node.bounds.origin + node.scroll_offset;
             if let Some(hit) =
-                self.hit_test_children(node, local, child_parent_origin, exiting, animated)
+                self.hit_test_children(node, local, child_parent_origin, exiting, animated, extents)
             {
                 return Some(hit);
             }
@@ -11011,6 +11292,103 @@ mod tests {
         }
         assert!(unordered > 0);
         assert!(tree.children_in_paint_order(&[]));
+    }
+
+    #[test]
+    fn extents_contain_every_point_the_walk_accepts_on_random_trees() {
+        // A fixed seed, so a failure repeats.
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut random = move |limit: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) % limit
+        };
+        let mut hits = 0;
+        let mut pruned = 0;
+        for _ in 0..150 {
+            let mut tree = UiTree::new();
+            let root = tree.mount_view(div());
+            let bounds = Rect::new(0.0, 0.0, 200.0, 200.0);
+            set_test_node(&mut tree, root, bounds, ComputedStyle::default());
+            let mut parents = vec![root];
+            for _ in 0..40 {
+                let parent = parents[random(parents.len() as u64) as usize];
+                let fragment = random(8) == 0;
+                let id = tree.create_node(if fragment {
+                    NodeKind::Fragment
+                } else {
+                    NodeKind::Element { tag: "div".into() }
+                });
+                tree.set_parent_and_append(parent, id);
+                parents.push(id);
+                if fragment {
+                    continue;
+                }
+                let mut style = ComputedStyle::default();
+                match random(10) {
+                    0 => style.display = Display::None,
+                    1 => style.pointer_events = PointerEvents::None,
+                    2 => style.overflow_x = Overflow::Hidden,
+                    3 => style.overflow_y = Overflow::Scroll,
+                    4 => style.position = Position::Relative,
+                    _ => {}
+                }
+                match random(12) {
+                    0 => style.transform.rotate_deg = random(360) as f32,
+                    1 => style.transform.scale_x = 0.5 + random(4) as f32,
+                    2 => style.transform.translate_x = Length::Px(random(90) as f32 - 45.0),
+                    _ => {}
+                }
+                style.z_index = random(3) as i32 - 1;
+                style.border_top_left_radius = Length::Px(random(30) as f32);
+                // Painted outside of the box, but no part of a hit.
+                style.ring_width = random(3) as f32 * 8.0;
+                let bounds = Rect::new(
+                    random(260) as f32 - 30.5,
+                    random(260) as f32 - 30.5,
+                    random(90) as f32,
+                    random(90) as f32,
+                );
+                set_test_node(&mut tree, id, bounds, style);
+                let node = tree.node_mut(id).unwrap();
+                node.presence_exiting = random(20) == 0;
+                node.scroll_offset = Point::new(random(3) as f32 * 11.0, random(3) as f32 * 13.0);
+                node.sticky_offset = Point::new(0.0, random(3) as f32 * 7.0);
+                if random(3) == 0 {
+                    let width = bounds.size.width.min(6.0) * 0.5;
+                    let height = bounds.size.height.min(6.0) * 0.5;
+                    node.layout_border = Insets::new(height, width, height, width);
+                }
+                if random(8) == 0 {
+                    node.inline_fragments = vec![
+                        Rect::new(-25.0, 4.0, 20.0, 9.0),
+                        Rect::new(70.0, 30.0, 45.0, 9.0),
+                    ];
+                }
+            }
+            let extents = tree.hit_extents();
+            for column in 0..25 {
+                for row in 0..25 {
+                    let point = Point::new(
+                        column as f32 * 13.0 - 60.0 + random(100) as f32 * 0.1,
+                        row as f32 * 13.0 - 60.0 + random(100) as f32 * 0.1,
+                    );
+                    let expected = reference_hit_test(&tree, point);
+                    let before = tree.hit_test_visits();
+                    assert_eq!(tree.hit_test_walk(point, false, None), expected);
+                    let full = tree.hit_test_visits() - before;
+                    let found = tree.hit_test_walk(point, false, Some(&extents));
+                    assert_eq!(found, expected, "{point:?}");
+                    let visited = tree.hit_test_visits() - before - full;
+                    hits += usize::from(expected.is_some_and(|id| id != root));
+                    pruned += full - visited;
+                }
+            }
+        }
+        // The comparison means something only with real targets and skips.
+        assert!(hits > 10_000, "{hits}");
+        assert!(pruned > 100_000, "{pruned}");
     }
 
     #[test]
