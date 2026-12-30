@@ -3166,7 +3166,7 @@ mod tests {
                 )
                 .expect("layout");
             let run = &layout.glyph_runs()[0];
-            (run.font, run.glyphs[0].glyph_id)
+            (run.font, run.glyphs.first().unwrap().glyph_id)
         };
 
         let regular = run_for(&mut text, "font-[Display_Face] font-normal");

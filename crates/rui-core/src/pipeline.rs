@@ -25,8 +25,9 @@ use crate::geom::{Affine, Corners, Insets, Point, Rect, Size};
 use crate::hash::{FastMap, FastSet};
 use crate::reactive::{Prop, replace_observer_deps, run_observed_versions, untrack};
 use crate::scene::{
-    Blur, Border, Brush, Clip, GlyphRun, Gradient, GradientStop, ImagePrimitive, ImageSource,
-    Layer, LayerId, PathCommand, PathPrimitive, Quad, Scene, SceneItem, Shadow, Surface,
+    Blur, Border, Brush, Clip, GlyphRun, Glyphs, Gradient, GradientStop, ImagePrimitive,
+    ImageSource, Layer, LayerId, PathCommand, PathPrimitive, PositionedGlyph, Quad, Scene,
+    SceneItem, Shadow, Surface,
 };
 use crate::text_selection::{selection_highlight, sync_selection};
 use crate::traits::{
@@ -947,21 +948,25 @@ fn frame_root_inner(
     let mut caret_paint_dirty = false;
     let mut caret_real_change = false;
     let caret_wakeup = if let Some(id) = caret_node {
-        let fingerprint = tree.node(id).and_then(|node| node.editor()).map(|editor| {
-            let editor = editor.borrow();
-            (editor.text().to_string(), editor.selection())
-        });
+        let editor = tree.node(id).and_then(|node| node.editor());
         let reset = state.caret.as_ref().is_none_or(|caret| {
             caret.node != id
-                || fingerprint.as_ref().is_some_and(|(text, selection)| {
-                    text != &caret.text || *selection != caret.selection
+                || editor.as_ref().is_some_and(|editor| {
+                    let editor = editor.borrow();
+                    editor.selection() != caret.selection || editor.text() != caret.text
                 })
         });
         if reset {
             caret_moved = true;
             caret_paint_dirty = true;
             caret_real_change = true;
-            let (text, selection) = fingerprint.unzip();
+            // The text is copied only when the caret restarts, not every frame.
+            let (text, selection) = editor
+                .map(|editor| {
+                    let editor = editor.borrow();
+                    (editor.text().to_string(), editor.selection())
+                })
+                .unzip();
             state.caret = Some(CaretState {
                 node: id,
                 epoch: now,
@@ -4886,10 +4891,10 @@ fn build_canvas_items(
                     // color. Color emoji runs render from the color atlas,
                     // whose shader ignores the run color.
                     run.color = text_command.style.color;
-                    for glyph in &mut run.glyphs {
-                        glyph.x += text_command.origin.x;
-                        glyph.y += text_command.origin.y - baseline;
-                    }
+                    run.glyphs.translate(Point::new(
+                        text_command.origin.x,
+                        text_command.origin.y - baseline,
+                    ));
                     items.push(SceneItem::GlyphRun(run));
                 }
             }
@@ -5142,7 +5147,7 @@ fn editor_content_x_scroll_bounds(layout: &dyn TextLayout, content_width: f32) -
     let mut left = f32::INFINITY;
     let mut right = f32::NEG_INFINITY;
     for run in layout.glyph_runs() {
-        for glyph in run.glyphs {
+        for glyph in &run.glyphs {
             left = left.min(glyph.x);
             right = right.max(glyph.x + glyph.advance);
         }
@@ -5175,7 +5180,7 @@ fn collect_layout_boxes(
         },
     );
     if let Some(node_state) = state.layout_states.get(&layout_id) {
-        for child in node_state.children.clone() {
+        for child in node_state.children.iter().copied() {
             collect_layout_boxes(child, origin, output, state, boxes);
         }
     }
@@ -6087,34 +6092,39 @@ fn paint_rich_text_content(
     // paint multiple colors without reshaping.
     let spans = SpanLookup::new(span_ranges);
     for run in layout.glyph_runs() {
-        let mut current_color: Option<Rgba> = None;
-        let mut glyphs = Vec::new();
-        for mut glyph in run.glyphs {
-            let span = spans.find(glyph.cluster);
-            let color = span
+        let color_of = |glyph: &PositionedGlyph| {
+            spans
+                .find(glyph.cluster)
                 .and_then(|index| span_colors.get(index).copied())
-                .unwrap_or(style.foreground);
-            if current_color != Some(color) && !glyphs.is_empty() {
-                content_items.push(SceneItem::GlyphRun(GlyphRun {
-                    font: run.font,
-                    font_size: run.font_size,
-                    color: current_color.unwrap_or(color),
-                    glyphs: std::mem::take(&mut glyphs),
-                }));
-            }
-            current_color = Some(color);
-            glyph.x += origin.x;
-            glyph.y += origin.y;
-            glyphs.push(glyph);
-        }
-        if !glyphs.is_empty() {
+                .unwrap_or(style.foreground)
+        };
+        let mut push = |color: Rgba, mut glyphs: Glyphs| {
+            glyphs.translate(origin);
             content_items.push(SceneItem::GlyphRun(GlyphRun {
                 font: run.font,
                 font_size: run.font_size,
-                color: current_color.unwrap_or(style.foreground),
+                color,
                 glyphs,
             }));
+        };
+        let Some(mut color) = run.glyphs.first().as_ref().map(color_of) else {
+            continue;
+        };
+        if run.glyphs.iter().all(|glyph| color_of(&glyph) == color) {
+            // One color: the picture shares the shaped glyphs.
+            push(color, run.glyphs.clone());
+            continue;
         }
+        let mut glyphs = Vec::new();
+        for glyph in &run.glyphs {
+            let next = color_of(&glyph);
+            if next != color {
+                push(color, std::mem::take(&mut glyphs).into());
+                color = next;
+            }
+            glyphs.push(glyph);
+        }
+        push(color, glyphs.into());
     }
 
     // Decorations use the color of the span they underline or strike through.
@@ -6504,10 +6514,7 @@ fn paint_node(
                     );
                     for mut run in layout.glyph_runs() {
                         run.color = style.foreground;
-                        for glyph in &mut run.glyphs {
-                            glyph.x += content_origin.x;
-                            glyph.y += content_origin.y;
-                        }
+                        run.glyphs.translate(content_origin);
                         content_items.push(SceneItem::GlyphRun(run));
                     }
                     for decoration in layout.decorations() {
@@ -6677,7 +6684,7 @@ fn paint_node(
             rect: clip_rect,
             radii: clip_radii,
         });
-        inner.items = content_items;
+        inner.items = content_items.into();
         items.push(SceneItem::Layer(inner));
     } else {
         items.extend(content_items);
@@ -6726,7 +6733,7 @@ fn paint_node(
         if needs_opacity {
             outer.opacity = style.opacity;
         }
-        outer.items = items;
+        outer.items = items.into();
         CachedPaint::Layered(outer)
     } else {
         CachedPaint::Direct(items)
@@ -6805,10 +6812,7 @@ fn paint_editor_content(
             );
             for mut run in placeholder.glyph_runs() {
                 run.color = color;
-                for glyph in &mut run.glyphs {
-                    glyph.x += origin.x;
-                    glyph.y += origin.y;
-                }
+                run.glyphs.translate(origin);
                 content_items.push(SceneItem::GlyphRun(run));
             }
         }
@@ -6823,10 +6827,7 @@ fn paint_editor_content(
         }
         for mut run in content.layout.glyph_runs() {
             run.color = style.foreground;
-            for glyph in &mut run.glyphs {
-                glyph.x += origin.x;
-                glyph.y += origin.y;
-            }
+            run.glyphs.translate(origin);
             content_items.push(SceneItem::GlyphRun(run));
         }
         for decoration in content.layout.decorations() {
@@ -6883,10 +6884,7 @@ fn translate_scene_item(item: &mut SceneItem, offset: Point) {
         }
         SceneItem::Shadow(shadow) => shadow.rect = shadow.rect.translate(offset),
         SceneItem::GlyphRun(run) => {
-            for glyph in &mut run.glyphs {
-                glyph.x += offset.x;
-                glyph.y += offset.y;
-            }
+            run.glyphs.translate(offset);
         }
         SceneItem::Image(image) => image.rect = image.rect.translate(offset),
         SceneItem::Path(path) => {
@@ -7279,7 +7277,7 @@ fn character_advances(
 ) -> (Vec<f32>, Vec<f32>) {
     let mut clusters: FastMap<usize, (f32, f32)> = FastMap::default();
     for run in layout.glyph_runs() {
-        for glyph in run.glyphs {
+        for glyph in &run.glyphs {
             let entry = clusters.entry(glyph.cluster).or_insert((glyph.x, 0.0));
             entry.0 = entry.0.min(glyph.x);
             entry.1 += glyph.advance;
@@ -8552,7 +8550,8 @@ mod tests {
                     y: 0.0,
                     advance: 10.0,
                     cluster: 0,
-                }],
+                }]
+                .into(),
             }]
         }
 

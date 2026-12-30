@@ -231,6 +231,12 @@ struct Place {
     render_scale: f32,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Item comparisons, for the test that bounds the work of a diff.
+    static COMPARED_ITEMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct SceneDiff<'a> {
     damage: Damage,
     scale: f32,
@@ -245,6 +251,8 @@ impl SceneDiff<'_> {
     /// surface always counts as changed, so its bounds are damaged every
     /// frame.
     fn same_item(&self, old: &SceneItem, new: &SceneItem) -> bool {
+        #[cfg(test)]
+        COMPARED_ITEMS.with(|count| count.set(count.get() + 1));
         match (old, new) {
             (SceneItem::Surface(old), SceneItem::Surface(new))
                 if self.changed_surfaces.contains(&old.id)
@@ -270,7 +278,14 @@ impl SceneDiff<'_> {
     }
 
     fn layers(&mut self, old: &Layer, new: &Layer, place: Place) {
-        if self.same_layer(old, new) {
+        // A layer that was not painted again shares its items with the last
+        // frame. Only a surface can change without its item changing.
+        if self.changed_surfaces.is_empty()
+            && old.items.is_same_list(&new.items)
+            && old.opacity == new.opacity
+            && old.transform == new.transform
+            && old.clips == new.clips
+        {
             return;
         }
         let rounded_clips = place.rounded_clips + new.clips.len();
@@ -288,6 +303,13 @@ impl SceneDiff<'_> {
             || !inline(old)
             || !inline(new)
         {
+            // Only this branch needs to know up front whether anything
+            // differs; the item walk below finds equal items on its own.
+            // Comparing here for every layer would repeat the comparison once
+            // per nesting level.
+            if self.same_layer(old, new) {
+                return;
+            }
             self.add(layer_bounds(old, place.render_scale), place);
             self.add(layer_bounds(new, place.render_scale), place);
             return;
@@ -315,6 +337,10 @@ impl SceneDiff<'_> {
     }
 
     fn items(&mut self, old: &[SceneItem], new: &[SceneItem], place: Place) {
+        if old.len() == new.len() {
+            self.paired_items(old, new, place);
+            return;
+        }
         let prefix = old
             .iter()
             .zip(new)
@@ -329,20 +355,21 @@ impl SceneDiff<'_> {
             .count();
         let old = &old[..old.len() - suffix];
         let new = &new[..new.len() - suffix];
-        if old.len() == new.len() {
-            for (old, new) in old.iter().zip(new) {
-                match (old, new) {
-                    (SceneItem::Layer(old), SceneItem::Layer(new)) => self.layers(old, new, place),
-                    _ if self.same_item(old, new) => {}
-                    _ => {
-                        self.add(item_bounds(old, place.render_scale), place);
-                        self.add(item_bounds(new, place.render_scale), place);
-                    }
+        for item in old.iter().chain(new) {
+            self.add(item_bounds(item, place.render_scale), place);
+        }
+    }
+
+    /// Diffs lists of equal length item by item, comparing every item once.
+    fn paired_items(&mut self, old: &[SceneItem], new: &[SceneItem], place: Place) {
+        for (old, new) in old.iter().zip(new) {
+            match (old, new) {
+                (SceneItem::Layer(old), SceneItem::Layer(new)) => self.layers(old, new, place),
+                _ if self.same_item(old, new) => {}
+                _ => {
+                    self.add(item_bounds(old, place.render_scale), place);
+                    self.add(item_bounds(new, place.render_scale), place);
                 }
-            }
-        } else {
-            for item in old.iter().chain(new) {
-                self.add(item_bounds(item, place.render_scale), place);
             }
         }
     }
@@ -387,8 +414,22 @@ fn same_item(old: &SceneItem, new: &SceneItem) -> bool {
                 && old.fit == new.fit
                 && old.tint == new.tint
         }
+        (SceneItem::GlyphRun(old), SceneItem::GlyphRun(new)) => same_glyph_run(old, new),
         _ => old == new,
     }
+}
+
+/// Whether two runs draw the same pixels. Advance and source cluster do not
+/// reach the screen. Text that was not shaped again shares its glyph list.
+fn same_glyph_run(old: &GlyphRun, new: &GlyphRun) -> bool {
+    old.font == new.font
+        && old.font_size == new.font_size
+        && old.color == new.color
+        && (old.glyphs.is_same_list(&new.glyphs)
+            || old.glyphs.len() == new.glyphs.len()
+                && old.glyphs.iter().zip(&new.glyphs).all(|(old, new)| {
+                    old.glyph_id == new.glyph_id && old.x == new.x && old.y == new.y
+                }))
 }
 
 /// Conservative bounds in the space of the enclosing layer.
@@ -606,8 +647,8 @@ fn composite_slots(runs: &[Run]) -> impl Iterator<Item = usize> + '_ {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rui_core::geom::Corners;
-    use rui_core::scene::{Blur, LayerId};
+    use rui_core::geom::{Corners, Point};
+    use rui_core::scene::{Blur, LayerId, PositionedGlyph};
 
     fn bounds_rect(bounds: Bounds) -> [f32; 4] {
         match bounds {
@@ -630,5 +671,144 @@ mod tests {
         let small = bounds_rect(layer_bounds(&layer, 0.125));
         assert!(small[2] - small[0] > ordinary[2] - ordinary[0]);
         assert!(small[3] - small[1] > ordinary[3] - ordinary[1]);
+    }
+
+    /// `depth` nested layers, each with ten quads and one text run.
+    fn nested_scene(depth: u64, moved: f32) -> Scene {
+        let mut layer = Layer::new(LayerId(depth + 1));
+        layer.items.push(quad_item(moved, 5.0));
+        for level in 0..depth {
+            let mut outer = Layer::new(LayerId(level + 1));
+            outer
+                .items
+                .extend((0..10).map(|index| quad_item(index as f32 * 12.0, 60.0)));
+            outer.items.push(SceneItem::Layer(layer));
+            layer = outer;
+        }
+        let mut scene = Scene::new();
+        scene.push_layer(layer);
+        scene
+    }
+
+    fn quad_item(x: f32, y: f32) -> SceneItem {
+        SceneItem::Quad(rui_core::scene::Quad {
+            rect: Rect::new(x, y, 10.0, 10.0),
+            radii: Corners::ZERO,
+            fill: rui_core::scene::Brush::Solid(rui_style::Rgba::BLACK),
+            border: None,
+        })
+    }
+
+    #[test]
+    fn nested_layers_compare_every_item_once() {
+        let none = FastSet::default();
+        for depth in [1, 8] {
+            let before = COMPARED_ITEMS.with(std::cell::Cell::get);
+            let damage = scene_damage(
+                &nested_scene(depth, 20.0),
+                &nested_scene(depth, 22.0),
+                200,
+                200,
+                1.0,
+                &none,
+            )
+            .expect("finite damage");
+            let compared = COMPARED_ITEMS.with(std::cell::Cell::get) - before;
+            assert_eq!(compared, depth as usize * 10 + 1);
+            assert_eq!(damage.rects(), [[18, 3, 16, 14]]);
+        }
+        let same = nested_scene(4, 20.0);
+        let damage = scene_damage(&same, &nested_scene(4, 20.0), 200, 200, 1.0, &none);
+        assert_eq!(damage, Some(Damage::default()));
+    }
+
+    #[test]
+    fn a_shared_layer_is_skipped_unless_a_surface_changed() {
+        let id = SurfaceId(7);
+        let mut kept = Layer::new(LayerId(2));
+        kept.items
+            .extend((0..10).map(|index| quad_item(index as f32 * 12.0, 60.0)));
+        kept.items
+            .push(SceneItem::Surface(rui_core::scene::Surface {
+                id,
+                rect: Rect::new(100.0, 100.0, 20.0, 20.0),
+                radii: Corners::ZERO,
+                opacity: 1.0,
+            }));
+        let scene = |moved: f32, kept: Layer| {
+            let mut root = Layer::new(LayerId(1));
+            root.items.push(quad_item(moved, 5.0));
+            root.items.push(SceneItem::Layer(kept));
+            let mut scene = Scene::new();
+            scene.push_layer(root);
+            scene
+        };
+        let (old, new) = (scene(20.0, kept.clone()), scene(22.0, kept.clone()));
+
+        let before = COMPARED_ITEMS.with(std::cell::Cell::get);
+        let damage = scene_damage(&old, &new, 200, 200, 1.0, &FastSet::default());
+        assert_eq!(COMPARED_ITEMS.with(std::cell::Cell::get) - before, 1);
+        assert_eq!(damage.expect("finite damage").rects(), [[18, 3, 16, 14]]);
+
+        // A changed surface is found inside the shared layer.
+        let changed = FastSet::from_iter([id]);
+        let damage = scene_damage(&old, &new, 200, 200, 1.0, &changed).expect("finite damage");
+        assert_eq!(damage.rects().len(), 2);
+
+        // A shared layer that moved is no longer the same picture.
+        let mut moved = kept.clone();
+        moved.transform = Affine::translate(0.0, 4.0);
+        let damage = scene_damage(
+            &old,
+            &scene(20.0, moved),
+            200,
+            200,
+            1.0,
+            &FastSet::default(),
+        );
+        assert!(!damage.expect("finite damage").rects().is_empty());
+    }
+
+    #[test]
+    fn glyph_runs_differ_by_what_they_draw() {
+        let run = |change: fn(&mut Vec<PositionedGlyph>)| {
+            let mut glyphs = (0..40)
+                .map(|index| PositionedGlyph {
+                    glyph_id: index,
+                    x: index as f32 * 8.0,
+                    y: 10.0,
+                    advance: 8.0,
+                    cluster: index as usize,
+                })
+                .collect();
+            change(&mut glyphs);
+            GlyphRun {
+                font: rui_core::traits::FontId(0),
+                font_size: 12.0,
+                color: rui_style::Rgba::BLACK,
+                glyphs: glyphs.into(),
+            }
+        };
+        let base = run(|_| {});
+        assert!(same_glyph_run(&base, &run(|_| {})));
+        assert!(same_glyph_run(&base, &run(|glyphs| glyphs[39].cluster = 7)));
+        assert!(!same_glyph_run(&base, &run(|glyphs| glyphs[39].x += 0.5)));
+        assert!(!same_glyph_run(&base, &run(|glyphs| glyphs[17].y += 0.5)));
+        assert!(!same_glyph_run(
+            &base,
+            &run(|glyphs| glyphs[0].glyph_id = 9)
+        ));
+        assert!(!same_glyph_run(&base, &run(|glyphs| glyphs.truncate(39))));
+
+        // Runs that share one glyph list.
+        let mut shared = base.clone();
+        assert!(same_glyph_run(&base, &shared));
+        shared.font_size = 13.0;
+        assert!(!same_glyph_run(&base, &shared));
+        let mut moved = base.clone();
+        moved.glyphs.translate(Point::new(0.0, 0.5));
+        assert!(!same_glyph_run(&base, &moved));
+        moved.glyphs.translate(Point::new(0.0, -0.5));
+        assert!(same_glyph_run(&base, &moved));
     }
 }

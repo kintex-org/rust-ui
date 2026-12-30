@@ -1095,7 +1095,8 @@ fn glyph_run(glyph_id: u32, x: f32, y: f32, color: Rgba) -> SceneItem {
             y,
             advance: 8.0,
             cluster: 0,
-        }],
+        }]
+        .into(),
     })
 }
 

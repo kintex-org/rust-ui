@@ -28,6 +28,7 @@
 //! buffer per primitive kind and only reallocates when a frame needs more space.
 
 use std::num::NonZeroU64;
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 use wgpu::{
     BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
@@ -822,6 +823,7 @@ impl PersistentBuffer {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        staging: &mut UploadStaging,
         label: &str,
         data: &[u8],
     ) -> bool {
@@ -846,7 +848,13 @@ impl PersistentBuffer {
         if let Some(buffer) = &self.buffer
             && !changed.is_empty()
         {
-            queue.write_buffer(buffer, changed.start as u64, &data[changed.clone()]);
+            staging.write(
+                device,
+                queue,
+                buffer,
+                changed.start as u64,
+                &data[changed.clone()],
+            );
             // Bytes past `data` stay in the buffer, so they stay here too.
             if self.content.len() < data.len() {
                 self.content.resize(data.len(), 0);
@@ -921,6 +929,260 @@ pub(crate) fn encode_frame_uniform(width_px: u32, height_px: u32, scale: f32) ->
         out[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
     }
     out
+}
+
+/// Most staging buffers kept at once, counting those the GPU still reads.
+const MAX_STAGING_BUFFERS: usize = 6;
+/// Smallest staging buffer, so the writes of a usual frame share one.
+const MIN_STAGING_BYTES: u64 = 64 * 1024;
+/// Largest write that is staged; larger ones go through the queue.
+const MAX_STAGING_BYTES: u64 = 8 * 1024 * 1024;
+/// Submits after which a staging buffer that was not used is released.
+const STAGING_RETAIN_SUBMITS: u64 = 600;
+
+/// A mapped buffer that staged writes are copied from.
+struct StagingBuffer {
+    buffer: wgpu::Buffer,
+    /// Bytes written since the buffer was mapped.
+    used: u64,
+    last_used: u64,
+}
+
+/// A copy from the staging buffer at `source` in [`UploadStaging::open`].
+struct StagedCopy {
+    source: usize,
+    source_offset: u64,
+    target: wgpu::Buffer,
+    target_offset: u64,
+    size: u64,
+}
+
+/// Reused upload memory for the instance buffers.
+///
+/// `Queue::write_buffer` creates a buffer for every call, which costs a
+/// kernel call per frame. Writes are copied into buffers that stay mapped
+/// instead, and [`UploadStaging::take`] returns the commands that copy them to
+/// their targets. A buffer is mapped again once the GPU has read it.
+pub(crate) struct UploadStaging {
+    free: Vec<StagingBuffer>,
+    /// Buffers that hold the writes since the last [`UploadStaging::take`].
+    open: Vec<StagingBuffer>,
+    copies: Vec<StagedCopy>,
+    /// Buffers the GPU reads or that wait to be mapped again.
+    in_flight: usize,
+    submits: u64,
+    returned: Receiver<Option<wgpu::Buffer>>,
+    sender: Sender<Option<wgpu::Buffer>>,
+    #[cfg(test)]
+    pub(crate) created: usize,
+    #[cfg(test)]
+    pub(crate) queue_writes: usize,
+}
+
+impl Default for UploadStaging {
+    fn default() -> Self {
+        let (sender, returned) = channel();
+        Self {
+            free: Vec::new(),
+            open: Vec::new(),
+            copies: Vec::new(),
+            in_flight: 0,
+            submits: 0,
+            returned,
+            sender,
+            #[cfg(test)]
+            created: 0,
+            #[cfg(test)]
+            queue_writes: 0,
+        }
+    }
+}
+
+impl UploadStaging {
+    /// Writes `data` to `target` at `offset` with the next submit.
+    pub(crate) fn write(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &wgpu::Buffer,
+        offset: u64,
+        data: &[u8],
+    ) {
+        if self.stage(device, target, offset, data) {
+            return;
+        }
+        // A submit runs queue writes before its commands, so copies staged
+        // earlier have to be submitted before this write to stay older.
+        if let Some(commands) = self.take(device) {
+            queue.submit([commands]);
+        }
+        #[cfg(test)]
+        {
+            self.queue_writes += 1;
+        }
+        queue.write_buffer(target, offset, data);
+    }
+
+    /// Copies `data` into a mapped buffer. Returns false when it does not fit.
+    fn stage(
+        &mut self,
+        device: &wgpu::Device,
+        target: &wgpu::Buffer,
+        offset: u64,
+        data: &[u8],
+    ) -> bool {
+        let size = data.len() as u64;
+        if size > MAX_STAGING_BYTES
+            || !size.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+            || !offset.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+        {
+            return false;
+        }
+        let fits = |staging: &StagingBuffer| staging.buffer.size() - staging.used >= size;
+        let source = match self.open.iter().position(fits) {
+            Some(index) => index,
+            None => {
+                self.receive();
+                let staging = match self.free.iter().position(fits) {
+                    Some(index) => self.free.swap_remove(index),
+                    None if self.len() < MAX_STAGING_BUFFERS => {
+                        #[cfg(test)]
+                        {
+                            self.created += 1;
+                        }
+                        StagingBuffer {
+                            buffer: device.create_buffer(&BufferDescriptor {
+                                label: Some("rui-render instance staging"),
+                                size: size.next_power_of_two().max(MIN_STAGING_BYTES),
+                                usage: BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC,
+                                mapped_at_creation: true,
+                            }),
+                            used: 0,
+                            last_used: self.submits,
+                        }
+                    }
+                    None => return false,
+                };
+                self.open.push(staging);
+                self.open.len() - 1
+            }
+        };
+        let staging = &mut self.open[source];
+        let start = staging.used;
+        let Ok(mut mapped) = staging.buffer.get_mapped_range_mut(start..start + size) else {
+            return false;
+        };
+        mapped.slice(..).copy_from_slice(data);
+        drop(mapped);
+        staging.used = (start + size).next_multiple_of(wgpu::MAP_ALIGNMENT);
+        self.copies.push(StagedCopy {
+            source,
+            source_offset: start,
+            target: target.clone(),
+            target_offset: offset,
+            size,
+        });
+        true
+    }
+
+    /// Returns the commands that perform the staged writes, to be submitted
+    /// before the commands that read the targets.
+    pub(crate) fn take(&mut self, device: &wgpu::Device) -> Option<wgpu::CommandBuffer> {
+        self.submits += 1;
+        self.receive();
+        let submits = self.submits;
+        self.free
+            .retain(|staging| submits - staging.last_used <= STAGING_RETAIN_SUBMITS);
+        if self.copies.is_empty() {
+            return None;
+        }
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("rui-render instance upload"),
+        });
+        for staging in &self.open {
+            staging.buffer.unmap();
+        }
+        for copy in self.copies.drain(..) {
+            encoder.copy_buffer_to_buffer(
+                &self.open[copy.source].buffer,
+                copy.source_offset,
+                &copy.target,
+                copy.target_offset,
+                copy.size,
+            );
+        }
+        for staging in self.open.drain(..) {
+            let sender = self.sender.clone();
+            let returned = staging.buffer.clone();
+            // The callback runs once the GPU has read the buffer and it is
+            // mapped again.
+            encoder.map_buffer_on_submit(
+                &staging.buffer,
+                wgpu::MapMode::Write,
+                ..,
+                move |result| {
+                    // The receiver is gone once the renderer is dropped.
+                    let _ = sender.send(result.ok().map(|()| returned));
+                },
+            );
+            self.in_flight += 1;
+        }
+        Some(encoder.finish())
+    }
+
+    /// Releases every buffer that holds no write.
+    pub(crate) fn clear(&mut self) {
+        self.receive();
+        self.free.clear();
+    }
+
+    fn receive(&mut self) {
+        for buffer in self.returned.try_iter() {
+            self.in_flight -= 1;
+            if let Some(buffer) = buffer {
+                self.free.push(StagingBuffer {
+                    buffer,
+                    used: 0,
+                    last_used: self.submits,
+                });
+            }
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.free.len() + self.open.len() + self.in_flight
+    }
+}
+
+/// Remembers what each slot of the frame uniform buffer holds, so a frame
+/// writes only the slots whose values changed.
+#[derive(Debug, Default)]
+pub(crate) struct FrameUniformSlots {
+    written: Vec<[u8; 16]>,
+}
+
+impl FrameUniformSlots {
+    /// Records `value` for `slot` and returns whether the buffer needs it.
+    pub(crate) fn store(&mut self, slot: usize, value: [u8; 16]) -> bool {
+        match self.written.get_mut(slot) {
+            Some(written) if *written == value => false,
+            Some(written) => {
+                *written = value;
+                true
+            }
+            None => {
+                // A skipped slot holds unknown bytes; no encoded value is all ones.
+                self.written.resize(slot, [0xff; 16]);
+                self.written.push(value);
+                true
+            }
+        }
+    }
+
+    /// Forgets every slot, for a buffer that was created anew.
+    pub(crate) fn clear(&mut self) {
+        self.written.clear();
+    }
 }
 
 /// Encoded size of one [`QuadInstance`].
@@ -1092,6 +1354,27 @@ impl CompositeInstance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_uniform_slot_is_written_only_when_its_value_changed() {
+        let small = encode_frame_uniform(320, 200, 1.0);
+        let large = encode_frame_uniform(640, 400, 2.0);
+        let mut slots = FrameUniformSlots::default();
+
+        assert!(slots.store(0, small));
+        assert!(!slots.store(0, small));
+        assert!(slots.store(0, large));
+        assert!(!slots.store(0, large));
+
+        // A slot behind an unwritten one is new, and so is the one it skipped.
+        assert!(slots.store(2, small));
+        assert!(slots.store(1, small));
+        assert!(!slots.store(2, small));
+
+        slots.clear();
+        assert!(slots.store(0, large));
+        assert!(slots.store(2, small));
+    }
 
     #[test]
     fn only_the_changed_part_of_a_buffer_is_written() {

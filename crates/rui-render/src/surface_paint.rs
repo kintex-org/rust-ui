@@ -183,21 +183,32 @@ pub fn is_registered(id: SurfaceId) -> bool {
     PAINT_REGISTRY.with(|registry| registry.borrow().contains_key(&id))
 }
 
-/// Collects the surface items of a scene with their logical rects.
-pub(crate) fn collect_paint_targets(scene: &Scene) -> Vec<(SurfaceId, Rect)> {
-    let mut targets = Vec::new();
-    for layer in scene.layers() {
-        collect_layer_targets(layer, &mut targets);
-    }
-    targets
+/// What a frame needs to know about a scene before the damage is computed.
+#[derive(Default)]
+pub(crate) struct SceneContents {
+    /// Surface items with their logical rects.
+    pub(crate) surfaces: Vec<(SurfaceId, Rect)>,
+    /// Whether an item blurs what lies behind it.
+    pub(crate) backdrop_blur: bool,
 }
 
-fn collect_layer_targets(layer: &Layer, out: &mut Vec<(SurfaceId, Rect)>) {
-    for item in &layer.items {
-        match item {
-            SceneItem::Surface(surface) => out.push((surface.id, surface.rect)),
-            SceneItem::Layer(child) => collect_layer_targets(child, out),
-            _ => {}
+impl SceneContents {
+    pub(crate) fn of(scene: &Scene) -> Self {
+        let mut contents = Self::default();
+        for layer in scene.layers() {
+            contents.add_layer(layer);
+        }
+        contents
+    }
+
+    fn add_layer(&mut self, layer: &Layer) {
+        for item in &layer.items {
+            match item {
+                SceneItem::Surface(surface) => self.surfaces.push((surface.id, surface.rect)),
+                SceneItem::Blur(blur) if blur.backdrop => self.backdrop_blur = true,
+                SceneItem::Layer(child) => self.add_layer(child),
+                _ => {}
+            }
         }
     }
 }

@@ -500,3 +500,102 @@ fn manual_surfaces_damage_their_bounds() {
     assert!(renderer.remove_surface(id));
     rui_core::traits::Renderer::window_closed(&mut renderer, window);
 }
+
+#[test]
+fn new_glyphs_in_partial_frames_match_a_fresh_renderer() {
+    // The reference comes from a second renderer: a full redraw by the same
+    // one would rasterize a glyph the partial frame missed.
+    let (Some(mut renderer), Some(mut reference)) = (renderer(), renderer()) else {
+        return;
+    };
+    let mut text = DummyText::new();
+    for id in 1..=60_u32 {
+        text = text.with_glyph(
+            id,
+            GlyphBitmap {
+                width: 7,
+                height: 9,
+                left: 0,
+                top: -9,
+                data: (0..63_u8)
+                    .map(|value| value.wrapping_mul(id as u8) | 64)
+                    .collect(),
+                advance: 8.0,
+                format: GlyphFormat::Grayscale,
+            },
+        );
+    }
+    let run = |glyph_id: u32| {
+        SceneItem::GlyphRun(GlyphRun {
+            font: FontId(0),
+            font_size: 12.0,
+            color: Rgba::BLACK,
+            glyphs: vec![PositionedGlyph {
+                glyph_id,
+                x: 4.3,
+                y: 14.0,
+                advance: 8.0,
+                cluster: 0,
+            }]
+            .into(),
+        })
+    };
+    // Every way a layer can be drawn: in place, faded, scaled, blurred, and
+    // through more rounded clips than one pass supports.
+    let wrap = |kind: u32, glyph_id: u32| {
+        let mut inner = Layer::new(LayerId(100 + u64::from(kind)));
+        inner.items.push(run(glyph_id));
+        let mut outer = Layer::new(LayerId(200 + u64::from(kind)));
+        outer.transform = Affine::translate(20.4 + kind as f32 * 24.0, 30.6);
+        match kind {
+            1 => inner.opacity = 0.5,
+            2 => inner.transform = Affine::scale(1.5, 1.5),
+            3 => inner.items.push(SceneItem::Blur(Blur {
+                rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+                radii: Corners::ZERO,
+                radius: 1.0,
+                backdrop: false,
+            })),
+            4 => {
+                inner.clips = vec![
+                    Clip {
+                        rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+                        radii: Corners::all(3.0),
+                    };
+                    12
+                ];
+            }
+            _ => {}
+        }
+        outer.items.push(SceneItem::Layer(inner));
+        SceneItem::Layer(outer)
+    };
+    // The scaled kind switches the whole scene to the full preparation, so it
+    // gets a scene of its own.
+    for kinds in [&[0, 1, 3, 4][..], &[2][..]] {
+        let window = WindowId(900 + kinds.len() as u64);
+        let mut partial_frames = 0;
+        for step in 0..14_u32 {
+            let mut root = Layer::new(LayerId::ROOT);
+            root.items
+                .push(SceneItem::Quad(quad(0.0, 0.0, SIZE, SIZE, Rgba::WHITE)));
+            for (slot, kind) in (0_u32..).zip(kinds) {
+                // One slot changes per step, to a glyph no frame drew before.
+                let count = kinds.len() as u32;
+                let changes = (step + count - slot) / count;
+                root.items
+                    .push(wrap(*kind, 1 + slot + changes * count + step / 14));
+            }
+            let mut scene = Scene::new();
+            scene.push_layer(root);
+            let partial = draw(&mut renderer, window, &scene, 1.0, false, &mut text);
+            partial_frames += u32::from(renderer.redrawn_share() < 1.0);
+            let fresh = WindowId(9000 + u64::from(step));
+            let full = draw(&mut reference, fresh, &scene, 1.0, false, &mut text);
+            rui_core::traits::Renderer::window_closed(&mut reference, fresh);
+            assert!(full == partial, "kinds {kinds:?}, step {step} differs");
+        }
+        assert!(partial_frames > 8, "only {partial_frames} partial frames");
+        rui_core::traits::Renderer::window_closed(&mut renderer, window);
+    }
+}

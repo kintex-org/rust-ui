@@ -2332,7 +2332,7 @@ fn collect_glyph_runs(
                 font,
                 font_size,
                 color,
-                glyphs: positioned,
+                glyphs: positioned.into(),
             });
         }
     }

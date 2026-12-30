@@ -268,6 +268,10 @@ pub struct WgpuRenderer {
     sampler: wgpu::Sampler,
     frame_buffer: wgpu::Buffer,
     frame_buffer_capacity: u64,
+    /// Values the slots of `frame_buffer` hold.
+    frame_slots: pipelines::FrameUniformSlots,
+    /// Reused upload memory of the instance buffers.
+    upload_staging: pipelines::UploadStaging,
     frame_bind_group: BindGroup,
     frame_slot_stride: u64,
     pipelines: HashMap<TextureFormat, Pipelines>,
@@ -282,6 +286,9 @@ pub struct WgpuRenderer {
     /// pre-pass, planning) never request the same glyph twice per frame even
     /// when the bounded negative cache evicts entries mid-frame.
     requested_glyphs: FastSet<GlyphKey>,
+    /// Glyphs prepared so far, for tests that bound the work of a frame.
+    #[cfg(test)]
+    prepared_glyphs: u64,
     images: FrameCache<usize, ImageEntry>,
     path_cache: PathCache,
     svg_cache: SvgCache,
@@ -441,6 +448,8 @@ impl WgpuRenderer {
             sampler,
             frame_buffer,
             frame_buffer_capacity: frame_slot_stride,
+            frame_slots: pipelines::FrameUniformSlots::default(),
+            upload_staging: pipelines::UploadStaging::default(),
             frame_bind_group,
             frame_slot_stride,
             pipelines,
@@ -452,6 +461,8 @@ impl WgpuRenderer {
             missing_glyphs: FastSet::default(),
             missing_order: VecDeque::new(),
             requested_glyphs: FastSet::default(),
+            #[cfg(test)]
+            prepared_glyphs: 0,
             images: FrameCache::new(IMAGE_CACHE_BYTES),
             path_cache: PathCache::default(),
             svg_cache: SvgCache::default(),
@@ -1149,6 +1160,10 @@ impl WgpuRenderer {
         let pen_x_px = glyph.x * scale;
         let level = subpixel_level(pen_x_px);
         let key = GlyphKey::new(run.font, size_px, glyph.glyph_id, level);
+        #[cfg(test)]
+        {
+            self.prepared_glyphs += 1;
+        }
         if self.atlas.lookup(&key, frame).is_some() {
             return true;
         }
@@ -1333,8 +1348,7 @@ impl WgpuRenderer {
     /// whose paint registration was removed are freed. A target larger than
     /// the device texture limit is scaled down uniformly; the drawn rectangle
     /// stays the logical rect and the sampler upscales the texture.
-    fn paint_surfaces(&mut self, scene: &Scene, scale: f32) {
-        let targets = surface_paint::collect_paint_targets(scene);
+    fn paint_surfaces(&mut self, targets: Vec<(rui_core::scene::SurfaceId, Rect)>, scale: f32) {
         let stale: Vec<rui_core::scene::SurfaceId> = self
             .paint_textures
             .keys()
@@ -1449,7 +1463,8 @@ impl WgpuRenderer {
         scale: f32,
         text: &mut dyn TextSystem,
     ) -> Result<FramePlan, RenderError> {
-        let frame = self.begin_frame(scene, scale, text);
+        let frame = self.begin_frame(scene, scale);
+        self.prepare_glyphs(scene, scale, frame, text);
         self.loader_frame = frame;
         let pass = PassSize {
             width_px,
@@ -1460,9 +1475,9 @@ impl WgpuRenderer {
         Ok(plan)
     }
 
-    /// Starts a frame: applies completed image loads, paints the surfaces, and
-    /// rasterizes every glyph planning will look up. Returns the frame index.
-    fn begin_frame(&mut self, scene: &Scene, scale: f32, text: &mut dyn TextSystem) -> u64 {
+    /// Starts a frame: applies completed image loads and paints the surfaces.
+    /// Returns the frame index. The glyphs must be prepared before planning.
+    fn begin_frame(&mut self, scene: &Scene, scale: f32) -> u64 {
         self.frame_index += 1;
         let frame = self.frame_index;
         if self
@@ -1478,14 +1493,12 @@ impl WgpuRenderer {
         self.offscreen.begin_frame(frame);
         self.staging.begin_frame(frame);
         self.surface_bind_groups.clear();
+        let contents = surface_paint::SceneContents::of(scene);
         self.scene_surfaces.clear();
-        self.scene_has_backdrop_blur = false;
-        self.paint_surfaces(scene, scale);
-        // Rasterize every glyph at the scale planning will look it up, so the
-        // atlas stays stable while instances are encoded. A growing atlas
-        // repacks and moves earlier placements, so all inserts happen here,
-        // before planning encodes anything.
-        self.prepare_glyphs(scene, scale, frame, text);
+        self.scene_surfaces
+            .extend(contents.surfaces.iter().map(|(id, _)| *id));
+        self.scene_has_backdrop_blur = contents.backdrop_blur;
+        self.paint_surfaces(contents.surfaces, scale);
         frame
     }
 
@@ -1550,11 +1563,13 @@ impl WgpuRenderer {
         Ok(plan)
     }
 
-    /// Rasterizes every glyph at the scale planning will look it up. The
-    /// first phase caches each layer's own glyphs at the unreduced scale so
-    /// bounds are accurate; the second phase applies the quantized step
-    /// (reduced by the texture limit) and caches at the final scale. Both
-    /// phases thread the same render scale to child layers as planning does.
+    /// Rasterizes every glyph at the scale planning will look it up, so the
+    /// atlas stays stable while instances are encoded: a growing atlas repacks
+    /// and moves earlier placements, so all inserts happen here. The first
+    /// phase caches each layer's own glyphs at the unreduced scale so bounds
+    /// are accurate; the second phase applies the quantized step (reduced by
+    /// the texture limit) and caches at the final scale. Both phases thread
+    /// the same render scale to child layers as planning does.
     fn prepare_glyphs(&mut self, scene: &Scene, scale: f32, frame: u64, text: &mut dyn TextSystem) {
         for layer in scene.layers() {
             self.prepare_layer_glyphs(layer, scale, frame, text, false);
@@ -1567,6 +1582,79 @@ impl WgpuRenderer {
         }
         for layer in scene.layers() {
             self.prepare_layer_glyphs(layer, scale, frame, text, true);
+        }
+    }
+
+    /// Prepares the glyphs a partial frame plans. Text outside the damage is
+    /// not planned, so looking it up every frame would only cost time.
+    fn prepare_damaged_glyphs(
+        &mut self,
+        scene: &Scene,
+        damage: &Damage,
+        pass: PassSize,
+        scale: f32,
+        frame: u64,
+        text: &mut dyn TextSystem,
+    ) {
+        // Scaled layers need the second phase of the full preparation.
+        if scene.layers().iter().any(has_scaled_layer) {
+            self.prepare_glyphs(scene, scale, frame, text);
+            return;
+        }
+        for layer in scene.layers() {
+            self.prepare_damaged_layer(layer, damage, (0.0, 0.0), 0, pass, scale, frame, text);
+        }
+    }
+
+    /// Follows [`Self::plan_layer`] with looser clips, so it covers at least
+    /// what planning looks up. A layer planning may draw through a texture of
+    /// its own is prepared as a whole.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_damaged_layer(
+        &mut self,
+        layer: &Layer,
+        damage: &Damage,
+        parent_offset_px: (f32, f32),
+        parent_clips: usize,
+        pass: PassSize,
+        scale: f32,
+        frame: u64,
+        text: &mut dyn TextSystem,
+    ) {
+        let clips = parent_clips + layer.clips.len();
+        let inline = layer.opacity >= 1.0
+            && is_pure_translation(layer.transform)
+            && clips <= clip_limit()
+            && !layer
+                .items
+                .iter()
+                .any(|item| matches!(item, SceneItem::Blur(blur) if !blur.backdrop));
+        let window = [0, 0, pass.width_px, pass.height_px];
+        if !inline {
+            if DamageFilter::new(damage, scale, parent_offset_px, window)
+                .touches_layer(layer, scale)
+            {
+                self.prepare_layer_glyphs(layer, scale, frame, text, false);
+            }
+            return;
+        }
+        let offset_px = (
+            parent_offset_px.0 + layer.transform.m31 * scale,
+            parent_offset_px.1 + layer.transform.m32 * scale,
+        );
+        let filter = DamageFilter::new(damage, scale, snap_offset_px(offset_px), window);
+        for item in &layer.items {
+            match item {
+                SceneItem::GlyphRun(run) if filter.touches_item(item, scale) => {
+                    for glyph in &run.glyphs {
+                        self.ensure_glyph(run, &glyph, scale, frame, text);
+                    }
+                }
+                SceneItem::Layer(child) => self.prepare_damaged_layer(
+                    child, damage, offset_px, clips, pass, scale, frame, text,
+                ),
+                _ => {}
+            }
         }
     }
 
@@ -1590,16 +1678,12 @@ impl WgpuRenderer {
             match item {
                 SceneItem::GlyphRun(run) => {
                     for glyph in &run.glyphs {
-                        self.ensure_glyph(run, glyph, render_scale, frame, text);
+                        self.ensure_glyph(run, &glyph, render_scale, frame, text);
                     }
                 }
                 SceneItem::Layer(child) => {
                     self.prepare_layer_glyphs(child, render_scale, frame, text, final_scale);
                 }
-                SceneItem::Surface(surface) => {
-                    self.scene_surfaces.insert(surface.id);
-                }
-                SceneItem::Blur(blur) if blur.backdrop => self.scene_has_backdrop_blur = true,
                 _ => {}
             }
         }
@@ -1692,7 +1776,7 @@ impl WgpuRenderer {
         {
             let mut faded = layer.clone();
             faded.opacity = 1.0;
-            faded.items = vec![SceneItem::Quad(faded_quad(quad, opacity))];
+            faded.items = vec![SceneItem::Quad(faded_quad(quad, opacity))].into();
             return self.plan_layer(
                 plan,
                 &faded,
@@ -2921,20 +3005,21 @@ impl WgpuRenderer {
                 mapped_at_creation: false,
             });
             self.frame_buffer_capacity = capacity;
+            self.frame_slots.clear();
             self.frame_bind_group = self.layouts.frame_bind_group(&device, &self.frame_buffer);
         }
-        queue.write_buffer(
-            &self.frame_buffer,
-            0,
-            &encode_frame_uniform(width_px, height_px, scale),
-        );
+        // Every write costs a staging buffer, and most frames keep their sizes.
+        let window = encode_frame_uniform(width_px, height_px, scale);
+        if self.frame_slots.store(0, window) {
+            queue.write_buffer(&self.frame_buffer, 0, &window);
+        }
         for (index, offscreen) in plan.offscreen.iter().enumerate() {
-            let offset = self.frame_slot_stride * (index as u64 + 1);
-            queue.write_buffer(
-                &self.frame_buffer,
-                offset,
-                &encode_frame_uniform(offscreen.width_px, offscreen.height_px, offscreen.scale),
-            );
+            let value =
+                encode_frame_uniform(offscreen.width_px, offscreen.height_px, offscreen.scale);
+            if self.frame_slots.store(index + 1, value) {
+                let offset = self.frame_slot_stride * (index as u64 + 1);
+                queue.write_buffer(&self.frame_buffer, offset, &value);
+            }
         }
         let blur_needed = self.blur_uniform_stride * u64::from(plan.blur_uniform_count.max(1));
         if self.blur_uniform_capacity < blur_needed {
@@ -2957,38 +3042,45 @@ impl WgpuRenderer {
         if !plan.blur_uniforms.is_empty() {
             queue.write_buffer(&self.blur_uniform_buffer, 0, &plan.blur_uniforms);
         }
+        let staging = &mut self.upload_staging;
         let mut recreated = false;
-        recreated |= self
-            .buffers
-            .clips
-            .write(&device, &queue, "rui-render clips", &plan.clips);
-        recreated |= self
-            .buffers
-            .quads
-            .write(&device, &queue, "rui-render quads", &plan.quads);
         recreated |=
             self.buffers
-                .shadows
-                .write(&device, &queue, "rui-render shadows", &plan.shadows);
+                .clips
+                .write(&device, &queue, staging, "rui-render clips", &plan.clips);
+        recreated |=
+            self.buffers
+                .quads
+                .write(&device, &queue, staging, "rui-render quads", &plan.quads);
+        recreated |= self.buffers.shadows.write(
+            &device,
+            &queue,
+            staging,
+            "rui-render shadows",
+            &plan.shadows,
+        );
         recreated |= self.buffers.glyph_gray.write(
             &device,
             &queue,
+            staging,
             "rui-render glyph gray",
             &plan.glyph_gray,
         );
         recreated |= self.buffers.glyph_color.write(
             &device,
             &queue,
+            staging,
             "rui-render glyph color",
             &plan.glyph_color,
         );
-        recreated |= self
-            .buffers
-            .images
-            .write(&device, &queue, "rui-render images", &plan.images);
+        recreated |=
+            self.buffers
+                .images
+                .write(&device, &queue, staging, "rui-render images", &plan.images);
         recreated |= self.buffers.composites.write(
             &device,
             &queue,
+            staging,
             "rui-render composites",
             &plan.composites,
         );
@@ -3022,8 +3114,17 @@ impl WgpuRenderer {
     /// wgpu keeps the staging buffers of queue writes until the next submit, so
     /// a covered window that keeps requesting frames would pile them up until
     /// the GPU runs out of memory.
-    fn flush_uploads(&self) {
-        self.context.queue().submit([]);
+    fn flush_uploads(&mut self) {
+        self.submit_frame(None);
+    }
+
+    /// Submits the instance uploads of the frame followed by its commands.
+    fn submit_frame(&mut self, encoder: Option<wgpu::CommandEncoder>) {
+        let uploads = self.upload_staging.take(self.context.device());
+        let frame = encoder.map(wgpu::CommandEncoder::finish);
+        self.context
+            .queue()
+            .submit(uploads.into_iter().chain(frame));
     }
 
     /// Encodes all offscreen layer passes followed by the target pass.
@@ -3327,7 +3428,7 @@ impl WgpuRenderer {
                 OFFSCREEN_FORMAT,
             );
         }
-        self.context.queue().submit([encoder.finish()]);
+        self.submit_frame(Some(encoder));
         let target = self
             .headless
             .as_ref()
@@ -3557,7 +3658,7 @@ impl Renderer for WgpuRenderer {
             &frame.texture,
             format,
         )?;
-        self.context.queue().submit([encoder.finish()]);
+        self.submit_frame(Some(encoder));
         self.context.queue().present(frame);
         self.frame_timings.submit = acquired_at.elapsed();
         self.retire_parked_surface(target.window);
@@ -3581,6 +3682,7 @@ impl Renderer for WgpuRenderer {
         }
         self.history.remove(&window);
         self.staging.clear();
+        self.upload_staging.clear();
     }
 }
 
@@ -3696,7 +3798,7 @@ impl WgpuRenderer {
             width_px,
             height_px,
         )?;
-        self.context.queue().submit([encoder.finish()]);
+        self.submit_frame(Some(encoder));
         Ok(())
     }
 
@@ -3766,7 +3868,7 @@ impl WgpuRenderer {
             target.texture,
             target.format,
         )?;
-        self.context.queue().submit([encoder.finish()]);
+        self.submit_frame(Some(encoder));
         Ok(())
     }
 
@@ -3786,7 +3888,7 @@ impl WgpuRenderer {
             scale,
             ..
         } = frame;
-        let frame_index = self.begin_frame(scene, scale, text);
+        let frame_index = self.begin_frame(scene, scale);
         // The damage is computed before planning, so planning can skip what it
         // does not touch. Image availability comes from a version counter
         // instead of the planned images, which do not exist yet.
@@ -3838,13 +3940,14 @@ impl WgpuRenderer {
             width_px,
             height_px,
         };
-        let mut plan = self.plan_scene(
-            scene,
-            pass,
-            scale,
-            frame_index,
-            if full_plan { None } else { damage.as_ref() },
-        )?;
+        let planned_damage = damage.as_ref().filter(|_| !full_plan);
+        match planned_damage {
+            Some(damage) => {
+                self.prepare_damaged_glyphs(scene, damage, pass, scale, frame_index, text);
+            }
+            None => self.prepare_glyphs(scene, scale, frame_index, text),
+        }
+        let mut plan = self.plan_scene(scene, pass, scale, frame_index, planned_damage)?;
         self.finish_frame_plan(frame_index, full_plan);
         if let Redraw::Partial(damage) = &mut redraw {
             *damage = restrict_plan(&mut plan, std::mem::take(damage));
@@ -4797,6 +4900,117 @@ mod tests {
         }
     }
 
+    /// Scene of `count` quads in rows of 64, each 4 px wide, moved by `shift`.
+    fn quad_scene(count: usize, shift: f32) -> Scene {
+        let mut layer = Layer::new(LayerId::ROOT);
+        for index in 0..count {
+            layer.items.push(SceneItem::Quad(rui_core::scene::Quad {
+                rect: Rect::new(
+                    (index % 64) as f32 * 4.0 + shift,
+                    (index / 64) as f32 * 4.0,
+                    3.0,
+                    3.0,
+                ),
+                radii: rui_core::geom::Corners::ZERO,
+                fill: rui_core::scene::Brush::Solid(rui_style::Rgba::BLACK),
+                border: None,
+            }));
+        }
+        let mut scene = Scene::new();
+        scene.push_layer(layer);
+        scene
+    }
+
+    #[test]
+    fn changing_frames_reuse_their_upload_memory() {
+        let Ok(mut renderer) = WgpuRenderer::try_new() else {
+            return;
+        };
+        let size = Size::new(260.0, 32.0);
+        let mut last = None;
+        for frame in 0..60 {
+            let scene = quad_scene(200 + frame, (frame % 3) as f32);
+            last = Some(
+                renderer
+                    .render_headless(&scene, size, 1.0, &mut NoText)
+                    .unwrap(),
+            );
+        }
+        assert_eq!(renderer.upload_staging.queue_writes, 0);
+        assert!(
+            renderer.upload_staging.created <= 3,
+            "created {} buffers",
+            renderer.upload_staging.created
+        );
+        let fresh = WgpuRenderer::try_new()
+            .unwrap()
+            .render_headless(&quad_scene(259, 2.0), size, 1.0, &mut NoText)
+            .unwrap();
+        assert_eq!(last.unwrap().data, fresh.data);
+    }
+
+    #[test]
+    fn uploads_that_were_not_submitted_arrive_in_their_order() {
+        let Ok(mut renderer) = WgpuRenderer::try_new() else {
+            return;
+        };
+        let size = Size::new(260.0, 400.0);
+        // Every frame rewrites the same buffer and needs a staging buffer of
+        // its own, so the last frames go through the queue.
+        let frames = 12;
+        for frame in 0..frames {
+            let plan = renderer
+                .prepare_frame(
+                    &quad_scene(400, frame as f32),
+                    size,
+                    260,
+                    400,
+                    1.0,
+                    &mut NoText,
+                )
+                .unwrap();
+            renderer.upload_plan(&plan, 260, 400, 1.0);
+        }
+        assert!(renderer.upload_staging.queue_writes > 0);
+        let scene = quad_scene(400, (frames - 1) as f32);
+        let image = renderer
+            .render_headless(&scene, size, 1.0, &mut NoText)
+            .unwrap();
+        let fresh = WgpuRenderer::try_new()
+            .unwrap()
+            .render_headless(&scene, size, 1.0, &mut NoText)
+            .unwrap();
+        assert_eq!(image.data, fresh.data);
+        // The scene is not all background.
+        assert!(image.data.chunks(4).any(|pixel| pixel[..3] == [0, 0, 0]));
+    }
+
+    #[test]
+    fn an_unchanged_frame_uploads_nothing() {
+        let Ok(mut renderer) = WgpuRenderer::try_new() else {
+            return;
+        };
+        let scene = icon_scene(0..20);
+        let size = Size::new(320.0, 16.0);
+        let mut live_buffers = |width: u32| {
+            for _ in 0..50 {
+                let plan = renderer
+                    .prepare_frame(&scene, size, 320, 16, 1.0, &mut NoText)
+                    .unwrap();
+                renderer.upload_plan(&plan, width, 16, 1.0);
+            }
+            renderer
+                .device()
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+            renderer.device().get_internal_counters().hal.buffers.read()
+        };
+        let first = live_buffers(320);
+        // Without a submit every upload would stay alive as a staging buffer.
+        assert_eq!(live_buffers(320), first);
+        assert_eq!(live_buffers(321), first + 1, "a new size is written once");
+    }
+
     #[test]
     fn frames_that_are_not_drawn_release_their_uploads() {
         let Ok(mut renderer) = WgpuRenderer::try_new() else {
@@ -4804,12 +5018,15 @@ mod tests {
         };
         let scene = icon_scene(0..20);
         let size = Size::new(320.0, 16.0);
+        // An unchanged frame uploads nothing, so every frame gets another width.
+        let mut width = 320;
         let mut live_buffers = |frames: usize, flush: bool| {
             for _ in 0..frames {
                 let plan = renderer
                     .prepare_frame(&scene, size, 320, 16, 1.0, &mut NoText)
                     .unwrap();
-                renderer.upload_plan(&plan, 320, 16, 1.0);
+                width = if width == 320 { 321 } else { 320 };
+                renderer.upload_plan(&plan, width, 16, 1.0);
                 if flush {
                     renderer.flush_uploads();
                 }
@@ -5044,6 +5261,54 @@ mod tests {
     }
 
     #[test]
+    fn partial_frames_prepare_only_damaged_glyphs() {
+        let Ok(mut renderer) = WgpuRenderer::try_new() else {
+            return;
+        };
+        let run = |y: f32| {
+            SceneItem::GlyphRun(rui_core::scene::GlyphRun {
+                font: rui_core::traits::FontId(0),
+                font_size: 10.0,
+                color: Rgba::BLACK,
+                glyphs: (0..20)
+                    .map(|index| rui_core::scene::PositionedGlyph {
+                        glyph_id: 1,
+                        x: index as f32 * 8.0,
+                        y,
+                        advance: 8.0,
+                        cluster: 0,
+                    })
+                    .collect(),
+            })
+        };
+        let window = WindowId(937);
+        let mut last = 0;
+        for step in 0..6 {
+            let mut list = Layer::new(LayerId(1));
+            list.items
+                .extend((0..15).map(|row| run(30.0 + row as f32 * 10.0)));
+            let mut root = Layer::new(LayerId::ROOT);
+            root.items.push(SceneItem::Layer(list));
+            root.items.push(SceneItem::Quad(Quad {
+                rect: Rect::new(200.0 + step as f32, 180.0, 10.0, 10.0),
+                radii: rui_core::geom::Corners::ZERO,
+                fill: Brush::Solid(Rgba::BLACK),
+                border: None,
+            }));
+            let mut scene = Scene::new();
+            scene.push_layer(root);
+            let before = renderer.prepared_glyphs;
+            render_window_frame(&mut renderer, window, &scene);
+            last = renderer.prepared_glyphs - before;
+            if step == 0 {
+                assert_eq!(last, 300);
+            }
+        }
+        assert!(renderer.redrawn_share() < 1.0);
+        assert_eq!(last, 0, "no text touches the damage");
+    }
+
+    #[test]
     fn partial_frames_keep_undamaged_images_decoded() {
         let Ok(mut renderer) = WgpuRenderer::try_new() else {
             return;
@@ -5157,8 +5422,13 @@ mod tests {
         let scene = file_image_scene(std::slice::from_ref(&file));
         let window = WindowId(935);
         std::fs::remove_file(&file).unwrap();
-        for _ in 0..4 {
+        // The failure retries on a wall-clock backoff, and a due retry forces a
+        // full frame. Slow first frames must not decide this test.
+        for _ in 0..200 {
             render_window_frame(&mut renderer, window, &scene);
+            if renderer.partials_since_full > 0 {
+                break;
+            }
         }
         assert!(renderer.partials_since_full > 0);
         // Seed the same failure with an expired deadline without sleeping.

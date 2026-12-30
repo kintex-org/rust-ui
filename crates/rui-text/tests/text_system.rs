@@ -600,9 +600,9 @@ fn alignment_offsets_glyphs() {
     let left_layout = text.layout(&spans, &left, Some(200.0), 1.0).unwrap();
     let center_layout = text.layout(&spans, &center, Some(200.0), 1.0).unwrap();
     let right_layout = text.layout(&spans, &right, Some(200.0), 1.0).unwrap();
-    let left_x = left_layout.glyph_runs()[0].glyphs[0].x;
-    let center_x = center_layout.glyph_runs()[0].glyphs[0].x;
-    let right_x = right_layout.glyph_runs()[0].glyphs[0].x;
+    let left_x = left_layout.glyph_runs()[0].glyphs.first().unwrap().x;
+    let center_x = center_layout.glyph_runs()[0].glyphs.first().unwrap().x;
+    let right_x = right_layout.glyph_runs()[0].glyphs.first().unwrap().x;
     assert!(left_x < 1.0);
     assert!(center_x > 50.0);
     assert!(right_x > center_x + 50.0);
@@ -739,7 +739,7 @@ fn font_registration_validates_and_exposes_custom_font() {
     let run = &layout.glyph_runs()[0];
     assert_eq!(run.font, id);
     assert_eq!(run.glyphs.len(), 1);
-    assert_eq!(run.glyphs[0].glyph_id, 1);
+    assert_eq!(run.glyphs.first().unwrap().glyph_id, 1);
 
     let mut missing = style(20.0);
     missing.font_family = Some("Missing Family Name".to_owned());
@@ -913,7 +913,7 @@ fn rasterizes_bitmap_strike_emoji() {
             1.0,
         )
         .unwrap();
-    let glyph = layout.glyph_runs()[0].glyphs[0];
+    let glyph = layout.glyph_runs()[0].glyphs.first().unwrap();
     let req = request(id, 32.0, glyph.glyph_id);
     let bitmap = text.rasterize_glyph(&req).expect("sbix bitmap raster");
     assert_eq!(bitmap.format, GlyphFormat::Color);
@@ -1214,7 +1214,7 @@ fn alignment_offsets_nowrap_and_pre_relative_to_width() {
         for layout in [&left, &center, &right] {
             assert_eq!(layout.lines().len(), 1, "text must stay on one line");
         }
-        let x = |layout: &Rc<dyn TextLayout>| layout.glyph_runs()[0].glyphs[0].x;
+        let x = |layout: &Rc<dyn TextLayout>| layout.glyph_runs()[0].glyphs.first().unwrap().x;
         assert!(x(&left) < 1.0);
         assert!(
             x(&center) > x(&left) + 50.0,
@@ -1242,7 +1242,7 @@ fn alignment_offsets_nowrap_and_pre_relative_to_width() {
                 )
                 .unwrap();
             assert_eq!(layout.lines().len(), 1);
-            let x = layout.glyph_runs()[0].glyphs[0].x;
+            let x = layout.glyph_runs()[0].glyphs.first().unwrap().x;
             assert!(
                 x < 1.0,
                 "overflowing {white_space:?} text aligned {align:?} must start left"
