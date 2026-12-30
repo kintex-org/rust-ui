@@ -11295,6 +11295,103 @@ mod tests {
     }
 
     #[test]
+    fn extents_contain_every_point_the_walk_accepts_on_random_trees() {
+        // A fixed seed, so a failure repeats.
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut random = move |limit: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) % limit
+        };
+        let mut hits = 0;
+        let mut pruned = 0;
+        for _ in 0..150 {
+            let mut tree = UiTree::new();
+            let root = tree.mount_view(div());
+            let bounds = Rect::new(0.0, 0.0, 200.0, 200.0);
+            set_test_node(&mut tree, root, bounds, ComputedStyle::default());
+            let mut parents = vec![root];
+            for _ in 0..40 {
+                let parent = parents[random(parents.len() as u64) as usize];
+                let fragment = random(8) == 0;
+                let id = tree.create_node(if fragment {
+                    NodeKind::Fragment
+                } else {
+                    NodeKind::Element { tag: "div".into() }
+                });
+                tree.set_parent_and_append(parent, id);
+                parents.push(id);
+                if fragment {
+                    continue;
+                }
+                let mut style = ComputedStyle::default();
+                match random(10) {
+                    0 => style.display = Display::None,
+                    1 => style.pointer_events = PointerEvents::None,
+                    2 => style.overflow_x = Overflow::Hidden,
+                    3 => style.overflow_y = Overflow::Scroll,
+                    4 => style.position = Position::Relative,
+                    _ => {}
+                }
+                match random(12) {
+                    0 => style.transform.rotate_deg = random(360) as f32,
+                    1 => style.transform.scale_x = 0.5 + random(4) as f32,
+                    2 => style.transform.translate_x = Length::Px(random(90) as f32 - 45.0),
+                    _ => {}
+                }
+                style.z_index = random(3) as i32 - 1;
+                style.border_top_left_radius = Length::Px(random(30) as f32);
+                // Painted outside of the box, but no part of a hit.
+                style.ring_width = random(3) as f32 * 8.0;
+                let bounds = Rect::new(
+                    random(260) as f32 - 30.5,
+                    random(260) as f32 - 30.5,
+                    random(90) as f32,
+                    random(90) as f32,
+                );
+                set_test_node(&mut tree, id, bounds, style);
+                let node = tree.node_mut(id).unwrap();
+                node.presence_exiting = random(20) == 0;
+                node.scroll_offset = Point::new(random(3) as f32 * 11.0, random(3) as f32 * 13.0);
+                node.sticky_offset = Point::new(0.0, random(3) as f32 * 7.0);
+                if random(3) == 0 {
+                    let width = bounds.size.width.min(6.0) * 0.5;
+                    let height = bounds.size.height.min(6.0) * 0.5;
+                    node.layout_border = Insets::new(height, width, height, width);
+                }
+                if random(8) == 0 {
+                    node.inline_fragments = vec![
+                        Rect::new(-25.0, 4.0, 20.0, 9.0),
+                        Rect::new(70.0, 30.0, 45.0, 9.0),
+                    ];
+                }
+            }
+            let extents = tree.hit_extents();
+            for column in 0..25 {
+                for row in 0..25 {
+                    let point = Point::new(
+                        column as f32 * 13.0 - 60.0 + random(100) as f32 * 0.1,
+                        row as f32 * 13.0 - 60.0 + random(100) as f32 * 0.1,
+                    );
+                    let expected = reference_hit_test(&tree, point);
+                    let before = tree.hit_test_visits();
+                    assert_eq!(tree.hit_test_walk(point, false, None), expected);
+                    let full = tree.hit_test_visits() - before;
+                    let found = tree.hit_test_walk(point, false, Some(&extents));
+                    assert_eq!(found, expected, "{point:?}");
+                    let visited = tree.hit_test_visits() - before - full;
+                    hits += usize::from(expected.is_some_and(|id| id != root));
+                    pruned += full - visited;
+                }
+            }
+        }
+        // The comparison means something only with real targets and skips.
+        assert!(hits > 10_000, "{hits}");
+        assert!(pruned > 100_000, "{pruned}");
+    }
+
+    #[test]
     fn hit_test_fast_path_matches_the_reference_on_varied_trees() {
         // Plain tree without z-order effects: sibling lists iterate the
         // stored children directly without allocating or sorting.
