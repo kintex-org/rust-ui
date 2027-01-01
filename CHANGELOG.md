@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.7.2](https://github.com/kintex-org/rust-ui/compare/0.7.1...0.7.2) (2027-01-01)
+
+
+### Bug Fixes
+
+* **docs:** update npm packages with security alerts ([#59](https://github.com/kintex-org/rust-ui/issues/59)) ([ca3a2c7](https://github.com/kintex-org/rust-ui/commit/ca3a2c7d85a93cfdcb8a4ec373d2d62ab6f67761))
+* **rui-inspect:** wait for rejected clients without a fixed timeout ([#56](https://github.com/kintex-org/rust-ui/issues/56)) ([4a0f6d1](https://github.com/kintex-org/rust-ui/commit/4a0f6d1a663c496905eb68711969ef9b3d61447e))
+
+
+### Performance Improvements
+
+* **core:** skip subtrees a hit test cannot reach ([#52](https://github.com/kintex-org/rust-ui/issues/52)) ([658bd93](https://github.com/kintex-org/rust-ui/commit/658bd936c17ff49a9f1f2be139e24510916a2a99))
+* **render:** share glyph and layer lists and reuse uploads ([#50](https://github.com/kintex-org/rust-ui/issues/50)) ([dcaffc6](https://github.com/kintex-org/rust-ui/commit/dcaffc6dbd00badae99a8ea7229b2b4ebfd9e543))
+
 ## [0.7.1](https://github.com/kintex-org/rust-ui/compare/0.7.0...0.7.1) (2026-12-29)
 
 
