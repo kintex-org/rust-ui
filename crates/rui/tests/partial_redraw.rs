@@ -3,6 +3,7 @@
 
 use std::time::{Duration, Instant};
 
+use rui::core::view::For;
 use rui::prelude::*;
 use rui::render::wgpu::{
     BufferDescriptor, BufferUsages, CommandEncoderDescriptor, Extent3d, MapMode, PollType,
@@ -225,6 +226,133 @@ fn a_spinner_beside_static_content() {
     });
 }
 
+fn spinner_and_menu() -> impl View {
+    use rui::primitives::menu;
+    let item = menu::Item(
+        menu::ItemProps::builder()
+            .value("open")
+            .label("Open")
+            .child(text("Open"))
+            .build(),
+    );
+    let menu = menu::Root(
+        menu::RootProps::builder()
+            .child(menu::Trigger(
+                menu::TriggerProps::builder().label("Menu").build(),
+            ))
+            .child(menu::Content(
+                menu::ContentProps::builder().child(item).build(),
+            ))
+            .build(),
+    );
+    div()
+        .class(tw!("size-full bg-white"))
+        .child(ring())
+        .child(menu)
+        .child(backdrop())
+}
+
+#[test]
+fn spinner_with_closed_menu() {
+    animate("closed menu", spinner_and_menu);
+}
+
+#[test]
+fn keyboard_menu_focus_survives_exit_during_spin() {
+    use rui::test::{HeadlessApp, Query};
+    use rui::view::Presence;
+    let visible = signal(true);
+    let exiting = NodeRef::new();
+    let node = exiting.clone();
+    let root = div()
+        .child(spinner_and_menu())
+        .child(Presence::new(visible, move || {
+            div().node_ref(node.clone()).class(move || {
+                if visible.get() {
+                    tw!("size-4 bg-black transition-opacity duration-150 opacity-100")
+                } else {
+                    tw!("size-4 bg-black transition-opacity duration-150 opacity-0")
+                }
+            })
+        }));
+    let mut app = match HeadlessApp::new(Size::new(320.0, 240.0), 1.0, root) {
+        Ok(app) => app,
+        Err(error) => {
+            assert!(
+                std::env::var_os("CI").is_none() && std::env::var_os("RUI_REQUIRE_GPU").is_none(),
+                "{error}"
+            );
+            return;
+        }
+    };
+    app.advance_time(Duration::from_millis(32)).unwrap();
+    app.key("Tab").unwrap();
+    app.key("ArrowDown").unwrap();
+    assert!(app.query_one(&Query::by_name("Open")).unwrap().focused);
+    let id = exiting.id().unwrap();
+    visible.set(false);
+    app.advance_time(Duration::from_millis(32)).unwrap();
+    assert!(app.tree().node(id).is_some());
+    app.advance_time(Duration::from_millis(300)).unwrap();
+    assert!(app.tree().node(id).is_none());
+    assert!(app.query_one(&Query::by_name("Open")).unwrap().focused);
+    app.key("Escape").unwrap();
+    assert!(app.query_one(&Query::by_name("Menu")).unwrap().focused);
+    assert!(!app.animations_idle());
+}
+
+#[test]
+fn spinner_beside_repainted_surface() {
+    use rui::render::{surface_paint, wgpu};
+    let id = rui::scene::SurfaceId(4512);
+    let mut dark = false;
+    surface_paint::register_surface_paint(
+        id,
+        move |cx| {
+            dark = !dark;
+            let color = if dark {
+                wgpu::Color::BLACK
+            } else {
+                wgpu::Color::RED
+            };
+            let _pass = cx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: cx.target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(color),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            Ok(())
+        },
+        || {},
+    );
+    for scale in SCALES {
+        let view = div()
+            .class(tw!("size-full bg-white"))
+            .child(ring())
+            .child(rui::core::view::surface(id).class(tw!("size-10 shrink-0 ml-24")))
+            .child(backdrop());
+        let Some(mut stage) = Stage::new(scale, view) else {
+            break;
+        };
+        for step in 0..10 {
+            if step >= 5 {
+                surface_paint::request_surface_repaint(id);
+            }
+            let share = stage.frame(step * 37, "painted surface");
+            if step >= 5 {
+                assert!(share < 1.0);
+            }
+        }
+    }
+    assert!(surface_paint::unregister_surface_paint(id));
+}
+
 #[test]
 fn content_above_and_below_the_animation() {
     animate("overlap", || {
@@ -416,4 +544,91 @@ fn a_small_animation_redraws_a_small_share() {
     }
     let share = stage.frame(160, "spinner");
     assert!(share < 0.05, "redrew {share}");
+}
+
+#[test]
+fn shared_element_flight_matches_full_redraw() {
+    for scale in SCALES {
+        let on = signal(true);
+        let cover_a = NodeRef::new();
+        let cover_b = NodeRef::new();
+        let a = cover_a.clone();
+        let b = cover_b.clone();
+        let view = div().class(tw!("flex flex-col")).child(Show::new(
+            on,
+            move || {
+                div()
+                    .class(tw!(
+                        "transition-layout duration-100 ease-linear h-10 w-10 bg-red-500"
+                    ))
+                    .layout_id("cover")
+                    .node_ref(a.clone())
+            },
+            move || {
+                div()
+                    .class(tw!("flex flex-col"))
+                    .child(div().class(tw!("h-24 w-10")))
+                    .child(
+                        div()
+                            .class(tw!(
+                                "transition-layout duration-100 ease-linear h-10 w-10 bg-blue-500"
+                            ))
+                            .layout_id("cover")
+                            .node_ref(b.clone()),
+                    )
+            },
+        ));
+        let Some(mut stage) = Stage::new(scale, view) else {
+            return;
+        };
+        stage.frame(0, "flight mount");
+        stage.frame(37, "flight rest");
+        on.set(false);
+        stage.frame(74, "flight start");
+        stage.frame(111, "flight mid");
+        stage.frame(148, "flight late");
+        stage.frame(185, "flight end");
+        stage.frame(222, "flight rest");
+        assert!(
+            stage.partial_frames >= 1,
+            "flight at scale {scale}: no partial frame happened"
+        );
+    }
+}
+
+#[test]
+fn exit_animation_matches_full_redraw() {
+    for scale in SCALES {
+        let items = signal(vec![1_u32, 2, 3]);
+        let view = div().class(tw!("flex flex-col")).child(For::new(
+            items,
+            |item| *item,
+            |item| {
+                let row = div().class(tw!(
+                    "transition-opacity duration-100 exit:opacity-0 h-10 w-10"
+                ));
+                let row = match item {
+                    1 => row.class(tw!("bg-red-500")),
+                    2 => row.class(tw!("bg-green-500")),
+                    _ => row.class(tw!("bg-blue-500")),
+                };
+                row.child(text(format!("Row {item}")))
+            },
+        ));
+        let Some(mut stage) = Stage::new(scale, view) else {
+            return;
+        };
+        stage.frame(0, "exit mount");
+        stage.frame(37, "exit rest");
+        items.set(vec![2, 3]);
+        stage.frame(74, "exit start");
+        stage.frame(111, "exit mid");
+        stage.frame(148, "exit late");
+        stage.frame(185, "exit end");
+        stage.frame(222, "exit rest");
+        assert!(
+            stage.partial_frames >= 1,
+            "exit at scale {scale}: no partial frame happened"
+        );
+    }
 }

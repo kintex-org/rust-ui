@@ -197,11 +197,7 @@ fn render_via_sized(
     }
     drop(mapped);
     readback.unmap();
-    Image {
-        width,
-        height,
-        data,
-    }
+    Image::new(width, height, data)
 }
 
 /// Largest absolute channel difference between two pixels.

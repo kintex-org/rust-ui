@@ -2,7 +2,7 @@
 //!
 //! Applications that render with the shared wgpu device can register their own
 //! textures under a [`SurfaceId`](rui_core::scene::SurfaceId). The renderer looks up the registered texture
-//! when it encounters a [`SceneItem::Surface`] and draws it through the image
+//! when it encounters a [`SceneItem::Surface`](rui_core::scene::SceneItem::Surface) and draws it through the image
 //! pipeline with the requested rectangle, corner radii, and opacity.
 //!
 //! # Device and format requirements

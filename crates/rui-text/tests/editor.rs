@@ -825,7 +825,7 @@ fn alignment_positions_glyphs_carets_selection_and_hit_testing() {
         // Clicking inside the first glyph lands at its boundary, not at the
         // left edge of the field.
         let runs = layout.glyph_runs();
-        let first = &runs[0].glyphs[0];
+        let first = runs[0].glyphs.first().unwrap();
         let point = Point::new(
             first.x + first.advance * 0.5,
             caret_start.origin.y + caret_start.size.height * 0.5,

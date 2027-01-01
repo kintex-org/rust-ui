@@ -305,31 +305,46 @@ impl HasDisplayHandle for HandleWrapper {
 pub(crate) enum SurfacePoll<T> {
     Frame(T),
     Skipped,
+    Occluded,
     Outdated,
     Lost,
     Error(RenderError),
 }
 
-/// Surface operations needed to recover from outdated or lost surfaces.
+/// Surface operations needed to recover from outdated, lost, or occluded surfaces.
 pub(crate) trait SurfaceControl {
     type Frame;
     fn acquire(&mut self) -> SurfacePoll<Self::Frame>;
     fn reconfigure(&mut self);
     fn drop_surface(&mut self);
     fn recreate(&mut self) -> Result<(), RenderError>;
+    /// Recreates an occluded surface while preserving the old one for presentation.
+    /// Returns `false` when this occlusion episode already has a parked surface.
+    fn recreate_after_occluded(&mut self) -> Result<bool, RenderError>;
 }
 
-/// Drives surface acquisition, reconfiguring on `Outdated` and recreating on
-/// `Lost` after the old surface has been dropped.
+/// Drives surface acquisition, reconfiguring on `Outdated`, recreating on
+/// `Lost` after the old surface has been dropped, and retrying `Occluded` once
+/// with a replacement surface.
 pub(crate) fn drive_surface<C: SurfaceControl>(
     control: &mut C,
 ) -> Result<Option<C::Frame>, RenderError> {
     let mut reconfigured = false;
     let mut recreated = false;
+    let mut occluded_retried = false;
     loop {
         match control.acquire() {
             SurfacePoll::Frame(frame) => return Ok(Some(frame)),
             SurfacePoll::Skipped => return Ok(None),
+            SurfacePoll::Occluded => {
+                if occluded_retried {
+                    return Ok(None);
+                }
+                occluded_retried = true;
+                if !control.recreate_after_occluded()? {
+                    return Ok(None);
+                }
+            }
             SurfacePoll::Error(error) => return Err(error),
             SurfacePoll::Outdated => {
                 if reconfigured {
@@ -492,6 +507,25 @@ impl WindowSurface {
         self.surface.configure(device, &self.config);
     }
 
+    /// Detaches the platform layer on the window's UI thread before the
+    /// surface is dropped.
+    #[cfg(target_os = "macos")]
+    #[allow(unsafe_code)]
+    pub(crate) fn remove_platform_layer(&self) {
+        // SAFETY: this macOS window surface uses the Metal backend. The guard
+        // borrows the live surface and is dropped before the surface itself;
+        // no raw resource is destroyed through the guard.
+        let hal = unsafe { self.surface.as_hal::<wgpu::hal::api::Metal>() };
+        if let Some(hal) = hal {
+            hal.render_layer().lock().removeFromSuperlayer();
+        }
+    }
+
+    /// Detaches the platform layer before the surface is dropped. Other
+    /// platforms do not attach a separate layer per surface.
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn remove_platform_layer(&self) {}
+
     /// Creates a view with the render format, using the non-sRGB view format
     /// when the swapchain itself is sRGB.
     pub(crate) fn texture_view(&self, texture: &wgpu::Texture) -> TextureView {
@@ -510,9 +544,8 @@ impl WindowSurface {
         match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture)
             | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => SurfacePoll::Frame(texture),
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                SurfacePoll::Skipped
-            }
+            wgpu::CurrentSurfaceTexture::Timeout => SurfacePoll::Skipped,
+            wgpu::CurrentSurfaceTexture::Occluded => SurfacePoll::Occluded,
             wgpu::CurrentSurfaceTexture::Outdated => SurfacePoll::Outdated,
             wgpu::CurrentSurfaceTexture::Lost => SurfacePoll::Lost,
             wgpu::CurrentSurfaceTexture::Validation => SurfacePoll::Error(RenderError::Other(
@@ -968,6 +1001,15 @@ mod tests {
                 Ok(())
             }
         }
+
+        fn recreate_after_occluded(&mut self) -> Result<bool, RenderError> {
+            self.log.push("recreate-occluded");
+            if self.recreate_error {
+                Err(RenderError::OutOfMemory)
+            } else {
+                Ok(true)
+            }
+        }
     }
 
     #[test]
@@ -1013,6 +1055,28 @@ mod tests {
         let result = drive_surface(&mut outdated);
         assert!(matches!(result, Err(RenderError::SurfaceLost)));
         assert_eq!(outdated.log, vec!["acquire", "reconfigure", "acquire"]);
+    }
+
+    #[test]
+    fn drive_surface_recreates_an_occluded_surface_once() {
+        let mut surface = FakeSurface {
+            polls: vec![SurfacePoll::Occluded, SurfacePoll::Frame(11)],
+            log: Vec::new(),
+            recreate_error: false,
+        };
+        assert_eq!(drive_surface(&mut surface).unwrap(), Some(11));
+        assert_eq!(surface.log, vec!["acquire", "recreate-occluded", "acquire"]);
+
+        let mut occluded = FakeSurface {
+            polls: vec![SurfacePoll::Occluded, SurfacePoll::Occluded],
+            log: Vec::new(),
+            recreate_error: false,
+        };
+        assert_eq!(drive_surface(&mut occluded).unwrap(), None);
+        assert_eq!(
+            occluded.log,
+            vec!["acquire", "recreate-occluded", "acquire"]
+        );
     }
 
     #[test]

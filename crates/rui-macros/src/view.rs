@@ -335,6 +335,16 @@ fn patch_or_element_methods(
                 continue;
             };
             methods.extend(quote!(.test_id(#value)));
+        } else if name == "layout_id" || name == "layout-id" {
+            let Some(value) = &attr.value else {
+                diagnostics.push(error(
+                    attr.name_span,
+                    RUI3001_VIEW_SYNTAX,
+                    "`layout_id` requires a value",
+                ));
+                continue;
+            };
+            methods.extend(quote!(.layout_id(#value)));
         } else if name == "node_ref" || name == "node-ref" {
             let Some(value) = &attr.value else {
                 diagnostics.push(error(

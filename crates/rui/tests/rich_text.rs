@@ -1133,3 +1133,138 @@ fn updated_inline_geometry_equals_a_fresh_mount() {
         );
     }
 }
+
+#[test]
+fn text_change_in_nested_rich_text_reflows_the_outer_paragraph() {
+    fn view(content: impl Fn() -> String + 'static) -> rui::Element {
+        div().class(class("flex w-[600px]")).child(
+            rich_text()
+                .test_id("outer")
+                .child(text("start "))
+                .child(rich_text().child(text(content)))
+                .child(text(" end")),
+        )
+    }
+    fn outer_width(tree: &UiTree) -> f32 {
+        tree.nodes()
+            .find(|node| node.test_id() == Some("outer"))
+            .map(|node| node.bounds().size.width)
+            .expect("the outer paragraph is mounted")
+    }
+
+    let content = rui::signal(String::from("a"));
+    let mut tree = UiTree::new();
+    tree.mount_view(view(move || content.get()));
+    let mut layout = TaffyLayoutEngine::new();
+    let mut system = ParleyTextSystem::without_system_fonts();
+    render(&mut tree, &mut layout, &mut system, 800.0);
+    let before = outer_width(&tree);
+    content.set(String::from("a much longer nested run"));
+    let updated = render(&mut tree, &mut layout, &mut system, 800.0);
+
+    let mut fresh_tree = UiTree::new();
+    fresh_tree.mount_view(view(|| String::from("a much longer nested run")));
+    let mut fresh_layout = TaffyLayoutEngine::new();
+    let fresh = render(&mut fresh_tree, &mut fresh_layout, &mut system, 800.0);
+
+    assert!(outer_width(&tree) > before);
+    assert_eq!(outer_width(&tree), outer_width(&fresh_tree));
+    assert_eq!(line_count(&updated), line_count(&fresh));
+    assert_eq!(glyph_end_x(&updated), glyph_end_x(&fresh));
+}
+
+#[test]
+fn unchanged_text_shares_its_glyphs_with_the_previous_frame() {
+    let color = rui::signal("bg-red-500");
+    let mut tree = UiTree::new();
+    tree.mount_view(
+        div()
+            .class(class("flex flex-col p-4"))
+            .child(div().class(move || class(color.get())).child(text("plain")))
+            .child(rich_text().child(text("rich text of one color"))),
+    );
+    let mut layout = TaffyLayoutEngine::new();
+    let mut system = ParleyTextSystem::without_system_fonts();
+    let before = render(&mut tree, &mut layout, &mut system, 400.0);
+    color.set("bg-blue-500");
+    let after = render(&mut tree, &mut layout, &mut system, 400.0);
+
+    let (before, after) = (glyph_runs(&before), glyph_runs(&after));
+    assert!(before.len() >= 2);
+    assert_eq!(before.len(), after.len());
+    for (before, after) in before.iter().zip(&after) {
+        assert!(before.glyphs.is_same_list(&after.glyphs));
+    }
+}
+
+#[test]
+fn colored_spans_paint_every_glyph_once_at_its_shaped_place() {
+    fn runs(middle: &'static str) -> Vec<rui::core::scene::GlyphRun> {
+        let mut tree = UiTree::new();
+        tree.mount_view(
+            div().class(class("p-4")).child(
+                rich_text()
+                    .child(text("one "))
+                    .child(rich_text().class(class(middle)).child(text("two ")))
+                    .child(text("three")),
+            ),
+        );
+        let mut layout = TaffyLayoutEngine::new();
+        let mut system = ParleyTextSystem::without_system_fonts();
+        glyph_runs(&render(&mut tree, &mut layout, &mut system, 400.0))
+    }
+    let colored = runs("text-red-500");
+    let colors: Vec<_> = colored.iter().map(|run| run.color).collect();
+    assert_eq!(colors.len(), 3);
+    assert_ne!(colors[0], colors[1]);
+    assert_eq!(colors[0], colors[2]);
+    let glyphs = |runs: Vec<rui::core::scene::GlyphRun>| -> Vec<_> {
+        runs.into_iter().flat_map(|run| run.glyphs).collect()
+    };
+    assert_eq!(glyphs(colored), glyphs(runs("font-normal")));
+}
+
+#[test]
+fn an_unchanged_clipped_subtree_shares_its_layer_with_the_previous_frame() {
+    fn layers(output: &FrameOutput) -> Vec<rui::core::scene::Layer> {
+        fn collect(items: &[SceneItem], out: &mut Vec<rui::core::scene::Layer>) {
+            for item in items {
+                if let SceneItem::Layer(layer) = item {
+                    out.push(layer.clone());
+                    collect(&layer.items, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for layer in output.scene.layers() {
+            collect(&layer.items, &mut out);
+        }
+        out
+    }
+
+    let color = rui::signal("bg-red-500");
+    let mut tree = UiTree::new();
+    tree.mount_view(
+        div()
+            .class(class("flex flex-col p-4"))
+            .child(div().class(move || class(color.get())).child(text("plain")))
+            .child(
+                div()
+                    .class(class("h-10 overflow-hidden"))
+                    .child(div().class(class("bg-zinc-200")).child(text("clipped"))),
+            ),
+    );
+    let mut layout = TaffyLayoutEngine::new();
+    let mut system = ParleyTextSystem::without_system_fonts();
+    let before = render(&mut tree, &mut layout, &mut system, 400.0);
+    color.set("bg-blue-500");
+    let after = render(&mut tree, &mut layout, &mut system, 400.0);
+
+    assert_ne!(quads(&before), quads(&after));
+    let (before, after) = (layers(&before), layers(&after));
+    assert!(!before.is_empty());
+    assert_eq!(before, after);
+    for (before, after) in before.iter().zip(&after) {
+        assert!(before.items.is_same_list(&after.items));
+    }
+}

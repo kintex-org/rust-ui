@@ -212,13 +212,17 @@ transition fields are not inherited.
 - Transforms are two-dimensional: `translate-x/y-*`, `scale-*`/`scale-x/y-*`
   and `rotate-*`. `scale-95` sets both axes; `scale-x-*`/`scale-y-*` only
   one. `transform-origin`, `skew-*`, `matrix`, `transform-none`, and 3D
-  transforms are missing. Layers with scaling above 1 are supersampled in
-  fixed stages (1, 1.5, 2, 3, 4, limited by the texture limit) instead of
-  being re-rasterized every frame; within a stage, a running scaling
-  animation remains equally sharp.
+  transforms are missing. Layers with non-unit scaling use fixed quantized
+  rasterization stages above and below 1 (up to 16, with smaller power-of-two
+  stages for extreme minification, limited by the texture and offscreen byte
+  budgets) instead of being re-rasterized every frame; within a stage, a
+  running scaling animation remains equally sharp.
 - `transition`/`transition-all` set all four supported property flags
   (`color`, `opacity`, `transform`, `shadow`); `transition-colors`,
-  `-opacity`, `-shadow`, and `-transform` each set one flag.
+  `-opacity`, `-shadow`, and `-transform` each set one flag. Layout motion
+  is opt-in only: `transition-layout` (or `layout` in a
+  `transition-[...]` list) animates a node from its previous to its new
+  bounds, which Tailwind does not have.
   `transition-[<properties>]` accepts lists of `color`, `background-color`,
   `border-color`, `opacity`, `box-shadow`,
   `transform`/`translate`/`scale`/`rotate`, and `all`; unsupported names
@@ -232,8 +236,16 @@ transition fields are not inherited.
   300 ms).
 - `duration-*`/`delay-*` accept milliseconds as a number or
   `[200ms]`/`[0.2s]`. `ease-*` uses theme tokens (`linear`, `ease`, `in`,
-  `out`, `in-out`, own) or arbitrary `ease-[cubic-bezier(...)]`/
-  `ease-[linear]` values.
+  `out`, `in-out`, `spring`, own) or arbitrary `ease-[cubic-bezier(...)]`/
+  `ease-[spring(...)]`/`ease-[linear]` values. Springs (`ease-spring`,
+  `ease-[spring(stiffness,damping,mass)]`, `Easing::Spring`) are a rust-ui
+  extension: Tailwind has no spring timings. They ignore `duration-*`,
+  settle within a cap of 10 s, and carry the velocity over when a running
+  transition is retargeted.
+- The `exit:` variant is a rust-ui extension (Tailwind has no exit
+  variant): `exit:opacity-0` applies while a removed `For`/`Show`/`Switch`
+  item plays its exit animation. The item leaves the layout immediately
+  and is removed once no finite animation runs in its subtree.
 - `animate-in`/`animate-out` (tailwindcss-animate) start an animation of
   150 ms with `ease`; `duration-*`, `delay-*`, and `ease-*` change it.
   Start and end
@@ -243,6 +255,12 @@ transition fields are not inherited.
   `rotate-*`) on the same element.
 - Other `animate-*` only use theme tokens from `Theme.animate` as well as
   `animate-none`; arbitrary keyframe utilities are not mapped.
+- Endless keyframe animations without a delay follow one clock shared by
+  the tree instead of starting at zero on mount as in CSS: a remounted,
+  re-shown, or late-mounted `animate-spin`, `animate-ping`, or
+  `animate-bounce` joins the phase the tree is already in and can begin
+  mid-cycle. Finite animations and animations with a delay still start on
+  mount.
 - Theme-defined keyframes arise from `@keyframes` blocks inside `@theme`
   during CSS import or from `[keyframes.<name>]` in `theme.toml` and
   overwrite same-named built-in keyframes (`spin`, `pulse`, `ping`,

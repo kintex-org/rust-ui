@@ -26,7 +26,7 @@
 //!     .layout(&spans, &ParagraphStyle::default(), None, 1.0)
 //!     .unwrap();
 //! let glyph_run = &layout.glyph_runs()[0];
-//! let glyph = &glyph_run.glyphs[0];
+//! let glyph = glyph_run.glyphs.first().unwrap();
 //! let request = GlyphRasterRequest {
 //!     font: glyph_run.font,
 //!     size_px: glyph_run.font_size,

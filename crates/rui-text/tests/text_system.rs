@@ -600,9 +600,9 @@ fn alignment_offsets_glyphs() {
     let left_layout = text.layout(&spans, &left, Some(200.0), 1.0).unwrap();
     let center_layout = text.layout(&spans, &center, Some(200.0), 1.0).unwrap();
     let right_layout = text.layout(&spans, &right, Some(200.0), 1.0).unwrap();
-    let left_x = left_layout.glyph_runs()[0].glyphs[0].x;
-    let center_x = center_layout.glyph_runs()[0].glyphs[0].x;
-    let right_x = right_layout.glyph_runs()[0].glyphs[0].x;
+    let left_x = left_layout.glyph_runs()[0].glyphs.first().unwrap().x;
+    let center_x = center_layout.glyph_runs()[0].glyphs.first().unwrap().x;
+    let right_x = right_layout.glyph_runs()[0].glyphs.first().unwrap().x;
     assert!(left_x < 1.0);
     assert!(center_x > 50.0);
     assert!(right_x > center_x + 50.0);
@@ -739,7 +739,7 @@ fn font_registration_validates_and_exposes_custom_font() {
     let run = &layout.glyph_runs()[0];
     assert_eq!(run.font, id);
     assert_eq!(run.glyphs.len(), 1);
-    assert_eq!(run.glyphs[0].glyph_id, 1);
+    assert_eq!(run.glyphs.first().unwrap().glyph_id, 1);
 
     let mut missing = style(20.0);
     missing.font_family = Some("Missing Family Name".to_owned());
@@ -913,7 +913,7 @@ fn rasterizes_bitmap_strike_emoji() {
             1.0,
         )
         .unwrap();
-    let glyph = layout.glyph_runs()[0].glyphs[0];
+    let glyph = layout.glyph_runs()[0].glyphs.first().unwrap();
     let req = request(id, 32.0, glyph.glyph_id);
     let bitmap = text.rasterize_glyph(&req).expect("sbix bitmap raster");
     assert_eq!(bitmap.format, GlyphFormat::Color);
@@ -1214,7 +1214,7 @@ fn alignment_offsets_nowrap_and_pre_relative_to_width() {
         for layout in [&left, &center, &right] {
             assert_eq!(layout.lines().len(), 1, "text must stay on one line");
         }
-        let x = |layout: &Rc<dyn TextLayout>| layout.glyph_runs()[0].glyphs[0].x;
+        let x = |layout: &Rc<dyn TextLayout>| layout.glyph_runs()[0].glyphs.first().unwrap().x;
         assert!(x(&left) < 1.0);
         assert!(
             x(&center) > x(&left) + 50.0,
@@ -1242,7 +1242,7 @@ fn alignment_offsets_nowrap_and_pre_relative_to_width() {
                 )
                 .unwrap();
             assert_eq!(layout.lines().len(), 1);
-            let x = layout.glyph_runs()[0].glyphs[0].x;
+            let x = layout.glyph_runs()[0].glyphs.first().unwrap().x;
             assert!(
                 x < 1.0,
                 "overflowing {white_space:?} text aligned {align:?} must start left"
@@ -1652,5 +1652,33 @@ fn ellipsis_keeps_max_lines_clamping_with_preserved_whitespace() {
     assert!(
         !shown.contains("three"),
         "lines past the clamp must be dropped: {shown:?}"
+    );
+}
+
+#[test]
+fn glyphs_keep_their_clusters_after_a_cluster_without_glyphs() {
+    let mut text = system();
+    // Inter draws the arrows as one glyph of the first character, so the
+    // second one is a cluster without glyphs. The colors split the shaped run
+    // into several glyph runs: with such a cluster inside of a glyph run, at
+    // its end, and before the last glyph run.
+    let parts = ["a->b", "c->", "d=>e->", "f"];
+    let colors = [Rgba::BLACK, Rgba::WHITE];
+    let spans: Vec<TextSpan> = parts
+        .iter()
+        .enumerate()
+        .map(|(index, part)| TextSpan::new(*part, TextStyle::new(20.0, colors[index % 2])))
+        .collect();
+    let layout = text
+        .layout(&spans, &ParagraphStyle::default(), None, 1.0)
+        .unwrap();
+    let clusters: Vec<Vec<usize>> = layout
+        .glyph_runs()
+        .iter()
+        .map(|run| run.glyphs.iter().map(|glyph| glyph.cluster).collect())
+        .collect();
+    assert_eq!(
+        clusters,
+        [vec![0, 1, 3], vec![4, 5], vec![7, 8, 10, 11], vec![13]]
     );
 }

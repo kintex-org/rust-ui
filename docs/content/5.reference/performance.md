@@ -350,10 +350,91 @@ Cold start (79–94 ms) and idle (0 frames) are unchanged.
 - With `filter`, roughly 0.3 ms are spent on the example app itself,
   which searches 10,000 rows at every step.
 
+## Small animation in a large app 2026-12-25 (before/after)
+
+A single `animate-spin` icon used to keep the main thread busy in proportion
+to the size of the app, not to the size of the change. The binary
+`spinner_frame` in `bench/perf` measures this directly: `busy_app_view`
+builds about 5,000 nodes in the main tree plus 1,200 nodes of closed dropdown
+menus in the overlay root (6,308 nodes in total), one spinning icon, and draws
+into an offscreen texture through `render_window_to_texture`, so partial
+redraws are active. The GPU is drained outside the measured time. All values
+are mean microseconds per frame on the main thread, split into `tree`
+(`UiTree::frame`) and `render` (planning, uploads, encoding, submission).
+
+The machine used for these measurements is shared, so single runs scatter by
+up to several hundred percent. Every comparison below therefore alternates
+between two separately built binaries and reports medians of several pairs.
+
+| Step | Change | tree | render | total |
+| --- | --- | --- | --- | --- |
+| Baseline `4acfae9` | benchmark only | 632 µs | 1,445 µs | 2,084 µs |
+| `a041c29` | node list per root cached by structure revision | 431 µs | 1,445 µs | 1,800 µs |
+| `5b9a152` | dirty nodes tracked in a list instead of full scans | 279 µs | 1,195 µs | 1,474 µs |
+| `d83d0cd` | empty overlay layers skipped, scene diff with common prefix | 201 µs | 1,195 µs | about 1,400 µs |
+| Step 4 | damage computed before planning, planning skips undamaged items | see below | see below | see below |
+| Step 5 | surfaces damage only what changed | see below | see below | see below |
+
+Step 4, median of 4 alternating pairs with 200 frames each, before is
+`d83d0cd`:
+
+| Scenario | tree before | tree after | render before | render after | total before | total after |
+| --- | --- | --- | --- | --- | --- | --- |
+| `busy-menus` (closed menus) | 286 µs | 158 µs | 1,908 µs | 403 µs | 2,194 µs | 561 µs |
+| `busy-plain` (no menus) | 205 µs | 226 µs | 1,662 µs | 574 µs | 1,867 µs | 802 µs |
+| `busy-menu-open` | 390 µs | 256 µs | 1,754 µs | 352 µs | 2,146 µs | 607 µs |
+| `busy-overlay-spin` (spinner in the overlay) | 92 µs | 94 µs | 573 µs | 228 µs | 666 µs | 322 µs |
+
+Step 5 lets scenes with surfaces redraw partially. A painted surface bumps
+its version only when it repaints, is resized, or is removed; a manually
+registered texture damages its own bounds in every frame, because the renderer
+cannot compare its content. Before, any surface in the scene forced a full
+redraw. Median of 4 alternating pairs with 200 frames each, before is the
+step 4 renderer with the same benchmark:
+
+| Scenario | render before | render after | total before | total after |
+| --- | --- | --- | --- | --- |
+| `busy-surface` (static painted surface) | 2,334 µs | 612 µs | 2,659 µs | 899 µs |
+| `busy-surface-repaint` (repaint every frame) | 2,614 µs | 2,616 µs | 2,970 µs | 2,996 µs |
+
+### Repainted surfaces and window CPU
+
+At `a86973a` a repaint still invalidated the entire window. Tracking the
+last surface version seen by each window lets the scene diff limit damage to
+the changed surface. Four alternating pairs of 200 frames each gave these
+medians against `a86973a` (microseconds per frame). The p95 columns report
+the median of the four runs' 95th percentiles for total time.
+
+| Scenario | tree before / after | render before / after | total before / after | p95 before / after |
+| --- | --- | --- | --- | --- |
+| `busy-surface` | 256 / 243.5 | 583 / 574.5 | 838.5 / 818.5 | 1,211.5 / 1,183.5 |
+| `busy-surface-repaint` | 397.5 / 260.5 | 2,702 / 673 | 3,083 / 956.5 | 4,642.5 / 1,177 |
+
+With 420 cards and no menus, `spinner_frame` counted 4,627 main nodes and
+zero overlay nodes. Adding 40 closed menus produced 5,107 main nodes and
+1,201 overlay nodes. The mounted menu contents account for 30 nodes per menu
+plus one shared overlay root in this fixture.
+
+In a real 1,200 × 800 window, `PERF_CARDS=420 ./target/release/perf spinner 360`
+measured median process CPU of 18.45% at `bc72911` and 9.32% after the
+optimizations, at about 120 fps in both builds (four alternating pairs).
+This benchmark uses static cards and a spinner. Process CPU includes worker
+threads and cannot establish the main thread utilization of another app.
+
+A profile with symbols showed why planning less helps so much: the draw runs
+of a frame merge thousands of instances, and cutting a run to the damage only
+narrows its scissor rectangle, not its instance range. The CPU cost of
+`CommandEncoder::finish` scales with the instance count, so skipping
+undamaged items during planning reduces planning, uploads, and command
+encoding at once. Measurements that skipped instance buffer writes alone or
+reduced only the recorded passes did not move the submit cost.
+
 ## Reproduction
 
 ```bash
 cargo build --release -p perf
+./target/release/spinner_frame 200 busy-surface
+PERF_CARDS=420 ./target/release/perf spinner 360
 ./target/release/perf scroll 600     # scrolling, windowed, VSync-bound
 ./target/release/perf idle 5         # idle, windowed
 ./target/release/perf startup        # cold start, windowed
@@ -509,6 +590,12 @@ Mean of three runs each, 64 cards; before and after are from the same series.
 | | frames per second | 120.5 | 119.9 |
 | | CPU of the process | 9.0 % | 8.4 % |
 
+The hidden-window row covers animation-only load: an infinite spinner still
+causes zero hidden paints. Real input, state, and tree-changing timer work
+presents the new image at most every 250 ms, and a finite transition started by
+such work continues to its final value. Caret blink and bare redraw requests do
+not cause hidden paints.
+
 A frame in which nothing but an animation runs also skips the work that an
 idle frame skips: style resolution, the accessibility update, and the resize
 check. `UiTree::frame` alone, headless, median of two alternating runs
@@ -548,3 +635,89 @@ a drawable.
   15 MB in this window, and stays until a large change replaces it.
 - Not measured: a 60 Hz display, input latency, Windows and Linux. The display
   link exists on macOS 14 and later only.
+
+## Streaming image uploads 2026-12-28 (before/after)
+
+`WgpuRenderer::ensure_image` copied the full RGBA buffer, premultiplied it,
+and created a texture, view, and bind group for every new `Arc<Image>`, all on
+the UI thread. An app streaming video frames as `ImageSrc::from(Arc<Image>)`
+paid this per frame. Two changes address this:
+
+- `Image::new_opaque` marks pixels the creator promises are fully opaque. The
+  upload then borrows `source.data` directly instead of copying and
+  premultiplying. The JPEG, WebP, and PNG decoders set the promise themselves
+  when the source has no alpha channel.
+- A new image takes over the texture of a dead same-size image that the
+  current frame did not draw, so a stream of same-size frames rotates a small
+  set of textures instead of allocating one per frame. This also bounds the
+  texture memory of partial window frames, which skip cache cleanup for up to
+  120 frames.
+
+The binary `image_stream` in `bench/perf` measures this: it draws a hand-built
+scene with one full-size image through `render_window_to_texture`, replacing
+the image every frame. Pixel buffers are created and the GPU is drained
+outside the timed section. Run with
+`cargo run --release -p perf --bin image_stream -- [frames] [width] [height]`
+(default 3200x2000). Three scenarios: `opaque` (new opaque image every frame),
+`alpha` (new translucent image every frame), `same` (same image reused,
+control). Median of 4 alternating pairs with 30 frames each, mean
+microseconds per frame:
+
+| Size | Scenario | Before | After |
+| --- | --- | --- | --- |
+| 3200x2000 | `opaque` | 4,865 µs | 2,420 µs |
+| 3200x2000 | `alpha` | 8,697 µs | 8,759 µs |
+| 3200x2000 | `same` | 34 µs | 37 µs |
+| 1800x1800 | `opaque` | 2,185 µs | 1,112 µs |
+| 1800x1800 | `alpha` | 3,714 µs | 3,664 µs |
+| 1800x1800 | `same` | 28 µs | 30 µs |
+
+### Reused staging memory
+
+The remaining cost was mostly not the copy. `Queue::write_texture` allocates a
+new staging buffer per call, and writing 25.6 MB into new memory causes a page
+fault per page. Two further changes:
+
+- Once an image takes over the texture of a replaced one, images of at least
+  256 KiB are written into staging buffers that stay mapped and are reused.
+  Images with alpha are premultiplied straight into them, without a
+  full-size copy.
+- The premultiply loop has no branch and uses 16-bit math, so it vectorizes.
+  The results are identical for every color and alpha value.
+
+Median of the per-run p50, 4 runs per build in alternating order, 30 frames
+each, all three builds in the same session. Other builds kept the machine busy
+(load average about 20 on 12 cores), so the absolute numbers are higher than in
+the table above; compare the columns only within this table:
+
+| Size | Scenario | Original | Texture reuse | Reused staging |
+| --- | --- | --- | --- | --- |
+| 3200x2000 | `opaque` | 7,092 µs | 3,718 µs | 1,072 µs |
+| 3200x2000 | `alpha` | 13,091 µs | 13,147 µs | 2,326 µs |
+| 3200x2000 | `same` | 156 µs | 148 µs | 159 µs |
+| 1800x1800 | `opaque` | 3,217 µs | 2,021 µs | 571 µs |
+| 1800x1800 | `alpha` | 5,840 µs | 6,205 µs | 1,101 µs |
+| 1800x1800 | `same` | 107 µs | 81 µs | 67 µs |
+
+- One copy into the staging buffer remains. Splitting it over two or four
+  threads did not make it reliably faster.
+- The cost is memory: a stream keeps its staging buffers (25.6 MB each at
+  3200x2000, at most four) until they are unused for 120 frames or a window
+  closes. A window that stops drawing keeps them until then.
+- The first images of a stream still pay for new memory.
+- Not measured: Windows, Linux, and discrete GPUs.
+
+### Uploads prepared on another thread
+
+`ImageUploader::prepare` copies the pixels on the thread that decodes the image,
+so the UI thread only records the GPU copy. The scenario `prepared` calls it on
+another thread, outside the timed section. Median of the p50 of 5 runs with 30
+frames each, load average about 22 from other builds:
+
+| Size | `opaque` | `prepared` | `same` |
+| --- | --- | --- | --- |
+| 3200x2000 | 794 µs | 232 µs | 76 µs |
+| 1800x1800 | 500 µs | 197 µs | 76 µs |
+
+The copy still happens and costs the decoding thread its time; the total work
+does not shrink.

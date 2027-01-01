@@ -23,7 +23,7 @@ use crate::traits::FontId;
 /// let image = Image::new(1, 1, vec![255, 0, 0, 255]);
 /// assert_eq!(image.data.len(), 4);
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Image {
     /// Width in pixels.
     pub width: u32,
@@ -31,25 +31,78 @@ pub struct Image {
     pub height: u32,
     /// Row-major RGBA8 pixels; expected length is `width * height * 4`.
     pub data: Vec<u8>,
+    /// Whether the creator promises that every pixel has alpha 255.
+    opaque: bool,
 }
 
 impl Image {
     /// Creates an image from raw RGBA8 pixels.
+    ///
+    /// The image is treated as possibly translucent: the renderer copies and
+    /// premultiplies the pixels on upload. Use [`Image::new_opaque`] when every
+    /// pixel is known to have alpha 255.
     ///
     /// ```rust
     /// use rui_core::scene::Image;
     ///
     /// let image = Image::new(2, 2, vec![0; 16]);
     /// assert_eq!(image.data.len(), 16);
+    /// assert!(!image.is_opaque());
     /// ```
     pub fn new(width: u32, height: u32, data: Vec<u8>) -> Self {
         Self {
             width,
             height,
             data,
+            opaque: false,
         }
     }
+
+    /// Creates an image whose pixels are promised to be fully opaque.
+    ///
+    /// The renderer skips the copy and the premultiply pass on upload and
+    /// writes `data` to the texture directly. The promise must hold: a pixel
+    /// with alpha below 255 keeps its straight-alpha color value instead of
+    /// the premultiplied one, which shifts colors at translucent pixels.
+    /// Changing the public `data` after construction can break the promise the
+    /// same way. This is not unsafe; it only affects the rendered colors.
+    ///
+    /// ```rust
+    /// use rui_core::scene::Image;
+    ///
+    /// let image = Image::new_opaque(2, 2, vec![255; 16]);
+    /// assert!(image.is_opaque());
+    /// ```
+    pub fn new_opaque(width: u32, height: u32, data: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            data,
+            opaque: true,
+        }
+    }
+
+    /// Returns whether the creator promised that every pixel has alpha 255.
+    ///
+    /// ```rust
+    /// use rui_core::scene::Image;
+    ///
+    /// assert!(!Image::new(1, 1, vec![255; 4]).is_opaque());
+    /// assert!(Image::new_opaque(1, 1, vec![255; 4]).is_opaque());
+    /// ```
+    pub fn is_opaque(&self) -> bool {
+        self.opaque
+    }
 }
+
+impl PartialEq for Image {
+    /// Compares size and pixels; the opaque promise does not affect equality.
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width && self.height == other.height && self.data == other.data
+    }
+}
+
+impl Eq for Image {}
 
 /// Identity of an image source used by renderer and layout caches.
 ///
@@ -719,10 +772,214 @@ pub struct PositionedGlyph {
     pub cluster: usize,
 }
 
+/// The positioned glyphs of a [`GlyphRun`].
+///
+/// Clones share one list, and moving the glyphs only changes an offset, so a
+/// text that stays on screen is not copied every frame. Reading always yields
+/// glyphs at their final positions.
+///
+/// ```rust
+/// use rui_core::geom::Point;
+/// use rui_core::scene::{Glyphs, PositionedGlyph};
+///
+/// let glyph = PositionedGlyph { glyph_id: 36, x: 1.0, y: 16.0, advance: 8.0, cluster: 0 };
+/// let shaped = Glyphs::from(vec![glyph]);
+/// let mut placed = shaped.clone();
+/// placed.translate(Point::new(10.0, 0.0));
+/// assert_eq!(placed.first().map(|glyph| glyph.x), Some(11.0));
+/// assert_eq!(shaped.first().map(|glyph| glyph.x), Some(1.0));
+/// ```
+#[derive(Clone, Default)]
+pub struct Glyphs {
+    list: Arc<[PositionedGlyph]>,
+    offset: Point,
+}
+
+impl Glyphs {
+    /// Number of glyphs.
+    ///
+    /// ```rust
+    /// assert_eq!(rui_core::scene::Glyphs::default().len(), 0);
+    /// ```
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    /// Whether there are no glyphs.
+    ///
+    /// ```rust
+    /// assert!(rui_core::scene::Glyphs::default().is_empty());
+    /// ```
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    /// The glyph at `index`.
+    ///
+    /// ```rust
+    /// assert_eq!(rui_core::scene::Glyphs::default().get(0), None);
+    /// ```
+    pub fn get(&self, index: usize) -> Option<PositionedGlyph> {
+        self.list
+            .get(index)
+            .map(|glyph| placed_glyph(glyph, self.offset))
+    }
+
+    /// The first glyph.
+    ///
+    /// ```rust
+    /// assert_eq!(rui_core::scene::Glyphs::default().first(), None);
+    /// ```
+    pub fn first(&self) -> Option<PositionedGlyph> {
+        self.get(0)
+    }
+
+    /// The last glyph.
+    ///
+    /// ```rust
+    /// assert_eq!(rui_core::scene::Glyphs::default().last(), None);
+    /// ```
+    pub fn last(&self) -> Option<PositionedGlyph> {
+        self.get(self.len().checked_sub(1)?)
+    }
+
+    /// Iterates over the glyphs at their final positions.
+    ///
+    /// ```rust
+    /// assert_eq!(rui_core::scene::Glyphs::default().iter().count(), 0);
+    /// ```
+    pub fn iter(&self) -> GlyphIter<'_> {
+        GlyphIter {
+            list: self.list.iter(),
+            offset: self.offset,
+        }
+    }
+
+    /// Moves all glyphs without copying them.
+    ///
+    /// ```rust
+    /// use rui_core::geom::Point;
+    /// use rui_core::scene::{Glyphs, PositionedGlyph};
+    ///
+    /// let glyph = PositionedGlyph { glyph_id: 1, x: 0.0, y: 0.0, advance: 8.0, cluster: 0 };
+    /// let mut glyphs = Glyphs::from(vec![glyph]);
+    /// glyphs.translate(Point::new(2.0, 3.0));
+    /// assert_eq!(glyphs.get(0).map(|glyph| (glyph.x, glyph.y)), Some((2.0, 3.0)));
+    /// ```
+    pub fn translate(&mut self, offset: Point) {
+        self.offset = self.offset + offset;
+    }
+
+    /// Whether both share one list at the same place. This never reads the
+    /// glyphs; `false` does not mean that they differ.
+    ///
+    /// ```rust
+    /// use rui_core::scene::Glyphs;
+    ///
+    /// let glyphs = Glyphs::from(Vec::new());
+    /// assert!(glyphs.is_same_list(&glyphs.clone()));
+    /// ```
+    pub fn is_same_list(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.list, &other.list) && self.offset == other.offset
+    }
+}
+
+fn placed_glyph(glyph: &PositionedGlyph, offset: Point) -> PositionedGlyph {
+    PositionedGlyph {
+        x: glyph.x + offset.x,
+        y: glyph.y + offset.y,
+        ..*glyph
+    }
+}
+
+impl std::fmt::Debug for Glyphs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self).finish()
+    }
+}
+
+impl PartialEq for Glyphs {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().eq(other)
+    }
+}
+
+impl From<Vec<PositionedGlyph>> for Glyphs {
+    fn from(glyphs: Vec<PositionedGlyph>) -> Self {
+        Self {
+            list: glyphs.into(),
+            offset: Point::ZERO,
+        }
+    }
+}
+
+impl FromIterator<PositionedGlyph> for Glyphs {
+    fn from_iter<I: IntoIterator<Item = PositionedGlyph>>(glyphs: I) -> Self {
+        Self::from(glyphs.into_iter().collect::<Vec<_>>())
+    }
+}
+
+impl<'a> IntoIterator for &'a Glyphs {
+    type Item = PositionedGlyph;
+    type IntoIter = GlyphIter<'a>;
+
+    fn into_iter(self) -> GlyphIter<'a> {
+        self.iter()
+    }
+}
+
+impl IntoIterator for Glyphs {
+    type Item = PositionedGlyph;
+    type IntoIter = std::vec::IntoIter<PositionedGlyph>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter().collect::<Vec<_>>().into_iter()
+    }
+}
+
+/// Iterator over [`Glyphs`], created by [`Glyphs::iter`].
+///
+/// ```rust
+/// use rui_core::scene::{GlyphIter, Glyphs};
+///
+/// let glyphs = Glyphs::default();
+/// let mut iter: GlyphIter<'_> = glyphs.iter();
+/// assert_eq!(iter.next(), None);
+/// ```
+#[derive(Clone, Debug)]
+pub struct GlyphIter<'a> {
+    list: std::slice::Iter<'a, PositionedGlyph>,
+    offset: Point,
+}
+
+impl Iterator for GlyphIter<'_> {
+    type Item = PositionedGlyph;
+
+    fn next(&mut self) -> Option<PositionedGlyph> {
+        self.list
+            .next()
+            .map(|glyph| placed_glyph(glyph, self.offset))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.list.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for GlyphIter<'_> {
+    fn next_back(&mut self) -> Option<PositionedGlyph> {
+        self.list
+            .next_back()
+            .map(|glyph| placed_glyph(glyph, self.offset))
+    }
+}
+
+impl ExactSizeIterator for GlyphIter<'_> {}
+
 /// Shaped glyphs sharing one font, size, and paint color.
 ///
 /// ```rust
-/// use rui_core::scene::GlyphRun;
+/// use rui_core::scene::{GlyphRun, Glyphs};
 /// use rui_core::traits::FontId;
 /// use rui_style::Rgba;
 ///
@@ -730,7 +987,7 @@ pub struct PositionedGlyph {
 ///     font: FontId(0),
 ///     font_size: 16.0,
 ///     color: Rgba::BLACK,
-///     glyphs: Vec::new(),
+///     glyphs: Glyphs::default(),
 /// };
 /// assert_eq!(run.font_size, 16.0);
 /// ```
@@ -743,7 +1000,7 @@ pub struct GlyphRun {
     /// Paint color.
     pub color: Rgba,
     /// Positioned glyphs.
-    pub glyphs: Vec<PositionedGlyph>,
+    pub glyphs: Glyphs,
 }
 
 /// Opaque identifier for an external GPU surface.
@@ -1022,6 +1279,105 @@ impl LayerId {
     pub const ROOT: Self = Self(0);
 }
 
+/// The draw items of a [`Layer`].
+///
+/// Clones share one list until one of them is changed, so a layer that stays
+/// on screen is not copied for every frame. It reads like a
+/// `Vec<SceneItem>`; the first change to a shared list copies it.
+///
+/// ```rust
+/// use rui_core::scene::{Layer, LayerId, LayerItems, SceneItem};
+///
+/// let mut items = LayerItems::from(vec![SceneItem::Layer(Layer::new(LayerId(1)))]);
+/// let kept = items.clone();
+/// assert!(items.is_same_list(&kept));
+/// items.push(SceneItem::Layer(Layer::new(LayerId(2))));
+/// assert_eq!((items.len(), kept.len()), (2, 1));
+/// ```
+#[derive(Clone, Default)]
+pub struct LayerItems(Arc<Vec<SceneItem>>);
+
+impl LayerItems {
+    /// Whether both share one list. This never reads the items; `false` does
+    /// not mean that they differ.
+    ///
+    /// ```rust
+    /// use rui_core::scene::LayerItems;
+    ///
+    /// let items = LayerItems::default();
+    /// assert!(items.is_same_list(&items.clone()));
+    /// assert!(!items.is_same_list(&LayerItems::default()));
+    /// ```
+    pub fn is_same_list(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::ops::Deref for LayerItems {
+    type Target = Vec<SceneItem>;
+
+    fn deref(&self) -> &Vec<SceneItem> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for LayerItems {
+    fn deref_mut(&mut self) -> &mut Vec<SceneItem> {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl std::fmt::Debug for LayerItems {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl PartialEq for LayerItems {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl From<Vec<SceneItem>> for LayerItems {
+    fn from(items: Vec<SceneItem>) -> Self {
+        Self(Arc::new(items))
+    }
+}
+
+impl FromIterator<SceneItem> for LayerItems {
+    fn from_iter<I: IntoIterator<Item = SceneItem>>(items: I) -> Self {
+        Self::from(items.into_iter().collect::<Vec<_>>())
+    }
+}
+
+impl IntoIterator for LayerItems {
+    type Item = SceneItem;
+    type IntoIter = std::vec::IntoIter<SceneItem>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        Arc::unwrap_or_clone(self.0).into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a LayerItems {
+    type Item = &'a SceneItem;
+    type IntoIter = std::slice::Iter<'a, SceneItem>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut LayerItems {
+    type Item = &'a mut SceneItem;
+    type IntoIter = std::slice::IterMut<'a, SceneItem>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        Arc::make_mut(&mut self.0).iter_mut()
+    }
+}
+
 /// A layer groups draw items sharing clip, opacity, and transform state.
 ///
 /// Items live in the layer's local coordinate space. `transform` maps local
@@ -1057,7 +1413,7 @@ pub struct Layer {
     /// Transform mapping local coordinates into the parent layer's space.
     pub transform: Affine,
     /// Draw items in painter order.
-    pub items: Vec<SceneItem>,
+    pub items: LayerItems,
 }
 
 impl Layer {
@@ -1075,7 +1431,7 @@ impl Layer {
             clips: Vec::new(),
             opacity: 1.0,
             transform: Affine::IDENTITY,
-            items: Vec::new(),
+            items: LayerItems::default(),
         }
     }
 }
@@ -1164,6 +1520,52 @@ mod tests {
     use super::*;
     use crate::geom::Size;
     use std::rc::Rc;
+
+    fn two_glyphs() -> Glyphs {
+        [(1, 0.0), (2, 8.0)]
+            .into_iter()
+            .map(|(glyph_id, x)| PositionedGlyph {
+                glyph_id,
+                x,
+                y: 10.0,
+                advance: 8.0,
+                cluster: 0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn moved_glyphs_share_the_list_and_read_at_their_place() {
+        let shaped = two_glyphs();
+        let mut moved = shaped.clone();
+        moved.translate(Point::new(3.0, 4.0));
+        moved.translate(Point::new(1.0, 0.0));
+        assert!(Arc::ptr_eq(&shaped.list, &moved.list));
+        assert!(!shaped.is_same_list(&moved));
+        assert_eq!(shaped.first().unwrap().x, 0.0);
+
+        let places = |glyphs: Vec<PositionedGlyph>| -> Vec<_> {
+            glyphs.iter().map(|glyph| (glyph.x, glyph.y)).collect()
+        };
+        let expected = vec![(4.0, 14.0), (12.0, 14.0)];
+        assert_eq!(places(moved.iter().collect()), expected);
+        assert_eq!(places(moved.clone().into_iter().collect()), expected);
+        assert_eq!(moved.last(), moved.iter().next_back());
+        assert_eq!(moved.iter().len(), 2);
+        assert_eq!(moved.get(2), None);
+    }
+
+    #[test]
+    fn glyphs_compare_by_place_and_not_by_storage() {
+        let shaped = two_glyphs();
+        let mut moved = shaped.clone();
+        moved.translate(Point::new(4.0, 0.0));
+        assert_ne!(shaped, moved);
+        let baked: Glyphs = moved.iter().collect();
+        assert_eq!(baked, moved);
+        assert!(!baked.is_same_list(&moved));
+        assert_eq!(format!("{baked:?}"), format!("{moved:?}"));
+    }
 
     #[test]
     fn image_load_state_tracks_transitions() {
@@ -1419,5 +1821,24 @@ mod tests {
         let c = EncodedImage::new(vec![1_u8, 2, 4]);
         assert_eq!(a.id(), b.id());
         assert_ne!(a.id(), c.id());
+    }
+
+    #[test]
+    fn opaque_flag_is_set_by_the_constructor() {
+        let plain = Image::new(1, 1, vec![255; 4]);
+        let opaque = Image::new_opaque(1, 1, vec![255; 4]);
+        assert!(!plain.is_opaque());
+        assert!(opaque.is_opaque());
+    }
+
+    #[test]
+    fn image_equality_ignores_the_opaque_flag() {
+        let plain = Image::new(2, 2, vec![1, 2, 3, 4]);
+        let opaque = Image::new_opaque(2, 2, vec![1, 2, 3, 4]);
+        assert_eq!(plain, opaque);
+        let different = Image::new_opaque(2, 2, vec![1, 2, 3, 5]);
+        assert_ne!(plain, different);
+        let different_size = Image::new_opaque(1, 4, vec![1, 2, 3, 4]);
+        assert_ne!(plain, different_size);
     }
 }

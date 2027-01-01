@@ -8,7 +8,8 @@
 //!   Escape closes, and the trigger points at the content through
 //!   `aria-describedby`
 //! - Pointer: opens after the configured delay on hover; leaving closes
-//!   immediately, and pressing the trigger closes it and keeps it closed
+//!   immediately, also when the trigger moves away from a resting pointer, and
+//!   pressing the trigger closes it and keeps it closed
 //!   until the pointer leaves and returns
 //! - Shared delay: after one tooltip closes, another tooltip in the same
 //!   provider opens without delay for the length of the skip window
@@ -841,9 +842,9 @@ pub fn Trigger(props: TriggerProps) -> impl View {
                     let context = context.clone();
                     let suppressed = Rc::clone(&suppressed);
                     move |cx| {
-                        if !matches!(cx.input(), InputEvent::Pointer(_)) {
-                            return;
-                        }
+                        // Unlike an enter, a synthetic leave counts: when the
+                        // trigger scrolls or moves away from a resting pointer,
+                        // no pointer leave follows later.
                         suppressed.set(false);
                         close_now(
                             &context.set_open,
@@ -873,14 +874,21 @@ pub fn Trigger(props: TriggerProps) -> impl View {
                 })
                 .on(Event::Focus, {
                     let context = context.clone();
-                    let suppressed = Rc::clone(&suppressed);
                     move |cx| {
-                        // Tab focus arrives with a synthetic window event, a
-                        // pointer press with a pointer event. Keyboard focus
-                        // always opens; a pointer press focuses without
-                        // reopening what the press just closed.
-                        let keyboard = !matches!(cx.input(), InputEvent::Pointer(_));
-                        if !keyboard && suppressed.get() {
+                        // Only keyboard and assistive technology focus open.
+                        // Pointer focus does not, neither on the press nor when
+                        // it is restored after an overlay closes or the window
+                        // regains focus.
+                        let opens = match cx.input() {
+                            InputEvent::Pointer(_) => false,
+                            InputEvent::Access(_) => true,
+                            _ => context
+                                .tree
+                                .borrow()
+                                .as_ref()
+                                .is_some_and(TreeHandle::is_focus_visible),
+                        };
+                        if !opens {
                             return;
                         }
                         request_open(
@@ -888,7 +896,7 @@ pub fn Trigger(props: TriggerProps) -> impl View {
                             &context.set_open,
                             &context.provider,
                             &context.pending,
-                            keyboard,
+                            true,
                             cx,
                         );
                     }

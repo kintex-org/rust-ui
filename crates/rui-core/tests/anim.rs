@@ -827,6 +827,81 @@ fn idle_after_animation_completes() {
     assert!(!tree.has_pending_animations());
 }
 
+#[test]
+fn frame_changed_separates_state_work_from_animation_frames() {
+    let mut tree = UiTree::new();
+    let mut layout = CountingLayout::default();
+    let mut text = StubText;
+    let start = t0();
+    let faded = signal(false);
+    tree.mount_view(
+        div()
+            .class(cls("transition-opacity duration-100"))
+            .class_if(faded, cls("opacity-0")),
+    );
+
+    assert!(frame_at(&mut tree, &mut layout, &mut text, start).changed);
+    assert!(!frame_at(&mut tree, &mut layout, &mut text, start).changed);
+    faded.set(true);
+    let trigger = frame_at(&mut tree, &mut layout, &mut text, start + ms(16));
+    assert!(trigger.changed, "the style change is real work");
+    assert!(
+        tree.needs_hidden_frame(),
+        "a finite transition stays pending"
+    );
+    let sampling = frame_at(&mut tree, &mut layout, &mut text, start + ms(32));
+    assert!(!sampling.changed, "animation sampling is not real work");
+    assert!(tree.needs_hidden_frame());
+    let final_frame = frame_at(&mut tree, &mut layout, &mut text, start + ms(200));
+    assert!(!final_frame.changed);
+    assert!(!tree.needs_hidden_frame(), "the finite transition settled");
+
+    let mut spinner = UiTree::new();
+    spinner.mount_view(div().class(cls("animate-spin")));
+    assert!(frame_at(&mut spinner, &mut layout, &mut text, start).changed);
+    let spin = frame_at(&mut spinner, &mut layout, &mut text, start + ms(16));
+    assert!(!spin.changed);
+    assert!(spinner.needs_frame());
+    assert!(
+        !spinner.needs_hidden_frame(),
+        "infinite animations stay excluded"
+    );
+    spinner.handle().request_frame();
+    let bare = frame_at(&mut spinner, &mut layout, &mut text, start + ms(32));
+    assert!(!bare.changed, "a bare redraw request is not a tree change");
+}
+
+#[test]
+fn hidden_finite_delay_waits_for_activation() {
+    let mut tree = UiTree::new();
+    let mut layout = CountingLayout::default();
+    let mut text = StubText;
+    let start = t0();
+    let faded = signal(false);
+    tree.mount_view(
+        div()
+            .class(cls("transition-opacity duration-100 delay-100"))
+            .class_if(faded, cls("opacity-0")),
+    );
+    frame_at(&mut tree, &mut layout, &mut text, start);
+
+    faded.set(true);
+    let trigger = frame_at(&mut tree, &mut layout, &mut text, start + ms(16));
+    assert!(trigger.changed);
+    assert!(!tree.needs_frame(), "visible delay keeps its existing idle");
+    assert!(
+        !tree.needs_hidden_frame(),
+        "hidden delay waits for the wakeup instead of painting at 4 Hz"
+    );
+
+    let active = frame_at(&mut tree, &mut layout, &mut text, start + ms(116));
+    assert!(!active.changed);
+    assert!(tree.needs_hidden_frame(), "activation resumes finite work");
+    let final_frame = frame_at(&mut tree, &mut layout, &mut text, start + ms(216));
+    assert!(!final_frame.changed);
+    assert!(!tree.needs_hidden_frame());
+}
+
 // --- No transition on first frame of a newly mounted node ---
 
 #[test]
@@ -1724,6 +1799,19 @@ fn painted_opacity(tree: &UiTree, output: &FrameOutput, id: NodeId) -> Option<f3
             .map(|layer| layer.opacity)
             .unwrap_or(1.0),
     )
+}
+
+/// Painted rotation angle of `id` in `output`, in degrees: the `atan2` of the
+/// node's own layer transform, wrapped to (-180, 180]. A node drawn without a
+/// layer has the identity transform (0°); `None` when the node no longer
+/// exists.
+fn painted_angle(tree: &UiTree, output: &FrameOutput, id: NodeId) -> Option<f32> {
+    tree.node(id)?;
+    let layer_id = LayerId(id.0.saturating_mul(2));
+    let transform = find_layer(output.scene.layers(), layer_id)
+        .map(|layer| layer.transform)
+        .unwrap_or(rui_core::geom::Affine::IDENTITY);
+    Some(transform.m12.atan2(transform.m11).to_degrees())
 }
 
 // --- Mixed Percent/Px lengths interpolate like CSS calc ---
@@ -3274,4 +3362,722 @@ fn theme_keyframe_overrides_builtin_of_same_name() {
         (opacity - 0.5).abs() < 0.05,
         "override spin must animate opacity to 0.5 at 500ms instead of rotating, got {opacity}"
     );
+}
+
+// ============================================================================
+// Spring easing: closed-form regimes, settling time, velocity carry-over.
+// ============================================================================
+
+use rui_core::events::{Key, KeyEvent, KeyState, MouseButton, PointerEvent, PointerPhase};
+use rui_style::Spring;
+
+/// A spring transition descriptor for the opacity property.
+fn spring_transition(spring: Spring) -> StyleTransition {
+    StyleTransition::new(150.0, 0.0, Easing::Spring(spring))
+        .with_properties(TransitionProperties::OPACITY)
+}
+
+/// Samples the horizontal translation of a transform value.
+fn sample_translate_x(value: &AnimValue) -> f32 {
+    let AnimValue::Transform(transform) = value else {
+        panic!("expected transform, got {value:?}");
+    };
+    transform.translate_x.px
+}
+
+#[test]
+fn spring_basis_starts_at_identity_and_decays() {
+    for spring in [
+        Spring::new(100.0, 2.0, 1.0),  // under-damped
+        Spring::new(100.0, 20.0, 1.0), // critically damped
+        Spring::new(100.0, 40.0, 1.0), // over-damped
+    ] {
+        assert_eq!(spring.basis(0.0), (1.0, 0.0));
+        assert_eq!(spring.basis_velocity(0.0), (0.0, 1.0));
+        let (a, b) = spring.basis(10.0);
+        assert!(
+            a.abs() < 0.01 && b.abs() < 0.01,
+            "spring must decay: {spring:?}"
+        );
+    }
+}
+
+#[test]
+fn spring_regimes_overshoot_only_when_under_damped() {
+    // Under-damped: the basis crosses zero, so the value overshoots its target.
+    let under = Spring::new(100.0, 2.0, 1.0);
+    let overshoots = (1..1000).any(|i| under.basis(i as f32 * 0.001).0 < 0.0);
+    assert!(overshoots, "under-damped spring must overshoot");
+
+    // Critically and over-damped springs released from rest never cross zero.
+    for spring in [Spring::new(100.0, 20.0, 1.0), Spring::new(100.0, 40.0, 1.0)] {
+        for i in 1..1000 {
+            let (a, _) = spring.basis(i as f32 * 0.001);
+            assert!(a > 0.0, "{spring:?} crossed zero at {}ms", i);
+        }
+    }
+}
+
+#[test]
+fn spring_settling_time_scales_and_caps() {
+    let spring = Spring::default();
+    assert_eq!(spring.settling_time(0.0, 0.0), Duration::ZERO);
+    let settled = spring.settling_time(100.0, 0.0);
+    assert!(settled > ms(50) && settled <= Duration::from_secs(10));
+
+    // A stiffer spring with the same damping ratio settles faster.
+    let soft = Spring::new(100.0, 20.0, 1.0).settling_time(100.0, 0.0);
+    let stiff = Spring::new(400.0, 40.0, 1.0).settling_time(100.0, 0.0);
+    assert!(stiff < soft, "stiffer spring must settle faster");
+
+    // A very soft spring hits the 10 s cap instead of running forever.
+    let very_soft = Spring::new(1.0, 0.1, 1.0).settling_time(100.0, 0.0);
+    assert_eq!(very_soft, Duration::from_secs(10));
+}
+
+#[test]
+fn spring_transition_uses_settling_time_not_duration() {
+    let mut anims = NodeAnimations::new();
+    let start = t0();
+    // The style asks for 5 s, but the spring settles much earlier.
+    let tr = StyleTransition::new(5000.0, 0.0, Easing::Spring(Spring::default()))
+        .with_properties(TransitionProperties::OPACITY);
+    anims.set_target(AnimProperty::Opacity, AnimValue::Scalar(1.0), &tr, start);
+    anims.set_target(AnimProperty::Opacity, AnimValue::Scalar(0.0), &tr, start);
+    let expected = Spring::default().settling_time(1.0, 0.0);
+    assert!(
+        expected < Duration::from_secs(5),
+        "test premise: default spring settles within 5 s"
+    );
+    assert_eq!(anims.next_wakeup(start), Some(start + expected));
+    assert!(!anims.is_animating(start + expected));
+}
+
+#[test]
+fn spring_transition_duration_zero_still_disables() {
+    let mut anims = NodeAnimations::new();
+    let start = t0();
+    let tr = StyleTransition::new(0.0, 0.0, Easing::Spring(Spring::default()))
+        .with_properties(TransitionProperties::OPACITY);
+    anims.set_target(AnimProperty::Opacity, AnimValue::Scalar(1.0), &tr, start);
+    anims.set_target(AnimProperty::Opacity, AnimValue::Scalar(0.0), &tr, start);
+    assert!(anims.is_empty(), "duration-0 must disable even a spring");
+}
+
+#[test]
+fn spring_samples_closed_form_and_clamps_opacity() {
+    let start = t0();
+    // Under-damped spring on opacity: the raw solution overshoots past 1,
+    // but the sampled opacity is clamped to [0, 1].
+    let tr = Transition::new(
+        AnimValue::Scalar(0.0),
+        AnimValue::Scalar(1.0),
+        start,
+        ms(150),
+        Duration::ZERO,
+        Easing::Spring(Spring::new(100.0, 2.0, 1.0)),
+    )
+    .with_initial_velocity(AnimValue::Scalar(0.0));
+    let mut max = 0.0_f32;
+    for i in 0..200 {
+        let AnimValue::Scalar(v) = tr.sample(start + ms(i)) else {
+            panic!("expected scalar");
+        };
+        assert!((0.0..=1.0).contains(&v), "opacity out of range: {v}");
+        max = max.max(v);
+    }
+    assert!(max > 0.9, "spring must approach its target, got max {max}");
+    assert_eq!(tr.sample(start + ms(10_000)), AnimValue::Scalar(1.0));
+}
+
+#[test]
+fn spring_transform_overshoots_without_clamping() {
+    let start = t0();
+    let from = AnimValue::Transform(AnimTransform::IDENTITY);
+    let to = AnimValue::Transform(AnimTransform {
+        translate_x: CalcLength::px(100.0),
+        ..AnimTransform::IDENTITY
+    });
+    let tr = Transition::new(
+        from,
+        to,
+        start,
+        ms(150),
+        Duration::ZERO,
+        Easing::Spring(Spring::new(100.0, 2.0, 1.0)),
+    )
+    .with_initial_velocity(AnimValue::Transform(AnimTransform {
+        translate_x: CalcLength::ZERO,
+        translate_y: CalcLength::ZERO,
+        scale_x: 0.0,
+        scale_y: 0.0,
+        rotate_deg: 0.0,
+    }));
+    let mut max = 0.0_f32;
+    for i in 0..200 {
+        max = max.max(sample_translate_x(&tr.sample(start + ms(i))));
+    }
+    assert!(
+        max > 100.0,
+        "under-damped spring must overshoot the 100px target, got max {max}"
+    );
+}
+
+#[test]
+fn spring_retarget_keeps_value_and_velocity_continuous() {
+    let start = t0();
+    let from = AnimValue::Transform(AnimTransform::IDENTITY);
+    let to = AnimValue::Transform(AnimTransform {
+        translate_x: CalcLength::px(100.0),
+        ..AnimTransform::IDENTITY
+    });
+    let back = AnimValue::Transform(AnimTransform::IDENTITY);
+    let spring = Easing::Spring(Spring::default());
+    let mut tr = Transition::new(from, to, start, ms(150), Duration::ZERO, spring)
+        .with_initial_velocity(AnimValue::Transform(AnimTransform {
+            translate_x: CalcLength::ZERO,
+            translate_y: CalcLength::ZERO,
+            scale_x: 0.0,
+            scale_y: 0.0,
+            rotate_deg: 0.0,
+        }));
+
+    // Retarget mid-flight while the spring moves fast.
+    let mid = start + ms(120);
+    let value_before = sample_translate_x(&tr.sample(mid));
+    let velocity_before = sample_translate_x(&tr.velocity_at(mid));
+    assert!(
+        velocity_before.abs() > 1.0,
+        "test premise: spring is moving"
+    );
+
+    tr.retarget(back, mid, ms(150), Duration::ZERO, spring);
+
+    // Value is continuous exactly at the retarget point.
+    assert_eq!(sample_translate_x(&tr.sample(mid)), value_before);
+    // Velocity carries over: the new spring starts with the old speed.
+    let velocity_after = sample_translate_x(&tr.velocity_at(mid + ms(1)));
+    assert!(
+        (velocity_after - velocity_before).abs() <= 0.1 * velocity_before.abs() + 1.0,
+        "velocity must carry over: before {velocity_before}, after {velocity_after}"
+    );
+}
+
+#[test]
+fn spring_retarget_carries_velocity_from_curve_transition() {
+    let start = t0();
+    let from = AnimValue::Transform(AnimTransform::IDENTITY);
+    let to = AnimValue::Transform(AnimTransform {
+        translate_x: CalcLength::px(100.0),
+        ..AnimTransform::IDENTITY
+    });
+    // A linear 0 -> 100 px over 200 ms moves at exactly 500 px/s.
+    let mut tr = Transition::new(from, to, start, ms(200), Duration::ZERO, Easing::Linear);
+    let mid = start + ms(100);
+    assert_eq!(sample_translate_x(&tr.sample(mid)), 50.0);
+
+    // Retarget to a spring: the 500 px/s carry over, so one millisecond
+    // later the value has moved ~0.5 px instead of restarting from rest.
+    tr.retarget(
+        AnimValue::Transform(AnimTransform::IDENTITY),
+        mid,
+        ms(150),
+        Duration::ZERO,
+        Easing::Spring(Spring::default()),
+    );
+    let stepped = sample_translate_x(&tr.sample(mid + ms(1))) - sample_translate_x(&tr.sample(mid));
+    assert!(
+        (stepped - 0.5).abs() < 0.15,
+        "carried velocity must move ~0.5px in 1ms, got {stepped}"
+    );
+}
+
+#[test]
+fn spring_retarget_with_delay_starts_from_rest() {
+    let start = t0();
+    let from = AnimValue::Transform(AnimTransform::IDENTITY);
+    let to = AnimValue::Transform(AnimTransform {
+        translate_x: CalcLength::px(100.0),
+        ..AnimTransform::IDENTITY
+    });
+    let mut tr = Transition::new(from, to, start, ms(200), Duration::ZERO, Easing::Linear);
+    let mid = start + ms(100);
+    // Spring with a delay: no velocity carry-over, and the delay holds.
+    tr.retarget(
+        AnimValue::Transform(AnimTransform::IDENTITY),
+        mid,
+        ms(150),
+        ms(50),
+        Easing::Spring(Spring::default()),
+    );
+    assert_eq!(sample_translate_x(&tr.sample(mid + ms(25))), 50.0);
+    let stepped =
+        sample_translate_x(&tr.sample(mid + ms(51))) - sample_translate_x(&tr.sample(mid + ms(50)));
+    assert!(
+        stepped.abs() < 0.15,
+        "delayed spring must start from rest, moved {stepped}px in 1ms"
+    );
+}
+
+#[test]
+fn spring_node_animations_retarget_keeps_value_continuous() {
+    let mut anims = NodeAnimations::new();
+    let start = t0();
+    let tr = spring_transition(Spring::default());
+    anims.set_target(AnimProperty::Opacity, AnimValue::Scalar(1.0), &tr, start);
+    anims.set_target(AnimProperty::Opacity, AnimValue::Scalar(0.0), &tr, start);
+    anims.sample(start + ms(100), false);
+    let AnimValue::Scalar(before) = anims.sampled(AnimProperty::Opacity).expect("sampled") else {
+        panic!("expected scalar");
+    };
+    // Reverse mid-flight: no jump at the retarget frame.
+    anims.set_target(
+        AnimProperty::Opacity,
+        AnimValue::Scalar(1.0),
+        &tr,
+        start + ms(100),
+    );
+    anims.sample(start + ms(100), false);
+    let AnimValue::Scalar(after) = anims.sampled(AnimProperty::Opacity).expect("sampled") else {
+        panic!("expected scalar");
+    };
+    assert!(
+        (after - before).abs() < 1e-4,
+        "retarget must not jump: before {before}, after {after}"
+    );
+    // The spring settles and the window rests afterwards.
+    anims.sample(start + ms(10_000), false);
+    assert!(anims.is_empty());
+    assert_eq!(anims.next_wakeup(start + ms(10_000)), None);
+}
+
+// --- Programmatic focus derives the ring from the input modality ---
+
+fn pointer_down(x: f32, y: f32) -> InputEvent {
+    let mut event = PointerEvent::new(PointerPhase::Down, Point::new(x, y));
+    event.button = Some(MouseButton::Left);
+    event.buttons.left = true;
+    InputEvent::Pointer(event)
+}
+
+#[test]
+fn programmatic_focus_follows_pointer_and_keyboard_modality() {
+    let mut tree = UiTree::new();
+    let mut layout = CountingLayout::default();
+    let mut text = StubText;
+    let start = t0();
+
+    let node_ref = rui_core::view::NodeRef::new();
+    tree.mount_view(div().node_ref(node_ref.clone()).class(cls("w-20 h-20")));
+    frame_at(&mut tree, &mut layout, &mut text, start);
+    let node = node_ref.id().expect("node bound");
+
+    // Pointer modality: the programmatic focus request shows no focus ring.
+    tree.handle_event(pointer_down(500.0, 500.0));
+    tree.handle().request_programmatic_focus(node);
+    frame_at(&mut tree, &mut layout, &mut text, start + ms(16));
+    assert_eq!(tree.focus().focused(), Some(node));
+    assert!(
+        !tree.focus().focus_visible(),
+        "pointer modality must not show the focus ring"
+    );
+
+    // Keyboard modality: the same request shows the focus ring.
+    tree.handle_event(InputEvent::Key(KeyEvent::new(
+        Key::Named(rui_core::events::NamedKey::Tab),
+        KeyState::Pressed,
+    )));
+    tree.handle().request_programmatic_focus(node);
+    frame_at(&mut tree, &mut layout, &mut text, start + ms(32));
+    assert_eq!(tree.focus().focused(), Some(node));
+    assert!(
+        tree.focus().focus_visible(),
+        "keyboard modality must show the focus ring"
+    );
+}
+
+// ============================================================================
+// Endless keyframe animations follow one clock shared by the tree.
+// ============================================================================
+
+use rui_core::overlay::Portal;
+use rui_core::view::NodeRef;
+
+/// Asserts that `actual` and `expected` name the same angle modulo 360°.
+fn assert_angle_eq(actual: f32, expected: f32, context: &str) {
+    let diff = (actual - expected).rem_euclid(360.0);
+    let diff = diff.min(360.0 - diff);
+    assert!(
+        diff < 0.5,
+        "{context}: painted angle {actual} differs from {expected} by {diff} degrees"
+    );
+}
+
+/// The angle a 1000 ms linear spin shows `elapsed_ms` into the tree's life.
+fn spin_angle(elapsed_ms: u64) -> f32 {
+    (elapsed_ms % 1000) as f32 * 360.0 / 1000.0
+}
+
+#[test]
+fn remounted_endless_spinner_keeps_the_tree_clock_phase() {
+    let mut tree = UiTree::new();
+    let mut layout = CountingLayout::default();
+    let mut text = StubText;
+    let start = t0();
+
+    // A dynamic child rebuilds whenever its data changes, remounting the
+    // spinner as a fresh node.
+    let version = signal(0_u32);
+    let spinner_ref = NodeRef::new();
+    let spinner = spinner_ref.clone();
+    tree.mount_view(div().child(move || {
+        let _ = version.get();
+        div().class(cls("animate-spin")).node_ref(spinner.clone())
+    }));
+
+    let output = frame_at(&mut tree, &mut layout, &mut text, start);
+    let first = spinner_ref.id().expect("first spinner mounted");
+    assert_angle_eq(
+        painted_angle(&tree, &output, first).expect("first spinner painted"),
+        0.0,
+        "mount frame",
+    );
+
+    // Rebuild 1370 ms into the tree's life: 370 ms into the 1000 ms cycle,
+    // so the remounted spinner must show 133.2 degrees, not restart at 0.
+    version.set(1);
+    let output = frame_at(&mut tree, &mut layout, &mut text, start + ms(1370));
+    let second = spinner_ref.id().expect("rebuilt spinner mounted");
+    assert_ne!(first, second, "the dynamic child must remount the spinner");
+    assert_angle_eq(
+        painted_angle(&tree, &output, second).expect("rebuilt spinner painted"),
+        spin_angle(1370),
+        "remount frame",
+    );
+
+    // One frame later the phase has advanced with the clock.
+    let output = frame_at(&mut tree, &mut layout, &mut text, start + ms(1386));
+    assert_angle_eq(
+        painted_angle(&tree, &output, second).expect("spinner painted"),
+        spin_angle(1386),
+        "frame after remount",
+    );
+}
+
+#[test]
+fn spinners_mounted_at_different_times_show_the_same_angle() {
+    let mut tree = UiTree::new();
+    let mut layout = CountingLayout::default();
+    let mut text = StubText;
+    let start = t0();
+
+    let show_second = signal(false);
+    let first_ref = NodeRef::new();
+    let second_ref = NodeRef::new();
+    let second = second_ref.clone();
+    tree.mount_view(
+        div()
+            .child(div().class(cls("animate-spin")).node_ref(first_ref.clone()))
+            .child(Show::new(
+                show_second,
+                move || div().class(cls("animate-spin")).node_ref(second.clone()),
+                div,
+            )),
+    );
+
+    let _ = frame_at(&mut tree, &mut layout, &mut text, start);
+    let first = first_ref.id().expect("first spinner mounted");
+
+    // Mount the second spinner 500 ms into the tree's life.
+    show_second.set(true);
+    let _ = frame_at(&mut tree, &mut layout, &mut text, start + ms(500));
+    let second_id = second_ref.id().expect("second spinner mounted");
+
+    // At 1370 ms both must show the tree clock's phase: 133.2 degrees.
+    let output = frame_at(&mut tree, &mut layout, &mut text, start + ms(1370));
+    let first_angle = painted_angle(&tree, &output, first).expect("first spinner painted");
+    let second_angle = painted_angle(&tree, &output, second_id).expect("second spinner painted");
+    assert_angle_eq(first_angle, spin_angle(1370), "first spinner");
+    assert_angle_eq(second_angle, spin_angle(1370), "second spinner");
+    assert_angle_eq(first_angle, second_angle, "both spinners");
+}
+
+#[test]
+fn portal_spinner_shares_the_page_clock() {
+    let mut tree = UiTree::new();
+    let mut layout = CountingLayout::default();
+    let mut text = StubText;
+    let start = t0();
+
+    let show_portal = signal(false);
+    let page_ref = NodeRef::new();
+    let portal_ref = NodeRef::new();
+    let portal_spinner = portal_ref.clone();
+    tree.mount_view(
+        div()
+            .child(div().class(cls("animate-spin")).node_ref(page_ref.clone()))
+            .child(Show::new(
+                show_portal,
+                move || {
+                    Portal::new().child(
+                        div()
+                            .class(cls("animate-spin"))
+                            .node_ref(portal_spinner.clone()),
+                    )
+                },
+                div,
+            )),
+    );
+
+    let _ = frame_at(&mut tree, &mut layout, &mut text, start);
+    let page = page_ref.id().expect("page spinner mounted");
+
+    // Mount a portal with its own spinner 500 ms into the tree's life. The
+    // overlay root is first framed now, but shares the tree's clock.
+    show_portal.set(true);
+    let _ = frame_at(&mut tree, &mut layout, &mut text, start + ms(500));
+    let portal = portal_ref.id().expect("portal spinner mounted");
+
+    let output = frame_at(&mut tree, &mut layout, &mut text, start + ms(1370));
+    let page_angle = painted_angle(&tree, &output, page).expect("page spinner painted");
+    let portal_angle = painted_angle(&tree, &output, portal).expect("portal spinner painted");
+    assert_angle_eq(page_angle, spin_angle(1370), "page spinner");
+    assert_angle_eq(portal_angle, spin_angle(1370), "portal spinner");
+    assert_angle_eq(page_angle, portal_angle, "page and portal spinners");
+}
+
+#[test]
+fn hidden_then_shown_spinner_rejoins_the_tree_clock() {
+    let mut tree = UiTree::new();
+    let mut layout = CountingLayout::default();
+    let mut text = StubText;
+    let start = t0();
+
+    let hidden = signal(false);
+    let spinner_ref = NodeRef::new();
+    tree.mount_view(
+        div()
+            .class(cls("animate-spin"))
+            .class_if(hidden, cls("hidden"))
+            .node_ref(spinner_ref.clone()),
+    );
+
+    let _ = frame_at(&mut tree, &mut layout, &mut text, start);
+    let spinner = spinner_ref.id().expect("spinner mounted");
+    let output = frame_at(&mut tree, &mut layout, &mut text, start + ms(370));
+    assert_angle_eq(
+        painted_angle(&tree, &output, spinner).expect("spinner painted"),
+        spin_angle(370),
+        "before hiding",
+    );
+
+    // Hidden: display:none clears the animation, nothing rotates.
+    hidden.set(true);
+    let output = frame_at(&mut tree, &mut layout, &mut text, start + ms(500));
+    assert_angle_eq(
+        painted_angle(&tree, &output, spinner).expect("hidden spinner painted"),
+        0.0,
+        "while hidden",
+    );
+
+    // Shown again at 870 ms: back in step with the tree clock (313.2
+    // degrees), not restarted at 0.
+    hidden.set(false);
+    let output = frame_at(&mut tree, &mut layout, &mut text, start + ms(870));
+    assert_angle_eq(
+        painted_angle(&tree, &output, spinner).expect("shown spinner painted"),
+        spin_angle(870),
+        "after showing again",
+    );
+}
+
+#[test]
+fn reduced_motion_spinner_rejoins_the_tree_clock_when_reenabled() {
+    let mut tree = UiTree::new();
+    let mut layout = CountingLayout::default();
+    let mut text = StubText;
+    let start = t0();
+
+    let spinner_ref = NodeRef::new();
+    tree.mount_view(
+        div()
+            .class(cls("animate-spin"))
+            .node_ref(spinner_ref.clone()),
+    );
+
+    let _ = frame_at(&mut tree, &mut layout, &mut text, start);
+    let spinner = spinner_ref.id().expect("spinner mounted");
+    let output = frame_at(&mut tree, &mut layout, &mut text, start + ms(370));
+    assert_angle_eq(
+        painted_angle(&tree, &output, spinner).expect("spinner painted"),
+        spin_angle(370),
+        "before reduced motion",
+    );
+
+    // Reduced motion: animations clear, nothing rotates.
+    tree.set_reduced_motion(true);
+    let output = frame_at(&mut tree, &mut layout, &mut text, start + ms(500));
+    assert_angle_eq(
+        painted_angle(&tree, &output, spinner).expect("spinner painted"),
+        0.0,
+        "while reduced motion is on",
+    );
+
+    // Re-enabled at 870 ms: back in step with the tree clock, not restarted.
+    tree.set_reduced_motion(false);
+    let output = frame_at(&mut tree, &mut layout, &mut text, start + ms(870));
+    assert_angle_eq(
+        painted_angle(&tree, &output, spinner).expect("spinner painted"),
+        spin_angle(870),
+        "after reduced motion is switched off",
+    );
+}
+
+#[test]
+fn late_mounted_finite_animation_starts_at_its_first_keyframe() {
+    let mut tree = UiTree::new();
+    let mut layout = CountingLayout::default();
+    let mut text = StubText;
+    let start = t0();
+
+    // animate-fade-in runs 150 ms once; mounted late it must still start at
+    // opacity 0 instead of joining the tree clock mid-fade.
+    let show = signal(false);
+    let fade_ref = NodeRef::new();
+    let fade = fade_ref.clone();
+    tree.mount_view(div().child(Show::new(
+        show,
+        move || div().class(cls("animate-fade-in")).node_ref(fade.clone()),
+        div,
+    )));
+
+    let _ = frame_at(&mut tree, &mut layout, &mut text, start);
+
+    // Mount the fading node 500 ms into the tree's life.
+    show.set(true);
+    let output = frame_at(&mut tree, &mut layout, &mut text, start + ms(500));
+    let fade_id = fade_ref.id().expect("fade-in node mounted");
+    assert_eq!(
+        painted_opacity(&tree, &output, fade_id),
+        Some(0.0),
+        "a finite animation mounted late must start at its first keyframe"
+    );
+
+    // It then plays from its own mount: halfway through at 575 ms.
+    let output = frame_at(&mut tree, &mut layout, &mut text, start + ms(575));
+    let opacity = painted_opacity(&tree, &output, fade_id).expect("fade-in node painted");
+    assert!(
+        opacity > 0.0 && opacity < 1.0,
+        "the finite animation must progress from its own start, got opacity {opacity}"
+    );
+
+    // After its 150 ms it is done and the computed style shows again.
+    let output = frame_at(&mut tree, &mut layout, &mut text, start + ms(700));
+    assert_eq!(
+        painted_opacity(&tree, &output, fade_id),
+        Some(1.0),
+        "fill mode none must restore the computed style after the end"
+    );
+}
+
+#[test]
+fn late_mounted_endless_animation_with_delay_keeps_its_own_start() {
+    let theme = theme_with_token(
+        "spin-late",
+        Animation {
+            name: "spin",
+            duration_ms: 1000.0,
+            delay_ms: 200.0,
+            easing: Easing::Linear,
+            iterations: f32::INFINITY,
+        },
+    );
+    let spin_late = cls_with(&theme, "animate-spin-late");
+    let mut tree = UiTree::new();
+    let mut layout = CountingLayout::default();
+    let mut text = StubText;
+    let start = t0();
+
+    let show = signal(false);
+    let spinner_ref = NodeRef::new();
+    let spinner = spinner_ref.clone();
+    tree.mount_view(div().child(Show::new(
+        show,
+        move || div().class(spin_late.clone()).node_ref(spinner.clone()),
+        div,
+    )));
+
+    let _ = frame_at(&mut tree, &mut layout, &mut text, start);
+
+    // Mount the delayed spinner at m = 500 ms. An animation with a delay
+    // keeps its own start: it waits out the delay from the mount.
+    let mount = start + ms(500);
+    show.set(true);
+    let output = frame_at(&mut tree, &mut layout, &mut text, mount);
+    let spinner_id = spinner_ref.id().expect("delayed spinner mounted");
+    assert_angle_eq(
+        painted_angle(&tree, &output, spinner_id).expect("spinner painted"),
+        0.0,
+        "during the delay",
+    );
+    assert_eq!(
+        output.next_wakeup,
+        Some(mount + ms(200)),
+        "the wakeup must be the delay end measured from the mount"
+    );
+
+    // At the delay end the animation starts at its first keyframe (0 degrees).
+    let output = frame_at(&mut tree, &mut layout, &mut text, mount + ms(200));
+    assert_angle_eq(
+        painted_angle(&tree, &output, spinner_id).expect("spinner painted"),
+        0.0,
+        "at the delay end",
+    );
+
+    // 370 ms into the first cycle: 133.2 degrees from its own start.
+    let output = frame_at(&mut tree, &mut layout, &mut text, mount + ms(570));
+    assert_angle_eq(
+        painted_angle(&tree, &output, spinner_id).expect("spinner painted"),
+        spin_angle(370),
+        "after the delay",
+    );
+}
+
+#[test]
+fn late_mounted_endless_animation_with_zero_duration_does_not_panic() {
+    let theme = theme_with_token(
+        "spin-zero",
+        Animation {
+            name: "spin",
+            duration_ms: 0.0,
+            delay_ms: 0.0,
+            easing: Easing::Linear,
+            iterations: f32::INFINITY,
+        },
+    );
+    let spin_zero = cls_with(&theme, "animate-spin-zero");
+    let mut tree = UiTree::new();
+    let mut layout = CountingLayout::default();
+    let mut text = StubText;
+    let start = t0();
+
+    let show = signal(false);
+    let spinner_ref = NodeRef::new();
+    let spinner = spinner_ref.clone();
+    tree.mount_view(div().child(Show::new(
+        show,
+        move || div().class(spin_zero.clone()).node_ref(spinner.clone()),
+        div,
+    )));
+
+    let _ = frame_at(&mut tree, &mut layout, &mut text, start);
+
+    // A zero duration must not panic in the cycle remainder; the animation
+    // simply shows its last keyframe.
+    show.set(true);
+    let output = frame_at(&mut tree, &mut layout, &mut text, start + ms(500));
+    let spinner_id = spinner_ref.id().expect("zero-duration spinner mounted");
+    let _ = painted_angle(&tree, &output, spinner_id);
+    let _ = frame_at(&mut tree, &mut layout, &mut text, start + ms(1370));
+    assert!(tree.node(spinner_id).is_some());
 }

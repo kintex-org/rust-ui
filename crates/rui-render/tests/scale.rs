@@ -1,5 +1,5 @@
-//! Pixel and raster-request tests for quantized supersampling of scaled
-//! layers. Scaled layers render offscreen at a fixed step (1, 1.5, 2, 3, 4)
+//! Pixel and raster-request tests for quantized rasterization of scaled
+//! layers. Scaled layers render offscreen at fixed steps above and below one
 //! so the composite downscales instead of upscaling; within one step the
 //! rasterization scale stays constant and nothing re-rasters.
 //!
@@ -45,7 +45,8 @@ fn glyph_run(glyph_id: u32, x: f32, y: f32) -> SceneItem {
             y,
             advance: 8.0,
             cluster: 0,
-        }],
+        }]
+        .into(),
     })
 }
 
@@ -53,8 +54,19 @@ fn glyph_run(glyph_id: u32, x: f32, y: f32) -> SceneItem {
 fn scaled_glyph_scene(factor: f32) -> rui_core::scene::Scene {
     let mut child = Layer::new(LayerId(2));
     child.transform = Affine::scale(factor, factor);
-    child.items = vec![glyph_run(1, 4.0, 8.0)];
+    child.items = vec![glyph_run(1, 4.0, 8.0)].into();
     scene(vec![SceneItem::Layer(child)])
+}
+
+/// Scene with two nested scaled layers holding one glyph.
+fn nested_scaled_glyph_scene(parent_factor: f32, child_factor: f32) -> rui_core::scene::Scene {
+    let mut child = Layer::new(LayerId(2));
+    child.transform = Affine::scale(child_factor, child_factor);
+    child.items = vec![glyph_run(1, 4.0, 8.0)].into();
+    let mut parent = Layer::new(LayerId(3));
+    parent.transform = Affine::scale(parent_factor, parent_factor);
+    parent.items = vec![SceneItem::Layer(child)].into();
+    scene(vec![SceneItem::Layer(parent)])
 }
 
 #[test]
@@ -157,11 +169,7 @@ fn scaled_layer_stripes_stay_sharp_while_upscaled_images_blur() {
             data.extend_from_slice(&[v, v, v, 255]);
         }
     }
-    let stripes = Image {
-        width: 50,
-        height: 25,
-        data,
-    };
+    let stripes = Image::new(50, 25, data);
     let mut blurry = Layer::new(LayerId(3));
     blurry.transform = Affine::new(2.0, 0.0, 0.0, 2.0, 220.0, 0.0);
     blurry.items = vec![SceneItem::Image(ImagePrimitive {
@@ -170,7 +178,8 @@ fn scaled_layer_stripes_stay_sharp_while_upscaled_images_blur() {
         source: ImageSource::Rgba(Arc::new(stripes)),
         fit: ObjectFit::Fill,
         tint: None,
-    })];
+    })]
+    .into();
 
     let image = expect_ok(renderer.capture(
         &scene(vec![SceneItem::Layer(sharp), SceneItem::Layer(blurry)]),
@@ -194,5 +203,103 @@ fn scaled_layer_stripes_stay_sharp_while_upscaled_images_blur() {
     assert!(
         sharp_delta > blurry_delta + 64,
         "the scaled layer is measurably sharper than the upscaled image: {sharp_delta} vs {blurry_delta}"
+    );
+}
+
+#[test]
+fn down_scaled_layer_rasterizes_glyphs_below_one() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let mut text = DummyText::new().with_glyph(1, grayscale_glyph(2, 2, 255, 1, 1));
+
+    let _ = expect_ok(renderer.capture(
+        &scaled_glyph_scene(0.1),
+        Size::new(64.0, 64.0),
+        2.0,
+        &mut text,
+    ));
+
+    assert_eq!(text.requests.len(), 1, "one raster request");
+    assert_eq!(
+        text.requests[0].size_px, 2.5,
+        "window scale 2 times the quantized layer step 0.125"
+    );
+
+    let _ = expect_ok(renderer.capture(
+        &scaled_glyph_scene(0.12),
+        Size::new(64.0, 64.0),
+        2.0,
+        &mut text,
+    ));
+    assert_eq!(
+        text.requests.len(),
+        1,
+        "scales within the 0.125 step share their glyph raster"
+    );
+
+    let _ = expect_ok(renderer.capture(
+        &scaled_glyph_scene(0.13),
+        Size::new(64.0, 64.0),
+        2.0,
+        &mut text,
+    ));
+    assert_eq!(text.requests.len(), 2, "crossing a step re-rasters once");
+    assert_eq!(text.requests[1].size_px, 5.0, "the next step is 0.25");
+}
+
+#[test]
+fn nested_scaled_glyph_bounds_use_the_child_raster_scale() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let mut text = DummyText::new().with_glyph(1, grayscale_glyph(2, 2, 255, 1, 1));
+
+    let image = expect_ok(renderer.capture(
+        &nested_scaled_glyph_scene(2.0, 2.0),
+        Size::new(128.0, 128.0),
+        1.0,
+        &mut text,
+    ));
+
+    assert!(
+        text.requests.iter().any(|request| request.size_px == 40.0),
+        "the nested glyph uses both quantized scales: {:?}",
+        text.requests
+    );
+    assert!(
+        (0..image.width).any(|x| (0..image.height).any(|y| {
+            let p = pixel(&image, x, y);
+            p[2] > 200 && p[0] < 60 && p[3] > 200
+        })),
+        "nested scaled text is not cropped out of its parent bounds"
+    );
+}
+
+#[test]
+fn counter_scaled_child_is_not_limited_to_the_old_step_cap() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let mut text = DummyText::new().with_glyph(1, grayscale_glyph(2, 2, 255, 1, 1));
+
+    let image = expect_ok(renderer.capture(
+        &nested_scaled_glyph_scene(0.1, 10.0),
+        Size::new(64.0, 64.0),
+        1.0,
+        &mut text,
+    ));
+
+    assert!(
+        text.requests.iter().any(|request| request.size_px >= 10.0),
+        "the inverse-scaled child retains enough resolution: {:?}",
+        text.requests
+    );
+    assert!(
+        (0..image.width).any(|x| (0..image.height).any(|y| {
+            let p = pixel(&image, x, y);
+            p[2] > 200 && p[0] < 60 && p[3] > 32
+        })),
+        "counter-scaled text remains visible"
     );
 }

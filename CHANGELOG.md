@@ -1,5 +1,72 @@
 # Changelog
 
+## [0.7.1](https://github.com/kintex-org/rust-ui/compare/0.7.0...0.7.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **core:** keep large mounts from costing extra frame time ([#47](https://github.com/kintex-org/rust-ui/issues/47)) ([a6d476d](https://github.com/kintex-org/rust-ui/commit/a6d476def294ce7df484c90829726c20f1cce63e))
+
+## [0.7.0](https://github.com/kintex-org/rust-ui/compare/0.6.0...0.7.0) (2026-12-28)
+
+
+### Features
+
+* **render:** reuse upload memory for streamed opaque images ([#44](https://github.com/kintex-org/rust-ui/issues/44)) ([56ecf51](https://github.com/kintex-org/rust-ui/commit/56ecf51faa269cc8bad7310e3b65775cb5e9f93c))
+
+
+### Performance Improvements
+
+* **core:** cache text shapings and make structure frames incremental ([#46](https://github.com/kintex-org/rust-ui/issues/46)) ([f9a276b](https://github.com/kintex-org/rust-ui/commit/f9a276ba4279595ed81a4b288f033ba94a76fea4))
+
+## [0.6.0](https://github.com/kintex-org/rust-ui/compare/0.5.0...0.6.0) (2026-12-28)
+
+
+### ⚠ BREAKING CHANGES
+
+* **core:** Endless keyframe animations without a delay follow a clock shared by the tree instead of starting at zero on mount as in CSS. A late-mounted animate-ping or animate-bounce can begin mid-cycle.
+
+### Bug Fixes
+
+* **app:** present real changes in occluded windows ([#40](https://github.com/kintex-org/rust-ui/issues/40)) ([9100ae5](https://github.com/kintex-org/rust-ui/commit/9100ae54acad49d1fe6e078c22c38619ffd289c1))
+* **core:** keep endless animations in step across remounts ([#42](https://github.com/kintex-org/rust-ui/issues/42)) ([c574b30](https://github.com/kintex-org/rust-ui/commit/c574b305f991af24b335698609f9002edd80deef))
+
+## [0.5.0](https://github.com/kintex-org/rust-ui/compare/0.4.2...0.5.0) (2026-12-26)
+
+
+### ⚠ BREAKING CHANGES
+
+* Easing has a new Spring variant and Spring moved from rui-core to rui-style (re-exported from rui_core::anim). Exhaustive matches on Easing need a new arm.
+
+### Features
+
+* add layout motion with spring easing, layout transitions, shared elements, and exit animations ([#37](https://github.com/kintex-org/rust-ui/issues/37)) ([9d60b81](https://github.com/kintex-org/rust-ui/commit/9d60b8155dc399efd8cfa952f36ca7ce385c336f))
+
+## [0.4.2](https://github.com/kintex-org/rust-ui/compare/0.4.1...0.4.2) (2026-12-25)
+
+
+### Bug Fixes
+
+* **core:** recompute cursor after hovered node replacement ([#31](https://github.com/kintex-org/rust-ui/issues/31)) ([bc72911](https://github.com/kintex-org/rust-ui/commit/bc7291198fcd4b3c861e152966abbd2c4ee76efc))
+* **primitives:** keep tooltips closed on pointer focus and moves ([#34](https://github.com/kintex-org/rust-ui/issues/34)) ([73f3eb4](https://github.com/kintex-org/rust-ui/commit/73f3eb4a810692de99f9ef1ada7db17331781e31))
+
+
+### Performance Improvements
+
+* reduce CPU usage for small animations in large views ([#35](https://github.com/kintex-org/rust-ui/issues/35)) ([03b3952](https://github.com/kintex-org/rust-ui/commit/03b3952af4d3b90f2f861cc2a5d9f6aeb3fe1e4d))
+
+## [0.4.1](https://github.com/kintex-org/rust-ui/compare/0.4.0...0.4.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* **core:** fire resize, image cache, and pointer click gaps for 0.4.0 ([#27](https://github.com/kintex-org/rust-ui/issues/27)) ([c8dd111](https://github.com/kintex-org/rust-ui/commit/c8dd11135b9892bc8b8432ece785a37ace317c66))
+* **deps:** update dependency better-sqlite3 to v13 ([#11](https://github.com/kintex-org/rust-ui/issues/11)) ([88926f8](https://github.com/kintex-org/rust-ui/commit/88926f8162daa795efa5cd17336d82ce80074517))
+* **deps:** update dependency lucide-vue-next to v1 ([#13](https://github.com/kintex-org/rust-ui/issues/13)) ([faffd9a](https://github.com/kintex-org/rust-ui/commit/faffd9a5b1862640987d3391631594837151b748))
+* **deps:** update dependency vue-router to v5 ([#14](https://github.com/kintex-org/rust-ui/issues/14)) ([3ebabaa](https://github.com/kintex-org/rust-ui/commit/3ebabaa96db10a52fdceecad5ca6608b977f7593))
+* **deps:** update rust crate tray-icon to 0.29 ([#22](https://github.com/kintex-org/rust-ui/issues/22)) ([d2d718e](https://github.com/kintex-org/rust-ui/commit/d2d718edcea581e054256d2335917ee63e4216a9))
+* **render:** rasterize minified layers at reduced scale ([#30](https://github.com/kintex-org/rust-ui/issues/30)) ([5f5601f](https://github.com/kintex-org/rust-ui/commit/5f5601f4d715742f1a108a2526353d76ab309853))
+
 ## [0.4.0](https://github.com/kintex-org/rust-ui/compare/0.3.0...0.4.0) (2026-12-23)
 
 

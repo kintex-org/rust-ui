@@ -51,11 +51,7 @@ fn write_checker_png() -> (std::path::PathBuf, String) {
             data.extend_from_slice(&pixel);
         }
     }
-    let image = Image {
-        width: 64,
-        height: 40,
-        data,
-    };
+    let image = Image::new(64, 40, data);
     let png = rui::render::image_to_png(&image).expect("encode checker png");
     let path = std::env::temp_dir().join(format!(
         "rui_test_golden_checker_{}_{}",

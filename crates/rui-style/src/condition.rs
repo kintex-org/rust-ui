@@ -90,6 +90,10 @@ pub struct States {
     pub disabled: bool,
     /// An ancestor marked as a group is hovered.
     pub group_hover: bool,
+    /// The element is playing its exit animation: it was removed from a
+    /// `For`, `Show`, or `Switch` item whose top element declares `exit:`
+    /// classes, or it sits inside an exiting `Presence`.
+    pub exiting: bool,
 }
 
 /// A style condition that decides when its declarations apply.
@@ -134,6 +138,8 @@ pub enum Condition {
     GroupHover,
     /// `motion-reduce:` prefix.
     MotionReduce,
+    /// `exit:` prefix: applies while the element plays its exit animation.
+    Exiting,
     /// Minimum viewport width in logical pixels, as produced by breakpoint prefixes.
     ///
     /// The parser resolves `md:` to `MinWidth(768.0)` using the theme's breakpoint
@@ -196,6 +202,7 @@ impl Condition {
             Self::Dark => cx.dark,
             Self::GroupHover => cx.states.group_hover,
             Self::MotionReduce => cx.reduced_motion,
+            Self::Exiting => cx.states.exiting,
             Self::MinWidth(min_width) => cx.window_width >= *min_width,
             Self::Data { key, value } => cx.attribute(key) == Some(*value),
             Self::All(conditions) => conditions.iter().all(|c| c.matches(cx)),

@@ -593,10 +593,21 @@ fn momentum_scroll_releases_and_engages_once() {
         chat.wheel(0.0, ScrollPhase::Ended);
         chat.frame();
     };
-    let start = chat.offset();
+    // Rows above are measured on the way and correct the offset, so the
+    // distance shows in the visible rows.
+    let before = chat.visible();
     gesture(&mut chat, -1.0);
     assert!(!chat.following());
-    assert!((chat.offset() - (start - 139.5)).abs() < 0.01);
+    let after = chat.visible();
+    let moved: Vec<f32> = before
+        .iter()
+        .filter_map(|(id, (top, _))| Some(after.get(id)?.0 - top))
+        .collect();
+    assert!(!moved.is_empty(), "no common row: {before:?} -> {after:?}");
+    assert!(
+        moved.iter().all(|distance| (distance - 139.5).abs() < 0.01),
+        "rows moved by {moved:?}"
+    );
     assert_eq!(changes.get(), 2, "released exactly once");
     for _ in 0..3 {
         gesture(&mut chat, 1.0);
@@ -920,4 +931,41 @@ fn hidden_list_follows_after_it_is_shown_again() {
     chat.settle();
     assert!(chat.following());
     chat.assert_at_end();
+}
+
+/// Opening a list whose rows are much taller than the estimate mounts only the
+/// rows it keeps. The end moves when the first rows are measured, and the
+/// window must not fall back to the offset of the layout before that.
+#[test]
+fn opening_tall_rows_mounts_only_the_kept_window() {
+    let built = Rc::new(RefCell::new(Vec::new()));
+    let log = Rc::clone(&built);
+    let list = VirtualList::reactive(
+        (0..40).collect::<Vec<usize>>(),
+        |id| *id,
+        move |row: RowState<usize>| {
+            log.borrow_mut().push(row.index().get_untracked());
+            div().class(style(400.0, 2_000.0))
+        },
+    )
+    .row_height_mode(MEASURED)
+    .overscan(2)
+    .follow_end(true)
+    .class(style(400.0, 600.0));
+    let mut app = match HeadlessApp::new(Size::new(600.0, 600.0), 1.0, list) {
+        Ok(app) => app,
+        Err(error) => {
+            if std::env::var_os("CI").is_some() || std::env::var_os("RUI_REQUIRE_GPU").is_some() {
+                panic!("headless test requires a wgpu adapter: {error}");
+            }
+            eprintln!("skipping headless test: {error}");
+            return;
+        }
+    };
+    for _ in 0..4 {
+        app.advance_time(Duration::from_millis(16)).expect("frame");
+    }
+    let mut built = built.borrow().clone();
+    built.sort_unstable();
+    assert_eq!(built, [37, 38, 39], "the visible row and two overscan rows");
 }

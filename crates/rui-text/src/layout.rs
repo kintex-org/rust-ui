@@ -6,6 +6,14 @@
 //! and a 64 MiB byte budget; the scale factor does not change the logical
 //! layout and is not part of the key.
 //!
+//! Shaping (style resolution and glyph shaping) is independent of the
+//! requested width; only line breaking and alignment depend on it. A second
+//! LRU therefore caches the unbroken parley layout keyed by everything
+//! shaping depends on, and a request at a new width clones that layout and
+//! breaks the clone instead of shaping again. Both caches share the one byte
+//! budget above and are cleared when the font registration generation
+//! changes.
+//!
 //! # Example
 //!
 //! ```rust
@@ -97,10 +105,13 @@ pub(crate) struct LayoutCache {
     head: Option<usize>,
     /// Least recently used node.
     tail: Option<usize>,
-    /// Estimated heap bytes of all cached entries.
+    /// Estimated heap bytes of all cached entries, shared between the broken
+    /// layouts and the unbroken shapings.
     bytes: usize,
-    /// Byte budget the estimated heap size is kept within.
+    /// Byte budget the shared estimated heap size is kept within.
     budget: usize,
+    /// Width-independent shapings reused across requested widths.
+    shapes: ShapeCache,
 }
 
 impl LayoutCache {
@@ -110,6 +121,11 @@ impl LayoutCache {
     }
 
     /// Creates an empty cache with a custom byte budget.
+    ///
+    /// The budget is shared by the broken layouts and the unbroken shapings:
+    /// each insert evicts the least recently used entries of its own cache
+    /// first and then of the other cache while the shared estimated size
+    /// would exceed it. Entry limits stay per cache.
     pub(crate) fn with_budget(generation: u64, budget: usize) -> Self {
         Self {
             generation,
@@ -120,10 +136,11 @@ impl LayoutCache {
             tail: None,
             bytes: 0,
             budget,
+            shapes: ShapeCache::new(),
         }
     }
 
-    /// Drops all cached layouts.
+    /// Drops all cached layouts and shapings.
     pub(crate) fn clear(&mut self) {
         self.index.clear();
         self.nodes.clear();
@@ -131,6 +148,7 @@ impl LayoutCache {
         self.head = None;
         self.tail = None;
         self.bytes = 0;
+        self.shapes.clear();
     }
 
     /// Returns a cached layout and marks it as most recently used.
@@ -146,12 +164,20 @@ impl LayoutCache {
     /// new one fits the entry limit and the byte budget. An entry larger than
     /// the budget still fits into an emptied cache, so the loop terminates
     /// and the entry stays usable.
+    ///
+    /// The byte budget is shared with the shaping cache: once the
+    /// broken-layout cache is empty but shapings still hold the budget, the
+    /// least recently used shapings are evicted as well. An entry larger than
+    /// the budget is accepted once both caches are empty.
     fn insert(&mut self, key: Rc<LayoutKey>, layout: Rc<ShapedLayout>) {
         let bytes = entry_bytes(&key, &layout);
         while !self.index.is_empty()
             && (self.index.len() >= MAX_CACHE_ENTRIES || self.bytes + bytes > self.budget)
         {
             self.evict();
+        }
+        while self.bytes + bytes > self.budget && !self.shapes.index.is_empty() {
+            self.bytes -= self.shapes.evict();
         }
         let node = CacheNode {
             key: Rc::clone(&key),
@@ -173,6 +199,28 @@ impl LayoutCache {
         self.index.insert(key, index);
         self.bytes += bytes;
         self.push_front(index);
+    }
+
+    /// Inserts an unbroken shaping, charging it against the shared byte
+    /// budget and evicting the least recently used shapings while the insert
+    /// would exceed the entry limit or the budget.
+    ///
+    /// The byte budget is shared with the broken-layout cache: once the
+    /// shaping cache is empty but broken layouts still hold the budget, the
+    /// least recently used broken layouts are evicted as well. An entry
+    /// larger than the budget is accepted once both caches are empty.
+    fn insert_shape(&mut self, key: Rc<ShapeKey>, shaped: Rc<UnbrokenText>) {
+        let bytes = shape_entry_bytes(&key, &shaped);
+        while !self.shapes.index.is_empty()
+            && (self.shapes.index.len() >= MAX_CACHE_ENTRIES || self.bytes + bytes > self.budget)
+        {
+            self.bytes -= self.shapes.evict();
+        }
+        while self.bytes + bytes > self.budget && !self.index.is_empty() {
+            self.evict();
+        }
+        self.bytes += bytes;
+        self.shapes.insert(key, shaped, bytes);
     }
 
     /// Unlinks a node from the intrusive list.
@@ -242,6 +290,168 @@ impl LayoutCache {
     }
 }
 
+/// One node of the intrusive LRU list in a [`ShapeCache`].
+struct ShapeNode {
+    /// Key shared with the lookup map and used to remove the entry.
+    key: Rc<ShapeKey>,
+    /// Cached unbroken shaping.
+    shaped: Rc<UnbrokenText>,
+    /// Estimated heap bytes of the entry, charged against the shared
+    /// [`LayoutCache`] byte budget.
+    bytes: usize,
+    /// More recent neighbour.
+    prev: Option<usize>,
+    /// Less recent neighbour.
+    next: Option<usize>,
+}
+
+/// LRU cache of unbroken shapings keyed by the width-independent parameters.
+///
+/// Shaping (style resolution and glyph shaping) does not depend on the
+/// requested width; only line breaking and alignment do. One cached shaping
+/// therefore serves every width: a hit clones the unbroken parley layout and
+/// breaks the clone instead of shaping again.
+///
+/// The cache owns no byte budget of its own: entries are charged against the
+/// shared [`LayoutCache`] byte budget, and [`LayoutCache::insert_shape`]
+/// evicts the least recently used shaping while an insert would exceed it.
+struct ShapeCache {
+    /// Map from key to node index.
+    index: HashMap<Rc<ShapeKey>, usize>,
+    /// Node storage; freed slots are reused through `free`.
+    nodes: Vec<Option<ShapeNode>>,
+    /// Reusable node indexes.
+    free: Vec<usize>,
+    /// Most recently used node.
+    head: Option<usize>,
+    /// Least recently used node.
+    tail: Option<usize>,
+}
+
+impl ShapeCache {
+    /// Creates an empty cache.
+    fn new() -> Self {
+        Self {
+            index: HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
+        }
+    }
+
+    /// Drops all cached shapings.
+    fn clear(&mut self) {
+        self.index.clear();
+        self.nodes.clear();
+        self.free.clear();
+        self.head = None;
+        self.tail = None;
+    }
+
+    /// Returns a cached shaping and marks it as most recently used.
+    fn get(&mut self, key: &ShapeKey) -> Option<Rc<UnbrokenText>> {
+        let index = *self.index.get(key)?;
+        self.touch(index);
+        self.nodes[index]
+            .as_ref()
+            .map(|node| Rc::clone(&node.shaped))
+    }
+
+    /// Inserts a shaping without evicting; the caller charges `bytes`
+    /// against the shared budget and evicts first where needed.
+    fn insert(&mut self, key: Rc<ShapeKey>, shaped: Rc<UnbrokenText>, bytes: usize) {
+        let node = ShapeNode {
+            key: Rc::clone(&key),
+            shaped,
+            bytes,
+            prev: None,
+            next: None,
+        };
+        let index = match self.free.pop() {
+            Some(index) => {
+                self.nodes[index] = Some(node);
+                index
+            }
+            None => {
+                self.nodes.push(Some(node));
+                self.nodes.len() - 1
+            }
+        };
+        self.index.insert(key, index);
+        self.push_front(index);
+    }
+
+    /// Unlinks a node from the intrusive list.
+    fn unlink(&mut self, index: usize) {
+        let Some(node) = self.nodes[index].as_ref() else {
+            return;
+        };
+        let prev = node.prev;
+        let next = node.next;
+        if let Some(prev) = prev {
+            if let Some(prev_node) = self.nodes[prev].as_mut() {
+                prev_node.next = next;
+            }
+        } else {
+            self.head = next;
+        }
+        if let Some(next) = next {
+            if let Some(next_node) = self.nodes[next].as_mut() {
+                next_node.prev = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+        if let Some(node) = self.nodes[index].as_mut() {
+            node.prev = None;
+            node.next = None;
+        }
+    }
+
+    /// Moves a node to the front of the list.
+    fn push_front(&mut self, index: usize) {
+        let previous_head = self.head;
+        if let Some(node) = self.nodes[index].as_mut() {
+            node.prev = None;
+            node.next = previous_head;
+        }
+        if let Some(head) = previous_head {
+            if let Some(head_node) = self.nodes[head].as_mut() {
+                head_node.prev = Some(index);
+            }
+        } else {
+            self.tail = Some(index);
+        }
+        self.head = Some(index);
+    }
+
+    /// Marks an existing node as most recently used.
+    fn touch(&mut self, index: usize) {
+        if self.head == Some(index) {
+            return;
+        }
+        self.unlink(index);
+        self.push_front(index);
+    }
+
+    /// Evicts the least recently used node and returns its estimated bytes so
+    /// the caller can credit them back to the shared budget. Returns zero
+    /// when the cache is empty.
+    fn evict(&mut self) -> usize {
+        let Some(tail) = self.tail else {
+            return 0;
+        };
+        self.unlink(tail);
+        let bytes = self.nodes[tail].take().map_or(0, |node| {
+            self.index.remove(&*node.key);
+            node.bytes
+        });
+        self.free.push(tail);
+        bytes
+    }
+}
+
 /// Estimated heap bytes of one parley line and one parley cluster. Parley
 /// does not expose the size of its internal buffers, so the estimate charges
 /// fixed per-item costs for them on top of the exact sizes of the stored
@@ -281,6 +491,33 @@ fn entry_bytes(key: &LayoutKey, layout: &ShapedLayout) -> usize {
         + layout.raw_to_clean.len() * std::mem::size_of::<usize>()
         + layout.span_ranges.len() * std::mem::size_of::<Range<usize>>()
         + layout.padding_clean_positions.len() * std::mem::size_of::<(usize, usize)>()
+}
+
+/// Estimates the heap bytes of one cached unbroken shaping: the key text, the
+/// raw and whitespace-processed text, the offset mappings, and the resolved
+/// styles. Parley does not expose its shaped runs and clusters before line
+/// breaking, so they are charged per source character at the per-cluster cost
+/// used by [`entry_bytes`].
+fn shape_entry_bytes(key: &ShapeKey, shaped: &UnbrokenText) -> usize {
+    let key_bytes = std::mem::size_of::<ShapeKey>()
+        + key
+            .spans
+            .iter()
+            .map(|span| {
+                std::mem::size_of::<ShapeSpanKey>()
+                    + span.text.len()
+                    + span.font_family.as_deref().map_or(0, str::len)
+            })
+            .sum::<usize>();
+    key_bytes
+        + shaped.layout.text_len()
+        + shaped.text.len()
+        + shaped.text.chars().count() * CLUSTER_BYTES
+        + std::mem::size_of_val(shaped.layout.styles())
+        + shaped.layout.inline_boxes().len() * std::mem::size_of::<InlineBox>()
+        + shaped.raw_to_clean.len() * std::mem::size_of::<usize>()
+        + shaped.padding_clean_positions.len() * std::mem::size_of::<(usize, usize)>()
+        + shaped.marker_offsets.len() * std::mem::size_of::<usize>()
 }
 
 /// Key identifying a cached shaped layout.
@@ -360,6 +597,83 @@ impl LayoutKey {
             text_overflow: overflow_code(paragraph.text_overflow),
             tabular_numbers: paragraph.tabular_numbers,
             max_width: max_width.map(f32::to_bits),
+        }
+    }
+}
+
+/// Key identifying a cached unbroken shaping.
+///
+/// Contains everything the width-independent shaping depends on: the span
+/// content and styles, the paragraph line height, white-space mode and
+/// tabular numbers, and whether the request is a min-content measurement
+/// (which shapes with `OverflowWrap::Normal`). Width, alignment, line limit
+/// and overflow mode only affect line breaking and the public view, so they
+/// are deliberately absent and one shaping serves all of their combinations.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ShapeKey {
+    spans: Vec<ShapeSpanKey>,
+    line_height: LineHeightKey,
+    white_space: u8,
+    tabular_numbers: bool,
+    min_content: bool,
+}
+
+/// Hashable style and content key of one span for the shaping cache.
+///
+/// Unlike [`SpanKey`] this includes the paint color: the color is stored in
+/// the shaped styles, so a shaping-cache hit must only happen when fresh
+/// shaping would produce the same brushes. The broken-layout cache keeps
+/// ignoring the color, so a color-only change at the same width still reuses
+/// the cached layout exactly as before.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ShapeSpanKey {
+    text: String,
+    font_family: Option<String>,
+    font_size: u32,
+    font_weight: u16,
+    font_style: u8,
+    color: [u32; 4],
+    decoration: u8,
+    letter_spacing: u32,
+    padding_left: u32,
+    padding_right: u32,
+}
+
+impl ShapeKey {
+    /// Builds a shaping key from the spans ready for shaping.
+    fn new(spans: &[LayoutSpan], paragraph: &ParagraphStyle, min_content: bool) -> Self {
+        let spans = spans
+            .iter()
+            .map(|span| ShapeSpanKey {
+                text: span.text.clone(),
+                font_family: span.style.font_family.clone(),
+                font_size: span.style.font_size.to_bits(),
+                font_weight: span.style.font_weight,
+                font_style: font_style_code(span.style.font_style),
+                color: [
+                    span.style.color.r.to_bits(),
+                    span.style.color.g.to_bits(),
+                    span.style.color.b.to_bits(),
+                    span.style.color.a.to_bits(),
+                ],
+                decoration: decoration_code(span.style.decoration),
+                letter_spacing: span.style.letter_spacing.to_bits(),
+                padding_left: span.padding_left.to_bits(),
+                padding_right: span.padding_right.to_bits(),
+            })
+            .collect();
+        let line_height = match paragraph.line_height {
+            LineHeight::Normal => LineHeightKey::Normal,
+            LineHeight::Multiplier(value) => LineHeightKey::Multiplier(value.to_bits()),
+            LineHeight::Px(value) => LineHeightKey::Px(value.to_bits()),
+            LineHeight::Rem(value) => LineHeightKey::Rem(value.to_bits()),
+        };
+        Self {
+            spans,
+            line_height,
+            white_space: white_space_code(paragraph.white_space),
+            tabular_numbers: paragraph.tabular_numbers,
+            min_content,
         }
     }
 }
@@ -874,6 +1188,26 @@ struct BuiltText {
     marker_offsets: Vec<usize>,
 }
 
+/// Width-independent shaping result: the parley layout before line breaking,
+/// together with the whitespace-processed text and the byte-offset mappings.
+///
+/// Cached in [`ShapeCache`] and cloned per requested width by [`break_text`],
+/// which performs the only width-dependent steps (alignment and line
+/// breaking) on the clone.
+struct UnbrokenText {
+    /// Shaped layout with no lines broken yet.
+    layout: Layout<Rgba>,
+    /// Laid-out text after whitespace processing, excluding internal padding
+    /// markers.
+    text: String,
+    /// Maps every raw parley byte offset to the clean text.
+    raw_to_clean: Vec<usize>,
+    /// Clean byte boundary and byte length of each removed internal marker.
+    padding_clean_positions: Vec<(usize, usize)>,
+    /// Raw byte offsets of the removed internal marker characters.
+    marker_offsets: Vec<usize>,
+}
+
 /// Removes internal padding markers from the raw parley text and builds the
 /// byte-offset mapping.
 fn clean_text_and_mapping(
@@ -1066,21 +1400,55 @@ fn tab_spacings(
     spacings.into_iter().map(|(_, spacing)| spacing).collect()
 }
 
-/// Shapes spans into a parley layout without applying ellipsis or clipping.
-fn shape_raw(
+#[cfg(test)]
+thread_local! {
+    /// Number of real unbroken shaping operations, independent of cache lookups.
+    static SHAPE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Shapes spans into an unbroken parley layout without applying ellipsis,
+/// clipping, alignment, or line breaking.
+///
+/// Everything here is independent of the requested width: tab stops are
+/// computed from hard breaks only, and line breaking happens later in
+/// [`break_text`]. The result is cached in [`ShapeCache`] and reused across
+/// widths.
+fn shape_unbroken(
     fonts: &mut FontStore,
     spans: &[LayoutSpan],
     paragraph: &ParagraphStyle,
-    break_width: Option<f32>,
-    align_width: Option<f32>,
-) -> Result<BuiltText, TextError> {
+    min_content: bool,
+) -> Result<UnbrokenText, TextError> {
+    #[cfg(test)]
+    SHAPE_CALLS.with(|count| count.set(count.get() + 1));
     let line_height = map_line_height(paragraph.line_height)?;
-    let min_content = break_width == Some(0.0);
     let tabs = tab_spacings(fonts, spans, paragraph, line_height);
-    let (mut layout, raw_text, marker_offsets) =
+    let (layout, raw_text, marker_offsets) =
         shape_spans(fonts, spans, paragraph, line_height, min_content, &tabs);
     let (text, raw_to_clean, padding_clean_positions) =
         clean_text_and_mapping(&raw_text, &marker_offsets);
+    Ok(UnbrokenText {
+        layout,
+        text,
+        raw_to_clean,
+        padding_clean_positions,
+        marker_offsets,
+    })
+}
+
+/// Breaks a cached shaping at the requested width.
+///
+/// Clones the width-independent shaping and applies alignment and line
+/// breaking to the clone, so the cached unbroken layout stays reusable for
+/// other widths. Breaking a clone of the unbroken layout produces exactly the
+/// lines that breaking a freshly shaped layout would.
+fn break_text(
+    unbroken: &UnbrokenText,
+    paragraph: &ParagraphStyle,
+    break_width: Option<f32>,
+    align_width: Option<f32>,
+) -> BuiltText {
+    let mut layout = unbroken.layout.clone();
     // When the break width is widened by the wrap tolerance, lines still
     // align within the real box width; `align_when_overflowing` keeps end and
     // centre alignment for lines that fit only through the tolerance.
@@ -1109,13 +1477,26 @@ fn shape_raw(
         }
         _ => layout.break_all_lines(break_width),
     }
-    Ok(BuiltText {
+    BuiltText {
         layout,
-        text,
-        raw_to_clean,
-        padding_clean_positions,
-        marker_offsets,
-    })
+        text: unbroken.text.clone(),
+        raw_to_clean: unbroken.raw_to_clean.clone(),
+        padding_clean_positions: unbroken.padding_clean_positions.clone(),
+        marker_offsets: unbroken.marker_offsets.clone(),
+    }
+}
+
+/// Shapes spans into a parley layout without applying ellipsis or clipping.
+fn shape_raw(
+    fonts: &mut FontStore,
+    spans: &[LayoutSpan],
+    paragraph: &ParagraphStyle,
+    break_width: Option<f32>,
+    align_width: Option<f32>,
+) -> Result<BuiltText, TextError> {
+    let min_content = break_width == Some(0.0);
+    let unbroken = shape_unbroken(fonts, spans, paragraph, min_content)?;
+    Ok(break_text(&unbroken, paragraph, break_width, align_width))
 }
 
 /// Builds the public layout view from an editor's shaped parley layout.
@@ -1199,6 +1580,7 @@ pub(crate) fn layout_with_inline_padding(
         .collect();
     let result = Rc::new(compute_layout(
         fonts,
+        cache,
         &layout_spans,
         paragraph,
         break_width,
@@ -1209,8 +1591,14 @@ pub(crate) fn layout_with_inline_padding(
 }
 
 /// Computes one layout including whitespace collapse, clipping, and ellipsis.
+///
+/// The width-independent shaping of the full text goes through the
+/// [`ShapeCache`], so laying the same content out at another width only
+/// breaks a clone of the cached unbroken layout. The ellipsis search shapes
+/// its truncation candidates directly, as before.
 fn compute_layout(
     fonts: &mut FontStore,
+    cache: &mut LayoutCache,
     spans: &[LayoutSpan],
     paragraph: &ParagraphStyle,
     break_width: Option<f32>,
@@ -1219,7 +1607,19 @@ fn compute_layout(
     if spans.iter().all(|span| span.text.is_empty()) || paragraph.max_lines == Some(0) {
         return Ok(ShapedLayout::empty_with_span_count(spans.len()));
     }
-    let full = shape_raw(fonts, spans, paragraph, break_width, align_width)?;
+    let min_content = break_width == Some(0.0);
+    let full = {
+        let key = ShapeKey::new(spans, paragraph, min_content);
+        match cache.shapes.get(&key) {
+            Some(unbroken) => break_text(&unbroken, paragraph, break_width, align_width),
+            None => {
+                let unbroken = shape_unbroken(fonts, spans, paragraph, min_content)?;
+                let built = break_text(&unbroken, paragraph, break_width, align_width);
+                cache.insert_shape(Rc::new(key), Rc::new(unbroken));
+                built
+            }
+        }
+    };
     if full.text.is_empty() || full.layout.is_empty() {
         return Ok(ShapedLayout::empty_with_span_count(spans.len()));
     }
@@ -1879,26 +2279,22 @@ fn collect_glyph_runs(
             let is_marker = |raw: usize| marker_offsets.binary_search(&raw).is_ok();
             let cursor = cluster_cursors.entry(run.index()).or_insert(0);
             let mut raw_offsets = Vec::with_capacity(glyphs.len());
-            let raw_clusters: Vec<(usize, usize)> = run
-                .visual_clusters()
-                .filter_map(|cluster| {
-                    let count = cluster.glyphs().count();
-                    (count > 0).then(|| (cluster.text_range().start, count))
-                })
-                .collect();
-            let mut cluster_index = *cursor;
-            while raw_offsets.len() < glyphs.len() {
-                let Some(&(start, count)) = raw_clusters.get(cluster_index) else {
+            // The cursor counts every cluster taken so far, with or without
+            // glyphs, so the next glyph run of this run continues after them.
+            let mut taken = 0;
+            for cluster in run.visual_clusters().skip(*cursor) {
+                if raw_offsets.len() >= glyphs.len() {
                     break;
-                };
-                for _ in 0..count {
+                }
+                taken += 1;
+                let start = cluster.text_range().start;
+                for _ in 0..cluster.glyphs().count() {
                     if raw_offsets.len() < glyphs.len() {
                         raw_offsets.push(start);
                     }
                 }
-                cluster_index += 1;
             }
-            *cursor = cluster_index;
+            *cursor += taken;
             let fallback = run.text_range().start;
             let map_cluster = |raw: usize| {
                 raw_to_clean
@@ -1932,7 +2328,7 @@ fn collect_glyph_runs(
                 font,
                 font_size,
                 color,
-                glyphs: positioned,
+                glyphs: positioned.into(),
             });
         }
     }
@@ -2675,5 +3071,598 @@ mod tests {
             "cluster boundary checks must stay near O(n log n) for {} chars, got {checks}",
             content.len()
         );
+    }
+
+    /// Lays out one span of `content` through the cache.
+    fn layout_text(
+        fonts: &mut FontStore,
+        cache: &mut LayoutCache,
+        content: &str,
+        paragraph: &ParagraphStyle,
+        max_width: Option<f32>,
+    ) -> Rc<ShapedLayout> {
+        let spans = [TextSpan::new(content, test_style(16.0))];
+        layout(fonts, cache, &spans, paragraph, max_width, 1.0).expect("layout")
+    }
+
+    /// Asserts that two layouts expose identical public output, including the
+    /// geometry derived from the underlying parley layout.
+    fn assert_layout_eq(reused: &ShapedLayout, fresh: &ShapedLayout, context: &str) {
+        assert_eq!(reused.size(), fresh.size(), "size differs for {context}");
+        assert_eq!(reused.lines(), fresh.lines(), "lines differ for {context}");
+        assert_eq!(reused.text(), fresh.text(), "text differs for {context}");
+        assert_eq!(
+            reused.span_ranges(),
+            fresh.span_ranges(),
+            "span ranges differ for {context}"
+        );
+        assert_eq!(
+            reused.glyph_runs(),
+            fresh.glyph_runs(),
+            "glyph runs differ for {context}"
+        );
+        assert_eq!(
+            reused.decorations(),
+            fresh.decorations(),
+            "decorations differ for {context}"
+        );
+        assert_eq!(
+            reused.span_rects(),
+            fresh.span_rects(),
+            "span rects differ for {context}"
+        );
+        let len = fresh.text().len();
+        assert_eq!(
+            reused.selection_rects(0..len),
+            fresh.selection_rects(0..len),
+            "selection rects differ for {context}"
+        );
+        for x in [0.0, 10.0, 60.0] {
+            for y in [0.0, 5.0, 25.0] {
+                let point = Point::new(x, y);
+                assert_eq!(
+                    reused.hit_test(point),
+                    fresh.hit_test(point),
+                    "hit test at {point:?} differs for {context}"
+                );
+            }
+        }
+        for byte in [0, 1, len / 2, len] {
+            for affinity in [Affinity::Downstream, Affinity::Upstream] {
+                assert_eq!(
+                    reused.caret_rect(byte, affinity),
+                    fresh.caret_rect(byte, affinity),
+                    "caret at {byte} {affinity:?} differs for {context}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shaping_is_reused_across_widths() {
+        let mut fonts = FontStore::new(false);
+        let mut cache = LayoutCache::new(fonts.generation());
+        let paragraph = ParagraphStyle::default();
+        let content = "one two three four five six seven eight nine ten";
+        let widths = [Some(80.0), Some(160.0), None];
+
+        SHAPE_CALLS.with(|count| count.set(0));
+        for width in widths {
+            let mut fresh = LayoutCache::new(fonts.generation());
+            layout_text(&mut fonts, &mut fresh, content, &paragraph, width);
+        }
+        assert_eq!(
+            SHAPE_CALLS.with(|count| count.get()),
+            3,
+            "independent caches shape once per width"
+        );
+
+        SHAPE_CALLS.with(|count| count.set(0));
+        let narrow = layout_text(&mut fonts, &mut cache, content, &paragraph, Some(80.0));
+        let wide = layout_text(&mut fonts, &mut cache, content, &paragraph, Some(160.0));
+        let unbounded = layout_text(&mut fonts, &mut cache, content, &paragraph, None);
+
+        // Three broken layouts share a single width-independent shaping.
+        assert_eq!(cache.index.len(), 3);
+        assert_eq!(cache.shapes.index.len(), 1);
+        assert_eq!(SHAPE_CALLS.with(|count| count.get()), 1);
+        assert!(!Rc::ptr_eq(&narrow, &wide));
+        assert!(!Rc::ptr_eq(&wide, &unbounded));
+        assert!(narrow.lines().len() > wide.lines().len());
+
+        // Identical requests still return the identical Rc and do not shape
+        // again.
+        let narrow_again = layout_text(&mut fonts, &mut cache, content, &paragraph, Some(80.0));
+        assert!(Rc::ptr_eq(&narrow, &narrow_again));
+        assert_eq!(cache.index.len(), 3);
+        assert_eq!(cache.shapes.index.len(), 1);
+        assert_eq!(SHAPE_CALLS.with(|count| count.get()), 1);
+    }
+
+    #[test]
+    fn reused_shaping_matches_fresh_shaping() {
+        let mut fonts = FontStore::new(false);
+        let contents = [
+            "plain ascii text with spaces and words",
+            "tabs\tand\tstops here",
+            "hard\nbreaks and 🇩🇪 emoji e\u{301}clair wrapping around",
+            "bidi: abc שלום 123 (def) עברית end",
+        ];
+        // (prime width, prime scale, request width, request scale): the prime
+        // populates the shaping cache, the request must match a fresh cache
+        // that shapes at the request width directly.
+        let pairs = [
+            (Some(50.0), 1.0, Some(120.0), 1.0),
+            (Some(120.0), 1.0, Some(50.0), 1.0),
+            (None, 1.0, Some(0.0), 1.0),
+            (Some(0.0), 1.0, None, 1.0),
+            (Some(100.0), 1.0, Some(100.0), 0.5),
+        ];
+        for content in contents {
+            for white_space in [
+                WhiteSpace::Normal,
+                WhiteSpace::NoWrap,
+                WhiteSpace::Pre,
+                WhiteSpace::PreWrap,
+                WhiteSpace::PreLine,
+            ] {
+                for align in [
+                    TextAlign::Left,
+                    TextAlign::Center,
+                    TextAlign::Right,
+                    TextAlign::Justify,
+                ] {
+                    for max_lines in [None, Some(1)] {
+                        for text_overflow in [TextOverflow::Clip, TextOverflow::Ellipsis] {
+                            let paragraph = ParagraphStyle {
+                                align,
+                                max_lines,
+                                white_space,
+                                text_overflow,
+                                ..ParagraphStyle::default()
+                            };
+                            for (prime_width, prime_scale, width, scale) in pairs {
+                                let context = format!(
+                                    "{content:?} {paragraph:?} {prime_width:?}@{prime_scale} -> {width:?}@{scale}"
+                                );
+                                let spans = [TextSpan::new(content, test_style(16.0))];
+                                let mut primed = LayoutCache::new(fonts.generation());
+                                layout(
+                                    &mut fonts,
+                                    &mut primed,
+                                    &spans,
+                                    &paragraph,
+                                    prime_width,
+                                    prime_scale,
+                                )
+                                .expect("prime layout");
+                                let reused = layout(
+                                    &mut fonts,
+                                    &mut primed,
+                                    &spans,
+                                    &paragraph,
+                                    width,
+                                    scale,
+                                )
+                                .expect("reused layout");
+                                let mut fresh = LayoutCache::new(fonts.generation());
+                                let fresh = layout(
+                                    &mut fonts, &mut fresh, &spans, &paragraph, width, scale,
+                                )
+                                .expect("fresh layout");
+                                // When prime and request agree on the
+                                // min-content flag they share one shaping;
+                                // otherwise the request shapes separately.
+                                let shared = (prime_width == Some(0.0)) == (width == Some(0.0));
+                                assert_eq!(
+                                    primed.shapes.index.len(),
+                                    if shared { 1 } else { 2 },
+                                    "shaping reuse count differs for {context}"
+                                );
+                                assert_layout_eq(&reused, &fresh, &context);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn min_content_shapes_separately_and_matches_fresh_shaping() {
+        let mut fonts = FontStore::new(false);
+        let mut cache = LayoutCache::new(fonts.generation());
+        let paragraph = ParagraphStyle::default();
+        let content = "aa bb cc dd";
+
+        let min = layout_text(&mut fonts, &mut cache, content, &paragraph, Some(0.0));
+        let wide = layout_text(&mut fonts, &mut cache, content, &paragraph, Some(500.0));
+
+        // Min-content shapes with OverflowWrap::Normal, so it must not share
+        // the shaping of a definite-width request.
+        assert_eq!(cache.shapes.index.len(), 2);
+        assert!(
+            min.size().width < wide.size().width,
+            "min-content width {} must be below the max-content width {}",
+            min.size().width,
+            wide.size().width
+        );
+
+        let mut fresh = LayoutCache::new(fonts.generation());
+        let fresh_min = layout_text(&mut fonts, &mut fresh, content, &paragraph, Some(0.0));
+        assert_layout_eq(&min, &fresh_min, "min-content");
+        let fresh_wide = layout_text(&mut fonts, &mut fresh, content, &paragraph, Some(500.0));
+        assert_layout_eq(&wide, &fresh_wide, "definite width");
+    }
+
+    #[test]
+    fn alignment_and_line_limits_share_the_cached_shaping() {
+        let mut fonts = FontStore::new(false);
+        let mut cache = LayoutCache::new(fonts.generation());
+        let content = "aligned text that wraps around the box";
+        let spans = [TextSpan::new(content, test_style(16.0))];
+        let left = ParagraphStyle {
+            align: TextAlign::Left,
+            ..ParagraphStyle::default()
+        };
+        let center = ParagraphStyle {
+            align: TextAlign::Center,
+            max_lines: Some(1),
+            text_overflow: TextOverflow::Ellipsis,
+            ..ParagraphStyle::default()
+        };
+
+        layout(&mut fonts, &mut cache, &spans, &left, Some(100.0), 1.0).expect("left layout");
+        let centered =
+            layout(&mut fonts, &mut cache, &spans, &center, Some(140.0), 1.0).expect("center");
+
+        // Alignment, line limit and overflow mode only affect breaking and
+        // the public view, not the shaping.
+        assert_eq!(cache.shapes.index.len(), 1);
+        assert_eq!(cache.index.len(), 2);
+
+        let mut fresh = LayoutCache::new(fonts.generation());
+        let fresh_centered =
+            layout(&mut fonts, &mut fresh, &spans, &center, Some(140.0), 1.0).expect("fresh");
+        assert_layout_eq(&centered, &fresh_centered, "centered ellipsis");
+    }
+
+    #[test]
+    fn color_change_at_a_new_width_shapes_with_the_new_color() {
+        let mut fonts = FontStore::new(false);
+        let mut cache = LayoutCache::new(fonts.generation());
+        let paragraph = ParagraphStyle::default();
+        let mut style = test_style(16.0);
+        style.color = Rgba::new(1.0, 0.0, 0.0, 1.0);
+        let red = [TextSpan::new("colored", style.clone())];
+        let first = layout(&mut fonts, &mut cache, &red, &paragraph, Some(100.0), 1.0).unwrap();
+
+        style.color = Rgba::new(0.0, 0.0, 1.0, 1.0);
+        let blue = [TextSpan::new("colored", style.clone())];
+        // At the same width the broken-layout cache keeps ignoring the color,
+        // exactly as before the shaping cache existed.
+        let same_width =
+            layout(&mut fonts, &mut cache, &blue, &paragraph, Some(100.0), 1.0).unwrap();
+        assert!(Rc::ptr_eq(&first, &same_width));
+        assert_eq!(cache.shapes.index.len(), 1);
+
+        // At a new width the request shapes fresh, so the new color must
+        // appear; the shaping cache keys on the color to guarantee this.
+        let blue_wide =
+            layout(&mut fonts, &mut cache, &blue, &paragraph, Some(200.0), 1.0).unwrap();
+        assert_eq!(cache.shapes.index.len(), 2);
+        assert!(
+            blue_wide
+                .glyph_runs()
+                .iter()
+                .all(|run| run.color == Rgba::new(0.0, 0.0, 1.0, 1.0)),
+            "a new width must shape with the requested color"
+        );
+        let mut fresh = LayoutCache::new(fonts.generation());
+        let fresh_blue =
+            layout(&mut fonts, &mut fresh, &blue, &paragraph, Some(200.0), 1.0).unwrap();
+        assert_layout_eq(&blue_wide, &fresh_blue, "blue at a new width");
+    }
+
+    #[test]
+    fn tabs_share_one_shaping_across_widths() {
+        let mut fonts = FontStore::new(false);
+        let mut cache = LayoutCache::new(fonts.generation());
+        let paragraph = ParagraphStyle {
+            white_space: WhiteSpace::PreWrap,
+            ..ParagraphStyle::default()
+        };
+        let content = "alpha\tbeta\tgamma delta epsilon";
+
+        for width in [Some(60.0), Some(120.0), None, Some(200.0)] {
+            let reused = layout_text(&mut fonts, &mut cache, content, &paragraph, width);
+            let mut fresh = LayoutCache::new(fonts.generation());
+            let fresh = layout_text(&mut fonts, &mut fresh, content, &paragraph, width);
+            assert_layout_eq(&reused, &fresh, &format!("tabs at {width:?}"));
+        }
+        // Tab stops are computed from hard breaks only, so every width shares
+        // one shaping with the tab letter spacing already applied.
+        assert_eq!(cache.shapes.index.len(), 1);
+        assert_eq!(cache.index.len(), 4);
+    }
+
+    #[test]
+    fn inline_padding_mappings_match_fresh_shaping_across_widths() {
+        let mut fonts = FontStore::new(false);
+        let spans = [
+            TextSpan::new("pad ", test_style(16.0)),
+            TextSpan::new("ded", test_style(16.0)),
+            TextSpan::new(" text around", test_style(16.0)),
+        ];
+        let padding = [
+            InlineSpanPadding::ZERO,
+            InlineSpanPadding::new(12.0, 8.0),
+            InlineSpanPadding::ZERO,
+        ];
+        for white_space in [WhiteSpace::Normal, WhiteSpace::PreWrap] {
+            let paragraph = ParagraphStyle {
+                white_space,
+                ..ParagraphStyle::default()
+            };
+            let mut primed = LayoutCache::new(fonts.generation());
+            layout_with_inline_padding(
+                &mut fonts,
+                &mut primed,
+                &spans,
+                &padding,
+                &paragraph,
+                Some(60.0),
+                1.0,
+            )
+            .expect("prime layout");
+            let reused = layout_with_inline_padding(
+                &mut fonts,
+                &mut primed,
+                &spans,
+                &padding,
+                &paragraph,
+                Some(140.0),
+                1.0,
+            )
+            .expect("reused layout");
+            assert_eq!(primed.shapes.index.len(), 1);
+
+            let mut fresh = LayoutCache::new(fonts.generation());
+            let fresh = layout_with_inline_padding(
+                &mut fonts,
+                &mut fresh,
+                &spans,
+                &padding,
+                &paragraph,
+                Some(140.0),
+                1.0,
+            )
+            .expect("fresh layout");
+            assert_layout_eq(&reused, &fresh, &format!("inline padding {white_space:?}"));
+        }
+    }
+
+    /// Builds a shaping key and an empty shaping for cache tests.
+    fn shape_key(text: &str) -> Rc<ShapeKey> {
+        let spans = [LayoutSpan::from_public(
+            0,
+            &TextSpan::new(text, test_style(16.0)),
+            InlineSpanPadding::ZERO,
+        )];
+        Rc::new(ShapeKey::new(&spans, &ParagraphStyle::default(), false))
+    }
+
+    fn empty_shaping() -> Rc<UnbrokenText> {
+        Rc::new(UnbrokenText {
+            layout: Layout::new(),
+            text: String::new(),
+            raw_to_clean: Vec::new(),
+            padding_clean_positions: Vec::new(),
+            marker_offsets: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn shape_cache_evicts_least_recently_used_shapings_within_the_shared_budget() {
+        let empty = empty_shaping();
+        let unit = shape_entry_bytes(&shape_key(&"x".repeat(1000)), &empty);
+        let mut cache = LayoutCache::with_budget(0, 3 * unit);
+
+        // Five entries of one unit each exceed the budget of three units, so
+        // the two oldest are evicted first.
+        for index in 0..5 {
+            cache.insert_shape(
+                shape_key(&format!("{index}{}", "x".repeat(999))),
+                Rc::clone(&empty),
+            );
+        }
+        assert_eq!(cache.shapes.index.len(), 3);
+        assert!(cache.bytes <= 3 * unit);
+        assert!(
+            cache
+                .shapes
+                .get(&shape_key(&format!("0{}", "x".repeat(999))))
+                .is_none()
+        );
+        assert!(
+            cache
+                .shapes
+                .get(&shape_key(&format!("1{}", "x".repeat(999))))
+                .is_none()
+        );
+        assert!(
+            cache
+                .shapes
+                .get(&shape_key(&format!("4{}", "x".repeat(999))))
+                .is_some()
+        );
+
+        // One entry larger than the budget still works: it evicts the others,
+        // stays cached and does not evict in a loop.
+        let huge_text = "y".repeat(10 * unit);
+        cache.insert_shape(shape_key(&huge_text), Rc::clone(&empty));
+        assert_eq!(cache.shapes.index.len(), 1);
+        assert!(cache.bytes > 3 * unit);
+        assert!(cache.shapes.get(&shape_key(&huge_text)).is_some());
+
+        // The next insert evicts the oversized entry as the least recently
+        // used one and fits within the budget again.
+        cache.insert_shape(
+            shape_key(&format!("5{}", "x".repeat(999))),
+            Rc::clone(&empty),
+        );
+        assert_eq!(cache.shapes.index.len(), 1);
+        assert!(cache.bytes <= 3 * unit);
+        assert!(cache.shapes.get(&shape_key(&huge_text)).is_none());
+        assert!(
+            cache
+                .shapes
+                .get(&shape_key(&format!("5{}", "x".repeat(999))))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn shapings_and_layouts_share_one_byte_budget() {
+        let paragraph = ParagraphStyle::default();
+        let empty_shape = empty_shaping();
+        let shape_key = shape_key("shared");
+        let shape_bytes = shape_entry_bytes(&shape_key, &empty_shape);
+        let make_layout_key = |text: &str| {
+            Rc::new(LayoutKey::new(
+                &[TextSpan::new(text, test_style(16.0))],
+                &[],
+                &paragraph,
+                Some(100.0),
+            ))
+        };
+        let empty_layout = Rc::new(ShapedLayout::empty());
+        let layout_bytes = entry_bytes(&make_layout_key("x"), &empty_layout);
+        // Same-length texts estimate the same bytes.
+        assert_eq!(
+            layout_bytes,
+            entry_bytes(&make_layout_key("y"), &empty_layout)
+        );
+
+        let mut cache = LayoutCache::with_budget(0, shape_bytes + layout_bytes);
+        cache.insert_shape(Rc::clone(&shape_key), Rc::clone(&empty_shape));
+        cache.insert(make_layout_key("x"), Rc::clone(&empty_layout));
+        assert_eq!(cache.bytes, shape_bytes + layout_bytes);
+
+        // A second broken layout would exceed the shared budget, so the older
+        // broken entry is evicted even though the broken cache alone would
+        // fit both; the shaping cache keeps its entry.
+        cache.insert(make_layout_key("y"), Rc::clone(&empty_layout));
+        assert!(
+            cache.get(&make_layout_key("x")).is_none(),
+            "the shared budget must evict the older broken entry"
+        );
+        assert!(cache.get(&make_layout_key("y")).is_some());
+        assert!(
+            cache.shapes.get(&shape_key).is_some(),
+            "the shaping survives while the broken cache frees enough budget on its own"
+        );
+        assert!(cache.bytes <= shape_bytes + layout_bytes);
+
+        // Clearing drops both caches and the shared byte count.
+        cache.clear();
+        assert_eq!(cache.bytes, 0);
+        assert!(cache.shapes.index.is_empty());
+        assert!(cache.index.is_empty());
+    }
+
+    #[test]
+    fn shared_budget_is_enforced_when_one_cache_is_empty() {
+        let paragraph = ParagraphStyle::default();
+        let empty_shape = empty_shaping();
+        let empty_layout = Rc::new(ShapedLayout::empty());
+        let make_layout_key = |text: &str| {
+            Rc::new(LayoutKey::new(
+                &[TextSpan::new(text, test_style(16.0))],
+                &[],
+                &paragraph,
+                Some(100.0),
+            ))
+        };
+        let layout_key = make_layout_key("x");
+        let shape_bytes = shape_entry_bytes(&shape_key("x"), &empty_shape);
+        let layout_bytes = entry_bytes(&layout_key, &empty_layout);
+
+        // Shapings hold the whole budget while the broken-layout cache is
+        // empty: a broken-layout insert must evict the shaping instead of
+        // growing the shared byte count above the budget unchecked.
+        let mut cache = LayoutCache::with_budget(0, shape_bytes);
+        cache.insert_shape(shape_key("x"), Rc::clone(&empty_shape));
+        assert_eq!(cache.bytes, shape_bytes);
+        assert!(cache.index.is_empty());
+        cache.insert(Rc::clone(&layout_key), Rc::clone(&empty_layout));
+        assert!(
+            cache.shapes.index.is_empty(),
+            "a broken-layout insert must evict shapings holding the shared budget"
+        );
+        assert!(cache.get(&layout_key).is_some());
+        assert_eq!(cache.bytes, layout_bytes);
+
+        // Broken layouts hold the whole budget while the shaping cache is
+        // empty: a shaping insert must evict the broken layout.
+        let mut cache = LayoutCache::with_budget(0, layout_bytes);
+        cache.insert(Rc::clone(&layout_key), Rc::clone(&empty_layout));
+        assert_eq!(cache.bytes, layout_bytes);
+        assert!(cache.shapes.index.is_empty());
+        cache.insert_shape(shape_key("x"), Rc::clone(&empty_shape));
+        assert!(
+            cache.index.is_empty(),
+            "a shaping insert must evict broken layouts holding the shared budget"
+        );
+        assert!(cache.shapes.get(&shape_key("x")).is_some());
+        assert_eq!(cache.bytes, shape_bytes);
+
+        // An entry larger than the budget is still accepted once both caches
+        // are empty, and a later oversized insert evicts it across caches.
+        let mut cache = LayoutCache::with_budget(0, 1);
+        cache.insert_shape(shape_key("x"), Rc::clone(&empty_shape));
+        assert!(
+            cache.bytes > 1,
+            "oversized shaping is accepted into empty caches"
+        );
+        cache.insert(Rc::clone(&layout_key), Rc::clone(&empty_layout));
+        assert!(
+            cache.shapes.index.is_empty(),
+            "the oversized broken layout evicts the oversized shaping"
+        );
+        assert!(cache.get(&layout_key).is_some());
+        assert!(
+            cache.bytes > 1,
+            "oversized layout is accepted once both caches are empty"
+        );
+    }
+
+    #[test]
+    fn font_registration_clears_cached_shapings() {
+        let mut fonts = FontStore::new(false);
+        let mut cache = LayoutCache::new(fonts.generation());
+        let paragraph = ParagraphStyle::default();
+        let content = "cached text";
+        let first = layout_text(&mut fonts, &mut cache, content, &paragraph, Some(100.0));
+        assert_eq!(cache.shapes.index.len(), 1);
+
+        // Registering a font bumps the generation; the next request must
+        // neither reuse the broken layout nor the unbroken shaping.
+        fonts
+            .register_font(
+                "RuiTestGenerationCopy",
+                include_bytes!("../assets/InterVariable.ttf").to_vec(),
+            )
+            .expect("register font");
+        let after = layout_text(&mut fonts, &mut cache, content, &paragraph, Some(100.0));
+        assert!(!Rc::ptr_eq(&first, &after));
+        assert_eq!(cache.index.len(), 1);
+        assert_eq!(cache.shapes.index.len(), 1);
+
+        // The re-shaped layout matches a cache that was empty after the
+        // registration.
+        let mut fresh = LayoutCache::new(fonts.generation());
+        let fresh_after = layout_text(&mut fonts, &mut fresh, content, &paragraph, Some(100.0));
+        assert_layout_eq(&after, &fresh_after, "after font registration");
     }
 }

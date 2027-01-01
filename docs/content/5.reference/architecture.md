@@ -328,7 +328,9 @@ pub trait View: 'static {
   `ImageSrc` is a path/inline SVG string, decoded RGBA (`Image` or `Arc<Image>`,
   including clipboard images), or encoded image bytes (`Arc<[u8]>`,
   `EncodedImage`); `From` conversions and existing string/reactive string callers
-  keep compiling. Content identity is computed
+  keep compiling. `Image::new_opaque` marks pixels the creator promises are
+  fully opaque, so the renderer uploads them without a copy or premultiply
+  pass; `Image::new` keeps the alpha path. Content identity is computed
   once for bytes (content hash) and is pointer-based for RGBA, so repeated
   frames do not hash pixels. Methods: `class(IntoProp<Class>)`,
   `class_if(IntoProp<bool>, IntoProp<Class>)`, `style` (`InlineStyle` closure),
@@ -728,13 +730,17 @@ Items live in the local space of their layer; `transform` maps local space to th
 parent layer (root: window). `clips` lie in the parent layer's space and take effect
 after the transform, so they are not moved by the layer's own transform; `opacity` applies
 to the whole group including child layers. `SceneItem`s are `Quad` (fill as `Brush`:
-color or `Gradient`, `Border`, corners), `Shadow`, `GlyphRun` (with `PositionedGlyph`s),
+color or `Gradient`, `Border`, corners), `Shadow`, `GlyphRun` (its `Glyphs` share one list of
+`PositionedGlyph`s between clones; moving them changes only an offset, and reading yields each
+glyph by value at its final position),
 `Image` (`ImagePrimitive` with `ImageSource::Rgba`, `ImageSource::Svg`,
 `ImageSource::File` or `ImageSource::Encoded`, optional `tint` and `ObjectFit`),
 `Path` (`PathPrimitive` with
 `PathCommand`, `Stroke`, `LineCap`, `LineJoin`), `Blur` (`rect`, `radii`, `radius`,
 `backdrop`), `Surface` (`SurfaceId` for external wgpu textures) and
-`SceneItem::Layer(Layer)` for nested groups. An element with its own
+`SceneItem::Layer(Layer)` for nested groups. A layer keeps its items in `LayerItems`: clones share
+one list until one of them is written to, which copies it first, and `is_same_list` tells a
+renderer that a nested layer was not painted again. An element with its own
 transform and `overflow-hidden` is an outer layer with transform (and
 opacity if applicable) that contains an inner
 clip layer; the clip applies only to content and children and uses the padding box
@@ -807,7 +813,20 @@ logical to physical pixels, and `capture` again yields straight-alpha RGBA8.
 Image and color glyph textures are uploaded premultiplied (straight-alpha
 `scene::Image` pixels and backend color bitmaps are converted at upload) and
 sampled directly, so bilinear filtering blends color and coverage together
-instead of producing dark fringes at transparent edges.
+instead of producing dark fringes at transparent edges. An image created with
+`Image::new_opaque` skips the copy and the premultiply pass: its pixels are
+written to the texture directly. The JPEG, WebP, and PNG decoders set the
+opaque promise themselves when the source has no alpha channel. A new image
+also takes over the texture of a dead same-size image that the current frame
+did not draw, so a stream of same-size frames (video) rotates a small set of
+textures instead of allocating one per frame.
+From the first such takeover on, images of at least 256 KiB are written into
+staging buffers that stay mapped and are reused (`upload.rs`), instead of the
+new buffer that `Queue::write_texture` allocates per call. The pool owns at most
+four buffers and releases those unused for 120 frames, or when a window closes.
+`WgpuRenderer::image_uploader` returns a `Send` handle to the same buffers:
+`ImageUploader::prepare` fills one on the calling thread, and the renderer then
+only records the GPU copy. Images that were not prepared upload as before.
 Glyph atlases grow up to `max_texture_dimension_2d` and then add further pages;
 before growing a page beyond 2048 pixels or adding a new page, they remove
 glyphs that have been unused for at least 120 frames, repack the page and also limit
@@ -841,10 +860,12 @@ With
 `backdrop: false`, the layer itself is blurred before it is inserted, and it may
 bleed past the element boundary. The radius is the CSS standard deviation times the
 scale factor from the theme; radius 0 draws as without blur; scenes without blur use
-exactly the same passes and textures as before. Layers with scaling above 1 are supersampled in fixed
-stages (1, 1.5, 2, 3, 4, limited by `max_texture_dimension_2d`); paths,
-SVG, canvas and glyphs use the same stage, and a running scaling animation
-within a stage rasterizes nothing anew.
+exactly the same passes and textures as before. Layers with non-unit scaling use fixed
+quantized rasterization stages above and below 1 (up to 16, with smaller
+power-of-two stages for extreme minification), limited by
+`max_texture_dimension_2d` and the offscreen byte budget; paths, SVG, canvas
+and glyphs use the same stage, and a running scaling animation within a stage
+rasterizes nothing anew.
 Window frames redraw only what changed. The renderer compares each scene with
 the last one it drew for the window (`damage.rs`) and collects at most four
 non-overlapping rectangles in physical pixels; they include the area that shadows,
@@ -856,10 +877,27 @@ its own (`retained.rs`): later frames clear and draw only the damaged rectangles
 there and copy the picture to the drawable, because a swapchain hands out
 drawables with undefined content. The result is identical to a full redraw. A
 frame is drawn completely and directly when the size or the scale factor
-changes, when an image it shows changed, when it shows app surfaces,
-when the damage is larger, or when the target format is not `Rgba8Unorm` or
-`Bgra8Unorm`. Scene content that reaches outside its bounds in a new way must be
-covered in `damage.rs`; `tests/partial.rs` compares random scenes drawn both ways.
+changes, when image availability changes or a file retry is due, when the
+damage is larger, or when the target format is outside the supported
+`Rgba8Unorm` and `Bgra8Unorm` formats. Each window remembers the latest surface
+version at draw time. A repaint, resize, or removal advances the affected
+surface's version. The next comparison for each window treats newer surfaces
+as changed items, including their clips and enclosing layers. Manually
+registered textures damage their bounds every frame because the renderer
+cannot observe writes to them. The renderer computes damage before planning.
+Then planning skips every item whose conservative bounds miss it (`DamageFilter` in
+`damage.rs`), so a small animation no longer encodes and uploads the whole
+scene; a layer with its own texture is planned fully or not at all, because a
+partial raster would shift its sampling grid. Partial frames do not advance
+the caches: evictions and the cancellation of pending image jobs run only on a
+full plan, which is forced after 120 partial frames, when the decoded image
+budget is exceeded, and when an image retry is due. Image availability is a
+version counter instead of a hash of the planned images, so it is known before
+planning; the loader clock of partial frames stays frozen so images outside
+the damage count as used. Scene content that reaches outside its bounds in a
+new way must be covered in `damage.rs`; `tests/partial.rs` compares random
+scenes drawn both ways, including sequences longer than the forced full plan
+interval.
 Instance buffers upload only the range that differs from the previous frame.
 `WgpuRenderer::frame_timings` and `redrawn_share` report the cost of the last
 frame.
@@ -971,13 +1009,21 @@ Platform-neutral input types:
   `window_ids()`, `window_size(WindowId)`, `scale_factor(WindowId)`,
   `request_redraw(WindowId)` and `window_command(WindowId, WindowCommand)`.
   `window_occluded(WindowId)` reports a hidden, minimized, or completely
-  covered window. The app does not draw it: its tree still updates when a
-  timer is due, a task finishes, or the state changes, but a running animation
-  requests no frame (`UiTree::needs_hidden_frame`). Becoming visible always
+  covered window. Its tree still updates when a timer is due, a task finishes,
+  or the state changes. After real input, state, or tree-changing timer work,
+  the app also presents the new image while the window is occluded. Infinite
+  animations and caret blink request no hidden frame
+  (`UiTree::needs_hidden_frame`); an active finite transition started by real
+  work continues until its final value is presented, while its delay phase
+  waits for the scheduled wakeup. Becoming visible always
   requests one redraw, and animations go on at the phase of that moment.
-  Redraw requests of an occluded window are held back and delivered at most
+  Redraw requests of an occluded window are coalesced and delivered at most
   every 250 ms, so frame-driven runs (such as `RUI_SMOKE_FRAMES`) still
-  terminate.
+  terminate. A skipped hidden frame does not arm the render-retry backoff;
+  pending real work is re-requested through the same 250 ms throttle until it
+  presents. On macOS, a surface that was already visible can report `Occluded`; the
+  renderer replaces it once per occlusion episode, keeps the old surface until
+  the replacement presents, and then detaches the old Metal sublayer.
   On macOS 14 and later a `CADisplayLink` paces the redraws of a visible
   window: a redraw that is requested within one display interval of the last
   one waits for the next tick instead of blocking the UI thread in the
@@ -1353,7 +1399,9 @@ other modules use safe wrappers.
   Hover chains yield `PointerEnter`/`PointerLeave`; drag starts after 3 px of movement
   (`DragStart`, `Drag`, `DragEnd`); the subsequent click is only suppressed if
   a `DragStart` handler actually ran, an unrelated node captured the pointer,
-  or an ancestor capture saw the pointer leave the drag slop.
+  or an ancestor capture saw the pointer leave the drag slop. After layout, a
+  resting pointer is hit-tested again and `FrameOutput::cursor` reflects the
+  result in the same frame, while hover styles follow in the next frame.
   File drop yields `DragStart`/`Drag`/`DragEnd` and `Drop`.
 - Focus: tab order sorts positive `tabindex` ascending before `0` in
   document order; negative, `disabled` and `display: none` are skipped.
@@ -1399,8 +1447,14 @@ other modules use safe wrappers.
   and dark theme colors resolve anew in the next frame; while an override
   is active, platform messages do not change the effective value.
 - `frame(services: &mut FrameServices, size: Size, scale: f32, now: Instant) ->
-  FrameOutput` with `FrameOutput { scene, a11y, next_wakeup, cursor, ime_area }` and
-  `FrameServices { layout, text }`. The pipeline works incrementally:
+  FrameOutput` with
+  `FrameOutput { changed, scene, a11y, next_wakeup, cursor, ime_area }` and
+  `FrameServices { layout, text }`. `changed` reports real tree or state work:
+  style, layout, structure, input, presence, environment changes, and timer
+  callbacks that changed the tree. Animation-only sampling, caret blink phase
+  toggles, and bare redraw requests report `false`; the app combines this bit
+  with `needs_hidden_frame` to decide whether an occluded window must present.
+  The pipeline works incrementally:
   1. Requests from `TreeHandle` (invalidations, focus, scroll, child updates) and
      due effects are worked off; the bounds snapshot is published.
   2. Style resolution only for dirty nodes (and descendants on inherited changes) with
@@ -1675,6 +1729,13 @@ The `anim` module is expanded. After style resolution, the step `step_animations
 2. **Keyframe sync:** the style descriptor (`Animation`) is compared with the stored
    descriptor (name, duration, delay, easing, iterations). Only on change
    does the animation restart; a finished finite animation does not restart.
+   The start time comes from `keyframe_start` (anim.rs): an endless animation
+   without a delay starts at the most recent cycle boundary of the tree's
+   shared clock — the epoch in `PipelineState.animation_epoch`, set once by
+   the first frame and shared by the document and the overlay root — so
+   remounting, hiding/showing, and late mounting never change its phase
+   (a deliberate difference from CSS, where each element starts at zero).
+   Finite animations and animations with a delay start at the frame's `now`.
 3. **Sampling:** running transitions and keyframes are sampled at the frame `now`.
    Changed values mark exclusively `DirtyFlags::PAINT` (never layout). Finished
    transitions and keyframes clean up their sampled values (fill mode `none`); in the
@@ -1710,6 +1771,43 @@ into it. The animation step clears running animations, synchronizes the
 targets and marks `PAINT` dirty on deleted samples so that the cache shows the
 end state. The hit test uses the animated transform (`effective_transform`
 in tree.rs).
+
+### Layout Motion, Shared Elements, and Item Exits (M1)
+
+Layout motion runs after the layout loop and before paint, when the bounds
+are final. `step_layout_motion` (pipeline.rs) compares every node opted into
+`transition-layout` with its last bounds, measured against the nearest
+`transition-layout` or scroll ancestor (`motion_origin`), so user scrolling
+never triggers motion. Sampling marks only `PAINT`: position-only motion
+changes the offset at which the parent places the node, reusing its cached
+paint without a layout pass. A scroll correction applied in the same frame
+as a reflow (a `VirtualList` keeping its keyed anchor) is absorbed
+cumulatively into the measurement space, so anchored rows stay still. The
+paint offset and painted size flow through one helper into paint, paint
+bounds, incoming clips, hit test, `visual_bounds`, the window-to-local
+affine, and accessibility bounds; published bounds stay layout-based.
+
+Shared elements record their painted window rect and velocity per
+`layout_id` when `remove_subtrees` (or an item exit) takes the node; the
+arriving node claims the record in `step_shared_flights` in the same frame,
+and unclaimed records are dropped at the end of the frame. The flight
+transition lives in the arriving node's parent space, so it rides along
+when an ancestor moves, and paints last in the root layer through a layer
+that applies the ancestors' transforms but not their clips or opacity.
+
+Item exits park the removed node in the parent's `exiting_children` list:
+style resolution, paint, and subtree removal include the list, while
+`effective_children` excludes it, so layout, hit test, Tab order, and
+accessibility skip the node and siblings close the gap. `For`, `Show`, and
+`Switch` start an exit only when the removed item's top element declares
+`exit:` classes (`UiTree::declares_exit`); `For::with_exit_filter` lets a
+virtualized list exclude rows that only left the mounted window. The
+pipeline removes the node and disposes its owner once no finite animation
+runs in the subtree (`process_exit_watches`, with a warmup frame like
+`Presence`); a returning key or branch revives the same node
+(`UiTree::revive_exit`). Reduced motion jumps all three: layout slots
+record the new bounds, flights are skipped, and exits remove in the same
+frame.
 
 ### Presence
 
@@ -1788,7 +1886,8 @@ nested scopes still yield the outermost stored target.
 clearing of focus) and follows `logical_parent` with the physical parent as
 fallback: `is_focused_within` thus applies to portal content in its
 logical trigger environment in the main tree, not for the physical
-overlay layer or the overlay root. `begin_frame`/`end_frame` run
+overlay layer or the overlay root. It also publishes the visibility of the
+focus, which `TreeHandle::is_focus_visible` returns. `begin_frame`/`end_frame` run
 once per frame, even when main and overlay root are framed
 one after another; a `force_frame` of one root set by the layout loop
 survives the pass of the other. Layout, text, caret, animation,
@@ -2885,7 +2984,7 @@ running process.
 | `rui-template` | Shared `view!` parser, file scan (`scan_file`) and template comparison (`diff_source`) with syn-free patch, rebuild and syntax error types; classes are not checked | – |
 | `rui-layout` | `TaffyLayoutEngine`: style mapping (block, flex, grid, inline approximation), node management, targeted dirty marking, measure callback, content size, pixel rounding, benchmark with 10,000 nodes | – |
 | `rui-text` | `ParleyTextSystem`: embedded fonts (Inter, JetBrains Mono, Twemoji Mozilla), system font switch, shaping with fallback/bidi/ellipsis/line clamp/decorations, hit test, caret/selection, glyph rasterization (outlines, grayscale AA, subpixel, bitmap and COLR emoji), LRU layout cache (4096 entries, 64 MiB), `ParleyEditor` (`create_editor`/`editor_factory`) with grapheme cluster deletion, word/line/document navigation, bidi, diff undo with grouping and byte limit, IME preedit and password mode, module files `fonts`, `layout`, `raster`, `editor` | – |
-| `rui-render` | `WgpuRenderer` (`render-core`): `GpuContext` with shared instance/adapter/device, window surface with format choice and Outdated/Lost recovery, headless capture (`RGBA8`, PNG), instancing pipelines for quad/shadow/glyph/image/composite, growing glyph atlas with multiple pages, eviction after 120 frames and bounded negative cache, scissor/SDF clipping with offscreen resolution over eight round clips, nested layers (`SceneItem::Layer`), cropped offscreen layers with release, pixel snapping of pure translations, shadow cutout at the element shape, multi-stage GPU blur for `blur-*`/`backdrop-blur-*` (backdrop copy with mask insertion, intermediate target without `COPY_SRC`), quantized supersampling stages (1/1.5/2/3/4) for scaled layers, tiny-skia paths, resvg SVG with `currentColor` tint, file and encoded images (PNG/JPEG/WebP/SVG) decoded on a bounded worker pool with EXIF orientation, retries, load-state signals, and byte-bounded cache, external wgpu textures via `SurfaceRegistry` with thread-local paint registration | – |
+| `rui-render` | `WgpuRenderer` (`render-core`): `GpuContext` with shared instance/adapter/device, window surface with format choice and Outdated/Lost recovery, headless capture (`RGBA8`, PNG), instancing pipelines for quad/shadow/glyph/image/composite, growing glyph atlas with multiple pages, eviction after 120 frames and bounded negative cache, scissor/SDF clipping with offscreen resolution over eight round clips, nested layers (`SceneItem::Layer`), cropped offscreen layers with release, pixel snapping of pure translations, shadow cutout at the element shape, multi-stage GPU blur for `blur-*`/`backdrop-blur-*` (backdrop copy with mask insertion, intermediate target without `COPY_SRC`), quantized rasterization stages above and below 1 for scaled layers, tiny-skia paths, resvg SVG with `currentColor` tint, file and encoded images (PNG/JPEG/WebP/SVG) decoded on a bounded worker pool with EXIF orientation, retries, load-state signals, and byte-bounded cache, external wgpu textures via `SurfaceRegistry` with thread-local paint registration | – |
 | `rui-platform` | `WinitPlatform` with winit 0.30 event loop, multiple windows, event translation (pointer, scroll with phases, keyboard logical/physical, modifiers, file drop, focus, resize, scaling, system theme, IME), redraw/timer/waker, cursor and window commands including `CreateFailed`; IME activation and candidate window, on-demand AccessKit adapter with targeted actions, numeric values and text selection properties, arboard on macOS/Windows/X11 as well as Wayland clipboard and primary selection on the app connection, asynchronous native dialogs without `rfd`, muda menus including Windows accelerators, tray, settings polling on macOS/Windows and portal worker on Linux | Linux/BSD menu bar without winit handle; Wayland runtime-tested under Sway 1.10 headless, GNOME/Mutter and KDE/KWin open |
 | `rui-primitives` | 29 primitive module files with roles/keyboard/particularities, additionally `roving`, `popper`, `dismissable`, `focus_scope`, `scroll_area` and `virtual_list`; `text_input`/`text_area`/`text_field` as components with cursor/selection via mouse and keyboard, double/triple click, word- and line-wise dragging, platform conventions (`TextPlatform`), undo/redo, clipboard and primary selection, IME (preedit/commit/cancel), `value`/`default_value`, placeholder, disabled/readonly/password/`max_length`, `on_change`/`on_submit`/`on_key`/`on_paste`, `submit_on_enter` (TextArea), `TextFieldHandle`, auto scroll, blinking caret and auto height (TextArea) as well as accessibility (role, value, text selection), `::rui::__rt` alias test | behavior of the remaining primitives (later tasks) |
 | `rui-inspect` | `InspectConfig`/`InspectLimits`, `InspectServer` with own HTTP thread, `poll` handover to the UI thread, waker, `InspectBackend` trait, serializable tool types, JSON-RPC 2.0/MCP protocol (`2025-06-18`, streamable HTTP, stateless), tool schemas and dispatch (`tree`, `query`, `click`, `type`, `key`, `scroll`, `drag`, `screenshot`, `state`, `set_class`, `wait_for`, `logs`), token generation and constant-time comparison, host/origin checking, limits, timeouts, `LogBuffer` ring buffer, debug build gate with release stub, error codes RUI9001–RUI9012 | accessibility lints as own pass (LogKind prepared) |

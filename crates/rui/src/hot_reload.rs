@@ -8,8 +8,8 @@
 //! File watching and the dev-server session live in `cargo rui dev`; the
 //! loopback transport that delivers source updates to the running app is the
 //! `dev` submodule (feature `hot-reload` and environment variables required). A
-//! transport hands [`HotPatch`] values to
-//! [`UiTree::apply_hot_patches`] or a whole [`HotOverrides`] table to
+//! transport hands [`HotPatch`](rui_core::hot_patch::HotPatch) values to
+//! [`UiTree::apply_hot_patches`] or a whole [`HotOverrides`](rui_core::hot_patch::HotOverrides) table to
 //! [`UiTree::set_hot_overrides`].
 
 use std::task::Waker;

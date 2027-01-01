@@ -193,8 +193,11 @@ focus immediately:
   group. After closing one tooltip, another tooltip of the same provider
   opens within the skip window without delay.
 - **Keyboard:** focus on the trigger opens immediately, Escape closes.
+  Pointer focus does not open, also when it is restored after an overlay
+  closes or the window regains focus.
   The trigger refers via `aria-describedby` to the content.
-- **Pointer:** hover opens after the delay, leaving closes immediately.
+- **Pointer:** hover opens after the delay, leaving closes immediately,
+  also when scrolling or a layout change moves the trigger away.
   The content never takes the focus and positions itself at the trigger.
 
 ```rust

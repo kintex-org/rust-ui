@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use rui_style::{Animation, Easing, Length, LineHeight, Rgba, Shadow, Theme};
+use rui_style::{Animation, Easing, Length, LineHeight, Rgba, Shadow, Spring, Theme};
 
 use crate::error::{Error, codes};
 use crate::json::Json;
@@ -353,6 +353,16 @@ fn easing_str(easing: Easing) -> String {
             num(y1),
             num(x2),
             num(y2)
+        ),
+        Easing::Spring(Spring {
+            stiffness,
+            damping,
+            mass,
+        }) => format!(
+            "spring({}, {}, {})",
+            num(stiffness),
+            num(damping),
+            num(mass)
         ),
     }
 }

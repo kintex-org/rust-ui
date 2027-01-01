@@ -118,6 +118,61 @@ Registration can also happen directly via
 an id is either paint-managed or set manually via
 `WgpuRenderer::register_surface`, not both.
 
+## Image streams
+
+For video and other streams of large images, show each frame with
+`ImageSrc::from(Arc<Image>)`. Two calls on the thread that decodes the frames
+keep the UI thread free:
+
+- `Image::new_opaque` promises that no pixel is translucent, so the pixels need
+  no conversion.
+- `ImageUploader::prepare` copies the pixels into upload memory. Without it, the
+  renderer copies them on the UI thread when it draws the image.
+
+Get the uploader from the renderer in `on_frame` and call `prepare` before you
+hand the image to the UI:
+
+```rust,no_run
+use std::sync::Arc;
+
+use rui::app::App;
+use rui::prelude::*;
+use rui::scene::Image;
+
+fn main() -> Result<(), rui::PlatformError> {
+    let (sender, images) = std::sync::mpsc::sync_channel(1);
+    let mut decoder = None;
+    App::window("Video", Size::new(640.0, 360.0))
+        .on_frame(move |renderer, handle, _elapsed| {
+            decoder.get_or_insert_with(|| {
+                let uploader = renderer.image_uploader();
+                let sender = sender.clone();
+                std::thread::spawn(move || {
+                    loop {
+                        // Decode the next frame here.
+                        let pixels = vec![255; 1920 * 1080 * 4];
+                        let image = Arc::new(Image::new_opaque(1920, 1080, pixels));
+                        uploader.prepare(&image);
+                        if sender.send(image).is_err() {
+                            break;
+                        }
+                    }
+                })
+            });
+            if let Ok(image) = images.try_recv() {
+                // Store `image` in the signal that the `ImageSrc` reads.
+                let _ = image;
+            }
+            handle.request_frame();
+        })
+        .run(|| view! { <div class="size-full" /> })
+}
+```
+
+`prepare` returns false when it did nothing, for example for images below
+256 KiB or when several prepared images already wait. The image still renders
+correctly.
+
 ## Viewport
 
 `Viewport` shows a texture that was created with the same wgpu device and
